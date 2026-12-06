@@ -1,11 +1,13 @@
 # FB2 to DOCX
 
-A small command-line tool that converts FictionBook 2 (`.fb2`) e-books to Microsoft Word (`.docx`) documents.
+A small tool that converts FictionBook 2 (`.fb2`) e-books to Microsoft Word (`.docx`), RTF or PDF documents. It has a command line and a simple window interface.
 
 ## Requirements
 
 - Python 3.8 or newer
 - [python-docx](https://python-docx.readthedocs.io/) 1.1 or newer
+- [LibreOffice](https://www.libreoffice.org/), only for RTF and PDF output
+- tkinter, only for the window interface. It is included with Python on Windows and macOS. On Linux you may need to install it separately, for example `sudo apt install python3-tk`.
 
 ```
 pip install -r requirements.txt
@@ -17,9 +19,19 @@ pip install -r requirements.txt
 python fb2_to_docx.py book.fb2                # writes book.docx
 python fb2_to_docx.py book.fb2.zip            # zipped input is supported
 python fb2_to_docx.py book.fb2 out/my.docx    # explicit output path
+python fb2_to_docx.py book.fb2 book.pdf       # the output extension sets the format
+python fb2_to_docx.py -f rtf book.fb2         # writes book.rtf
 ```
 
-If you don't give an output path, the `.docx` file is written next to the input. The `.fb2` and `.zip` extensions are removed from the name.
+If you don't give an output path, the output file is written next to the input. The `.fb2` and `.zip` extensions are removed from the name.
+
+### Window interface
+
+```
+python fb2_gui.py
+```
+
+Choose the input file and the output format (DOCX, RTF or PDF). Then pick where to save the result, or keep the suggested path, and click **Convert**.
 
 ## What is converted
 
@@ -52,6 +64,7 @@ The file's declared encoding (for example UTF-8 or windows-1251) is respected.
 - Images in formats python-docx cannot read are skipped, with a warning printed to stderr. Supported formats are JPEG, PNG, GIF, BMP and TIFF.
 - No table of contents is generated. You can insert one in Word, because the chapters use the built-in heading styles.
 - Only the first `.fb2` file inside a zip archive is converted.
+- RTF and PDF files are created from the DOCX output by LibreOffice, so their layout follows LibreOffice's rendering.
 
 ## License
 

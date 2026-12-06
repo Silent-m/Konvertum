@@ -1,14 +1,20 @@
 #!/usr/bin/env python3
-"""Convert an FB2 (FictionBook 2) file to DOCX.
+"""Convert an FB2 (FictionBook 2) file to DOCX, RTF or PDF.
+
+RTF and PDF output require LibreOffice.
 
 Usage:
-    python fb2_to_docx.py book.fb2 [output.docx]
+    python fb2_to_docx.py book.fb2 [output.docx|output.rtf|output.pdf]
+    python fb2_to_docx.py -f pdf book.fb2
 """
 import argparse
 import base64
 import io
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 import zipfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -17,6 +23,7 @@ from docx import Document
 from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_BREAK
 from docx.shared import Inches
 
+FORMATS = ("docx", "rtf", "pdf")
 MAX_IMAGE_WIDTH = Inches(6)
 INLINE_TAGS = {
     "strong": "bold",
@@ -206,29 +213,98 @@ class Converter:
         return self.doc
 
 
+class ConversionError(Exception):
+    """A conversion problem that can be reported to the user."""
+
+
 def read_fb2(path):
     if zipfile.is_zipfile(path):
         with zipfile.ZipFile(path) as zf:
             name = next((n for n in zf.namelist() if n.lower().endswith(".fb2")), None)
             if name is None:
-                sys.exit(f"No .fb2 file found inside {path}")
+                raise ConversionError(f"No .fb2 file found inside {path}")
             return zf.read(name)
     return Path(path).read_bytes()
 
 
+def default_output(src, fmt="docx"):
+    """Output path next to src, without the .fb2/.zip extensions."""
+    src = Path(src)
+    return src.with_name(re.sub(r"(\.fb2)?(\.zip)?$", "", src.name, flags=re.I) + "." + fmt)
+
+
+def find_soffice():
+    for name in ("soffice", "libreoffice"):
+        path = shutil.which(name)
+        if path:
+            return path
+    for path in (
+        r"C:\Program Files\LibreOffice\program\soffice.exe",
+        r"C:\Program Files (x86)\LibreOffice\program\soffice.exe",
+        "/Applications/LibreOffice.app/Contents/MacOS/soffice",
+    ):
+        if Path(path).exists():
+            return path
+    return None
+
+
+def convert_file(src, out):
+    """Convert src (.fb2 or .fb2.zip) to out; the format follows out's extension."""
+    src, out = Path(src), Path(out)
+    fmt = out.suffix.lower().lstrip(".")
+    if fmt not in FORMATS:
+        raise ConversionError(f"Unsupported output format {out.suffix!r}; use .docx, .rtf or .pdf")
+    try:
+        root = ET.fromstring(read_fb2(src))  # honours the file's declared encoding
+    except (OSError, zipfile.BadZipFile) as exc:
+        raise ConversionError(f"Cannot read {src}: {exc}") from exc
+    except ET.ParseError as exc:
+        raise ConversionError(f"{src} is not a valid FB2 file: {exc}") from exc
+    doc = Converter(root).convert()
+    if fmt == "docx":
+        doc.save(out)
+        return out
+
+    soffice = find_soffice()
+    if soffice is None:
+        raise ConversionError("RTF and PDF output need LibreOffice, which was not found.")
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_docx = Path(tmp) / "book.docx"
+        doc.save(tmp_docx)
+        cmd = [
+            soffice,
+            f"-env:UserInstallation={(Path(tmp) / 'profile').as_uri()}",  # works even if LibreOffice is open
+            "--headless", "--convert-to", fmt, "--outdir", tmp, str(tmp_docx),
+        ]
+        try:
+            result = subprocess.run(
+                cmd, capture_output=True, text=True, errors="replace", timeout=300,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise ConversionError(f"LibreOffice failed: {exc}") from exc
+        produced = Path(tmp) / f"book.{fmt}"
+        if not produced.exists():
+            details = (result.stderr or result.stdout).strip()
+            raise ConversionError(f"LibreOffice could not create the {fmt.upper()} file. {details}")
+        shutil.move(str(produced), str(out))
+    return out
+
+
 def main():
-    ap = argparse.ArgumentParser(description="Convert FB2 to DOCX")
+    ap = argparse.ArgumentParser(description="Convert FB2 to DOCX, RTF or PDF")
     ap.add_argument("input", help="input .fb2 or .fb2.zip file")
-    ap.add_argument("output", nargs="?", help="output .docx file")
+    ap.add_argument("output", nargs="?",
+                    help="output file; its extension (.docx, .rtf or .pdf) sets the format")
+    ap.add_argument("-f", "--format", choices=FORMATS, default="docx",
+                    help="output format when no output file is given (default: docx)")
     args = ap.parse_args()
 
-    src = Path(args.input)
-    out = Path(args.output) if args.output else src.with_name(
-        re.sub(r"(\.fb2)?(\.zip)?$", "", src.name, flags=re.I) + ".docx"
-    )
-
-    root = ET.fromstring(read_fb2(src))  # honours the file's declared encoding
-    Converter(root).convert().save(out)
+    out = Path(args.output) if args.output else default_output(args.input, args.format)
+    try:
+        convert_file(args.input, out)
+    except (ConversionError, OSError) as exc:
+        sys.exit(f"Error: {exc}")
     print(f"Saved {out}")
 
 

@@ -4,6 +4,15 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- Window interface (`fb2_gui.py`) for choosing the input file, the output format and the output path.
+- RTF and PDF output through LibreOffice. The format follows the output extension, or the `-f/--format` option.
+
+### Changed
+- Unreadable input files and invalid XML now produce a short error message instead of a traceback.
+
 ## [0.1.0]
 
 ### Added
