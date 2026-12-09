@@ -2,6 +2,15 @@
 
 A small tool that converts FictionBook 2 (`.fb2`) e-books to Microsoft Word (`.docx`), RTF or PDF documents. It has a command line and a simple window interface.
 
+## Download
+
+Ready-to-run programs that need no Python are on the [Releases](../../releases) page, under **Assets**:
+
+- **Windows:** `FB2Converter.exe`. It is not code-signed, so Windows SmartScreen may show "Windows protected your PC". Click **More info**, then **Run anyway**.
+- **Linux:** `fb2converter`. Make it executable once with `chmod +x fb2converter`, then start it.
+
+RTF and PDF output need [LibreOffice](https://www.libreoffice.org/) installed. DOCX output works without it.
+
 ## Requirements
 
 - Python 3.8 or newer
