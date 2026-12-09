@@ -26,6 +26,8 @@ books/
 *.fb2
 *.fb2.zip
 *.docx
+*.rtf
+*.pdf
 ~$*.docx
 
 # Personal notes

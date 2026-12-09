@@ -4,15 +4,17 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.2.0]
 
 ### Added
 - Window interface (`fb2_gui.py`) for choosing the input file, the output format and the output path.
 - RTF and PDF output through LibreOffice. The format follows the output extension, or the `-f/--format` option.
-
 - Application icon (`make_icon.py`) and a Windows executable build script (`build_exe.bat`).
+- Help menu with a Readme viewer and an About window showing the version and the ISM logo (`make_logo.py`).
+- Linux executable build script (`build_linux.sh`) with a launcher entry.
 
 ### Changed
+- Body paragraphs are justified.
 - Unreadable input files and invalid XML now produce a short error message instead of a traceback.
 - The same applies to encrypted zips and too deeply nested sections; corrupt embedded images are skipped with a warning.
 - A missing output folder is created.

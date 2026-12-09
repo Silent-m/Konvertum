@@ -33,6 +33,8 @@ python fb2_gui.py
 
 Choose the input file and the output format (DOCX, RTF or PDF). Then pick where to save the result, or keep the suggested path, and click **Convert**.
 
+The **Help** menu opens this Readme and an About window with the program version. The window icon and the About logo are drawn by `make_icon.py` and `make_logo.py`, which need Pillow.
+
 ### Windows executable
 
 To build a single-file `FB2Converter.exe` that runs without Python, run this on Windows:
@@ -41,7 +43,19 @@ To build a single-file `FB2Converter.exe` that runs without Python, run this on 
 build_exe.bat
 ```
 
-It installs PyInstaller and Pillow, draws `icon.ico` with `make_icon.py`, and writes `dist\FB2Converter.exe`. The executable is not code-signed, so Windows SmartScreen may warn on first start. RTF and PDF output still need LibreOffice on the computer that runs it.
+It installs PyInstaller and Pillow, draws the icon and the logo, and writes `dist\FB2Converter.exe`. The executable is not code-signed, so Windows SmartScreen may warn on first start. RTF and PDF output still need LibreOffice on the computer that runs it.
+
+### Linux executable
+
+To build a single-file `dist/fb2converter`, run this on Linux or WSL:
+
+```
+sh build_linux.sh
+```
+
+It needs the `python3-venv` and `python3-tk` packages, and it installs the build tools into `.venv`. It also writes `dist/fb2converter.desktop`. Copy that file to `~/.local/share/applications/` to add the program to the applications menu. The entry points at the `dist` folder, so rebuild if you move the project.
+
+The executable runs on Linux systems as new as the one it was built on, or newer. Build on the oldest system you want to support.
 
 ## What is converted
 
@@ -65,6 +79,8 @@ It installs PyInstaller and Pillow, draws `icon.ico` with `make_icon.py`, and wr
 | Additional bodies (e.g. `notes`)                       | Placed after a page break; a "Notes" heading is added if the notes body has no title |
 
 The file's declared encoding (for example UTF-8 or windows-1251) is respected.
+
+Body paragraphs (`p`), including those in quotes and notes, are justified. Headings, verse lines and table cells are not.
 
 ## Limitations
 
