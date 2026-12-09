@@ -4,7 +4,7 @@ A small tool that converts FictionBook 2 (`.fb2`) e-books to Microsoft Word (`.d
 
 ## Download
 
-Ready-to-run programs that need no Python are on the [Releases](../../releases) page, under **Assets**:
+Ready-to-run programs that need no Python are on the [Releases](https://github.com/Silent-m/fb2-to-docx/releases) page, under **Assets**:
 
 - **Windows:** `FB2Converter.exe`. It is not code-signed, so Windows SmartScreen may show "Windows protected your PC". Click **More info**, then **Run anyway**.
 - **Linux:** `fb2converter`. Make it executable once with `chmod +x fb2converter`, then start it.
