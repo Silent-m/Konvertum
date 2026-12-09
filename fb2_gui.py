@@ -8,11 +8,16 @@ import sys
 import threading
 import tkinter as tk
 from pathlib import Path
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, scrolledtext, ttk
 
-from fb2_to_docx import FORMATS, convert_file, default_output
+from fb2_to_docx import FORMATS, __version__, convert_file, default_output
 
 TITLE = "FB2 Converter"
+
+
+def resource(name):
+    """Path to a bundled file: next to this script, or unpacked by PyInstaller."""
+    return Path(getattr(sys, "_MEIPASS", Path(__file__).parent)) / name
 
 
 class App:
@@ -26,6 +31,14 @@ class App:
         self.status = tk.StringVar(value="Choose an FB2 file.")
         self.worker = None
         self.result = None
+
+        menubar = tk.Menu(root)
+        help_menu = tk.Menu(menubar, tearoff=False)
+        help_menu.add_command(label="Readme", command=self.show_readme)
+        help_menu.add_separator()
+        help_menu.add_command(label="About", command=self.show_about)
+        menubar.add_cascade(label="Help", menu=help_menu)
+        root.config(menu=menubar)
 
         frame = ttk.Frame(root, padding=10)
         frame.grid(sticky="nsew")
@@ -50,6 +63,35 @@ class App:
         ttk.Label(frame, textvariable=self.status).grid(row=3, column=0, columnspan=2, sticky="w", pady=(10, 0))
         self.button = ttk.Button(frame, text="Convert", command=self.start)
         self.button.grid(row=3, column=2, sticky="ew", pady=(10, 0))
+
+    def show_readme(self):
+        try:
+            text = resource("README.md").read_text(encoding="utf-8")
+        except OSError as exc:
+            messagebox.showerror(TITLE, f"Cannot open the Readme: {exc}")
+            return
+        win = tk.Toplevel(self.root)
+        win.title(f"{TITLE} – Readme")
+        box = scrolledtext.ScrolledText(win, wrap="word", width=90, height=30, padx=8, pady=8)
+        box.insert("1.0", text)
+        box.configure(state="disabled")
+        box.pack(fill="both", expand=True)
+
+    def show_about(self):
+        win = tk.Toplevel(self.root)
+        win.title(f"About {TITLE}")
+        win.resizable(False, False)
+        win.transient(self.root)
+        frame = ttk.Frame(win, padding=20)
+        frame.pack()
+        try:
+            win.logo = tk.PhotoImage(file=str(resource("ism_logo.png")))  # kept so it is not garbage-collected
+            ttk.Label(frame, image=win.logo).pack(pady=(0, 10))
+        except tk.TclError:
+            pass  # logo not generated yet
+        ttk.Label(frame, text=f"{TITLE} {__version__}").pack()
+        ttk.Label(frame, text="International Stupid Machines").pack(pady=(2, 12))
+        ttk.Button(frame, text="OK", command=win.destroy).pack()
 
     def pick_input(self):
         path = filedialog.askopenfilename(
@@ -118,12 +160,14 @@ class App:
 
 def main():
     root = tk.Tk()
-    # Next to this script, or unpacked by PyInstaller when running as the .exe.
-    icon = Path(getattr(sys, "_MEIPASS", Path(__file__).parent)) / "icon.ico"
     try:
-        root.iconbitmap(str(icon))
+        root.iconbitmap(default=str(resource("icon.ico")))  # Windows; also used by the Help windows
     except tk.TclError:
-        pass  # icon not generated yet, or a platform without .ico support
+        try:  # Linux: Tk cannot load .ico there
+            root.icon = tk.PhotoImage(file=str(resource("icon.png")))
+            root.iconphoto(True, root.icon)
+        except tk.TclError:
+            pass  # icons not generated yet
     App(root)
     root.mainloop()
 

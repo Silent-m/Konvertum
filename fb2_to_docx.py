@@ -10,6 +10,7 @@ Usage:
 import argparse
 import base64
 import io
+import os
 import re
 import shutil
 import subprocess
@@ -23,6 +24,7 @@ from docx import Document
 from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_BREAK
 from docx.shared import Inches
 
+__version__ = "0.2.0"
 FORMATS = ("docx", "rtf", "pdf")
 MAX_IMAGE_WIDTH = Inches(6)
 MAX_FB2_SIZE = 512 * 1024 * 1024  # unpacked size limit for zipped input (zip bomb guard)
@@ -175,7 +177,9 @@ class Converter:
                 text = " ".join(plain_text(p) for p in child if local(p.tag) == "p")
                 if text:
                     self.doc.add_heading(text, level=min(depth, 9))
-            elif tag in ("p", "v"):
+            elif tag == "p":
+                self.para(child, style, WD_ALIGN_PARAGRAPH.JUSTIFY)
+            elif tag == "v":
                 self.para(child, style)
             elif tag == "subtitle":
                 self.para(child, align=WD_ALIGN_PARAGRAPH.CENTER, fmt=frozenset({"bold"}))
@@ -302,9 +306,17 @@ def convert_file(src, out):
             f"-env:UserInstallation={(Path(tmp) / 'profile').as_uri()}",  # works even if LibreOffice is open
             "--headless", "--convert-to", fmt, "--outdir", tmp, str(tmp_docx),
         ]
+        env = os.environ.copy()
+        if getattr(sys, "frozen", False) and "LD_LIBRARY_PATH" in env:
+            # A PyInstaller build on Linux points this at its own libraries, which can crash LibreOffice.
+            orig = env.pop("LD_LIBRARY_PATH_ORIG", None)
+            if orig:
+                env["LD_LIBRARY_PATH"] = orig
+            else:
+                del env["LD_LIBRARY_PATH"]
         try:
             result = subprocess.run(
-                cmd, capture_output=True, text=True, errors="replace", timeout=300,
+                cmd, capture_output=True, text=True, errors="replace", timeout=300, env=env,
                 stdin=subprocess.DEVNULL,  # a windowed .exe has no stdin
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )

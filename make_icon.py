@@ -25,7 +25,7 @@ for y in (104, 128, 152, 176):
     d.rectangle(s(92, y, 164, y + 10), fill=BLUE)                      # text lines
 
 out = Path(__file__).with_name("icon.ico")
-img.resize((256, 256), Image.LANCZOS).save(
-    out, sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)]
-)
-print(f"Saved {out}")
+img = img.resize((256, 256), Image.LANCZOS)
+img.save(out, sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)])
+img.save(out.with_suffix(".png"))  # for Linux, where Tk cannot load .ico
+print(f"Saved {out} and {out.with_suffix('.png').name}")
