@@ -25,6 +25,7 @@ from docx.shared import Inches
 
 FORMATS = ("docx", "rtf", "pdf")
 MAX_IMAGE_WIDTH = Inches(6)
+MAX_FB2_SIZE = 512 * 1024 * 1024  # unpacked size limit for zipped input (zip bomb guard)
 INLINE_TAGS = {
     "strong": "bold",
     "emphasis": "italic",
@@ -68,11 +69,23 @@ class Converter:
     def __init__(self, root):
         self.root = root
         self.doc = Document()
+        # Kept as base64 text and decoded on use, so unused or corrupt images cost nothing.
         self.binaries = {
-            b.get("id"): base64.b64decode(b.text or "")
+            b.get("id"): b.text or ""
             for b in root
             if local(b.tag) == "binary" and b.get("id")
         }
+
+    def binary(self, el):
+        """Decoded data for an <image> element, or None if missing or corrupt."""
+        text = self.binaries.get(get_href(el))
+        if not text:
+            return None
+        try:
+            return base64.b64decode(text)
+        except ValueError as exc:
+            print(f"Warning: skipped image {get_href(el)!r}: {exc}", file=sys.stderr)
+            return None
 
     # ---------- inline content ----------
     def put(self, par, text, fmt):
@@ -80,11 +93,16 @@ class Converter:
         if not text:
             return
         run = par.add_run(text)
-        run.bold = "bold" in fmt or None
-        run.italic = "italic" in fmt or None
-        run.font.strike = "strike" in fmt or None
-        run.font.superscript = "superscript" in fmt or None
-        run.font.subscript = "subscript" in fmt or None
+        if "bold" in fmt:
+            run.bold = True
+        if "italic" in fmt:
+            run.italic = True
+        if "strike" in fmt:
+            run.font.strike = True
+        if "superscript" in fmt:  # superscript and subscript share one XML element
+            run.font.superscript = True
+        elif "subscript" in fmt:
+            run.font.subscript = True
         if "code" in fmt:
             run.font.name = "Courier New"
 
@@ -94,7 +112,7 @@ class Converter:
         for child in el:
             tag = local(child.tag)
             if tag == "image":
-                data = self.binaries.get(get_href(child))
+                data = self.binary(child)
                 if data:
                     try:
                         par.add_run().add_picture(io.BytesIO(data), height=Inches(0.25))
@@ -119,18 +137,22 @@ class Converter:
 
     # ---------- block content ----------
     def image(self, el):
-        data = self.binaries.get(get_href(el))
+        """Add a centered block image; return True if one was added."""
+        data = self.binary(el)
         if not data:
-            return
+            return False
+        par = self.doc.add_paragraph()
         try:
-            pic = self.doc.add_picture(io.BytesIO(data))
+            pic = par.add_run().add_picture(io.BytesIO(data))
         except Exception as exc:
+            par._element.getparent().remove(par._element)  # drop the empty paragraph
             print(f"Warning: skipped image {get_href(el)!r}: {exc}", file=sys.stderr)
-            return
+            return False
         if pic.width > MAX_IMAGE_WIDTH:
             pic.height = int(pic.height * MAX_IMAGE_WIDTH / pic.width)
             pic.width = MAX_IMAGE_WIDTH
-        self.doc.paragraphs[-1].alignment = WD_ALIGN_PARAGRAPH.CENTER
+        par.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        return True
 
     def table(self, el):
         rows = [r for r in el if local(r.tag) == "tr"]
@@ -139,11 +161,10 @@ class Converter:
         cols = max(len(list(r)) for r in rows) or 1
         table = self.doc.add_table(rows=len(rows), cols=cols)
         table.style = "Table Grid"
-        for r, row in enumerate(rows):
-            for c, cell_el in enumerate(row):
-                cell_par = table.cell(r, c).paragraphs[0]
+        for row_el, row in zip(rows, table.rows):
+            for cell_el, cell in zip(row_el, row.cells):  # one cell lookup per row
                 fmt = frozenset({"bold"}) if local(cell_el.tag) == "th" else frozenset()
-                self.add_runs(cell_par, cell_el, fmt)
+                self.add_runs(cell.paragraphs[0], cell_el, fmt)
 
     def block(self, el, depth, style=None):
         for child in el:
@@ -193,10 +214,9 @@ class Converter:
 
         cover = find(info, "coverpage")
         if cover is not None:
-            for img in cover:
-                if local(img.tag) == "image":
-                    self.image(img)
-            self.doc.add_paragraph().add_run().add_break(WD_BREAK.PAGE)
+            added = [self.image(img) for img in cover if local(img.tag) == "image"]
+            if any(added):
+                self.doc.add_paragraph().add_run().add_break(WD_BREAK.PAGE)
 
         bodies = [b for b in self.root if local(b.tag) == "body"]
         for i, body in enumerate(bodies):
@@ -223,6 +243,8 @@ def read_fb2(path):
             name = next((n for n in zf.namelist() if n.lower().endswith(".fb2")), None)
             if name is None:
                 raise ConversionError(f"No .fb2 file found inside {path}")
+            if zf.getinfo(name).file_size > MAX_FB2_SIZE:
+                raise ConversionError(f"{name} inside {path} is too large to convert")
             return zf.read(name)
     return Path(path).read_bytes()
 
@@ -256,11 +278,15 @@ def convert_file(src, out):
         raise ConversionError(f"Unsupported output format {out.suffix!r}; use .docx, .rtf or .pdf")
     try:
         root = ET.fromstring(read_fb2(src))  # honours the file's declared encoding
-    except (OSError, zipfile.BadZipFile) as exc:
+    except (OSError, zipfile.BadZipFile, RuntimeError) as exc:  # RuntimeError: encrypted zip
         raise ConversionError(f"Cannot read {src}: {exc}") from exc
     except ET.ParseError as exc:
         raise ConversionError(f"{src} is not a valid FB2 file: {exc}") from exc
-    doc = Converter(root).convert()
+    try:
+        doc = Converter(root).convert()
+    except RecursionError as exc:
+        raise ConversionError(f"{src} is nested too deeply to convert.") from exc
+    out.parent.mkdir(parents=True, exist_ok=True)
     if fmt == "docx":
         doc.save(out)
         return out
@@ -279,6 +305,7 @@ def convert_file(src, out):
         try:
             result = subprocess.run(
                 cmd, capture_output=True, text=True, errors="replace", timeout=300,
+                stdin=subprocess.DEVNULL,  # a windowed .exe has no stdin
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
         except (OSError, subprocess.TimeoutExpired) as exc:

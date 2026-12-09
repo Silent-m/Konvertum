@@ -33,6 +33,16 @@ python fb2_gui.py
 
 Choose the input file and the output format (DOCX, RTF or PDF). Then pick where to save the result, or keep the suggested path, and click **Convert**.
 
+### Windows executable
+
+To build a single-file `FB2Converter.exe` that runs without Python, run this on Windows:
+
+```
+build_exe.bat
+```
+
+It installs PyInstaller and Pillow, draws `icon.ico` with `make_icon.py`, and writes `dist\FB2Converter.exe`. The executable is not code-signed, so Windows SmartScreen may warn on first start. RTF and PDF output still need LibreOffice on the computer that runs it.
+
 ## What is converted
 
 | FB2 element                                            | DOCX result                                  |

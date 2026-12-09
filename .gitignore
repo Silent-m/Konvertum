@@ -4,6 +4,7 @@ __pycache__/
 *.egg-info/
 build/
 dist/
+*.spec
 
 # Virtual environments
 .venv/
@@ -26,3 +27,6 @@ books/
 *.fb2.zip
 *.docx
 ~$*.docx
+
+# Personal notes
+RESUME.md

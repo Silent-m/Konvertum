@@ -10,8 +10,18 @@ and this project uses [Semantic Versioning](https://semver.org/).
 - Window interface (`fb2_gui.py`) for choosing the input file, the output format and the output path.
 - RTF and PDF output through LibreOffice. The format follows the output extension, or the `-f/--format` option.
 
+- Application icon (`make_icon.py`) and a Windows executable build script (`build_exe.bat`).
+
 ### Changed
 - Unreadable input files and invalid XML now produce a short error message instead of a traceback.
+- The same applies to encrypted zips and too deeply nested sections; corrupt embedded images are skipped with a warning.
+- A missing output folder is created.
+- Zipped input larger than 512 MB unpacked is rejected.
+- Faster conversion of large tables and of books with many images; plain runs no longer carry empty formatting.
+
+### Fixed
+- Superscript (`sup`, note references) was lost in the output.
+- A cover page without a usable image no longer leaves a blank first page.
 
 ## [0.1.0]
 

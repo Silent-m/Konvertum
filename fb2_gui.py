@@ -4,6 +4,7 @@
 Usage:
     python fb2_gui.py
 """
+import sys
 import threading
 import tkinter as tk
 from pathlib import Path
@@ -117,6 +118,12 @@ class App:
 
 def main():
     root = tk.Tk()
+    # Next to this script, or unpacked by PyInstaller when running as the .exe.
+    icon = Path(getattr(sys, "_MEIPASS", Path(__file__).parent)) / "icon.ico"
+    try:
+        root.iconbitmap(str(icon))
+    except tk.TclError:
+        pass  # icon not generated yet, or a platform without .ico support
     App(root)
     root.mainloop()
 
