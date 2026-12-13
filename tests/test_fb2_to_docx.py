@@ -1,5 +1,6 @@
 """Tests for fb2_to_docx. Run with: python -m pytest"""
 import base64
+import io
 import struct
 import sys
 import zipfile
@@ -162,3 +163,87 @@ def test_no_table_of_contents_for_one_chapter_or_when_disabled(tmp_path):
     doc, zf = convert(tmp_path, fb2(TWO_CHAPTERS), toc=False)
     assert "TOC" not in doc.element.body.xml
     assert b"updateFields" not in zf.read("word/settings.xml")
+
+
+def picture_book(data):
+    extra = f'<binary id="pic" content-type="image/x">{base64.b64encode(data).decode()}</binary>' if data else ""
+    return fb2('<section><image l:href="#pic"/><p>text <image l:href="#pic"/></p></section>', extra=extra)
+
+
+def convert_report(tmp_path, text):
+    src = tmp_path / "book.fb2"
+    src.write_text(text, encoding="utf-8")
+    report = []
+    out = m.convert_file(src, tmp_path / "book.docx", report=report)
+    return Document(out), report
+
+
+def test_webp_picture_is_converted(tmp_path):
+    PIL = pytest.importorskip("PIL.Image")
+    buf = io.BytesIO()
+    PIL.new("RGB", (40, 20), "red").save(buf, "WEBP")
+    doc, report = convert_report(tmp_path, picture_book(buf.getvalue()))
+    assert len(doc.inline_shapes) == 2 and report == []
+
+
+@pytest.mark.parametrize("data, words", [
+    (None, "missing from the book file"),
+    (b"this is not a picture", "damaged or in an unknown format"),
+    (b'<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg"/>', "SVG drawing"),
+])
+def test_unusable_picture_is_reported_once(tmp_path, data, words):
+    doc, report = convert_report(tmp_path, picture_book(data))
+    assert len(doc.inline_shapes) == 0
+    assert len(report) == 1 and words in report[0] and '"pic"' in report[0]
+    assert ("Normal", "text") in texts(doc)  # no empty picture paragraph left behind
+
+
+def test_cut_off_picture_is_partly_shown(tmp_path):
+    PIL = pytest.importorskip("PIL.Image")
+    buf = io.BytesIO()
+    PIL.effect_noise((64, 64), 50).convert("RGB").save(buf, "PNG")
+    doc, report = convert_report(tmp_path, picture_book(buf.getvalue()[:-2000]))
+    assert len(doc.inline_shapes) == 2
+    assert len(report) == 1 and "cut off" in report[0]
+
+
+def test_picture_in_a_note_is_reported(tmp_path):
+    data = base64.b64encode(png(4, 4)).decode()
+    body = '<section><p>x<a l:href="#n1" type="note">1</a></p></section>'
+    notes = '<section id="n1"><p>See <image l:href="#pic"/></p></section>'
+    extra = f'<binary id="pic" content-type="image/png">{data}</binary>'
+    _, report = convert_report(tmp_path, fb2(body, notes, extra=extra))
+    assert len(report) == 1 and "inside a note" in report[0]
+
+
+def test_book_without_encoding_line_in_cp1251_is_read(tmp_path):
+    src = tmp_path / "book.fb2"
+    text = fb2("<section><p>Привет, мир</p></section>").replace('<?xml version="1.0" encoding="utf-8"?>', "")
+    src.write_bytes(text.encode("cp1251"))
+    report = []
+    out = m.convert_file(src, tmp_path / "book.docx", report=report)
+    assert "Привет, мир" in [p.text for p in Document(out).paragraphs]
+    assert len(report) == 1 and "cp1251" in report[0]
+
+
+def test_stray_ampersand_and_html_entities_are_repaired(tmp_path):
+    body = "<section><p>Tom &amp; Jerry & Co&nbsp;Ltd &mdash; &unknown; &#169;</p></section>"
+    doc, report = convert_report(tmp_path, fb2(body))
+    assert "Tom & Jerry & Co Ltd — &unknown; ©" in [p.text for p in doc.paragraphs]
+    assert len(report) == 1 and "repaired" in report[0]
+
+
+def test_valid_book_gets_no_repair_note(tmp_path):
+    _, report = convert_report(tmp_path, fb2("<section><p>Fine &amp; dandy</p></section>"))
+    assert report == []
+
+
+@pytest.mark.skipif(m.find_soffice() is None, reason="LibreOffice is not installed")
+def test_epub_output(tmp_path):
+    src = tmp_path / "book.fb2"
+    src.write_text(fb2(TWO_CHAPTERS), encoding="utf-8")
+    out = m.convert_file(src, tmp_path / "book.epub")
+    with zipfile.ZipFile(out) as zf:
+        assert zf.read("mimetype") == b"application/epub+zip"
+        opf = next(zf.read(n).decode() for n in zf.namelist() if n.endswith(".opf"))
+    assert "<dc:language>ru-RU" in opf and "<dc:title>Book" in opf

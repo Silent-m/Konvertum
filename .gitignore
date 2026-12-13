@@ -33,3 +33,6 @@ books/
 # Personal notes
 RESUME.md
 .pytest_cache/
+
+# Mchat chat logs and settings (personal)
+.mchat/

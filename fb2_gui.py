@@ -64,6 +64,9 @@ class App:
         self.button = ttk.Button(frame, text="Convert", command=self.start)
         self.button.grid(row=3, column=2, sticky="ew", pady=(10, 0))
 
+    def show_report(self, report):
+        messagebox.showwarning(TITLE, report_text(report))
+
     def show_readme(self):
         try:
             text = resource("README.md").read_text(encoding="utf-8")
@@ -140,22 +143,37 @@ class App:
         self.root.after(100, self.poll)
 
     def run(self, src, out):
+        report = []
         try:
-            self.result = ("ok", convert_file(src, out))
+            self.result = ("ok", convert_file(src, out, report=report), report)
         except Exception as exc:  # report every failure in the window
-            self.result = ("error", str(exc))
+            self.result = ("error", str(exc), report)
 
     def poll(self):
         if self.worker.is_alive():
             self.root.after(100, self.poll)
             return
         self.button.state(["!disabled"])
-        kind, value = self.result
+        kind, value, report = self.result
         if kind == "ok":
-            self.status.set(f"Saved {value}")
+            self.status.set(f"Saved {value}" + (" (see the notes)" if report else ""))
+            if report:
+                self.show_report(report)
         else:
             self.status.set("Conversion failed.")
             messagebox.showerror(TITLE, value)
+
+
+MAX_REPORT_LINES = 15
+
+
+def report_text(report):
+    """The warnings as a short message for a dialog box."""
+    lines = report[:MAX_REPORT_LINES]
+    if len(report) > MAX_REPORT_LINES:
+        lines.append(f"…and {len(report) - MAX_REPORT_LINES} more.")
+    return "The book was converted, with these notes:\n\n" + "\n".join(
+        "• " + line for line in lines)
 
 
 def main():

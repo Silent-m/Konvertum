@@ -4,10 +4,22 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses [Semantic Versioning](https://semver.org/).
 
+## [0.5.0]
+
+### Added
+- Pictures in formats Word cannot show, such as WebP, are converted to PNG. Pictures that are cut off in the book file are shown as far as they go.
+- When pictures are left out, the window lists each one and says why: missing from the book file, damaged, an SVG drawing, or inside a note. On the command line the same explanations are printed as warnings.
+- EPUB output, for e-book readers and phones (needs LibreOffice, like RTF and PDF). The e-book carries the book's title, authors and language.
+- Slightly broken book files are repaired instead of refused: a wrong or missing encoding line (for example a windows-1251 book that does not say so), a stray `&`, web-page character codes such as `&nbsp;`, and invisible control characters. The converter says what it repaired.
+
+### Changed
+- Pillow is now a requirement (it was only needed for building the program before).
+- The old Mchat chat logs are no longer stored on GitHub, and the `.mchat` folder is ignored.
+
 ## [0.4.0]
 
 ### Added
-- Table of contents before the first chapter, for books with at least two chapters. Word fills in the page numbers when the document is opened; the entries are clickable links. `--no-toc` leaves it out.
+- Table of contents before the first chapter, for books with at least two chapters. The chapter names are clickable links. Word adds the page numbers when you update the table: it may offer to do this when you open the file, or right-click the table and choose Update Field. `--no-toc` leaves it out.
 
 ## [0.3.0]
 
@@ -23,9 +35,9 @@ and this project uses [Semantic Versioning](https://semver.org/).
 - Block images are scaled to fit the page height as well as its width.
 
 ### Fixed
-- Non-breaking spaces were turned into ordinary spaces.
-- Paragraphs from indented source files started with a space.
-- Inline images that cannot be read now print a warning instead of disappearing silently.
+- Non-breaking spaces are now kept, so initials, numbers and dashes stay together on one line. Before, they were turned into ordinary spaces.
+- Paragraphs no longer begin with a stray space when the FB2 file is laid out with indentation.
+- A small picture inside a line of text that cannot be shown is now reported with a warning. Before, it was dropped without any notice.
 
 ## [0.2.0]
 
@@ -45,7 +57,7 @@ and this project uses [Semantic Versioning](https://semver.org/).
 - Faster conversion of large tables and of books with many images; plain runs no longer carry empty formatting.
 
 ### Fixed
-- Superscript (`sup`, note references) was lost in the output.
+- Superscript text (`sup`, note references) is now kept. Before, it was lost in the output.
 - A cover page without a usable image no longer leaves a blank first page.
 
 ## [0.1.0]

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Convert an FB2 (FictionBook 2) file to DOCX, RTF or PDF.
 
-RTF and PDF output require LibreOffice.
+RTF, PDF and EPUB output require LibreOffice.
 
 Usage:
     python fb2_to_docx.py book.fb2 [output.docx|output.rtf|output.pdf]
@@ -9,6 +9,7 @@ Usage:
 """
 import argparse
 import base64
+import html
 import io
 import os
 import re
@@ -30,8 +31,8 @@ from docx.oxml.ns import nsdecls, qn
 from docx.shared import Cm, Inches
 from docx.text.paragraph import Paragraph
 
-__version__ = "0.4.0"
-FORMATS = ("docx", "rtf", "pdf")
+__version__ = "0.5.0"
+FORMATS = ("docx", "rtf", "pdf", "epub")
 PAGE_WIDTH, PAGE_HEIGHT, MARGIN = Cm(21), Cm(29.7), Cm(2)  # A4
 MAX_IMAGE_WIDTH = PAGE_WIDTH - 2 * MARGIN
 MAX_IMAGE_HEIGHT = int((PAGE_HEIGHT - 2 * MARGIN) * 0.9)  # leave room for the paragraph's spacing
@@ -122,6 +123,57 @@ def footnote_mark_run(mark):
     return run
 
 
+def loads_fully(data):
+    """False if Pillow is installed and finds the picture damaged or cut off."""
+    try:
+        from PIL import Image
+    except ImportError:
+        return True
+    try:
+        with Image.open(io.BytesIO(data)) as image:
+            image.load()
+    except Image.UnidentifiedImageError:
+        return True  # unknown to Pillow; let python-docx decide
+    except Exception:
+        return False
+    return True
+
+
+def to_png(data):
+    """Re-encode a picture that Word cannot take as PNG.
+
+    Returns (png_bytes, note) on success, where note describes a partial rescue or is None,
+    and (None, problem) when the picture cannot be used.
+    """
+    head = data[:300].lstrip()
+    if head.startswith(b"<") and b"<svg" in head:
+        return None, "is an SVG drawing, which cannot be converted, so it was left out."
+    try:
+        from PIL import Image, ImageFile
+    except ImportError:
+        return None, "is in a format that Word cannot show, so it was left out."
+    note = None
+    try:
+        image = Image.open(io.BytesIO(data))
+        try:
+            image.load()
+        except OSError:  # cut off: keep what is there
+            ImageFile.LOAD_TRUNCATED_IMAGES = True
+            try:
+                image = Image.open(io.BytesIO(data))
+                image.load()
+            finally:
+                ImageFile.LOAD_TRUNCATED_IMAGES = False
+            note = "is cut off in the book file; the part that is there is shown."
+        if image.mode not in ("1", "L", "LA", "P", "RGB", "RGBA"):
+            image = image.convert("RGBA")
+        out = io.BytesIO()
+        image.save(out, "PNG")
+        return out.getvalue(), note
+    except Exception:
+        return None, "is damaged or in an unknown format, so it was left out."
+
+
 class Converter:
     def __init__(self, root, footnotes=True, toc=True):
         self.root = root
@@ -149,17 +201,49 @@ class Converter:
         self.toc = toc
         self.toc_anchors = []  # bookmark names for the chapter headings still to come
         self.lang = None
+        self.warnings = []  # problems the user should know about, in plain words
+        self.warned = set()
 
-    def binary(self, el):
-        """Decoded data for an <image> element, or None if missing or corrupt."""
-        text = self.binaries.get(get_href(el))
+    def warn(self, href, problem):
+        """Record a problem with a picture, once per picture and problem."""
+        if (href, problem) in self.warned:
+            return
+        self.warned.add((href, problem))
+        message = f'Picture "{href}" {problem}'
+        self.warnings.append(message)
+        print(f"Warning: {message}", file=sys.stderr)
+
+    def add_picture(self, run, el, **size):
+        """Put the picture of an <image> element into run; return the shape, or None."""
+        href = get_href(el) or "(no name)"
+        if self.target is not None:
+            self.warn(href, "is inside a note, and pictures in footnotes are not supported, so it was left out.")
+            return None
+        text = self.binaries.get(href)
         if not text:
+            self.warn(href, "is missing from the book file, so it was left out.")
             return None
         try:
-            return base64.b64decode(text)
-        except ValueError as exc:
-            print(f"Warning: skipped image {get_href(el)!r}: {exc}", file=sys.stderr)
-            return None
+            data = base64.b64decode(text)
+        except ValueError:
+            data = b""
+        if data.startswith(b"\xff\xd8") or loads_fully(data):  # Word shows a cut-off JPEG as far as it goes
+            try:
+                return run.add_picture(io.BytesIO(data), **size)
+            except Exception:
+                pass  # a format Word cannot take: try to convert it
+        png, problem = to_png(data)
+        if png is not None:
+            try:
+                shape = run.add_picture(io.BytesIO(png), **size)
+            except Exception:
+                problem = "is damaged or in an unknown format, so it was left out."
+            else:
+                if problem:
+                    self.warn(href, problem)
+                return shape
+        self.warn(href, problem)
+        return None
 
     def style(self, name):
         if name not in self.styles:
@@ -214,6 +298,8 @@ class Converter:
         if tab_stop is not None:  # the schema puts autoHyphenation right after it
             tab_stop.addnext(OxmlElement("w:autoHyphenation"))
         self.lang = lang
+        if lang:
+            self.doc.core_properties.language = lang  # EPUB readers take the language from here
         if lang:
             for el in self.doc.styles.element.xpath("w:docDefaults/w:rPrDefault/w:rPr/w:lang"):
                 el.set(qn("w:val"), lang)
@@ -368,12 +454,9 @@ class Converter:
         for child in el:
             tag = local(child.tag)
             if tag == "image":
-                data = self.binary(child) if self.target is None else None  # no pictures in footnotes
-                if data:
-                    try:
-                        par.add_run().add_picture(io.BytesIO(data), height=Inches(0.25))
-                    except Exception as exc:
-                        print(f"Warning: skipped image {get_href(child)!r}: {exc}", file=sys.stderr)
+                run = par.add_run()
+                if self.add_picture(run, child, height=Inches(0.25)) is None:
+                    run._r.getparent().remove(run._r)
             elif tag == "a" and child.get("type") == "note" and self.footnote(par, child):
                 pass  # the link text, such as [1], is replaced by Word's footnote number
             else:
@@ -403,18 +486,10 @@ class Converter:
     # ---------- block content ----------
     def image(self, el):
         """Add a centered block image; return True if one was added."""
-        if self.target is not None:
-            print(f"Warning: skipped image {get_href(el)!r} inside a note", file=sys.stderr)
-            return False
-        data = self.binary(el)
-        if not data:
-            return False
         par = self.new_par()
-        try:
-            pic = par.add_run().add_picture(io.BytesIO(data))
-        except Exception as exc:
+        pic = self.add_picture(par.add_run(), el)
+        if pic is None:
             par._element.getparent().remove(par._element)  # drop the empty paragraph
-            print(f"Warning: skipped image {get_href(el)!r}: {exc}", file=sys.stderr)
             return False
         if pic.width and pic.height:
             scale = min(1, MAX_IMAGE_WIDTH / pic.width, MAX_IMAGE_HEIGHT / pic.height)
@@ -547,6 +622,83 @@ def read_fb2(path):
     return Path(path).read_bytes()
 
 
+XML_DECLARATION = re.compile(rb"^\s*<\?xml[^>]*?encoding\s*=\s*[\"']([A-Za-z0-9._-]+)[\"'][^>]*\?>")
+ENTITY = re.compile(r"&(#[0-9]+;|#[xX][0-9a-fA-F]+;|[A-Za-z][A-Za-z0-9]*;)?")
+CONTROL_CHARS = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f]")
+XML_ENTITIES = {"amp", "lt", "gt", "quot", "apos"}
+
+
+def repair_xml(raw):
+    """Fix common faults of hand-made FB2 files; return (text, list of what was fixed).
+
+    Handles a wrong or missing encoding declaration, a bare "&", HTML entities such as
+    &nbsp; and invisible control characters. Structural errors (unclosed tags) are not fixed.
+    """
+    fixes = []
+    match = XML_DECLARATION.match(raw)
+    declared = match.group(1).decode("ascii") if match else None
+    text = None
+    for encoding in [declared, "utf-8", "cp1251"]:
+        if not encoding:
+            continue
+        try:
+            text = raw.decode(encoding)
+        except (LookupError, UnicodeDecodeError):
+            continue
+        if encoding != (declared or "utf-8"):
+            fixes.append(f"the text was read as {encoding}, "
+                         f"not as {declared or 'UTF-8'} as the file claims")
+        break
+    if text is None:
+        text = raw.decode("utf-8", errors="replace")
+        fixes.append("some unreadable characters were replaced")
+    text = text.lstrip("\ufeff")
+    text = re.sub(r"^\s*<\?xml[^>]*\?>", "", text)  # the declaration no longer applies
+
+    counts = {"amp": 0, "html": 0}
+
+    def entity(m):
+        name = m.group(1)
+        if name is None:
+            counts["amp"] += 1
+            return "&amp;"
+        if name.startswith("#") or name[:-1] in XML_ENTITIES:
+            return m.group(0)
+        char = html.unescape(m.group(0))
+        if char == m.group(0):  # unknown name: keep the text as written
+            counts["amp"] += 1
+            return "&amp;" + name
+        counts["html"] += 1
+        return char
+
+    text = ENTITY.sub(entity, text)
+    if counts["amp"]:
+        fixes.append(f'{counts["amp"]} stray "&" sign(s) were kept as text')
+    if counts["html"]:
+        fixes.append(f"{counts['html']} web-page character code(s) such as &nbsp; were replaced")
+    text, n = CONTROL_CHARS.subn("", text)
+    if n:
+        fixes.append(f"{n} invisible control character(s) were removed")
+    return text, fixes
+
+
+def parse_fb2(raw, report=None):
+    """Parse FB2 bytes; if they are not valid XML, try repair_xml before giving up."""
+    try:
+        return ET.fromstring(raw)  # honours the file's declared encoding
+    except (ET.ParseError, LookupError) as first_error:
+        text, fixes = repair_xml(raw)
+        try:
+            root = ET.fromstring(text)
+        except ET.ParseError:
+            raise first_error from None
+        message = "The book file had errors and was repaired: " + "; ".join(fixes or ["minor fixes"]) + "."
+        print(f"Warning: {message}", file=sys.stderr)
+        if report is not None:
+            report.append(message)
+        return root
+
+
 def default_output(src, fmt="docx"):
     """Output path next to src, without the .fb2/.zip extensions."""
     src = Path(src)
@@ -568,8 +720,10 @@ def find_soffice():
     return None
 
 
-def convert_file(src, out, footnotes=True, toc=True):
+def convert_file(src, out, footnotes=True, toc=True, report=None):
     """Convert src (.fb2 or .fb2.zip) to out; the format follows out's extension.
+
+    If report is a list, plain-language warnings (such as pictures left out) are added to it.
 
     With footnotes=False, notes stay a separate section at the end, as in version 0.2.0.
     With toc=False, no table of contents is added.
@@ -577,15 +731,19 @@ def convert_file(src, out, footnotes=True, toc=True):
     src, out = Path(src), Path(out)
     fmt = out.suffix.lower().lstrip(".")
     if fmt not in FORMATS:
-        raise ConversionError(f"Unsupported output format {out.suffix!r}; use .docx, .rtf or .pdf")
+        raise ConversionError(f"Unsupported output format {out.suffix!r}; use .docx, .rtf, .pdf or .epub")
     try:
-        root = ET.fromstring(read_fb2(src))  # honours the file's declared encoding
+        root = parse_fb2(read_fb2(src), report)
     except (OSError, zipfile.BadZipFile, RuntimeError) as exc:  # RuntimeError: encrypted zip
         raise ConversionError(f"Cannot read {src}: {exc}") from exc
     except ET.ParseError as exc:
         raise ConversionError(f"{src} is not a valid FB2 file: {exc}") from exc
     try:
-        doc = Converter(root, footnotes, toc).convert()
+        # E-book readers show their own table of contents, so EPUB gets none in the text.
+        converter = Converter(root, footnotes, toc and fmt != "epub")
+        doc = converter.convert()
+        if report is not None:
+            report.extend(converter.warnings)
     except RecursionError as exc:
         raise ConversionError(f"{src} is nested too deeply to convert.") from exc
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -595,7 +753,7 @@ def convert_file(src, out, footnotes=True, toc=True):
 
     soffice = find_soffice()
     if soffice is None:
-        raise ConversionError("RTF and PDF output need LibreOffice, which was not found.")
+        raise ConversionError(f"{fmt.upper()} output needs LibreOffice, which was not found.")
     with tempfile.TemporaryDirectory() as tmp:
         tmp_docx = Path(tmp) / "book.docx"
         doc.save(tmp_docx)
@@ -632,7 +790,7 @@ def main():
     ap = argparse.ArgumentParser(description="Convert FB2 to DOCX, RTF or PDF")
     ap.add_argument("input", help="input .fb2 or .fb2.zip file")
     ap.add_argument("output", nargs="?",
-                    help="output file; its extension (.docx, .rtf or .pdf) sets the format")
+                    help="output file; its extension (.docx, .rtf, .pdf or .epub) sets the format")
     ap.add_argument("-f", "--format", choices=FORMATS, default="docx",
                     help="output format when no output file is given (default: docx)")
     ap.add_argument("--no-toc", action="store_true", help="do not add a table of contents")

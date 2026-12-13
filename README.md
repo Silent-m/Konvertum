@@ -1,6 +1,6 @@
 # FB2 to DOCX
 
-A small tool that converts FictionBook 2 (`.fb2`) e-books to Microsoft Word (`.docx`), RTF or PDF documents. It has a command line and a simple window interface.
+A small tool that converts FictionBook 2 (`.fb2`) e-books to Microsoft Word (`.docx`), RTF or PDF documents, or to EPUB e-books. It has a command line and a simple window interface.
 
 ## Download
 
@@ -9,13 +9,14 @@ Ready-to-run programs that need no Python are on the [Releases](https://github.c
 - **Windows:** `FB2Converter.exe`. It is not code-signed, so Windows SmartScreen may show "Windows protected your PC". Click **More info**, then **Run anyway**.
 - **Linux:** `fb2converter`. Make it executable once with `chmod +x fb2converter`, then start it.
 
-RTF and PDF output need [LibreOffice](https://www.libreoffice.org/) installed. DOCX output works without it.
+RTF, PDF and EPUB output need [LibreOffice](https://www.libreoffice.org/) installed. DOCX output works without it.
 
 ## Requirements
 
 - Python 3.8 or newer
 - [python-docx](https://python-docx.readthedocs.io/) 1.1 or newer
-- [LibreOffice](https://www.libreoffice.org/), only for RTF and PDF output
+- [Pillow](https://python-pillow.org/), for pictures in formats Word cannot show directly (such as WebP) and for pictures that are cut off. Without it, such pictures are left out.
+- [LibreOffice](https://www.libreoffice.org/), only for RTF, PDF and EPUB output
 - tkinter, only for the window interface. It is included with Python on Windows and macOS. On Linux you may need to install it separately, for example `sudo apt install python3-tk`.
 
 ```
@@ -29,6 +30,7 @@ python fb2_to_docx.py book.fb2                # writes book.docx
 python fb2_to_docx.py book.fb2.zip            # zipped input is supported
 python fb2_to_docx.py book.fb2 out/my.docx    # explicit output path
 python fb2_to_docx.py book.fb2 book.pdf       # the output extension sets the format
+python fb2_to_docx.py book.fb2 book.epub      # e-book for readers and phones
 python fb2_to_docx.py -f rtf book.fb2         # writes book.rtf
 python fb2_to_docx.py --no-footnotes book.fb2  # notes stay a section at the end
 python fb2_to_docx.py --no-toc book.fb2        # no table of contents
@@ -42,7 +44,9 @@ If you don't give an output path, the output file is written next to the input. 
 python fb2_gui.py
 ```
 
-Choose the input file and the output format (DOCX, RTF or PDF). Then pick where to save the result, or keep the suggested path, and click **Convert**.
+Choose the input file and the output format (DOCX, RTF, PDF or EPUB). Then pick where to save the result, or keep the suggested path, and click **Convert**.
+
+If some pictures could not be shown, a message lists each one and says why, for example that it is missing from the book file.
 
 The **Help** menu opens this Readme and an About window with the program version. The window icon and the About logo are drawn by `make_icon.py` and `make_logo.py`, which need Pillow.
 
@@ -54,7 +58,7 @@ To build a single-file `FB2Converter.exe` that runs without Python, run this on 
 build_exe.bat
 ```
 
-It installs PyInstaller and Pillow, draws the icon and the logo, and writes `dist\FB2Converter.exe`. The executable is not code-signed, so Windows SmartScreen may warn on first start. RTF and PDF output still need LibreOffice on the computer that runs it.
+It installs PyInstaller and Pillow, draws the icon and the logo, and writes `dist\FB2Converter.exe`. The executable is not code-signed, so Windows SmartScreen may warn on first start. RTF, PDF and EPUB output still need LibreOffice on the computer that runs it.
 
 ### Linux executable
 
@@ -102,10 +106,11 @@ Body paragraphs (`p`), including those in quotes and notes, are justified. Headi
 - Pictures inside notes are skipped, and tables inside notes become plain lines of text.
 - Web links are not clickable. (Note links become footnotes.)
 - Table `colspan` and `rowspan` are ignored.
-- Images in formats python-docx cannot read are skipped, with a warning printed to stderr. Supported formats are JPEG, PNG, GIF, BMP and TIFF.
-- The table of contents gets its page numbers from Word. Word may ask, when you open the file, whether to update the fields; answer **Yes**. If it does not ask (for example in Protected View), click **Enable Editing**, then right-click the table and choose **Update Field**, or use **References > Update Table**. Save the file afterwards. RTF and PDF files list the chapters, as clickable links, without page numbers.
+- Pictures in formats Word cannot show, such as WebP, are converted to PNG. A cut-off picture is shown as far as it goes. Pictures that are missing from the book file, damaged beyond use, or SVG drawings are left out; the converter says which ones and why (in the window, or as warnings on the command line).
+- The table of contents gets its page numbers from Word. Word may ask, when you open the file, whether to update the fields; answer **Yes**. If it does not ask (for example in Protected View), click **Enable Editing**, then right-click the table and choose **Update Field**, or use **References > Update Table**. Save the file afterwards. RTF and PDF files list the chapters, as clickable links, without page numbers. EPUB files have no table of contents in the text, because e-book readers show their own.
 - Only the first `.fb2` file inside a zip archive is converted.
-- RTF and PDF files are created from the DOCX output by LibreOffice, so their layout follows LibreOffice's rendering.
+- RTF, PDF and EPUB files are created from the DOCX output by LibreOffice, so their layout follows LibreOffice's rendering.
+- Books with structural errors, such as a tag that is never closed, cannot be converted. Smaller faults are repaired: a wrong or missing encoding line, a stray `&`, web-page character codes such as `&nbsp;`, and invisible control characters. The converter says what it repaired.
 
 ## Tests
 
