@@ -40,7 +40,7 @@ If you don't give an output path, the output file is written next to the input. 
 
 #### Settings
 
-Each setting is off by default, so a book comes out the same as with version 0.5.0 unless you choose otherwise.
+Each setting starts at the old behaviour, so a book comes out the same as with version 0.5.0 unless you choose otherwise.
 
 ```
 python fb2_to_docx.py --toc-levels 1 book.fb2      # contents lists only chapters (1, 2, 3 or all; default 3)
@@ -48,9 +48,17 @@ python fb2_to_docx.py --page-breaks 1 book.fb2     # each chapter starts on a ne
 python fb2_to_docx.py --no-pictures book.fb2       # leave out all pictures, the cover included
 python fb2_to_docx.py --no-title-page book.fb2     # leave out the cover and the title and authors at the start
 python fb2_to_docx.py --blue-links book.fb2        # contents links in blue and underlined
+python fb2_to_docx.py --font "Times New Roman" book.fb2  # one font for all text (default: Calibri, headings Cambria)
+python fb2_to_docx.py --font-size 13 book.fb2      # body text size in points; headings grow in proportion (default 11)
+python fb2_to_docx.py --margins 2.5 book.fb2       # page margins in cm (default 2)
+python fb2_to_docx.py --paper a5 book.fb2          # a4 (default), a5, b5 or letter
+python fb2_to_docx.py --info-page book.fb2         # a page with the annotation, series, translator and publisher
+python fb2_to_docx.py --cover-thumbnail book.fb2   # the cover as the file's picture in Windows Explorer (DOCX only)
 ```
 
 `--page-breaks 2` starts chapters and their level-2 headings on new pages, and so on.
+
+The information page comes after the cover and before the title. Its labels (Series, Translated by, Published by) are in the book's language for Russian, Ukrainian and Belarusian books, and in English otherwise. The annotation also becomes the document's comments, and the series its subject, which Windows Explorer shows in the file's details.
 
 #### Many books at once
 
@@ -74,7 +82,7 @@ Choose the input file and the output format (DOCX, RTF, PDF or EPUB). Then pick 
 
 To convert many books at once, choose several files with **Files…**, or a whole folder with **Folder…**, then choose the output folder. If some results already exist, the program asks whether to replace them or keep them.
 
-The **Settings** menu, next to **Help**, holds the choices described above: how many heading levels the table of contents lists, which headings start a new page, leaving out pictures or the cover and title page, and blue underlined contents links. It also sets how the results are named when many books are converted at once: the same name as the book file (the default), a folder for each author with the titles inside, "Author - Title", or a folder for each series. All settings start the same as version 0.5.0.
+The **Settings** menu, next to **Help**, holds the choices described above: how many heading levels the table of contents lists, which headings start a new page, leaving out pictures or the cover and title page, blue underlined contents links, the information page and the cover thumbnail. Under **Page and text** it sets the font, the font size, the margins and the paper size. It also sets how the results are named when many books are converted at once: the same name as the book file (the default), a folder for each author with the titles inside, "Author - Title", or a folder for each series. All settings start the same as version 0.5.0.
 
 Settings also has **Window language**: English (the default) or Russian. The window changes at once, and the program remembers the choice for the next start, in `%APPDATA%\FB2Converter\settings.json` on Windows or `~/.config/FB2Converter/settings.json` on Linux. That file is only written when you change the language. In Russian, **Help > Readme** shows the Russian version of this Readme (`README.ru.md`). The book itself is not translated.
 
@@ -125,13 +133,13 @@ The executable runs on Linux systems as new as the one it was built on, or newer
 | `empty-line`                                           | Empty paragraph                              |
 | `image` (block)                                        | Centered picture, scaled down to fit the page |
 | `image` (inline)                                       | Small picture, 0.25 inches high              |
-| `table` (`tr`, `th`, `td`)                             | Table with the "Table Grid" style; `th` cells are bold |
+| `table` (`tr`, `th`, `td`)                             | Table with the "Table Grid" style; `th` cells are bold; `colspan` and `rowspan` join cells |
 | `a type="note"`                                        | Word footnote holding the note's text; a superscript marker if the note is not found |
 | Additional bodies (e.g. `notes`)                       | Notes that became footnotes are left out. Anything left is placed after a page break, under a "Notes" heading if the notes body has no title |
 
 The file's declared encoding (for example UTF-8 or windows-1251) is respected.
 
-The document uses A4 paper with 2 cm margins. Its language is taken from the book's `lang` field, so Word checks the spelling in the right language, and automatic hyphenation is on.
+The document uses A4 paper with 2 cm margins, unless chosen otherwise in Settings. Its language is taken from the book's `lang` field, so Word checks the spelling in the right language, and automatic hyphenation is on.
 
 Body paragraphs (`p`), including those in quotes and notes, are justified. Headings, verse lines and table cells are not.
 
@@ -139,7 +147,7 @@ Body paragraphs (`p`), including those in quotes and notes, are justified. Headi
 
 - Pictures inside notes are skipped, and tables inside notes become plain lines of text.
 - Web links are not clickable. (Note links become footnotes.)
-- Table `colspan` and `rowspan` are ignored.
+- A `colspan` that reaches past the table's last column is cut back to it.
 - If the same note is referenced several times, only the first reference becomes a footnote; the others stay a raised marker such as [1].
 - For safety, book files that declare XML entities, `.fb2` files over 512 MB and pictures over 80 million pixels are refused or left out.
 - Pictures in formats Word cannot show, such as WebP, are converted to PNG. A cut-off picture is shown as far as it goes. Pictures that are missing from the book file, damaged beyond use, or SVG drawings are left out; the converter says which ones and why (in the window, or as warnings on the command line).

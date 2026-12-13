@@ -14,7 +14,7 @@ from tkinter import filedialog, messagebox, scrolledtext, ttk
 import fb2_i18n
 from fb2_i18n import LANGUAGES, message, tr
 from fb2_to_docx import (
-    ALL_LEVELS, FORMATS, LIBREOFFICE_URL, Options, __version__, convert_file, convert_many,
+    ALL_LEVELS, DEFAULT_FONT_SIZE, FORMATS, LIBREOFFICE_URL, Options, __version__, convert_file, convert_many,
     default_output, find_books, find_soffice, plan_batch)
 
 TITLE = "FB2 Converter"
@@ -24,6 +24,31 @@ BREAK_CHOICES = {
     "Each chapter": 1,
     "Chapters and level-2 headings": 2,
     "Headings of levels 1 to 3": 3,
+}
+FONT_CHOICES = {  # "" keeps Word's standard fonts, as before
+    "Standard (Calibri, headings Cambria)": "",
+    "Times New Roman": "Times New Roman",
+    "Georgia": "Georgia",
+    "Cambria": "Cambria",
+    "Palatino Linotype": "Palatino Linotype",
+    "Book Antiqua": "Book Antiqua",
+    "Constantia": "Constantia",
+    "Arial": "Arial",
+    "Verdana": "Verdana",
+    "Calibri": "Calibri",
+}
+SIZE_CHOICES = {str(n): n for n in (10, 11, 12, 13, 14, 16, 18)}
+MARGIN_CHOICES = {
+    "Narrow (1.5 cm)": 1.5,
+    "Normal (2 cm)": 2.0,
+    "Wide (2.5 cm)": 2.5,
+    "Very wide (3 cm)": 3.0,
+}
+PAPER_CHOICES = {
+    "A4 (21 × 29.7 cm)": "a4",
+    "A5 (14.8 × 21 cm)": "a5",
+    "B5 (17.6 × 25 cm)": "b5",
+    "US Letter (21.6 × 27.9 cm)": "letter",
 }
 NAME_CHOICES = {  # how the results are named when many books are converted at once
     "Same name as the book file": "{file}",
@@ -80,6 +105,12 @@ class App:
         self.no_pictures = tk.BooleanVar(value=False)
         self.no_title_page = tk.BooleanVar(value=False)
         self.blue_links = tk.BooleanVar(value=False)
+        self.info_page = tk.BooleanVar(value=False)
+        self.cover_thumbnail = tk.BooleanVar(value=False)
+        self.font = tk.StringVar(value=next(iter(FONT_CHOICES)))
+        self.font_size = tk.StringVar(value=str(DEFAULT_FONT_SIZE))
+        self.margins = tk.StringVar(value="Normal (2 cm)")
+        self.paper = tk.StringVar(value=next(iter(PAPER_CHOICES)))
         self.status = tk.StringVar(value="")  # progress and results; empty until something happens
         self.sources = []  # files or folders chosen with the buttons
         self.sources_text = ""  # what the input box showed for them
@@ -196,9 +227,23 @@ class App:
             row=3, column=0, columnspan=2, sticky="w")
         ttk.Checkbutton(book, text=tr("Table of contents links in blue, underlined"), variable=self.blue_links).grid(
             row=4, column=0, columnspan=2, sticky="w")
+        ttk.Checkbutton(book, text=tr("Add a page about the book: annotation, series, translator, publisher"),
+                        variable=self.info_page).grid(row=5, column=0, columnspan=2, sticky="w")
+        ttk.Checkbutton(book, text=tr("Show the cover as the file's picture in Windows Explorer (DOCX only)"),
+                        variable=self.cover_thumbnail).grid(row=6, column=0, columnspan=2, sticky="w")
+
+        page = ttk.LabelFrame(frame, text=tr("Page and text"), padding=(10, 5))
+        page.grid(row=1, column=0, sticky="ew", pady=(10, 0))
+        for row, (label, var, keys, width) in enumerate((
+                ("Font:", self.font, list(FONT_CHOICES), 36),
+                ("Font size:", self.font_size, list(SIZE_CHOICES), 6),
+                ("Margins:", self.margins, list(MARGIN_CHOICES), 24),
+                ("Paper size:", self.paper, list(PAPER_CHOICES), 30))):
+            ttk.Label(page, text=tr(label)).grid(row=row, column=0, sticky="w")
+            choice_box(page, var, keys, width).grid(row=row, column=1, sticky="w", padx=5, pady=3)
 
         many = ttk.LabelFrame(frame, text=tr("When converting many books at once"), padding=(10, 5))
-        many.grid(row=1, column=0, sticky="ew", pady=(10, 0))
+        many.grid(row=2, column=0, sticky="ew", pady=(10, 0))
         ttk.Label(many, text=tr("Name the results:")).grid(row=0, column=0, sticky="w")
         choice_box(many, self.names, list(NAME_CHOICES), 36).grid(row=0, column=1, sticky="w", padx=5, pady=3)
         example = ttk.Label(many, foreground="gray")
@@ -212,7 +257,7 @@ class App:
             "write", win.example_trace))
 
         window = ttk.Frame(frame)
-        window.grid(row=2, column=0, sticky="w", pady=(10, 0), padx=(11, 0))
+        window.grid(row=3, column=0, sticky="w", pady=(10, 0), padx=(11, 0))
         ttk.Label(window, text=tr("Window language:")).pack(side="left")
         codes = list(LANGUAGES)
         language = ttk.Combobox(window, values=list(LANGUAGES.values()), width=10, state="readonly")
@@ -221,8 +266,8 @@ class App:
         language.pack(side="left", padx=5)
 
         ttk.Label(frame, text=tr("These settings apply to the next conversion."), foreground="gray").grid(
-            row=3, column=0, sticky="w", pady=(10, 0))
-        ttk.Button(frame, text=tr("Close"), command=win.destroy).grid(row=4, column=0, sticky="e", pady=(10, 0))
+            row=4, column=0, sticky="w", pady=(10, 0))
+        ttk.Button(frame, text=tr("Close"), command=win.destroy).grid(row=5, column=0, sticky="e", pady=(10, 0))
         center(win, self.root)
 
     def set_language(self, code):
@@ -242,6 +287,12 @@ class App:
             pictures=not self.no_pictures.get(),
             title_page=not self.no_title_page.get(),
             blue_links=self.blue_links.get(),
+            font=FONT_CHOICES[self.font.get()],
+            font_size=SIZE_CHOICES[self.font_size.get()],
+            margins=MARGIN_CHOICES[self.margins.get()],
+            paper=PAPER_CHOICES[self.paper.get()],
+            info_page=self.info_page.get(),
+            cover_thumbnail=self.cover_thumbnail.get(),
         )
 
     def chosen(self):

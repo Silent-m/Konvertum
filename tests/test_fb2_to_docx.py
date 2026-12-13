@@ -416,7 +416,10 @@ def test_russian_window_texts(monkeypatch):
                 texts.add(arg.value)
     texts |= {"All", "Never", "Each chapter", "Chapters and level-2 headings", "Headings of levels 1 to 3",
               "Same name as the book file", "Author folder, then the title", "Author - Title",
-              "Series folder, then number and title", "war_and_peace.fb2 becomes war_and_peace.docx"}
+              "Series folder, then number and title", "war_and_peace.fb2 becomes war_and_peace.docx",
+              "Font:", "Font size:", "Margins:", "Paper size:", "Standard (Calibri, headings Cambria)",
+              "Narrow (1.5 cm)", "Normal (2 cm)", "Wide (2.5 cm)", "Very wide (3 cm)", "A4 (21 × 29.7 cm)",
+              "A5 (14.8 × 21 cm)", "B5 (17.6 × 25 cm)", "US Letter (21.6 × 27.9 cm)"}
     missing = sorted(t for t in texts if t not in fb2_i18n.RU and t not in {"1", "2", "3"})
     assert not missing
     assert fb2_i18n.tr("Convert") == "Convert"  # English unless Russian is chosen
@@ -453,3 +456,102 @@ def test_language_is_remembered(monkeypatch, tmp_path):
     (tmp_path / "FB2Converter" / "settings.json").write_text("broken", encoding="utf-8")
     assert fb2_i18n.load_language() == "en"
     monkeypatch.setattr(fb2_i18n, "language", "en")
+
+
+# ---------- 0.7.0: layout, merged cells, book information ----------
+TABLES = ("<section><title><p>T</p></title><table><tr><th>a</th><th>b</th><th>c</th></tr>"
+          "<tr><td>1</td><td>2</td><td>3</td></tr></table>"
+          '<table><tr><th rowspan="2">City</th><th colspan="2">People</th></tr><tr><th>1897</th><th>1926</th></tr>'
+          '<tr><td>Kiev</td><td colspan="9">none</td></tr><tr><td rowspan="x">bad</td><td>5</td></tr></table></section>')
+
+INFO = ('<annotation><p>First line.</p><p>Second line.</p></annotation>'
+        '<translator><first-name>Пётр</first-name><last-name>Переводов</last-name></translator>'
+        '<sequence name="Образцы" number="7"/>')
+PUBLISH = ("<publish-info><publisher>Пример</publisher><city>Москва</city><year>2026</year>"
+           "<isbn>978-5</isbn></publish-info>")
+
+
+def book_with_details(cover=True):
+    cover_el = '<coverpage><image l:href="#c.png"/></coverpage>' if cover else ""
+    binary = f'<binary id="c.png" content-type="image/png">{base64.b64encode(png(300, 450)).decode()}</binary>'
+    return (f'<?xml version="1.0" encoding="utf-8"?><FictionBook {NS}><description><title-info>'
+            f"<book-title>Book</book-title>{INFO}{cover_el}<lang>ru</lang></title-info>{PUBLISH}</description>"
+            f"<body>{CHAPTERS}</body>{binary}</FictionBook>")
+
+
+def template_thumbnail():
+    package = Document().part.package
+    return next(r.target_part.blob for r in package.rels.values() if r.reltype.endswith("/thumbnail"))
+
+
+def test_new_settings_are_off_by_default(tmp_path):
+    _, zf = convert(tmp_path, book_with_details())
+    xml = zf.read("word/document.xml").decode()
+    assert "First line." not in xml and "Образцы" not in xml
+    assert 'w:w="11906"' in xml and 'w:h="16838"' in xml and 'w:left="1134"' in xml  # A4, 2 cm
+    assert "minorHAnsi" in zf.read("word/styles.xml").decode()
+    assert zf.read("docProps/thumbnail.jpeg") == template_thumbnail()
+
+
+def test_layout_choices(tmp_path):
+    options = m.Options(font="Times New Roman", font_size=13.2, margins=2.5, paper="a5")
+    _, zf = convert(tmp_path, fb2(CHAPTERS), options=options)
+    xml = zf.read("word/document.xml").decode()
+    assert 'w:w="8391"' in xml and 'w:h="11906"' in xml and 'w:left="1417"' in xml
+    styles = zf.read("word/styles.xml").decode()
+    assert 'w:ascii="Times New Roman"' in styles and "minorHAnsi" not in styles and "majorHAnsi" not in styles
+    default_size = re.search(r'<w:rPrDefault>.*?<w:sz w:val="(\d+)"', styles, re.S).group(1)
+    assert default_size == "26"  # 13.2 pt, rounded to half points
+
+
+@pytest.mark.parametrize("kwargs", [{"font_size": 3}, {"paper": "a3"}, {"margins": 9}, {"font": "<x>"}])
+def test_layout_choices_are_checked(kwargs):
+    with pytest.raises(ValueError):
+        m.Options(**kwargs)
+
+
+def test_merged_table_cells(tmp_path):
+    doc, zf = convert(tmp_path, fb2(TABLES))
+    plain, merged = doc.tables
+    assert [c.text for c in plain.rows[1].cells] == ["1", "2", "3"]
+    assert len(merged.columns) == 3
+    assert merged.cell(0, 0).text == "City" and merged.cell(1, 0).text == "City"  # one cell over two rows
+    assert merged.cell(0, 1).text == "People" and merged.cell(0, 2).text == "People"
+    assert [merged.cell(1, c).text for c in (1, 2)] == ["1897", "1926"]
+    assert merged.cell(2, 2).text == "none"  # colspan 9 is cut to the table's width
+    assert [merged.cell(3, c).text for c in (0, 1)] == ["bad", "5"]  # a wrong rowspan counts as 1
+    xml = zf.read("word/document.xml").decode()
+    assert 'w:gridSpan w:val="2"' in xml and "w:vMerge" in xml
+
+
+def test_table_layout_without_joined_cells_matches_plain_rows():
+    import xml.etree.ElementTree as ET
+    rows = list(ET.fromstring("<table><tr><td/><td/></tr><tr><td/></tr></table>"))
+    places, cols = m.table_layout(rows)
+    assert cols == 2 and [(r, c, rs, cs) for _, r, c, rs, cs in places] == [(0, 0, 1, 1), (0, 1, 1, 1), (1, 0, 1, 1)]
+
+
+def test_info_page(tmp_path):
+    doc, zf = convert(tmp_path, book_with_details(), options=m.Options(info_page=True))
+    lines = [p.text for p in doc.paragraphs]
+    assert "Серия: Образцы, книга 7" in lines and "Перевод: Пётр Переводов" in lines
+    assert "Издание: Пример, Москва, 2026" in lines and "ISBN: 978-5" in lines
+    assert lines.index("First line.") < lines.index("Book")  # before the book's title
+    assert doc.core_properties.comments == "First line. Second line."
+    assert doc.core_properties.subject == "Образцы, книга 7"
+
+
+def test_info_page_is_skipped_without_details(tmp_path):
+    a, _ = convert(tmp_path, fb2(CHAPTERS))
+    b, _ = convert(tmp_path, fb2(CHAPTERS), options=m.Options(info_page=True))
+    assert [p.text for p in a.paragraphs] == [p.text for p in b.paragraphs]
+
+
+def test_cover_thumbnail(tmp_path):
+    pytest.importorskip("PIL")
+    from PIL import Image
+    _, zf = convert(tmp_path, book_with_details(), options=m.Options(cover_thumbnail=True))
+    thumb = zf.read("docProps/thumbnail.jpeg")
+    assert thumb != template_thumbnail()
+    assert Image.open(io.BytesIO(thumb)).size == (171, 256)
+    assert zf.namelist().count("docProps/thumbnail.jpeg") == 1

@@ -27,17 +27,27 @@ from docx import Document
 from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_BREAK
 from docx.opc.constants import CONTENT_TYPE as CT, RELATIONSHIP_TYPE as RT
 from docx.opc.packuri import PackURI
-from docx.opc.part import XmlPart
+from docx.opc.part import Part, XmlPart
 from docx.oxml import OxmlElement, parse_xml
 from docx.oxml.ns import nsdecls, qn
 from docx.shared import Cm, Inches, RGBColor
 from docx.text.paragraph import Paragraph
 
-__version__ = "0.6.0"
+__version__ = "0.7.0"
 FORMATS = ("docx", "rtf", "pdf", "epub")
-PAGE_WIDTH, PAGE_HEIGHT, MARGIN = Cm(21), Cm(29.7), Cm(2)  # A4
+PAPER_SIZES = {  # width and height in cm
+    "a4": (21, 29.7),
+    "a5": (14.8, 21),
+    "b5": (17.6, 25),
+    "letter": (21.59, 27.94),
+}
+PAGE_WIDTH, PAGE_HEIGHT, MARGIN = Cm(21), Cm(29.7), Cm(2)  # A4, the default
 MAX_IMAGE_WIDTH = PAGE_WIDTH - 2 * MARGIN
 MAX_IMAGE_HEIGHT = int((PAGE_HEIGHT - 2 * MARGIN) * 0.9)  # leave room for the paragraph's spacing
+MAX_SPAN = 63  # Word tables have at most 63 columns
+MAX_COLUMNS = 63
+DEFAULT_FONT_SIZE = 11  # points; the size of body text in Word's default template
+THUMBNAIL_SIZE = 256  # pixels, the longer side of the cover picture Windows Explorer shows
 MAX_FB2_SIZE = 512 * 1024 * 1024  # unpacked size limit for zipped input (zip bomb guard)
 INLINE_TAGS = {
     "strong": "bold",
@@ -72,6 +82,12 @@ FOOTNOTE_STYLES_XML = (
     '<w:uiPriority w:val="99"/><w:unhideWhenUsed/><w:rPr><w:vertAlign w:val="superscript"/></w:rPr></w:style>',
 )
 TOC_LABELS = {"ru": "Содержание", "uk": "Зміст", "be": "Змест"}
+INFO_LABELS = {  # the book information page, in the book's own language
+    "en": {"series": "Series", "book": "book", "translator": "Translated by", "publisher": "Published by"},
+    "ru": {"series": "Серия", "book": "книга", "translator": "Перевод", "publisher": "Издание"},
+    "uk": {"series": "Серія", "book": "книга", "translator": "Переклад", "publisher": "Видання"},
+    "be": {"series": "Серыя", "book": "кніга", "translator": "Пераклад", "publisher": "Выданне"},
+}
 TOC_LEVELS = 3  # heading levels listed in the table of contents by default
 ALL_LEVELS = 9  # "all": Word headings go down to level 9
 LINK_COLOR = RGBColor(0x05, 0x63, 0xC1)  # Word's usual hyperlink blue
@@ -202,31 +218,67 @@ class Options:
     pictures: bool = True  # False leaves out every picture, the cover included
     title_page: bool = True  # False leaves out the cover and the book's title and authors at the start
     blue_links: bool = False  # table of contents links in blue and underlined
+    font: str = ""  # one font for all text; "" keeps Word's standard fonts (Calibri, headings Cambria)
+    font_size: float = DEFAULT_FONT_SIZE  # body text in points; headings grow in proportion
+    margins: float = 2.0  # page margins in cm
+    paper: str = "a4"  # a key of PAPER_SIZES
+    info_page: bool = False  # a page with the annotation, series, translator and publisher
+    cover_thumbnail: bool = False  # the cover as the picture Windows Explorer shows for the file
 
     def __post_init__(self):
+        self.font = (self.font or "").strip()
+        if len(self.font) > 64 or re.search(r"[\x00-\x1f<>&\"]", self.font):
+            raise ValueError("font must be a plain font name")
+        if not 6 <= self.font_size <= 72:
+            raise ValueError("font_size must be 6 to 72 points")
+        if self.paper not in PAPER_SIZES:
+            raise ValueError("paper must be one of " + ", ".join(PAPER_SIZES))
+        if not 0.5 <= self.margins <= min(PAPER_SIZES[self.paper]) / 4:
+            raise ValueError("margins do not fit the paper")
         if not 1 <= self.toc_levels <= ALL_LEVELS:
             raise ValueError(f"toc_levels must be 1 to {ALL_LEVELS}")
         if not 0 <= self.page_breaks <= ALL_LEVELS:
             raise ValueError(f"page_breaks must be 0 to {ALL_LEVELS}")
 
 
-def book_info(root):
-    """Title, authors and series of a book, from its title-info."""
-    info = find(root, "description", "title-info")
-    title_el = find(info, "book-title")
-    authors = []
-    for a in (c for c in info if local(c.tag) == "author") if info is not None else ():
+def people(info, tag):
+    """The authors or translators in info, as dicts of first, middle, last and nickname."""
+    found = []
+    for a in (c for c in info if local(c.tag) == tag) if info is not None else ():
         parts = {local(n.tag): plain_text(n) for n in a}
         names = [parts.get(k, "") for k in ("first-name", "middle-name", "last-name")]
         if any(names) or parts.get("nickname"):
-            authors.append({"first": names[0], "middle": names[1], "last": names[2],
-                            "nickname": parts.get("nickname", "")})
+            found.append({"first": names[0], "middle": names[1], "last": names[2],
+                          "nickname": parts.get("nickname", "")})
+    return found
+
+
+def full_name(person):
+    return " ".join(n for n in (person["first"], person["middle"], person["last"]) if n) or person["nickname"]
+
+
+def book_info(root):
+    """Title, authors, series, translators, annotation and publisher of a book."""
+    info = find(root, "description", "title-info")
+    title_el = find(info, "book-title")
+    sequences = [{"name": clean(s.get("name") or ""), "number": clean(s.get("number") or "")}
+                 for s in (info if info is not None else ()) if local(s.tag) == "sequence"]
+    sequences = [s for s in sequences if s["name"]]
+    publish = find(root, "description", "publish-info")
+    pub = {}
+    for key in ("publisher", "city", "year", "isbn"):
+        el = find(publish, key)
+        pub[key] = plain_text(el) if el is not None else ""
     seq = find(info, "sequence")
     return {
         "title": plain_text(title_el) if title_el is not None else "",
-        "authors": authors,
+        "authors": people(info, "author"),
         "series": clean(seq.get("name") or "") if seq is not None else "",
         "number": clean(seq.get("number") or "") if seq is not None else "",
+        "sequences": sequences,
+        "translators": [n for n in map(full_name, people(info, "translator")) if n],
+        "annotation": find(info, "annotation"),
+        "publish": pub,
     }
 
 
@@ -264,6 +316,11 @@ class Converter:
         self.in_main_body = False
         self.toc_anchors = []  # bookmark names for the chapter headings still to come
         self.lang = None
+        width, height = PAPER_SIZES[options.paper]
+        self.page_width, self.page_height, self.margin = Cm(width), Cm(height), Cm(options.margins)
+        self.max_image_width = self.page_width - 2 * self.margin
+        self.max_image_height = int((self.page_height - 2 * self.margin) * 0.9)
+        self.cover_data = None  # the cover picture's bytes, for the file's thumbnail
         self.warnings = []  # problems the user should know about, in plain words
         self.warned = set()
 
@@ -362,9 +419,9 @@ class Converter:
     # ---------- page and language ----------
     def setup_page(self, lang):
         section = self.doc.sections[0]
-        section.page_width, section.page_height = PAGE_WIDTH, PAGE_HEIGHT
-        section.left_margin = section.right_margin = MARGIN
-        section.top_margin = section.bottom_margin = MARGIN
+        section.page_width, section.page_height = self.page_width, self.page_height
+        section.left_margin = section.right_margin = self.margin
+        section.top_margin = section.bottom_margin = self.margin
         settings = self.doc.settings.element
         tab_stop = settings.find(qn("w:defaultTabStop"))
         if tab_stop is not None:  # the schema puts autoHyphenation right after it
@@ -560,7 +617,7 @@ class Converter:
             par._element.getparent().remove(par._element)  # drop the empty paragraph
             return False
         if pic.width and pic.height:
-            scale = min(1, MAX_IMAGE_WIDTH / pic.width, MAX_IMAGE_HEIGHT / pic.height)
+            scale = min(1, self.max_image_width / pic.width, self.max_image_height / pic.height)
             if scale < 1:
                 pic.width, pic.height = int(pic.width * scale), int(pic.height * scale)
         par.alignment = WD_ALIGN_PARAGRAPH.CENTER
@@ -578,13 +635,21 @@ class Converter:
                         par.add_run("\t")
                     self.add_runs(par, cell_el)
             return
-        cols = max(len(list(r)) for r in rows) or 1
+        places, cols = table_layout(rows)
         table = self.doc.add_table(rows=len(rows), cols=cols)
         table.style = "Table Grid"
-        for row_el, row in zip(rows, table.rows):
-            for cell_el, cell in zip(row_el, row.cells):  # one cell lookup per row
-                fmt = frozenset({"bold"}) if local(cell_el.tag) == "th" else frozenset()
-                self.add_runs(cell.paragraphs[0], cell_el, fmt)
+        if not any(rowspan > 1 or colspan > 1 for _, _, _, rowspan, colspan in places):
+            for row_el, row in zip(rows, table.rows):
+                for cell_el, cell in zip(row_el, row.cells):  # one cell lookup per row
+                    fmt = frozenset({"bold"}) if local(cell_el.tag) == "th" else frozenset()
+                    self.add_runs(cell.paragraphs[0], cell_el, fmt)
+            return
+        for cell_el, r, c, rowspan, colspan in places:  # joined cells, as colspan and rowspan ask
+            cell = table.cell(r, c)
+            if rowspan > 1 or colspan > 1:
+                cell = cell.merge(table.cell(r + rowspan - 1, c + colspan - 1))
+            fmt = frozenset({"bold"}) if local(cell_el.tag) == "th" else frozenset()
+            self.add_runs(cell.paragraphs[0], cell_el, fmt)
 
     def block(self, el, depth, style=None, headings=True):
         """Add the children of el. Section titles become headings only if headings is True."""
@@ -644,11 +709,15 @@ class Converter:
         lang_el = find(info, "lang")
         self.setup_page(word_lang(lang_el.text if lang_el is not None else None))
 
+        if self.options.cover_thumbnail:
+            self.cover_data = self.cover_bytes(find(info, "coverpage"))
         cover = find(info, "coverpage") if self.options.title_page else None
         if cover is not None:
             added = [self.image(img) for img in cover if local(img.tag) == "image"]
             if any(added):
                 self.page_break()
+        if self.options.info_page:
+            self.info_page(details)
 
         for i, body in enumerate(self.bodies):
             if i == 0:
@@ -670,7 +739,141 @@ class Converter:
             if find(body, "title") is None and body.get("name") == "notes":
                 self.heading("Notes", 1)
             self.block(body, 1, headings=False)
+        self.set_fonts()
+        if self.cover_data:
+            add_thumbnail(self.doc, self.cover_data)
         return self.doc
+
+    # ---------- book information page ----------
+    def info_page(self, details):
+        """A page with the annotation, series, translators and publisher, if the book has any."""
+        labels = INFO_LABELS.get((self.lang or "").split("-")[0].lower(), INFO_LABELS["en"])
+        lines = []
+        for seq in details["sequences"]:
+            text = seq["name"] + (", " + labels["book"] + " " + seq["number"] if seq["number"] else "")
+            lines.append((labels["series"], text))
+        if details["translators"]:
+            lines.append((labels["translator"], ", ".join(details["translators"])))
+        publish = details["publish"]
+        place = ", ".join(v for v in (publish["publisher"], publish["city"], publish["year"]) if v)
+        if place:
+            lines.append((labels["publisher"], place))
+        if publish["isbn"]:
+            lines.append(("ISBN", publish["isbn"]))
+        annotation = details["annotation"]
+        if not lines and annotation is None:
+            return
+        for label, text in lines:
+            par = self.new_par()
+            par.paragraph_format.space_after = 0
+            par.add_run(label + ": ").bold = True
+            par.add_run(text)
+        if annotation is not None:
+            if lines:
+                self.new_par()
+            self.block(annotation, 0, headings=False)
+        if annotation is not None:  # Windows Explorer shows it as the file's comments
+            self.doc.core_properties.comments = " ".join(
+                plain_text(p) for p in annotation.iter() if local(p.tag) in ("p", "v"))[:2000]
+        if details["sequences"]:
+            self.doc.core_properties.subject = lines[0][1]
+        self.page_break()
+
+    # ---------- fonts ----------
+    def set_fonts(self):
+        """Apply the chosen font and size to every style; nothing changes with the defaults."""
+        styles = self.doc.styles.element
+        if self.options.font:
+            for fonts in styles.iter(qn("w:rFonts")):
+                if any(k.endswith("Theme") or k.endswith("theme") for k in map(str, fonts.attrib)):
+                    for key in list(fonts.attrib):
+                        if key.endswith("Theme") or key.endswith("theme"):
+                            del fonts.attrib[key]
+                    for side in ("ascii", "hAnsi", "cs", "eastAsia"):
+                        fonts.set(qn(f"w:{side}"), self.options.font)
+        if self.options.font_size != DEFAULT_FONT_SIZE:
+            factor = self.options.font_size / DEFAULT_FONT_SIZE
+            for tag in ("w:sz", "w:szCs"):
+                for size in styles.iter(qn(tag)):
+                    half_points = int(size.get(qn("w:val")))
+                    size.set(qn("w:val"), str(max(2, round(half_points * factor))))
+
+    def cover_bytes(self, cover):
+        """The cover picture's bytes, or None if the book has no usable cover."""
+        if cover is None:
+            return None
+        for img in cover:
+            if local(img.tag) == "image":
+                text = self.binaries.get(get_href(img) or "")
+                if text:
+                    try:
+                        return base64.b64decode(text)
+                    except ValueError:
+                        return None
+        return None
+
+
+def thumbnail_jpeg(data):
+    """A small JPEG of a picture for the file's thumbnail, or None if it cannot be made."""
+    try:
+        with open_image(data) as im:
+            im.thumbnail((THUMBNAIL_SIZE, THUMBNAIL_SIZE))
+            out = io.BytesIO()
+            im.convert("RGB").save(out, "JPEG", quality=85)
+            return out.getvalue()
+    except ImportError:  # no Pillow: a JPEG cover is used as it is
+        return data if data.startswith(b"\xff\xd8") and len(data) <= 2_000_000 else None
+    except Exception:
+        return None
+
+
+def add_thumbnail(doc, data):
+    """Store a picture as the document's thumbnail, which Windows Explorer can show."""
+    jpeg = thumbnail_jpeg(data)
+    if jpeg is None:
+        return
+    package = doc.part.package
+    for rel in package.rels.values():
+        if rel.reltype == RT.THUMBNAIL and not rel.is_external:
+            rel.target_part._blob = jpeg  # Word's template already holds a blank-page thumbnail
+            return
+    package.relate_to(Part(PackURI("/docProps/thumbnail.jpeg"), "image/jpeg", jpeg, package), RT.THUMBNAIL)
+
+
+def span(cell_el, name):
+    """A cell's colspan or rowspan: a whole number from 1 to MAX_SPAN, 1 if missing or wrong."""
+    try:
+        return max(1, min(int(cell_el.get(name) or 1), MAX_SPAN))
+    except ValueError:
+        return 1
+
+
+def table_layout(rows):
+    """Where each cell of a table goes, with joined cells: ([(cell, row, column, rowspan,
+    colspan)], number of columns). A cell takes the first free place in its row, as in HTML."""
+    taken = set()  # (row, column) places already covered by a cell
+    places = []
+    for r, row_el in enumerate(rows):
+        c = 0
+        for cell_el in row_el:
+            while (r, c) in taken:
+                c += 1
+            rowspan = min(span(cell_el, "rowspan"), len(rows) - r)
+            colspan = span(cell_el, "colspan")
+            if c + colspan > MAX_COLUMNS:
+                colspan = max(1, MAX_COLUMNS - c)
+            if c >= MAX_COLUMNS or any((r + i, c + j) in taken for i in range(rowspan) for j in range(colspan)):
+                rowspan = colspan = 1  # overlaps another joined cell: keep it a plain cell
+                while (r, c) in taken:
+                    c += 1
+            taken.update((r + i, c + j) for i in range(rowspan) for j in range(colspan))
+            places.append((cell_el, r, c, rowspan, colspan))
+            c += colspan
+    # Columns are where cells start; a colspan reaching past the last one is cut back, so a sloppy
+    # colspan="9" in a three-column table does not add six empty columns.
+    cols = max((c + 1 for _, _, c, _, _ in places), default=1)
+    places = [(cell_el, r, c, rowspan, min(colspan, cols - c)) for cell_el, r, c, rowspan, colspan in places]
+    return places, cols
 
 
 class ConversionError(Exception):
@@ -1022,12 +1225,27 @@ def main():
                     help="show the table of contents links in blue and underlined")
     ap.add_argument("--no-footnotes", action="store_true",
                     help="keep notes as a separate section at the end instead of Word footnotes")
+    ap.add_argument("--font", default="",
+                    help="one font for all text, e.g. 'Times New Roman' (default: Word's Calibri and Cambria)")
+    ap.add_argument("--font-size", type=float, default=DEFAULT_FONT_SIZE,
+                    help=f"size of body text in points; headings grow in proportion (default: {DEFAULT_FONT_SIZE})")
+    ap.add_argument("--margins", type=float, default=2.0, help="page margins in cm (default: 2)")
+    ap.add_argument("--paper", choices=tuple(PAPER_SIZES), default="a4", help="paper size (default: a4)")
+    ap.add_argument("--info-page", action="store_true",
+                    help="add a page with the annotation, series, translators and publisher")
+    ap.add_argument("--cover-thumbnail", action="store_true",
+                    help="store the cover as the picture Windows Explorer shows for a .docx file")
     args = ap.parse_args()
 
-    options = Options(
-        footnotes=not args.no_footnotes, toc=not args.no_toc, toc_levels=levels(args.toc_levels),
-        page_breaks=0 if args.page_breaks == "never" else levels(args.page_breaks),
-        pictures=not args.no_pictures, title_page=not args.no_title_page, blue_links=args.blue_links)
+    try:
+        options = Options(
+            footnotes=not args.no_footnotes, toc=not args.no_toc, toc_levels=levels(args.toc_levels),
+            page_breaks=0 if args.page_breaks == "never" else levels(args.page_breaks),
+            pictures=not args.no_pictures, title_page=not args.no_title_page, blue_links=args.blue_links,
+            font=args.font, font_size=args.font_size, margins=args.margins, paper=args.paper,
+            info_page=args.info_page, cover_thumbnail=args.cover_thumbnail)
+    except ValueError as exc:
+        ap.error(str(exc))
     inputs = args.input
     single_out = None
     if (len(inputs) == 2 and Path(inputs[1]).suffix.lower().lstrip(".") in FORMATS

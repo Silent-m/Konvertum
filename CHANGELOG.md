@@ -4,6 +4,17 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses [Semantic Versioning](https://semver.org/).
 
+## [0.7.0]
+
+### Added
+- Page and text choices in Settings (on the command line `--font`, `--font-size`, `--margins`, `--paper`): one font for all text, the size of the body text (headings grow in proportion), the page margins and the paper size (A4, A5, B5 or US Letter). They start at today's values: Word's standard fonts, 11 points, 2 cm and A4.
+- A page about the book, after the cover: series and number, translator, publisher, city, year, ISBN and the annotation, with labels in the book's language for Russian, Ukrainian and Belarusian books. The annotation and series also go into the file's details. Off unless chosen in Settings (`--info-page`).
+- The cover as the picture Windows Explorer shows for the .docx file, instead of a blank page. Off unless chosen in Settings (`--cover-thumbnail`).
+- Russian versions of all the new window texts.
+
+### Fixed
+- Joined table cells (`colspan` and `rowspan`) come out joined, so such tables keep their shape. Tables without joined cells are unchanged.
+
 ## [0.6.0]
 
 ### Added
