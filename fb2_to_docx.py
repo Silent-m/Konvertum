@@ -30,7 +30,7 @@ from docx.oxml.ns import nsdecls, qn
 from docx.shared import Cm, Inches
 from docx.text.paragraph import Paragraph
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 FORMATS = ("docx", "rtf", "pdf")
 PAGE_WIDTH, PAGE_HEIGHT, MARGIN = Cm(21), Cm(29.7), Cm(2)  # A4
 MAX_IMAGE_WIDTH = PAGE_WIDTH - 2 * MARGIN
@@ -68,6 +68,8 @@ FOOTNOTE_STYLES_XML = (
     '<w:name w:val="footnote reference"/><w:basedOn w:val="DefaultParagraphFont"/>'
     '<w:uiPriority w:val="99"/><w:unhideWhenUsed/><w:rPr><w:vertAlign w:val="superscript"/></w:rPr></w:style>',
 )
+TOC_LABELS = {"ru": "Содержание", "uk": "Зміст", "be": "Змест"}
+TOC_LEVELS = 3  # heading levels listed in the table of contents
 WHITESPACE = re.compile(r"[ \t\r\n]+")  # not \s, which would also swallow non-breaking spaces
 
 
@@ -121,7 +123,7 @@ def footnote_mark_run(mark):
 
 
 class Converter:
-    def __init__(self, root, footnotes=True):
+    def __init__(self, root, footnotes=True, toc=True):
         self.root = root
         self.doc = Document()
         self.sect_pr = self.doc.element.body.sectPr
@@ -144,6 +146,9 @@ class Converter:
                     if local(sec.tag) == "section" and sec.get("id"):
                         self.notes.setdefault(sec.get("id"), sec)
         self.used_notes = set()
+        self.toc = toc
+        self.toc_anchors = []  # bookmark names for the chapter headings still to come
+        self.lang = None
 
     def binary(self, el):
         """Decoded data for an <image> element, or None if missing or corrupt."""
@@ -177,6 +182,20 @@ class Converter:
         return par
 
     def heading(self, text, level):
+        if self.toc and level >= 1 and self.target is None:
+            self.toc = False  # once, right before the first chapter heading
+            self.table_of_contents()
+        if self.toc_anchors and 1 <= level <= TOC_LEVELS and self.target is None:
+            name = self.toc_anchors.pop(0)
+            par = self.new_par("Title" if level == 0 else f"Heading {min(level, 9)}")
+            for kind in ("bookmarkStart", "bookmarkEnd"):
+                mark = OxmlElement(f"w:{kind}")
+                mark.set(qn("w:id"), name.rsplit("_", 1)[-1])
+                if kind == "bookmarkStart":
+                    mark.set(qn("w:name"), name)
+                par._p.append(mark)
+            par._p.insert(len(par._p) - 1, par.add_run(text)._r)  # the text sits inside the bookmark
+            return par
         par = self.new_par("Title" if level == 0 else f"Heading {min(level, 9)}")
         par.add_run(text)
         return par
@@ -194,12 +213,80 @@ class Converter:
         tab_stop = settings.find(qn("w:defaultTabStop"))
         if tab_stop is not None:  # the schema puts autoHyphenation right after it
             tab_stop.addnext(OxmlElement("w:autoHyphenation"))
+        self.lang = lang
         if lang:
             for el in self.doc.styles.element.xpath("w:docDefaults/w:rPrDefault/w:rPr/w:lang"):
                 el.set(qn("w:val"), lang)
             theme_lang = settings.find(qn("w:themeFontLang"))
             if theme_lang is not None:
                 theme_lang.set(qn("w:val"), lang)
+
+    # ---------- table of contents ----------
+    def toc_entries(self, el, depth):
+        """(level, text) of the section headings under el, as the table of contents lists them."""
+        entries = []
+        for child in el:
+            if local(child.tag) == "section":
+                title = find(child, "title")
+                text = " ".join(plain_text(p) for p in title if local(p.tag) == "p") if title is not None else ""
+                if text and depth + 1 <= TOC_LEVELS:
+                    entries.append((depth + 1, text))
+                entries += self.toc_entries(child, depth + 1)
+        return entries
+
+    def field_run(self, par, kind=None, instr=None):
+        run = OxmlElement("w:r")
+        if kind:
+            el = OxmlElement("w:fldChar")
+            el.set(qn("w:fldCharType"), kind)
+            if kind == "begin":
+                el.set(qn("w:dirty"), "true")  # ask Word to fill in the page numbers
+        else:
+            el = OxmlElement("w:instrText")
+            el.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+            el.text = instr
+        run.append(el)
+        par._p.append(run)
+
+    def table_of_contents(self):
+        """A Word TOC field, pre-filled with the chapter titles, followed by a page break.
+
+        Word adds the page numbers when the document is opened; the entries are there
+        even before that, and in programs that do not update fields.
+        """
+        entries = self.toc_entries(self.bodies[0], 0) if self.bodies else []
+        if len(entries) < 2:
+            return
+        lang = (self.lang or "").split("-")[0].lower()
+        self.new_par("TOC Heading").add_run(TOC_LABELS.get(lang, "Contents"))
+        last = len(entries) - 1
+        for i, (level, text) in enumerate(entries):
+            par = self.new_par()
+            par.paragraph_format.left_indent = Cm(0.75 * (level - 1))
+            par.paragraph_format.space_after = 0
+            if i == 0:
+                self.field_run(par, "begin")
+                self.field_run(par, instr=f' TOC \\o "1-{TOC_LEVELS}" \\h \\z \\u ')
+                self.field_run(par, "separate")
+            name = f"_TocFb2_{i + 1}"
+            self.toc_anchors.append(name)
+            link = OxmlElement("w:hyperlink")  # clickable even before Word updates the field
+            link.set(qn("w:anchor"), name)
+            link.set(qn("w:history"), "1")
+            link.append(par.add_run(text)._r)
+            par._p.append(link)
+            if i == last:
+                self.field_run(par, "end")
+        settings = self.doc.settings.element
+        update = OxmlElement("w:updateFields")
+        update.set(qn("w:val"), "true")
+        # The schema puts updateFields before footnotePr and compat.
+        anchor = settings.find(qn("w:footnotePr"))
+        if anchor is None:
+            anchor = settings.find(qn("w:compat"))
+        if anchor is not None:
+            anchor.addprevious(update)
+        self.page_break()
 
     # ---------- footnotes ----------
     def footnotes_element(self):
@@ -433,6 +520,7 @@ class Converter:
                         par.add_run(", ".join(authors))
                         par.alignment = WD_ALIGN_PARAGRAPH.CENTER
                 self.block(body, 0)
+                self.toc_anchors = []  # later bodies are not in the table of contents
                 continue
             if self.fully_used(body):
                 continue  # every note became a footnote
@@ -480,10 +568,11 @@ def find_soffice():
     return None
 
 
-def convert_file(src, out, footnotes=True):
+def convert_file(src, out, footnotes=True, toc=True):
     """Convert src (.fb2 or .fb2.zip) to out; the format follows out's extension.
 
     With footnotes=False, notes stay a separate section at the end, as in version 0.2.0.
+    With toc=False, no table of contents is added.
     """
     src, out = Path(src), Path(out)
     fmt = out.suffix.lower().lstrip(".")
@@ -496,7 +585,7 @@ def convert_file(src, out, footnotes=True):
     except ET.ParseError as exc:
         raise ConversionError(f"{src} is not a valid FB2 file: {exc}") from exc
     try:
-        doc = Converter(root, footnotes).convert()
+        doc = Converter(root, footnotes, toc).convert()
     except RecursionError as exc:
         raise ConversionError(f"{src} is nested too deeply to convert.") from exc
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -546,13 +635,14 @@ def main():
                     help="output file; its extension (.docx, .rtf or .pdf) sets the format")
     ap.add_argument("-f", "--format", choices=FORMATS, default="docx",
                     help="output format when no output file is given (default: docx)")
+    ap.add_argument("--no-toc", action="store_true", help="do not add a table of contents")
     ap.add_argument("--no-footnotes", action="store_true",
                     help="keep notes as a separate section at the end instead of Word footnotes")
     args = ap.parse_args()
 
     out = Path(args.output) if args.output else default_output(args.input, args.format)
     try:
-        convert_file(args.input, out, footnotes=not args.no_footnotes)
+        convert_file(args.input, out, footnotes=not args.no_footnotes, toc=not args.no_toc)
     except (ConversionError, OSError) as exc:
         sys.exit(f"Error: {exc}")
     print(f"Saved {out}")

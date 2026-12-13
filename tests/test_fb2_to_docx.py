@@ -136,3 +136,29 @@ def test_invalid_xml_is_reported(tmp_path):
     src.write_text("<FictionBook><body>", encoding="utf-8")
     with pytest.raises(m.ConversionError):
         m.convert_file(src, tmp_path / "bad.docx")
+
+
+TWO_CHAPTERS = ("<section><title><p>One</p></title><p>a</p>"
+                "<section><title><p>One.A</p></title><p>b</p></section></section>"
+                "<section><title><p>Two</p></title><p>c</p></section>")
+
+
+def test_table_of_contents(tmp_path):
+    doc, zf = convert(tmp_path, fb2(TWO_CHAPTERS))
+    paragraphs = texts(doc)
+    start = paragraphs.index(("TOC Heading", "Содержание"))
+    assert [t for _, t in paragraphs[start + 1:start + 4]] == ["One", "One.A", "Two"]
+    xml = doc.element.body.xml
+    assert 'TOC \\o "1-3"' in xml
+    assert xml.count('w:anchor="_TocFb2_') == 3 and xml.count('w:name="_TocFb2_') == 3
+    assert b'<w:updateFields w:val="true"/>' in zf.read("word/settings.xml")
+    # the table comes before the first chapter heading
+    assert start < paragraphs.index(("Heading 1", "One"))
+
+
+def test_no_table_of_contents_for_one_chapter_or_when_disabled(tmp_path):
+    doc, _ = convert(tmp_path, fb2("<section><title><p>Only</p></title><p>x</p></section>"))
+    assert "TOC" not in doc.element.body.xml
+    doc, zf = convert(tmp_path, fb2(TWO_CHAPTERS), toc=False)
+    assert "TOC" not in doc.element.body.xml
+    assert b"updateFields" not in zf.read("word/settings.xml")

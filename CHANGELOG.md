@@ -4,6 +4,11 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses [Semantic Versioning](https://semver.org/).
 
+## [0.4.0]
+
+### Added
+- Table of contents before the first chapter, for books with at least two chapters. Word fills in the page numbers when the document is opened; the entries are clickable links. `--no-toc` leaves it out.
+
 ## [0.3.0]
 
 ### Added

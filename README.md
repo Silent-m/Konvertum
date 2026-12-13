@@ -31,6 +31,7 @@ python fb2_to_docx.py book.fb2 out/my.docx    # explicit output path
 python fb2_to_docx.py book.fb2 book.pdf       # the output extension sets the format
 python fb2_to_docx.py -f rtf book.fb2         # writes book.rtf
 python fb2_to_docx.py --no-footnotes book.fb2  # notes stay a section at the end
+python fb2_to_docx.py --no-toc book.fb2        # no table of contents
 ```
 
 If you don't give an output path, the output file is written next to the input. The `.fb2` and `.zip` extensions are removed from the name.
@@ -74,6 +75,7 @@ The executable runs on Linux systems as new as the one it was built on, or newer
 | `book-title`, `author`                                 | Document properties; title page if the first body has no title |
 | `coverpage`                                            | Centered cover image followed by a page break |
 | `section` / `title`                                    | Headings, one level per nesting depth (max 9) |
+| (generated)                                            | Table of contents before the first chapter, listing three heading levels, if the book has at least two chapters |
 | `poem` / `stanza` title                                | Centered bold paragraph (not a heading)      |
 | `p`, `v`                                               | Paragraphs                                   |
 | `strong`, `emphasis`, `strikethrough`, `sup`, `sub`    | Bold, italic, strikethrough, superscript, subscript |
@@ -101,7 +103,7 @@ Body paragraphs (`p`), including those in quotes and notes, are justified. Headi
 - Web links are not clickable. (Note links become footnotes.)
 - Table `colspan` and `rowspan` are ignored.
 - Images in formats python-docx cannot read are skipped, with a warning printed to stderr. Supported formats are JPEG, PNG, GIF, BMP and TIFF.
-- No table of contents is generated. You can insert one in Word, because the chapters use the built-in heading styles.
+- The table of contents gets its page numbers from Word. Word may ask, when you open the file, whether to update the fields; answer **Yes**. If it does not ask (for example in Protected View), click **Enable Editing**, then right-click the table and choose **Update Field**, or use **References > Update Table**. Save the file afterwards. RTF and PDF files list the chapters, as clickable links, without page numbers.
 - Only the first `.fb2` file inside a zip archive is converted.
 - RTF and PDF files are created from the DOCX output by LibreOffice, so their layout follows LibreOffice's rendering.
 
