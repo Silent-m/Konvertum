@@ -7,17 +7,63 @@ Usage:
 import sys
 import threading
 import tkinter as tk
+import webbrowser
 from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 
-from fb2_to_docx import FORMATS, __version__, convert_file, default_output
+import fb2_i18n
+from fb2_i18n import LANGUAGES, message, tr
+from fb2_to_docx import (
+    ALL_LEVELS, FORMATS, LIBREOFFICE_URL, Options, __version__, convert_file, convert_many,
+    default_output, find_books, find_soffice, plan_batch)
 
 TITLE = "FB2 Converter"
+TOC_CHOICES = {"1": 1, "2": 2, "3": 3, "All": ALL_LEVELS}
+BREAK_CHOICES = {
+    "Never": 0,
+    "Each chapter": 1,
+    "Chapters and level-2 headings": 2,
+    "Headings of levels 1 to 3": 3,
+}
+NAME_CHOICES = {  # how the results are named when many books are converted at once
+    "Same name as the book file": "{file}",
+    "Author folder, then the title": r"{last} {first}\{title}",
+    "Author - Title": "{last} {first} - {title}",
+    "Series folder, then number and title": r"{series}\{number} {title}",
+}
+NAME_EXAMPLES = {
+    "Same name as the book file": "war_and_peace.fb2 becomes war_and_peace.docx",
+    "Author folder, then the title": "Толстой Лев\\Война и мир.docx",
+    "Author - Title": "Толстой Лев - Война и мир.docx",
+    "Series folder, then number and title": "Эпопея\\1 Война и мир.docx",
+}
 
 
 def resource(name):
     """Path to a bundled file: next to this script, or unpacked by PyInstaller."""
     return Path(getattr(sys, "_MEIPASS", Path(__file__).parent)) / name
+
+
+def center(win, parent):
+    """Place a new window over the middle of its parent window, inside the screen."""
+    win.withdraw()
+    win.update_idletasks()
+    w, h = win.winfo_reqwidth(), win.winfo_reqheight()
+    x = parent.winfo_rootx() + (parent.winfo_width() - w) // 2
+    y = parent.winfo_rooty() + (parent.winfo_height() - h) // 2
+    x = max(0, min(x, win.winfo_screenwidth() - w))
+    y = max(0, min(y, win.winfo_screenheight() - h - 40))
+    win.geometry(f"+{x}+{y}")
+    win.deiconify()
+
+
+def choice_box(parent, var, keys, width):
+    """A drop-down list that shows the choices in the window language but keeps the
+    English key of the chosen one in var."""
+    box = ttk.Combobox(parent, values=[tr(k) for k in keys], width=width, state="readonly")
+    box.current(keys.index(var.get()))
+    box.bind("<<ComboboxSelected>>", lambda event: var.set(keys[box.current()]))
+    return box
 
 
 class App:
@@ -28,62 +74,91 @@ class App:
         self.src = tk.StringVar()
         self.out = tk.StringVar()
         self.fmt = tk.StringVar(value="docx")
-        self.status = tk.StringVar(value="Choose an FB2 file.")
+        self.names = tk.StringVar(value=next(iter(NAME_CHOICES)))
+        self.toc_levels = tk.StringVar(value="3")
+        self.breaks = tk.StringVar(value="Never")
+        self.no_pictures = tk.BooleanVar(value=False)
+        self.no_title_page = tk.BooleanVar(value=False)
+        self.blue_links = tk.BooleanVar(value=False)
+        self.status = tk.StringVar(value="")  # progress and results; empty until something happens
+        self.sources = []  # files or folders chosen with the buttons
+        self.sources_text = ""  # what the input box showed for them
         self.worker = None
         self.confirmed = None  # output path whose replacement the Save as dialog already confirmed
         self.result = None
+        self.progress = None  # (done, total) while converting many books
+        self.settings_window = None
+        self.frame = None
+        self.build()
 
-        menubar = tk.Menu(root)
+    def build(self):
+        """Create the menus and the main window's contents in the chosen language."""
+        root = self.root
+        if self.frame is not None:
+            self.frame.destroy()
+            self.menubar.destroy()
+        menubar = self.menubar = tk.Menu(root)
+        menubar.add_command(label=tr("Settings"), command=self.show_settings)
         help_menu = tk.Menu(menubar, tearoff=False)
-        help_menu.add_command(label="Readme", command=self.show_readme)
+        help_menu.add_command(label=tr("Readme"), command=self.show_readme)
         help_menu.add_separator()
-        help_menu.add_command(label="About", command=self.show_about)
-        menubar.add_cascade(label="Help", menu=help_menu)
+        help_menu.add_command(label=tr("About"), command=self.show_about)
+        menubar.add_cascade(label=tr("Help"), menu=help_menu)
         root.config(menu=menubar)
 
-        frame = ttk.Frame(root, padding=10)
+        frame = self.frame = ttk.Frame(root, padding=10)
         frame.grid(sticky="nsew")
         root.columnconfigure(0, weight=1)
         frame.columnconfigure(1, weight=1)
 
-        ttk.Label(frame, text="Input:").grid(row=0, column=0, sticky="w")
+        ttk.Label(frame, text=tr("Input:")).grid(row=0, column=0, sticky="w")
         ttk.Entry(frame, textvariable=self.src, width=50).grid(row=0, column=1, sticky="ew", padx=5)
-        ttk.Button(frame, text="Browse…", command=self.pick_input).grid(row=0, column=2, sticky="ew")
+        buttons = ttk.Frame(frame)
+        buttons.grid(row=0, column=2, sticky="ew")
+        ttk.Button(buttons, text=tr("Files…"), command=self.pick_input).pack(side="left", fill="x", expand=True)
+        ttk.Button(buttons, text=tr("Folder…"), command=self.pick_folder).pack(side="left", fill="x", expand=True)
 
-        ttk.Label(frame, text="Format:").grid(row=1, column=0, sticky="w", pady=5)
+        ttk.Label(frame, text=tr("Format:")).grid(row=1, column=0, sticky="w", pady=5)
         formats = ttk.Frame(frame)
         formats.grid(row=1, column=1, sticky="w", padx=5)
         for fmt in FORMATS:
             ttk.Radiobutton(formats, text=fmt.upper(), value=fmt, variable=self.fmt,
                             command=self.format_changed).pack(side="left", padx=(0, 10))
 
-        ttk.Label(frame, text="Output:").grid(row=2, column=0, sticky="w")
-        ttk.Entry(frame, textvariable=self.out, width=50).grid(row=2, column=1, sticky="ew", padx=5)
-        ttk.Button(frame, text="Save as…", command=self.pick_output).grid(row=2, column=2, sticky="ew")
+        self.out_label = ttk.Label(frame, text=tr("Output:"))
+        self.out_label.grid(row=3, column=0, sticky="w")
+        ttk.Entry(frame, textvariable=self.out, width=50).grid(row=3, column=1, sticky="ew", padx=5)
+        self.out_button = ttk.Button(frame, text=tr("Save as…"), command=self.pick_output)
+        self.out_button.grid(row=3, column=2, sticky="ew")
 
-        ttk.Label(frame, textvariable=self.status).grid(row=3, column=0, columnspan=2, sticky="w", pady=(10, 0))
-        self.button = ttk.Button(frame, text="Convert", command=self.start)
-        self.button.grid(row=3, column=2, sticky="ew", pady=(10, 0))
+        ttk.Label(frame, textvariable=self.status).grid(row=4, column=0, columnspan=2, sticky="w", pady=(10, 0))
+        self.button = ttk.Button(frame, text=tr("Convert"), command=self.start)
+        self.button.grid(row=4, column=2, sticky="ew", pady=(10, 0))
+        if self.worker is not None and self.worker.is_alive():
+            self.button.state(["disabled"])
+        self.update_mode()
 
     def show_report(self, report):
-        messagebox.showwarning(TITLE, report_text(report))
+        messagebox.showwarning(TITLE, report_text(report), parent=self.root)
 
     def show_readme(self):
         try:
-            text = resource("README.md").read_text(encoding="utf-8")
+            name = "README.ru.md" if fb2_i18n.language == "ru" else "README.md"
+            text = resource(name).read_text(encoding="utf-8")
         except OSError as exc:
-            messagebox.showerror(TITLE, f"Cannot open the Readme: {exc}")
+            messagebox.showerror(TITLE, tr("Cannot open the Readme: {error}", error=exc), parent=self.root)
             return
         win = tk.Toplevel(self.root)
-        win.title(f"{TITLE} – Readme")
+        win.title(tr("{title} – Readme", title=TITLE))
         box = scrolledtext.ScrolledText(win, wrap="word", width=90, height=30, padx=8, pady=8)
         box.insert("1.0", text)
         box.configure(state="disabled")
         box.pack(fill="both", expand=True)
+        center(win, self.root)
 
     def show_about(self):
         win = tk.Toplevel(self.root)
-        win.title(f"About {TITLE}")
+        win.title(tr("About {title}", title=TITLE))
         win.resizable(False, False)
         win.transient(self.root)
         frame = ttk.Frame(win, padding=20)
@@ -96,29 +171,152 @@ class App:
         ttk.Label(frame, text=f"{TITLE} {__version__}").pack()
         ttk.Label(frame, text="International Stupid Machines").pack(pady=(2, 12))
         ttk.Button(frame, text="OK", command=win.destroy).pack()
+        center(win, self.root)
+
+    def show_settings(self):
+        if self.settings_window is not None and self.settings_window.winfo_exists():
+            self.settings_window.lift()
+            return
+        win = self.settings_window = tk.Toplevel(self.root)
+        win.title(tr("{title} – Settings", title=TITLE))
+        win.resizable(False, False)
+        win.transient(self.root)
+        frame = ttk.Frame(win, padding=15)
+        frame.pack(fill="both", expand=True)
+
+        book = ttk.LabelFrame(frame, text=tr("The converted book"), padding=(10, 5))
+        book.grid(row=0, column=0, sticky="ew")
+        ttk.Label(book, text=tr("Levels in the table of contents:")).grid(row=0, column=0, sticky="w")
+        choice_box(book, self.toc_levels, list(TOC_CHOICES), 6).grid(row=0, column=1, sticky="w", padx=5, pady=3)
+        ttk.Label(book, text=tr("Start on a new page:")).grid(row=1, column=0, sticky="w")
+        choice_box(book, self.breaks, list(BREAK_CHOICES), 30).grid(row=1, column=1, sticky="w", padx=5, pady=3)
+        ttk.Checkbutton(book, text=tr("Leave out pictures"), variable=self.no_pictures).grid(
+            row=2, column=0, columnspan=2, sticky="w", pady=(5, 0))
+        ttk.Checkbutton(book, text=tr("Leave out the cover and the title page"), variable=self.no_title_page).grid(
+            row=3, column=0, columnspan=2, sticky="w")
+        ttk.Checkbutton(book, text=tr("Table of contents links in blue, underlined"), variable=self.blue_links).grid(
+            row=4, column=0, columnspan=2, sticky="w")
+
+        many = ttk.LabelFrame(frame, text=tr("When converting many books at once"), padding=(10, 5))
+        many.grid(row=1, column=0, sticky="ew", pady=(10, 0))
+        ttk.Label(many, text=tr("Name the results:")).grid(row=0, column=0, sticky="w")
+        choice_box(many, self.names, list(NAME_CHOICES), 36).grid(row=0, column=1, sticky="w", padx=5, pady=3)
+        example = ttk.Label(many, foreground="gray")
+        example.grid(row=1, column=0, columnspan=2, sticky="w")
+
+        def show_example(*_):
+            example.config(text=tr("For example: {example}", example=tr(NAME_EXAMPLES[self.names.get()])))
+        show_example()
+        win.example_trace = self.names.trace_add("write", show_example)
+        win.bind("<Destroy>", lambda event: event.widget is win and self.names.trace_remove(
+            "write", win.example_trace))
+
+        window = ttk.Frame(frame)
+        window.grid(row=2, column=0, sticky="w", pady=(10, 0), padx=(11, 0))
+        ttk.Label(window, text=tr("Window language:")).pack(side="left")
+        codes = list(LANGUAGES)
+        language = ttk.Combobox(window, values=list(LANGUAGES.values()), width=10, state="readonly")
+        language.current(codes.index(fb2_i18n.language))
+        language.bind("<<ComboboxSelected>>", lambda event: self.set_language(codes[language.current()]))
+        language.pack(side="left", padx=5)
+
+        ttk.Label(frame, text=tr("These settings apply to the next conversion."), foreground="gray").grid(
+            row=3, column=0, sticky="w", pady=(10, 0))
+        ttk.Button(frame, text=tr("Close"), command=win.destroy).grid(row=4, column=0, sticky="e", pady=(10, 0))
+        center(win, self.root)
+
+    def set_language(self, code):
+        """Switch the window language at once, and remember it for the next start."""
+        if code == fb2_i18n.language:
+            return
+        fb2_i18n.save_language(code)
+        self.settings_window.destroy()
+        self.status.set("")
+        self.build()
+        self.show_settings()
+
+    def options(self):
+        return Options(
+            toc_levels=TOC_CHOICES[self.toc_levels.get()],
+            page_breaks=BREAK_CHOICES[self.breaks.get()],
+            pictures=not self.no_pictures.get(),
+            title_page=not self.no_title_page.get(),
+            blue_links=self.blue_links.get(),
+        )
+
+    def chosen(self):
+        """The files and folders to convert, from the buttons or typed in the input box."""
+        text = self.src.get().strip()
+        if self.sources and text == self.sources_text:
+            return self.sources
+        return [Path(text)] if text else []
+
+    def is_batch(self):
+        sources = self.chosen()
+        return len(sources) > 1 or any(p.is_dir() for p in sources)
+
+    def update_mode(self):
+        batch = self.is_batch()
+        self.out_label.config(text=tr("Output folder:") if batch else tr("Output:"))
+        self.out_button.config(text=tr("Choose…") if batch else tr("Save as…"))
+
+    def set_sources(self, sources):
+        self.sources = sources
+        if len(sources) == 1:
+            self.sources_text = str(sources[0])
+        else:
+            self.sources_text = tr("{count} files: ", count=len(sources)) + "; ".join(p.name for p in sources)
+        self.src.set(self.sources_text)
+        self.confirmed = None
+        if self.is_batch():
+            first = sources[0]
+            self.out.set(str(first if first.is_dir() else first.parent))
+            self.status.set(tr("Ready. The names of the results can be chosen in Settings."))
+        else:
+            self.out.set(str(default_output(sources[0], self.fmt.get())))
+            self.status.set(tr("Ready."))
+        self.update_mode()
 
     def pick_input(self):
-        path = filedialog.askopenfilename(
-            title="Choose an FB2 file",
-            filetypes=[("FictionBook files", "*.fb2 *.zip"), ("All files", "*.*")],
+        paths = filedialog.askopenfilenames(
+            title=tr("Choose one or more FB2 files"), parent=self.root,
+            filetypes=[(tr("FictionBook files"), "*.fb2 *.zip"), (tr("All files"), "*.*")],
         )
+        if paths:
+            self.set_sources([Path(p) for p in paths])
+
+    def pick_folder(self):
+        path = filedialog.askdirectory(title=tr("Choose a folder with FB2 books (subfolders are included)"),
+                                       parent=self.root)
         if path:
-            self.src.set(path)
-            self.out.set(str(default_output(path, self.fmt.get())))
-            self.status.set("Ready.")
+            self.set_sources([Path(path)])
 
     def format_changed(self):
-        if self.out.get().strip():
-            self.out.set(str(Path(self.out.get().strip()).with_suffix("." + self.fmt.get())))
+        fmt = self.fmt.get()
+        if fmt != "docx" and find_soffice() is None:
+            if messagebox.askyesno(TITLE, tr(
+                    "{format} needs the free program LibreOffice, which is not installed on this computer.\n\n"
+                    "Open the LibreOffice download page?", format=fmt.upper()), parent=self.root):
+                webbrowser.open(LIBREOFFICE_URL)
+            self.fmt.set("docx")
+            fmt = "docx"
+        if self.out.get().strip() and not self.is_batch():
+            self.out.set(str(Path(self.out.get().strip()).with_suffix("." + fmt)))
 
     def pick_output(self):
+        if self.is_batch():
+            path = filedialog.askdirectory(title=tr("Choose the folder for the results"), parent=self.root,
+                                           initialdir=self.out.get().strip() or None)
+            if path:
+                self.out.set(path)
+            return
         fmt = self.fmt.get()
         current = Path(self.out.get().strip()) if self.out.get().strip() else None
         others = [f for f in FORMATS if f != fmt]
         path = filedialog.asksaveasfilename(
-            title="Save as",
+            title=tr("Save as"), parent=self.root,
             defaultextension="." + fmt,
-            filetypes=[(f"{f.upper()} document", "*." + f) for f in [fmt] + others],
+            filetypes=[(tr("{format} document", format=f.upper()), "*." + f) for f in [fmt] + others],
             initialdir=str(current.parent) if current else None,
             initialfile=current.name if current else None,
         )
@@ -129,44 +327,115 @@ class App:
             self.out.set(path)
             self.confirmed = path
 
+    def busy(self, target, *args):
+        self.button.state(["disabled"])
+        self.result = None
+        self.worker = threading.Thread(target=target, args=args, daemon=True)
+        self.worker.start()
+        self.root.after(100, self.poll)
+
     def start(self):
-        src, out = self.src.get().strip(), self.out.get().strip()
-        if not src:
-            messagebox.showwarning(TITLE, "Choose an input file first.")
+        self.update_mode()
+        sources = self.chosen()
+        if not sources:
+            messagebox.showwarning(TITLE, tr("Choose an input file or folder first."), parent=self.root)
             return
+        options = self.options()
+        if self.is_batch():
+            out_dir = self.out.get().strip()
+            if not out_dir:
+                first = sources[0]
+                out_dir = str(first if first.is_dir() else first.parent)
+                self.out.set(out_dir)
+            self.status.set(tr("Reading the books…"))
+            self.busy(self.run_plan, sources, out_dir, self.fmt.get(), NAME_CHOICES[self.names.get()], options)
+            return
+        src, out = str(sources[0]), self.out.get().strip()
         if not out:
             out = str(default_output(src, self.fmt.get()))
             self.out.set(out)
         if Path(out).exists() and out != self.confirmed and not messagebox.askyesno(
-                TITLE, f"{out}\n\nThis file already exists. Replace it?"):
+                TITLE, tr("{path}\n\nThis file already exists. Replace it?", path=out), parent=self.root):
             return
-        self.button.state(["disabled"])
-        self.status.set("Converting…")
-        self.result = None
-        self.worker = threading.Thread(target=self.run, args=(src, out), daemon=True)
-        self.worker.start()
-        self.root.after(100, self.poll)
+        self.status.set(tr("Converting…"))
+        self.busy(self.run, src, out, options)
 
-    def run(self, src, out):
+    def run(self, src, out, options):
         report = []
         try:
-            self.result = ("ok", convert_file(src, out, report=report), report)
+            self.result = ("ok", convert_file(src, out, report=report, options=options), report)
         except Exception as exc:  # report every failure in the window
             self.result = ("error", str(exc), report)
 
+    def run_plan(self, sources, out_dir, fmt, pattern, options):
+        try:
+            books = find_books(sources)
+            if not books:
+                raise ValueError(tr("No .fb2 or .zip files were found there."))
+            self.result = ("plan", plan_batch(books, out_dir, fmt, pattern), options)
+        except Exception as exc:
+            self.result = ("error", str(exc), [])
+
+    def run_many(self, plan, options, replace):
+        def progress(i, total, src):
+            self.progress = (i, total)
+        try:
+            self.result = ("many", convert_many(plan, options, replace, progress), None)
+        except Exception as exc:
+            self.result = ("error", str(exc), [])
+        self.progress = None
+
     def poll(self):
         if self.worker.is_alive():
+            if self.progress:
+                i, total = self.progress
+                self.status.set(tr("Converting book {number} of {total}…", number=i + 1, total=total))
             self.root.after(100, self.poll)
             return
         self.button.state(["!disabled"])
-        kind, value, report = self.result
+        kind, value, extra = self.result
         if kind == "ok":
-            self.status.set(f"Saved {value}" + (" (see the notes)" if report else ""))
-            if report:
-                self.show_report(report)
+            self.status.set(tr("Saved {path} (see the notes)" if extra else "Saved {path}", path=value))
+            if extra:
+                self.show_report(extra)
+        elif kind == "plan":
+            self.ask_and_convert(value, extra)
+        elif kind == "many":
+            self.show_summary(*value)
         else:
-            self.status.set("Conversion failed.")
-            messagebox.showerror(TITLE, value)
+            self.status.set(tr("Conversion failed."))
+            messagebox.showerror(TITLE, message(value), parent=self.root)
+
+    def ask_and_convert(self, plan, options):
+        outputs = [out for _, out, _ in plan if out is not None]
+        existing = [out for out in outputs if out.exists()]
+        replace = True
+        if existing:
+            answer = messagebox.askyesnocancel(TITLE, tr(
+                "{existing} of the {total} results already exist, for example:\n{path}\n\n"
+                "Yes: replace them.\nNo: keep them and convert only the others.\nCancel: convert nothing.",
+                existing=len(existing), total=len(outputs), path=existing[0]), parent=self.root)
+            if answer is None:
+                self.status.set(tr("Nothing was converted."))
+                return
+            replace = answer
+        self.status.set(tr("Converting {total} books…", total=len(plan)))
+        self.busy(self.run_many, plan, options, replace)
+
+    def show_summary(self, done, skipped, failed):
+        self.status.set(tr("{done} converted, {kept} kept, {failed} failed.",
+                           done=len(done), kept=len(skipped), failed=len(failed)))
+        lines = [tr("1 book was converted.") if len(done) == 1
+                 else tr("{count} books were converted.", count=len(done))]
+        if done:
+            lines.append(tr("The first one: {path}", path=done[0][1]))
+        if skipped:
+            lines.append(tr("{count} of the results already existed and were kept.", count=len(skipped)))
+        if failed:
+            lines.append(tr("1 book could not be converted:") if len(failed) == 1
+                         else tr("{count} books could not be converted:", count=len(failed)))
+            lines += report_text([f"{src.name}: {message(problem)}" for src, problem in failed]).split("\n")[2:]
+        (messagebox.showwarning if failed else messagebox.showinfo)(TITLE, "\n".join(lines), parent=self.root)
 
 
 MAX_REPORT_LINES = 15
@@ -174,10 +443,10 @@ MAX_REPORT_LINES = 15
 
 def report_text(report):
     """The warnings as a short message for a dialog box."""
-    lines = report[:MAX_REPORT_LINES]
+    lines = [message(line) for line in report[:MAX_REPORT_LINES]]
     if len(report) > MAX_REPORT_LINES:
-        lines.append(f"…and {len(report) - MAX_REPORT_LINES} more.")
-    return "The book was converted, with these notes:\n\n" + "\n".join(
+        lines.append(tr("…and {count} more.", count=len(report) - MAX_REPORT_LINES))
+    return tr("The book was converted, with these notes:") + "\n\n" + "\n".join(
         "• " + line for line in lines)
 
 
@@ -191,6 +460,7 @@ def main():
             root.iconphoto(True, root.icon)
         except tk.TclError:
             pass  # icons not generated yet
+    fb2_i18n.load_language()
     App(root)
     root.mainloop()
 

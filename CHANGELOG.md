@@ -4,6 +4,22 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses [Semantic Versioning](https://semver.org/).
 
+## [0.6.0]
+
+### Added
+- Many books at once: choose several files or a whole folder (with its subfolders). The results can be named from the book's own details, for example with a folder for each author and the titles inside (in Settings; on the command line with `--names`). Books that cannot be converted are listed at the end; the others are converted anyway. If some results already exist, you choose whether to replace or keep them.
+- A Settings menu next to Help, with these choices, all off by default so books come out as before:
+  - how many heading levels the table of contents lists: 1, 2, 3 or all;
+  - start each chapter, or each heading down to level 2 or 3, on a new page;
+  - leave out all pictures;
+  - leave out the cover and the book's title and authors at the start;
+  - table of contents links in blue and underlined.
+- If you choose RTF, PDF or EPUB in the window and LibreOffice, which these formats need, is not installed, the window says so and offers to open the LibreOffice download page. The error message for these formats gives the same link.
+- Window language, in Settings: English (the default) or Russian. The window changes at once and the choice is remembered for the next start. In Russian, Help > Readme shows a Russian Readme, and the notes about pictures, repairs and errors are in Russian too.
+
+### Changed
+- The Settings, Readme and About windows, and the program's messages, open over the middle of the main window instead of the top left corner of the screen.
+
 ## [0.5.0]
 
 ### Added

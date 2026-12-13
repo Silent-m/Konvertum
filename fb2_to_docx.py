@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
-"""Convert an FB2 (FictionBook 2) file to DOCX, RTF or PDF.
+"""Convert FB2 (FictionBook 2) books to DOCX, RTF, PDF or EPUB.
 
 RTF, PDF and EPUB output require LibreOffice.
 
 Usage:
-    python fb2_to_docx.py book.fb2 [output.docx|output.rtf|output.pdf]
+    python fb2_to_docx.py book.fb2 [output.docx|output.rtf|output.pdf|output.epub]
     python fb2_to_docx.py -f pdf book.fb2
+    python fb2_to_docx.py books/ -o converted --names "{last} {first}\\{title}"
 """
 import argparse
 import base64
+import dataclasses
 import html
 import io
 import os
@@ -28,10 +30,10 @@ from docx.opc.packuri import PackURI
 from docx.opc.part import XmlPart
 from docx.oxml import OxmlElement, parse_xml
 from docx.oxml.ns import nsdecls, qn
-from docx.shared import Cm, Inches
+from docx.shared import Cm, Inches, RGBColor
 from docx.text.paragraph import Paragraph
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 FORMATS = ("docx", "rtf", "pdf", "epub")
 PAGE_WIDTH, PAGE_HEIGHT, MARGIN = Cm(21), Cm(29.7), Cm(2)  # A4
 MAX_IMAGE_WIDTH = PAGE_WIDTH - 2 * MARGIN
@@ -70,7 +72,10 @@ FOOTNOTE_STYLES_XML = (
     '<w:uiPriority w:val="99"/><w:unhideWhenUsed/><w:rPr><w:vertAlign w:val="superscript"/></w:rPr></w:style>',
 )
 TOC_LABELS = {"ru": "Содержание", "uk": "Зміст", "be": "Змест"}
-TOC_LEVELS = 3  # heading levels listed in the table of contents
+TOC_LEVELS = 3  # heading levels listed in the table of contents by default
+ALL_LEVELS = 9  # "all": Word headings go down to level 9
+LINK_COLOR = RGBColor(0x05, 0x63, 0xC1)  # Word's usual hyperlink blue
+LIBREOFFICE_URL = "https://www.libreoffice.org/download/"
 WHITESPACE = re.compile(r"[ \t\r\n]+")  # not \s, which would also swallow non-breaking spaces
 
 
@@ -187,8 +192,50 @@ def to_png(data):
         return None, "is damaged or in an unknown format, so it was left out."
 
 
+@dataclasses.dataclass
+class Options:
+    """Conversion settings. The defaults give the same result as version 0.5.0."""
+    footnotes: bool = True  # notes become Word footnotes; False keeps them as a section at the end
+    toc: bool = True  # table of contents before the first chapter
+    toc_levels: int = TOC_LEVELS  # heading levels in the table of contents: 1 to 9 (9 = all)
+    page_breaks: int = 0  # 0: never; N: start every heading of level 1 to N on a new page
+    pictures: bool = True  # False leaves out every picture, the cover included
+    title_page: bool = True  # False leaves out the cover and the book's title and authors at the start
+    blue_links: bool = False  # table of contents links in blue and underlined
+
+    def __post_init__(self):
+        if not 1 <= self.toc_levels <= ALL_LEVELS:
+            raise ValueError(f"toc_levels must be 1 to {ALL_LEVELS}")
+        if not 0 <= self.page_breaks <= ALL_LEVELS:
+            raise ValueError(f"page_breaks must be 0 to {ALL_LEVELS}")
+
+
+def book_info(root):
+    """Title, authors and series of a book, from its title-info."""
+    info = find(root, "description", "title-info")
+    title_el = find(info, "book-title")
+    authors = []
+    for a in (c for c in info if local(c.tag) == "author") if info is not None else ():
+        parts = {local(n.tag): plain_text(n) for n in a}
+        names = [parts.get(k, "") for k in ("first-name", "middle-name", "last-name")]
+        if any(names) or parts.get("nickname"):
+            authors.append({"first": names[0], "middle": names[1], "last": names[2],
+                            "nickname": parts.get("nickname", "")})
+    seq = find(info, "sequence")
+    return {
+        "title": plain_text(title_el) if title_el is not None else "",
+        "authors": authors,
+        "series": clean(seq.get("name") or "") if seq is not None else "",
+        "number": clean(seq.get("number") or "") if seq is not None else "",
+    }
+
+
 class Converter:
-    def __init__(self, root, footnotes=True, toc=True):
+    def __init__(self, root, footnotes=True, toc=True, options=None):
+        if options is None:
+            options = Options(footnotes=footnotes, toc=toc)
+        self.options = options
+        footnotes, toc = options.footnotes, options.toc
         self.root = root
         self.doc = Document()
         self.sect_pr = self.doc.element.body.sectPr
@@ -212,6 +259,9 @@ class Converter:
                         self.notes.setdefault(sec.get("id"), sec)
         self.used_notes = set()
         self.toc = toc
+        self.toc_levels = options.toc_levels
+        self.at_page_start = True  # nothing written on the current page yet
+        self.in_main_body = False
         self.toc_anchors = []  # bookmark names for the chapter headings still to come
         self.lang = None
         self.warnings = []  # problems the user should know about, in plain words
@@ -229,6 +279,8 @@ class Converter:
 
     def add_picture(self, run, el, **size):
         """Put the picture of an <image> element into run; return the shape, or None."""
+        if not self.options.pictures:
+            return None  # left out on request, without a note
         href = get_href(el) or "(no name)"
         if self.target is not None:
             self.warn(href, "is inside a note, and pictures in footnotes are not supported, so it was left out.")
@@ -271,6 +323,7 @@ class Converter:
             # Document.add_paragraph searches the whole body for <w:sectPr> on every call,
             # which makes long books take quadratic time.
             self.sect_pr.addprevious(p)
+            self.at_page_start = False
         else:
             self.target.append(p)
             style = style or "footnote text"
@@ -283,9 +336,12 @@ class Converter:
         if self.toc and level >= 1 and self.target is None:
             self.toc = False  # once, right before the first chapter heading
             self.table_of_contents()
-        if self.toc_anchors and 1 <= level <= TOC_LEVELS and self.target is None:
+        new_page = (self.in_main_body and self.target is None and not self.at_page_start
+                    and 1 <= level <= self.options.page_breaks)
+        if self.toc_anchors and 1 <= level <= self.toc_levels and self.target is None:
             name = self.toc_anchors.pop(0)
             par = self.new_par("Title" if level == 0 else f"Heading {min(level, 9)}")
+            par.paragraph_format.page_break_before = new_page or None
             for kind in ("bookmarkStart", "bookmarkEnd"):
                 mark = OxmlElement(f"w:{kind}")
                 mark.set(qn("w:id"), name.rsplit("_", 1)[-1])
@@ -295,11 +351,13 @@ class Converter:
             par._p.insert(len(par._p) - 1, par.add_run(text)._r)  # the text sits inside the bookmark
             return par
         par = self.new_par("Title" if level == 0 else f"Heading {min(level, 9)}")
+        par.paragraph_format.page_break_before = new_page or None
         par.add_run(text)
         return par
 
     def page_break(self):
         self.new_par().add_run().add_break(WD_BREAK.PAGE)
+        self.at_page_start = True
 
     # ---------- page and language ----------
     def setup_page(self, lang):
@@ -329,7 +387,7 @@ class Converter:
             if local(child.tag) == "section":
                 title = find(child, "title")
                 text = " ".join(plain_text(p) for p in title if local(p.tag) == "p") if title is not None else ""
-                if text and depth + 1 <= TOC_LEVELS:
+                if text and depth + 1 <= self.toc_levels:
                     entries.append((depth + 1, text))
                 entries += self.toc_entries(child, depth + 1)
         return entries
@@ -365,14 +423,18 @@ class Converter:
             par.paragraph_format.space_after = 0
             if i == 0:
                 self.field_run(par, "begin")
-                self.field_run(par, instr=f' TOC \\o "1-{TOC_LEVELS}" \\h \\z \\u ')
+                self.field_run(par, instr=f' TOC \\o "1-{self.toc_levels}" \\h \\z \\u ')
                 self.field_run(par, "separate")
             name = f"_TocFb2_{i + 1}"
             self.toc_anchors.append(name)
             link = OxmlElement("w:hyperlink")  # clickable even before Word updates the field
             link.set(qn("w:anchor"), name)
             link.set(qn("w:history"), "1")
-            link.append(par.add_run(text)._r)
+            run = par.add_run(text)
+            if self.options.blue_links:
+                run.font.color.rgb = LINK_COLOR
+                run.font.underline = True
+            link.append(run._r)
             par._p.append(link)
             if i == last:
                 self.field_run(par, "end")
@@ -538,6 +600,8 @@ class Converter:
                 text = " ".join(plain_text(p) for p in child if local(p.tag) == "p")
                 if not text:
                     continue
+                if local(el.tag) == "body" and depth == 0 and not self.options.title_page:
+                    continue  # the book's own title block, left out on request
                 if local(el.tag) == "body" or (headings and local(el.tag) == "section"):
                     self.heading(text, depth)
                 else:  # poem, stanza and note titles stay out of the navigation pane
@@ -569,23 +633,18 @@ class Converter:
     # ---------- document ----------
     def convert(self):
         info = find(self.root, "description", "title-info")
-        book_title = plain_text(find(info, "book-title")) if find(info, "book-title") is not None else ""
-        authors = []
-        if info is not None:
-            for a in (c for c in info if local(c.tag) == "author"):
-                name = " ".join(
-                    plain_text(n) for n in a
-                    if local(n.tag) in ("first-name", "middle-name", "last-name")
-                )
-                if name:
-                    authors.append(name)
+        details = book_info(self.root)
+        book_title = details["title"]
+        authors = [" ".join(n for n in (a["first"], a["middle"], a["last"]) if n)
+                   for a in details["authors"]]
+        authors = [a for a in authors if a]
 
         self.doc.core_properties.title = book_title
         self.doc.core_properties.author = ", ".join(authors)
         lang_el = find(info, "lang")
         self.setup_page(word_lang(lang_el.text if lang_el is not None else None))
 
-        cover = find(info, "coverpage")
+        cover = find(info, "coverpage") if self.options.title_page else None
         if cover is not None:
             added = [self.image(img) for img in cover if local(img.tag) == "image"]
             if any(added):
@@ -593,7 +652,8 @@ class Converter:
 
         for i, body in enumerate(self.bodies):
             if i == 0:
-                if find(body, "title") is None:
+                self.in_main_body = True
+                if find(body, "title") is None and self.options.title_page:
                     if book_title:
                         self.heading(book_title, 0)
                     if authors:
@@ -602,6 +662,7 @@ class Converter:
                         par.alignment = WD_ALIGN_PARAGRAPH.CENTER
                 self.block(body, 0)
                 self.toc_anchors = []  # later bodies are not in the table of contents
+                self.in_main_body = False
                 continue
             if self.fully_used(body):
                 continue  # every note became a footnote
@@ -738,29 +799,38 @@ def find_soffice():
     return None
 
 
-def convert_file(src, out, footnotes=True, toc=True, report=None):
+def load_book(src, report=None):
+    """Read and parse src (.fb2 or .fb2.zip); return the XML root."""
+    try:
+        return parse_fb2(read_fb2(src), report)
+    except (OSError, zipfile.BadZipFile, RuntimeError) as exc:  # RuntimeError: encrypted zip
+        raise ConversionError(f"Cannot read {src}: {exc}") from exc
+    except ET.ParseError as exc:
+        raise ConversionError(f"{src} is not a valid FB2 file: {exc}") from exc
+
+
+def convert_file(src, out, footnotes=True, toc=True, report=None, options=None, root=None):
     """Convert src (.fb2 or .fb2.zip) to out; the format follows out's extension.
 
     If report is a list, plain-language warnings (such as pictures left out) are added to it.
 
-    With footnotes=False, notes stay a separate section at the end, as in version 0.2.0.
-    With toc=False, no table of contents is added.
+    options (an Options) holds all settings. Without it, footnotes=False keeps notes a
+    separate section at the end, as in version 0.2.0, and toc=False adds no table of contents.
+    root, if given, is the already parsed book, so src is not read again.
     """
+    if options is None:
+        options = Options(footnotes=footnotes, toc=toc)
     src, out = Path(src), Path(out)
     if out.exists() and out.resolve() == src.resolve():
         raise ConversionError("The output file must not be the input file.")
     fmt = out.suffix.lower().lstrip(".")
     if fmt not in FORMATS:
         raise ConversionError(f"Unsupported output format {out.suffix!r}; use .docx, .rtf, .pdf or .epub")
-    try:
-        root = parse_fb2(read_fb2(src), report)
-    except (OSError, zipfile.BadZipFile, RuntimeError) as exc:  # RuntimeError: encrypted zip
-        raise ConversionError(f"Cannot read {src}: {exc}") from exc
-    except ET.ParseError as exc:
-        raise ConversionError(f"{src} is not a valid FB2 file: {exc}") from exc
+    if root is None:
+        root = load_book(src, report)
     try:
         # E-book readers show their own table of contents, so EPUB gets none in the text.
-        converter = Converter(root, footnotes, toc and fmt != "epub")
+        converter = Converter(root, options=dataclasses.replace(options, toc=options.toc and fmt != "epub"))
         doc = converter.convert()
         if report is not None:
             report.extend(converter.warnings)
@@ -773,7 +843,8 @@ def convert_file(src, out, footnotes=True, toc=True, report=None):
 
     soffice = find_soffice()
     if soffice is None:
-        raise ConversionError(f"{fmt.upper()} output needs LibreOffice, which was not found.")
+        raise ConversionError(f"{fmt.upper()} output needs LibreOffice, which was not found. "
+                              f"It is free: {LIBREOFFICE_URL}")
     with tempfile.TemporaryDirectory() as tmp:
         tmp_docx = Path(tmp) / "book.docx"
         doc.save(tmp_docx)
@@ -806,24 +877,188 @@ def convert_file(src, out, footnotes=True, toc=True, report=None):
     return out
 
 
+# ---------- many books at once ----------
+BOOK_SUFFIXES = (".fb2", ".zip")
+NAME_PATTERNS = (  # offered in the window; {file} keeps the input file's name
+    "{file}",
+    r"{last} {first}\{title}",
+    "{last} {first} - {title}",
+    r"{series}\{number} {title}",
+)
+NAME_FIELDS = ("file", "title", "author", "first", "middle", "last", "series", "number")
+UNSAFE_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+RESERVED_NAMES = re.compile(r"^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$", re.I)
+MAX_NAME_PART = 100
+
+
+def find_books(paths):
+    """The book files among paths; folders are searched, with their subfolders."""
+    books = []
+    for path in map(Path, paths):
+        if path.is_dir():
+            books += sorted(p for p in path.rglob("*")
+                            if p.is_file() and p.suffix.lower() in BOOK_SUFFIXES)
+        else:
+            books.append(path)
+    seen, unique = set(), []
+    for book in books:
+        key = book.resolve()
+        if key not in seen:
+            seen.add(key)
+            unique.append(book)
+    return unique
+
+
+def safe_part(text):
+    """One folder or file name made safe for Windows, Linux and macOS."""
+    text = WHITESPACE.sub(" ", UNSAFE_CHARS.sub("_", text)).strip().rstrip(". ")
+    text = text[:MAX_NAME_PART].rstrip(". ")
+    if text in ("", ".", "..") or set(text) <= {"_", " "}:
+        return ""
+    return "_" + text if RESERVED_NAMES.match(text) else text
+
+
+def name_from_pattern(pattern, src, details):
+    r"""Relative output path (without extension) for a book, from a pattern such as
+    r"{last} {first}\{title}". Unknown details become empty; "\" or "/" make folders."""
+    first = details["authors"][0] if details["authors"] else {}
+    values = {
+        "file": default_output(src, "x").stem,
+        "title": details["title"],
+        "first": first.get("first", ""),
+        "middle": first.get("middle", ""),
+        "last": first.get("last", "") or first.get("nickname", ""),
+        "series": details["series"],
+        "number": details["number"],
+    }
+    values["author"] = " ".join(v for v in (values["last"], values["first"]) if v)
+    try:
+        text = pattern.format_map(values)
+    except (KeyError, ValueError, IndexError, AttributeError) as exc:
+        raise ConversionError(
+            f"The name pattern {pattern!r} is not valid. Use the fields "
+            + ", ".join("{" + f + "}" for f in NAME_FIELDS) + ".") from exc
+    parts = [safe_part(p) for p in re.split(r"[\\/]", text)]
+    parts = [p for p in parts if p]
+    if not parts:
+        return Path(values["file"])
+    return Path(*parts)
+
+
+def plan_batch(books, out_dir, fmt, pattern="{file}"):
+    """[(src, out, error)] for each book; names that clash get " (2)", " (3)"...
+    Without out_dir, each result goes next to its book. Books are read here only for their
+    details and read again when converted, so a big folder does not fill the memory."""
+    plan, taken = [], set()
+    for src in map(Path, books):
+        base = Path(out_dir) if out_dir else src.parent
+        try:
+            rel = name_from_pattern(pattern, src, book_info(load_book(src)))
+        except ConversionError as exc:
+            plan.append((src, None, exc))
+            continue
+        out = base / rel.with_name(rel.name + "." + fmt)
+        n = 2
+        while str(out).lower() in taken or out.resolve() == src.resolve():
+            out = base / rel.with_name(f"{rel.name} ({n}).{fmt}")
+            n += 1
+        taken.add(str(out).lower())
+        plan.append((src, out, None))
+    return plan
+
+
+def convert_many(plan, options=None, replace=True, progress=None):
+    """Convert the books of plan_batch. Returns (done, skipped, failed): lists of
+    (src, out) and (src, message). progress(i, total, src) is called before each book."""
+    done, skipped, failed = [], [], []
+    for i, (src, out, error) in enumerate(plan):
+        if progress:
+            progress(i, len(plan), src)
+        if out is None:
+            failed.append((src, str(error)))
+            continue
+        if out.exists() and not replace:
+            skipped.append((src, out))
+            continue
+        try:
+            convert_file(src, out, options=options)
+            done.append((src, out))
+        except (ConversionError, OSError) as exc:
+            failed.append((src, str(exc)))
+    return done, skipped, failed
+
+
+def levels(text):
+    return ALL_LEVELS if text == "all" else int(text)
+
+
 def main():
-    ap = argparse.ArgumentParser(description="Convert FB2 to DOCX, RTF or PDF")
-    ap.add_argument("input", help="input .fb2 or .fb2.zip file")
-    ap.add_argument("output", nargs="?",
-                    help="output file; its extension (.docx, .rtf, .pdf or .epub) sets the format")
-    ap.add_argument("-f", "--format", choices=FORMATS, default="docx",
+    ap = argparse.ArgumentParser(
+        description="Convert FB2 books to DOCX, RTF, PDF or EPUB",
+        epilog="One book: fb2_to_docx.py book.fb2 [output.docx]. Many books: give several files "
+               "or folders, and optionally -o FOLDER and --names PATTERN.")
+    ap.add_argument("input", nargs="+",
+                    help="input .fb2 or .fb2.zip file(s) or folder(s); for one book, an output "
+                         "file may follow, whose extension (.docx, .rtf, .pdf or .epub) sets the format")
+    ap.add_argument("-f", "--format", choices=FORMATS, default=None,
                     help="output format when no output file is given (default: docx)")
+    ap.add_argument("-o", "--out-dir", help="folder for the results when converting many books "
+                                            "(default: next to each book)")
+    ap.add_argument("--names", default="{file}",
+                    help=r"name pattern for many books, e.g. '{last} {first}\{title}'; fields: "
+                         + ", ".join("{" + f + "}" for f in NAME_FIELDS) + " (default: {file})")
+    ap.add_argument("--skip-existing", action="store_true",
+                    help="when converting many books, keep results that already exist")
     ap.add_argument("--no-toc", action="store_true", help="do not add a table of contents")
+    ap.add_argument("--toc-levels", choices=("1", "2", "3", "all"), default="3",
+                    help="heading levels listed in the table of contents (default: 3)")
+    ap.add_argument("--page-breaks", choices=("never", "1", "2", "3", "all"), default="never",
+                    help="start each heading of level 1 to N on a new page; "
+                         "1 means each chapter (default: never)")
+    ap.add_argument("--no-pictures", action="store_true", help="leave out all pictures")
+    ap.add_argument("--no-title-page", action="store_true",
+                    help="leave out the cover and the book's title and authors at the start")
+    ap.add_argument("--blue-links", action="store_true",
+                    help="show the table of contents links in blue and underlined")
     ap.add_argument("--no-footnotes", action="store_true",
                     help="keep notes as a separate section at the end instead of Word footnotes")
     args = ap.parse_args()
 
-    out = Path(args.output) if args.output else default_output(args.input, args.format)
-    try:
-        convert_file(args.input, out, footnotes=not args.no_footnotes, toc=not args.no_toc)
-    except (ConversionError, OSError) as exc:
-        sys.exit(f"Error: {exc}")
-    print(f"Saved {out}")
+    options = Options(
+        footnotes=not args.no_footnotes, toc=not args.no_toc, toc_levels=levels(args.toc_levels),
+        page_breaks=0 if args.page_breaks == "never" else levels(args.page_breaks),
+        pictures=not args.no_pictures, title_page=not args.no_title_page, blue_links=args.blue_links)
+    inputs = args.input
+    single_out = None
+    if (len(inputs) == 2 and Path(inputs[1]).suffix.lower().lstrip(".") in FORMATS
+            and not Path(inputs[0]).is_dir() and not Path(inputs[1]).is_dir() and not args.out_dir):
+        inputs, single_out = inputs[:1], Path(inputs[1])
+    if len(inputs) == 1 and not Path(inputs[0]).is_dir() and not args.out_dir:
+        out = single_out or default_output(inputs[0], args.format or "docx")
+        try:
+            convert_file(inputs[0], out, options=options)
+        except (ConversionError, OSError) as exc:
+            sys.exit(f"Error: {exc}")
+        print(f"Saved {out}")
+        return
+
+    books = find_books(inputs)
+    if not books:
+        sys.exit("Error: no .fb2 or .zip files found.")
+    fmt = args.format or "docx"
+    plan = plan_batch(books, args.out_dir, fmt, args.names)
+    done, skipped, failed = convert_many(
+        plan, options, replace=not args.skip_existing,
+        progress=lambda i, n, src: print(f"[{i + 1}/{n}] {src}", file=sys.stderr))
+    for src, out in done:
+        print(f"Saved {out}")
+    for src, out in skipped:
+        print(f"Kept existing {out}")
+    for src, message in failed:
+        print(f"Failed {src}: {message}", file=sys.stderr)
+    print(f"{len(done)} converted, {len(skipped)} kept, {len(failed)} failed.", file=sys.stderr)
+    if failed:
+        sys.exit(1)
 
 
 if __name__ == "__main__":

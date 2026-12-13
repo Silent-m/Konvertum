@@ -7,7 +7,7 @@ $PY -m pip install -r requirements.txt pyinstaller pillow
 $PY make_icon.py
 $PY make_logo.py
 $PY -m PyInstaller --noconfirm --clean --onefile --windowed --name fb2converter \
-    --add-data "icon.png:." --add-data "ism_logo.png:." --add-data "README.md:." \
+    --add-data "icon.png:." --add-data "ism_logo.png:." --add-data "README.md:." --add-data "README.ru.md:." \
     --collect-data docx fb2_gui.py
 cp icon.png dist/fb2converter.png
 cat > dist/fb2converter.desktop <<EOF

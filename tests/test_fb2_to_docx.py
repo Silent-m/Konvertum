@@ -1,5 +1,6 @@
 """Tests for fb2_to_docx. Run with: python -m pytest"""
 import base64
+import re
 import io
 import struct
 import sys
@@ -282,3 +283,173 @@ def test_huge_picture_is_left_out(tmp_path):
     doc, report = convert_report(tmp_path, picture_book(buf.getvalue()))
     assert len(doc.inline_shapes) == 0
     assert len(report) == 1 and "far too large" in report[0]
+
+
+# ---------- 0.6.0 options ----------
+CHAPTERS = ("<section><title><p>One</p></title><p>a</p>"
+            "<section><title><p>One.1</p></title><p>b</p>"
+            "<section><title><p>One.1.1</p></title><p>c</p>"
+            "<section><title><p>Deep</p></title><p>d</p></section></section></section></section>"
+            "<section><title><p>Two</p></title><p>e</p></section>")
+
+
+def toc_texts(zf):
+    xml = zf.read("word/document.xml").decode()
+    return re.findall(r'<w:hyperlink w:anchor="_TocFb2_\d+"[^>]*>.*?<w:t[^>]*>([^<]*)</w:t>', xml)
+
+
+def test_defaults_are_unchanged(tmp_path):
+    a, za = convert(tmp_path, fb2(CHAPTERS))
+    b, zb = convert(tmp_path, fb2(CHAPTERS), options=m.Options())
+    assert za.read("word/document.xml") == zb.read("word/document.xml")
+    xml = za.read("word/document.xml").decode()
+    assert "pageBreakBefore" not in xml and "0563C1" not in xml
+    assert toc_texts(za) == ["One", "One.1", "One.1.1", "Two"]
+
+
+@pytest.mark.parametrize("levels, expected", [
+    (1, ["One", "Two"]), (2, ["One", "One.1", "Two"]), (m.ALL_LEVELS, ["One", "One.1", "One.1.1", "Deep", "Two"])])
+def test_table_of_contents_levels(tmp_path, levels, expected):
+    _, zf = convert(tmp_path, fb2(CHAPTERS), options=m.Options(toc_levels=levels))
+    assert toc_texts(zf) == expected
+    assert f'TOC \\o "1-{levels}"' in zf.read("word/document.xml").decode()
+
+
+@pytest.mark.parametrize("breaks, expected", [(1, ["Two"]), (2, ["One.1", "Two"]), (3, ["One.1", "One.1.1", "Two"])])
+def test_page_breaks_before_headings(tmp_path, breaks, expected):
+    doc, _ = convert(tmp_path, fb2(CHAPTERS), options=m.Options(page_breaks=breaks))
+    # "One" follows the table of contents, which already ends with a page break
+    assert [p.text for p in doc.paragraphs if p.paragraph_format.page_break_before] == expected
+
+
+def test_page_break_for_first_chapter_without_table_of_contents(tmp_path):
+    doc, _ = convert(tmp_path, fb2(CHAPTERS), options=m.Options(page_breaks=1, toc=False))
+    # the book title is on the first page, so the first chapter starts a new one
+    assert [p.text for p in doc.paragraphs if p.paragraph_format.page_break_before] == ["One", "Two"]
+
+
+def test_leave_out_pictures(tmp_path):
+    data = base64.b64encode(png(4, 4)).decode()
+    text = fb2('<section><p>x</p><image l:href="#p.png"/></section>',
+               extra=f'<binary id="p.png" content-type="image/png">{data}</binary>')
+    text = text.replace("</title-info>", '<coverpage><image l:href="#p.png"/></coverpage></title-info>')
+    report = []
+    _, zf = convert(tmp_path, text, options=m.Options(pictures=False), report=report)
+    assert not [n for n in zf.namelist() if n.startswith("word/media/")]
+    assert report == []
+    _, zf = convert(tmp_path, text)
+    assert [n for n in zf.namelist() if n.startswith("word/media/")]
+
+
+def test_leave_out_title_page(tmp_path):
+    data = base64.b64encode(png(4, 4)).decode()
+    text = fb2("<title><p>Big Title</p></title><section><title><p>One</p></title><p>x</p></section>",
+               extra=f'<binary id="p.png" content-type="image/png">{data}</binary>')
+    text = text.replace("</title-info>", '<coverpage><image l:href="#p.png"/></coverpage></title-info>')
+    doc, zf = convert(tmp_path, text, options=m.Options(title_page=False))
+    assert "Big Title" not in [p.text for p in doc.paragraphs]
+    assert not [n for n in zf.namelist() if n.startswith("word/media/")]
+    doc, _ = convert(tmp_path, fb2("<section><title><p>One</p></title><p>x</p></section>"),
+                     options=m.Options(title_page=False))
+    assert [p.text for p in doc.paragraphs][0] == "One"  # no generated title line either
+
+
+def test_blue_links(tmp_path):
+    _, zf = convert(tmp_path, fb2(CHAPTERS), options=m.Options(blue_links=True))
+    xml = zf.read("word/document.xml").decode()
+    assert xml.count('w:color w:val="0563C1"') == 4 and xml.count('<w:u w:val="single"/>') == 4
+
+
+def book_with(title, last, first, series=""):
+    seq = f'<sequence name="{series}" number="2"/>' if series else ""
+    return fb2("<section><p>x</p></section>").replace(
+        "<book-title>Book</book-title>",
+        f"<author><first-name>{first}</first-name><last-name>{last}</last-name></author>"
+        f"<book-title>{title}</book-title>{seq}")
+
+
+def test_name_pattern(tmp_path):
+    info = m.book_info(m.parse_fb2(book_with("Война и мир: том 1?", "Толстой", "Лев", "Эпопея").encode()))
+    src = tmp_path / "x.fb2.zip"
+    assert m.name_from_pattern(r"{last} {first}\{title}", src, info) == Path("Толстой Лев", "Война и мир_ том 1_")
+    assert m.name_from_pattern("{series}/{number} {title}", src, info).parts[0] == "Эпопея"
+    assert m.name_from_pattern("{file}", src, info) == Path("x")
+    assert m.name_from_pattern(r"..\{title}\..", src, info) == Path("Война и мир_ том 1_")
+    assert m.name_from_pattern("{series}", src, m.book_info(m.parse_fb2(fb2("").encode()))) == Path("x")
+    assert m.name_from_pattern("CON", src, info) == Path("_CON")
+    with pytest.raises(m.ConversionError):
+        m.name_from_pattern("{nope}", src, info)
+
+
+def test_many_books(tmp_path):
+    folder = tmp_path / "in"
+    (folder / "sub").mkdir(parents=True)
+    (folder / "a.fb2").write_text(book_with("Same", "Ivanov", "Ivan"), encoding="utf-8")
+    (folder / "sub" / "b.fb2").write_text(book_with("Same", "Ivanov", "Ivan"), encoding="utf-8")
+    (folder / "bad.fb2").write_text("<oops", encoding="utf-8")
+    (folder / "notes.txt").write_text("not a book", encoding="utf-8")
+    books = m.find_books([folder, folder / "a.fb2"])
+    assert sorted(b.name for b in books) == ["a.fb2", "b.fb2", "bad.fb2"]
+    plan = m.plan_batch(books, tmp_path / "out", "docx", r"{last} {first}\{title}")
+    done, skipped, failed = m.convert_many(plan)
+    assert sorted(out.name for _, out in done) == ["Same (2).docx", "Same.docx"]
+    assert all(out.parent == tmp_path / "out" / "Ivanov Ivan" for _, out in done)
+    assert [src.name for src, _ in failed] == ["bad.fb2"]
+    done, skipped, failed = m.convert_many(m.plan_batch(books, tmp_path / "out", "docx", r"{last} {first}\{title}"),
+                                           replace=False)
+    assert not done and len(skipped) == 2
+    plan = m.plan_batch([folder / "a.fb2"], None, "docx")  # without a folder: next to the book
+    assert plan[0][1] == folder / "a.docx"
+
+
+def test_russian_window_texts(monkeypatch):
+    import ast
+    import fb2_i18n
+    gui = Path(__file__).resolve().parent.parent / "fb2_gui.py"
+    texts = set()
+    for node in ast.walk(ast.parse(gui.read_text(encoding="utf-8"))):
+        if isinstance(node, ast.Call) and getattr(node.func, "id", None) == "tr":
+            arg = node.args[0]
+            if isinstance(arg, ast.IfExp):
+                texts |= {arg.body.value, arg.orelse.value}
+            elif isinstance(arg, ast.Constant):
+                texts.add(arg.value)
+    texts |= {"All", "Never", "Each chapter", "Chapters and level-2 headings", "Headings of levels 1 to 3",
+              "Same name as the book file", "Author folder, then the title", "Author - Title",
+              "Series folder, then number and title", "war_and_peace.fb2 becomes war_and_peace.docx"}
+    missing = sorted(t for t in texts if t not in fb2_i18n.RU and t not in {"1", "2", "3"})
+    assert not missing
+    assert fb2_i18n.tr("Convert") == "Convert"  # English unless Russian is chosen
+    monkeypatch.setattr(fb2_i18n, "language", "ru")
+    assert fb2_i18n.tr("Converting book {number} of {total}…", number=2, total=5) == "Преобразование книги 2 из 5…"
+
+
+@pytest.mark.parametrize("english, russian", [
+    ('Picture "a.png" is missing from the book file, so it was left out.',
+     "Рисунок «a.png» отсутствует в файле книги, поэтому он пропущен."),
+    ('The book file had errors and was repaired: the file does not say its encoding; it was read as '
+     'windows-1251; 2 stray "&" sign(s) were kept as text.',
+     "В файле книги были ошибки, они исправлены: в файле не указана кодировка; он прочитан как "
+     "windows-1251; лишние знаки «&» оставлены как текст: 2."),
+    ("PDF output needs LibreOffice, which was not found. It is free: https://www.libreoffice.org/download/",
+     "Для формата PDF нужна программа LibreOffice, а она не найдена. Она бесплатная: "
+     "https://www.libreoffice.org/download/"),
+    ("x.fb2 is not a valid FB2 file: bad tag, line 3", "x.fb2 — неправильный файл FB2: bad tag, line 3"),
+    ("Something new", "Something new"),
+])
+def test_russian_messages(monkeypatch, english, russian):
+    import fb2_i18n
+    monkeypatch.setattr(fb2_i18n, "language", "ru")
+    assert fb2_i18n.message(english) == russian
+
+
+def test_language_is_remembered(monkeypatch, tmp_path):
+    import fb2_i18n
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    assert fb2_i18n.load_language() == "en"
+    assert fb2_i18n.save_language("ru")
+    monkeypatch.setattr(fb2_i18n, "language", "en")
+    assert fb2_i18n.load_language() == "ru"
+    (tmp_path / "FB2Converter" / "settings.json").write_text("broken", encoding="utf-8")
+    assert fb2_i18n.load_language() == "en"
+    monkeypatch.setattr(fb2_i18n, "language", "en")

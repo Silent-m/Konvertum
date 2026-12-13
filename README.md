@@ -38,6 +38,32 @@ python fb2_to_docx.py --no-toc book.fb2        # no table of contents
 
 If you don't give an output path, the output file is written next to the input. The `.fb2` and `.zip` extensions are removed from the name.
 
+#### Settings
+
+Each setting is off by default, so a book comes out the same as with version 0.5.0 unless you choose otherwise.
+
+```
+python fb2_to_docx.py --toc-levels 1 book.fb2      # contents lists only chapters (1, 2, 3 or all; default 3)
+python fb2_to_docx.py --page-breaks 1 book.fb2     # each chapter starts on a new page (never, 1, 2, 3 or all)
+python fb2_to_docx.py --no-pictures book.fb2       # leave out all pictures, the cover included
+python fb2_to_docx.py --no-title-page book.fb2     # leave out the cover and the title and authors at the start
+python fb2_to_docx.py --blue-links book.fb2        # contents links in blue and underlined
+```
+
+`--page-breaks 2` starts chapters and their level-2 headings on new pages, and so on.
+
+#### Many books at once
+
+Give several books, or a folder (its subfolders are included). Each result is named by a pattern built from the book's own details:
+
+```
+python fb2_to_docx.py books/                                   # each result next to its book, same name
+python fb2_to_docx.py books/ -o converted --names "{last} {first}\{title}"
+python fb2_to_docx.py a.fb2 b.fb2.zip -f pdf -o converted
+```
+
+The pattern fields are `{title}`, `{author}` (last and first name of the first author), `{first}`, `{middle}`, `{last}`, `{series}`, `{number}` (number in the series) and `{file}` (the input file's name, the default). A `\` or `/` makes a folder. Characters that are not allowed in file names become `_`. If two books get the same name, the second one gets " (2)". Existing results are replaced, unless you add `--skip-existing`. Books that cannot be converted are listed at the end; the others are converted anyway.
+
 ### Window interface
 
 ```
@@ -46,9 +72,17 @@ python fb2_gui.py
 
 Choose the input file and the output format (DOCX, RTF, PDF or EPUB). Then pick where to save the result, or keep the suggested path, and click **Convert**.
 
+To convert many books at once, choose several files with **Files…**, or a whole folder with **Folder…**, then choose the output folder. If some results already exist, the program asks whether to replace them or keep them.
+
+The **Settings** menu, next to **Help**, holds the choices described above: how many heading levels the table of contents lists, which headings start a new page, leaving out pictures or the cover and title page, and blue underlined contents links. It also sets how the results are named when many books are converted at once: the same name as the book file (the default), a folder for each author with the titles inside, "Author - Title", or a folder for each series. All settings start the same as version 0.5.0.
+
+Settings also has **Window language**: English (the default) or Russian. The window changes at once, and the program remembers the choice for the next start, in `%APPDATA%\FB2Converter\settings.json` on Windows or `~/.config/FB2Converter/settings.json` on Linux. That file is only written when you change the language. In Russian, **Help > Readme** shows the Russian version of this Readme (`README.ru.md`). The book itself is not translated.
+
+If you choose RTF, PDF or EPUB and LibreOffice is not installed, the window says so and offers to open the LibreOffice download page.
+
 If some pictures could not be shown, a message lists each one and says why, for example that it is missing from the book file.
 
-The **Help** menu opens this Readme and an About window with the program version. The window icon and the About logo are drawn by `make_icon.py` and `make_logo.py`, which need Pillow.
+The **Help** menu opens this Readme and an About window with the program version. The Settings, Readme and About windows open over the middle of the main window. The window icon and the About logo are drawn by `make_icon.py` and `make_logo.py`, which need Pillow.
 
 ### Windows executable
 
@@ -79,7 +113,7 @@ The executable runs on Linux systems as new as the one it was built on, or newer
 | `book-title`, `author`                                 | Document properties; title page if the first body has no title |
 | `coverpage`                                            | Centered cover image followed by a page break |
 | `section` / `title`                                    | Headings, one level per nesting depth (max 9) |
-| (generated)                                            | Table of contents before the first chapter, listing three heading levels, if the book has at least two chapters |
+| (generated)                                            | Table of contents before the first chapter, listing three heading levels (or as chosen), if the book has at least two chapters |
 | `poem` / `stanza` title                                | Centered bold paragraph (not a heading)      |
 | `p`, `v`                                               | Paragraphs                                   |
 | `strong`, `emphasis`, `strikethrough`, `sup`, `sub`    | Bold, italic, strikethrough, superscript, subscript |
