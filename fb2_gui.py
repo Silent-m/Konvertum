@@ -30,6 +30,7 @@ class App:
         self.fmt = tk.StringVar(value="docx")
         self.status = tk.StringVar(value="Choose an FB2 file.")
         self.worker = None
+        self.confirmed = None  # output path whose replacement the Save as dialog already confirmed
         self.result = None
 
         menubar = tk.Menu(root)
@@ -126,6 +127,7 @@ class App:
             if ext in FORMATS:
                 self.fmt.set(ext)
             self.out.set(path)
+            self.confirmed = path
 
     def start(self):
         src, out = self.src.get().strip(), self.out.get().strip()
@@ -135,6 +137,9 @@ class App:
         if not out:
             out = str(default_output(src, self.fmt.get()))
             self.out.set(out)
+        if Path(out).exists() and out != self.confirmed and not messagebox.askyesno(
+                TITLE, f"{out}\n\nThis file already exists. Replace it?"):
+            return
         self.button.state(["disabled"])
         self.status.set("Converting…")
         self.result = None

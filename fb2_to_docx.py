@@ -123,6 +123,15 @@ def footnote_mark_run(mark):
     return run
 
 
+MAX_IMAGE_PIXELS = 40_000_000  # Pillow refuses pictures over twice this (decompression bombs)
+
+
+def open_image(data):
+    from PIL import Image
+    Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
+    return Image.open(io.BytesIO(data))
+
+
 def loads_fully(data):
     """False if Pillow is installed and finds the picture damaged or cut off."""
     try:
@@ -130,7 +139,7 @@ def loads_fully(data):
     except ImportError:
         return True
     try:
-        with Image.open(io.BytesIO(data)) as image:
+        with open_image(data) as image:
             image.load()
     except Image.UnidentifiedImageError:
         return True  # unknown to Pillow; let python-docx decide
@@ -154,13 +163,15 @@ def to_png(data):
         return None, "is in a format that Word cannot show, so it was left out."
     note = None
     try:
-        image = Image.open(io.BytesIO(data))
+        image = open_image(data)
         try:
             image.load()
+        except Image.DecompressionBombError:
+            raise
         except OSError:  # cut off: keep what is there
             ImageFile.LOAD_TRUNCATED_IMAGES = True
             try:
-                image = Image.open(io.BytesIO(data))
+                image = open_image(data)
                 image.load()
             finally:
                 ImageFile.LOAD_TRUNCATED_IMAGES = False
@@ -170,6 +181,8 @@ def to_png(data):
         out = io.BytesIO()
         image.save(out, "PNG")
         return out.getvalue(), note
+    except Image.DecompressionBombError:
+        return None, "is far too large (more than 80 million pixels), so it was left out for safety."
     except Exception:
         return None, "is damaged or in an unknown format, so it was left out."
 
@@ -209,7 +222,8 @@ class Converter:
         if (href, problem) in self.warned:
             return
         self.warned.add((href, problem))
-        message = f'Picture "{href}" {problem}'
+        name = href if len(href) <= 60 else href[:57] + "..."
+        message = f'Picture "{name}" {problem}'
         self.warnings.append(message)
         print(f"Warning: {message}", file=sys.stderr)
 
@@ -325,8 +339,6 @@ class Converter:
         if kind:
             el = OxmlElement("w:fldChar")
             el.set(qn("w:fldCharType"), kind)
-            if kind == "begin":
-                el.set(qn("w:dirty"), "true")  # ask Word to fill in the page numbers
         else:
             el = OxmlElement("w:instrText")
             el.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
@@ -337,8 +349,9 @@ class Converter:
     def table_of_contents(self):
         """A Word TOC field, pre-filled with the chapter titles, followed by a page break.
 
-        Word adds the page numbers when the document is opened; the entries are there
-        even before that, and in programs that do not update fields.
+        The entries are clickable links without page numbers. Nothing asks Word to update the
+        field on opening, because Word's question about it alarms readers; updating it by hand
+        (right-click > Update Field) adds the page numbers.
         """
         entries = self.toc_entries(self.bodies[0], 0) if self.bodies else []
         if len(entries) < 2:
@@ -363,15 +376,6 @@ class Converter:
             par._p.append(link)
             if i == last:
                 self.field_run(par, "end")
-        settings = self.doc.settings.element
-        update = OxmlElement("w:updateFields")
-        update.set(qn("w:val"), "true")
-        # The schema puts updateFields before footnotePr and compat.
-        anchor = settings.find(qn("w:footnotePr"))
-        if anchor is None:
-            anchor = settings.find(qn("w:compat"))
-        if anchor is not None:
-            anchor.addprevious(update)
         self.page_break()
 
     # ---------- footnotes ----------
@@ -393,7 +397,9 @@ class Converter:
     def footnote(self, par, link):
         """Turn a note link into a Word footnote; return False if it cannot be one."""
         sec = self.notes.get(get_href(link))
-        if sec is None or self.target is not None:  # unknown target, or a note inside a note
+        if sec is None or self.target is not None or sec in self.used_notes:
+            # unknown target, a note inside a note, or a note that already has its footnote
+            # (copying it again for every reference would let a small book grow without limit)
             return False
         fn = OxmlElement("w:footnote")
         fn.set(qn("w:id"), str(self.next_footnote_id))
@@ -619,6 +625,8 @@ def read_fb2(path):
             if zf.getinfo(name).file_size > MAX_FB2_SIZE:
                 raise ConversionError(f"{name} inside {path} is too large to convert")
             return zf.read(name)
+    if Path(path).stat().st_size > MAX_FB2_SIZE:
+        raise ConversionError(f"{path} is too large to convert")
     return Path(path).read_bytes()
 
 
@@ -646,8 +654,10 @@ def repair_xml(raw):
         except (LookupError, UnicodeDecodeError):
             continue
         if encoding != (declared or "utf-8"):
-            fixes.append(f"the text was read as {encoding}, "
-                         f"not as {declared or 'UTF-8'} as the file claims")
+            if declared:
+                fixes.append(f"the text was read as {encoding}, not as {declared} as the file claims")
+            else:
+                fixes.append(f"the file does not say its encoding; it was read as {encoding}")
         break
     if text is None:
         text = raw.decode("utf-8", errors="replace")
@@ -682,8 +692,16 @@ def repair_xml(raw):
     return text, fixes
 
 
+ENTITY_DECLARATION = re.compile(rb"<!ENTITY", re.I)
+
+
 def parse_fb2(raw, report=None):
     """Parse FB2 bytes; if they are not valid XML, try repair_xml before giving up."""
+    # FB2 books never declare entities. Refusing them blocks "billion laughs" memory bombs
+    # on Python builds whose XML parser has no protection of its own.
+    head = raw.decode("utf-16", "ignore").encode() if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else raw
+    if ENTITY_DECLARATION.search(head):
+        raise ET.ParseError("the file declares XML entities, which FB2 books never use; refused for safety")
     try:
         return ET.fromstring(raw)  # honours the file's declared encoding
     except (ET.ParseError, LookupError) as first_error:
@@ -729,6 +747,8 @@ def convert_file(src, out, footnotes=True, toc=True, report=None):
     With toc=False, no table of contents is added.
     """
     src, out = Path(src), Path(out)
+    if out.exists() and out.resolve() == src.resolve():
+        raise ConversionError("The output file must not be the input file.")
     fmt = out.suffix.lower().lstrip(".")
     if fmt not in FORMATS:
         raise ConversionError(f"Unsupported output format {out.suffix!r}; use .docx, .rtf, .pdf or .epub")

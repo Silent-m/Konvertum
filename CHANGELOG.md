@@ -13,8 +13,16 @@ and this project uses [Semantic Versioning](https://semver.org/).
 - Slightly broken book files are repaired instead of refused: a wrong or missing encoding line (for example a windows-1251 book that does not say so), a stray `&`, web-page character codes such as `&nbsp;`, and invisible control characters. The converter says what it repaired.
 
 ### Changed
-- Pillow is now a requirement (it was only needed for building the program before).
+- Pillow 10.3 or newer is now a requirement. It was only needed for building the program before, and older versions have known security holes in reading pictures.
+- When the same note is referenced more than once, only the first reference becomes a footnote. Later references stay a small raised marker such as [1].
 - The old Mchat chat logs are no longer stored on GitHub, and the `.mchat` folder is ignored.
+- Word no longer asks "This document contains fields that may refer to other files. Do you want to update the fields?" when a converted book is opened. The table of contents is a list of clickable chapter links; page numbers can be added in Word with right-click > Update Field.
+
+### Security
+- Book files that declare XML entities are refused. Real FB2 books never use them, and they can be used to make a small file fill the computer's memory ("billion laughs").
+- Pictures larger than 80 million pixels are left out, so a tiny file cannot unpack into an enormous picture.
+- Plain `.fb2` files larger than 512 MB are refused, like zipped ones already were.
+- The output file can no longer be the input file. In the window, the program asks before replacing an existing file, unless you already confirmed it in the Save as dialog.
 
 ## [0.4.0]
 

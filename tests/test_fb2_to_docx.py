@@ -152,7 +152,8 @@ def test_table_of_contents(tmp_path):
     xml = doc.element.body.xml
     assert 'TOC \\o "1-3"' in xml
     assert xml.count('w:anchor="_TocFb2_') == 3 and xml.count('w:name="_TocFb2_') == 3
-    assert b'<w:updateFields w:val="true"/>' in zf.read("word/settings.xml")
+    # nothing makes Word ask "Do you want to update the fields?" on opening
+    assert b"updateFields" not in zf.read("word/settings.xml") and "w:dirty" not in xml
     # the table comes before the first chapter heading
     assert start < paragraphs.index(("Heading 1", "One"))
 
@@ -247,3 +248,37 @@ def test_epub_output(tmp_path):
         assert zf.read("mimetype") == b"application/epub+zip"
         opf = next(zf.read(n).decode() for n in zf.namelist() if n.endswith(".opf"))
     assert "<dc:language>ru-RU" in opf and "<dc:title>Book" in opf
+
+
+def test_entity_declarations_are_refused(tmp_path):
+    src = tmp_path / "bomb.fb2"
+    src.write_text('<?xml version="1.0"?><!DOCTYPE x [<!ENTITY a "aaaa">]>'
+                   f"<FictionBook {NS}><body><section><p>&a;</p></section></body></FictionBook>",
+                   encoding="utf-8")
+    with pytest.raises(m.ConversionError, match="entities"):
+        m.convert_file(src, tmp_path / "bomb.docx")
+
+
+def test_repeated_note_reference_is_not_copied_again(tmp_path):
+    body = ('<section><p>a<a l:href="#n1" type="note">[1]</a> b<a l:href="#n1" type="note">[1]</a></p>'
+            "</section>")
+    doc, zf = convert(tmp_path, fb2(body, '<section id="n1"><p>Only once.</p></section>'))
+    assert zf.read("word/footnotes.xml").decode().count("Only once.") == 1
+    assert ("Normal", "a b[1]") in texts(doc)  # the second reference stays a marker
+
+
+def test_output_must_not_be_the_input(tmp_path):
+    src = tmp_path / "book.docx"
+    src.write_text(fb2("<section><p>x</p></section>"), encoding="utf-8")
+    with pytest.raises(m.ConversionError, match="must not be the input"):
+        m.convert_file(src, src)
+    assert src.read_text(encoding="utf-8").startswith("<?xml")  # left untouched
+
+
+def test_huge_picture_is_left_out(tmp_path):
+    PIL = pytest.importorskip("PIL.Image")
+    buf = io.BytesIO()
+    PIL.new("1", (12000, 8000)).save(buf, "PNG")  # 96 million pixels
+    doc, report = convert_report(tmp_path, picture_book(buf.getvalue()))
+    assert len(doc.inline_shapes) == 0
+    assert len(report) == 1 and "far too large" in report[0]

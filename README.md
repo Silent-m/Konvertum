@@ -15,7 +15,7 @@ RTF, PDF and EPUB output need [LibreOffice](https://www.libreoffice.org/) instal
 
 - Python 3.8 or newer
 - [python-docx](https://python-docx.readthedocs.io/) 1.1 or newer
-- [Pillow](https://python-pillow.org/), for pictures in formats Word cannot show directly (such as WebP) and for pictures that are cut off. Without it, such pictures are left out.
+- [Pillow](https://python-pillow.org/) 10.3 or newer, for pictures in formats Word cannot show directly (such as WebP) and for pictures that are cut off. Without it, such pictures are left out.
 - [LibreOffice](https://www.libreoffice.org/), only for RTF, PDF and EPUB output
 - tkinter, only for the window interface. It is included with Python on Windows and macOS. On Linux you may need to install it separately, for example `sudo apt install python3-tk`.
 
@@ -106,8 +106,10 @@ Body paragraphs (`p`), including those in quotes and notes, are justified. Headi
 - Pictures inside notes are skipped, and tables inside notes become plain lines of text.
 - Web links are not clickable. (Note links become footnotes.)
 - Table `colspan` and `rowspan` are ignored.
+- If the same note is referenced several times, only the first reference becomes a footnote; the others stay a raised marker such as [1].
+- For safety, book files that declare XML entities, `.fb2` files over 512 MB and pictures over 80 million pixels are refused or left out.
 - Pictures in formats Word cannot show, such as WebP, are converted to PNG. A cut-off picture is shown as far as it goes. Pictures that are missing from the book file, damaged beyond use, or SVG drawings are left out; the converter says which ones and why (in the window, or as warnings on the command line).
-- The table of contents gets its page numbers from Word. Word may ask, when you open the file, whether to update the fields; answer **Yes**. If it does not ask (for example in Protected View), click **Enable Editing**, then right-click the table and choose **Update Field**, or use **References > Update Table**. Save the file afterwards. RTF and PDF files list the chapters, as clickable links, without page numbers. EPUB files have no table of contents in the text, because e-book readers show their own.
+- The table of contents lists the chapters as clickable links, without page numbers. To add page numbers in Word, right-click the table and choose **Update Field**, or use **References > Update Table**, then save. EPUB files have no table of contents in the text, because e-book readers show their own.
 - Only the first `.fb2` file inside a zip archive is converted.
 - RTF, PDF and EPUB files are created from the DOCX output by LibreOffice, so their layout follows LibreOffice's rendering.
 - Books with structural errors, such as a tag that is never closed, cannot be converted. Smaller faults are repaired: a wrong or missing encoding line, a stray `&`, web-page character codes such as `&nbsp;`, and invisible control characters. The converter says what it repaired.
