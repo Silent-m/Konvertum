@@ -32,3 +32,4 @@ books/
 
 # Personal notes
 RESUME.md
+.pytest_cache/

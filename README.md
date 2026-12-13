@@ -30,6 +30,7 @@ python fb2_to_docx.py book.fb2.zip            # zipped input is supported
 python fb2_to_docx.py book.fb2 out/my.docx    # explicit output path
 python fb2_to_docx.py book.fb2 book.pdf       # the output extension sets the format
 python fb2_to_docx.py -f rtf book.fb2         # writes book.rtf
+python fb2_to_docx.py --no-footnotes book.fb2  # notes stay a section at the end
 ```
 
 If you don't give an output path, the output file is written next to the input. The `.fb2` and `.zip` extensions are removed from the name.
@@ -73,6 +74,7 @@ The executable runs on Linux systems as new as the one it was built on, or newer
 | `book-title`, `author`                                 | Document properties; title page if the first body has no title |
 | `coverpage`                                            | Centered cover image followed by a page break |
 | `section` / `title`                                    | Headings, one level per nesting depth (max 9) |
+| `poem` / `stanza` title                                | Centered bold paragraph (not a heading)      |
 | `p`, `v`                                               | Paragraphs                                   |
 | `strong`, `emphasis`, `strikethrough`, `sup`, `sub`    | Bold, italic, strikethrough, superscript, subscript |
 | `code`                                                 | Courier New font                             |
@@ -81,25 +83,34 @@ The executable runs on Linux systems as new as the one it was built on, or newer
 | `poem`, `stanza`                                       | Verse lines, with a blank line after each stanza |
 | `text-author`, `date`                                  | Right-aligned italic paragraph               |
 | `empty-line`                                           | Empty paragraph                              |
-| `image` (block)                                        | Centered picture, scaled down to at most 6 inches wide |
+| `image` (block)                                        | Centered picture, scaled down to fit the page |
 | `image` (inline)                                       | Small picture, 0.25 inches high              |
 | `table` (`tr`, `th`, `td`)                             | Table with the "Table Grid" style; `th` cells are bold |
-| `a type="note"`                                        | Superscript reference marker                 |
-| Additional bodies (e.g. `notes`)                       | Placed after a page break; a "Notes" heading is added if the notes body has no title |
+| `a type="note"`                                        | Word footnote holding the note's text; a superscript marker if the note is not found |
+| Additional bodies (e.g. `notes`)                       | Notes that became footnotes are left out. Anything left is placed after a page break, under a "Notes" heading if the notes body has no title |
 
 The file's declared encoding (for example UTF-8 or windows-1251) is respected.
+
+The document uses A4 paper with 2 cm margins. Its language is taken from the book's `lang` field, so Word checks the spelling in the right language, and automatic hyphenation is on.
 
 Body paragraphs (`p`), including those in quotes and notes, are justified. Headings, verse lines and table cells are not.
 
 ## Limitations
 
-- Footnotes are not real Word footnotes. References are superscript text, and the notes appear as a separate section at the end.
-- Links are not clickable.
+- Pictures inside notes are skipped, and tables inside notes become plain lines of text.
+- Web links are not clickable. (Note links become footnotes.)
 - Table `colspan` and `rowspan` are ignored.
 - Images in formats python-docx cannot read are skipped, with a warning printed to stderr. Supported formats are JPEG, PNG, GIF, BMP and TIFF.
 - No table of contents is generated. You can insert one in Word, because the chapters use the built-in heading styles.
 - Only the first `.fb2` file inside a zip archive is converted.
 - RTF and PDF files are created from the DOCX output by LibreOffice, so their layout follows LibreOffice's rendering.
+
+## Tests
+
+```
+pip install pytest
+python -m pytest
+```
 
 ## License
 

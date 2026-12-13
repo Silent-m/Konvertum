@@ -4,6 +4,24 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses [Semantic Versioning](https://semver.org/).
 
+## [0.3.0]
+
+### Added
+- Notes become real Word footnotes. `--no-footnotes` keeps the old layout with notes at the end.
+- The document language comes from the book's `lang` field, and automatic hyphenation is on.
+- Tests (`tests/`, run with `python -m pytest`).
+
+### Changed
+- Pages are A4 with 2 cm margins instead of US Letter.
+- Long books convert several times faster (a 40,000-paragraph book: 50 s before, 9 s now).
+- Poem and stanza titles, and note titles at the end, are no longer headings, so they stay out of the navigation pane and the table of contents.
+- Block images are scaled to fit the page height as well as its width.
+
+### Fixed
+- Non-breaking spaces were turned into ordinary spaces.
+- Paragraphs from indented source files started with a space.
+- Inline images that cannot be read now print a warning instead of disappearing silently.
+
 ## [0.2.0]
 
 ### Added

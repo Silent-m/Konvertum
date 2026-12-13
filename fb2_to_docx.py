@@ -22,11 +22,19 @@ from pathlib import Path
 
 from docx import Document
 from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_BREAK
-from docx.shared import Inches
+from docx.opc.constants import CONTENT_TYPE as CT, RELATIONSHIP_TYPE as RT
+from docx.opc.packuri import PackURI
+from docx.opc.part import XmlPart
+from docx.oxml import OxmlElement, parse_xml
+from docx.oxml.ns import nsdecls, qn
+from docx.shared import Cm, Inches
+from docx.text.paragraph import Paragraph
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 FORMATS = ("docx", "rtf", "pdf")
-MAX_IMAGE_WIDTH = Inches(6)
+PAGE_WIDTH, PAGE_HEIGHT, MARGIN = Cm(21), Cm(29.7), Cm(2)  # A4
+MAX_IMAGE_WIDTH = PAGE_WIDTH - 2 * MARGIN
+MAX_IMAGE_HEIGHT = int((PAGE_HEIGHT - 2 * MARGIN) * 0.9)  # leave room for the paragraph's spacing
 MAX_FB2_SIZE = 512 * 1024 * 1024  # unpacked size limit for zipped input (zip bomb guard)
 INLINE_TAGS = {
     "strong": "bold",
@@ -36,6 +44,31 @@ INLINE_TAGS = {
     "sub": "subscript",
     "code": "code",
 }
+# FB2 <lang> holds a bare language code; Word wants a language-region tag.
+LANG_TAGS = {
+    "ru": "ru-RU", "uk": "uk-UA", "be": "be-BY", "en": "en-US", "de": "de-DE", "fr": "fr-FR",
+    "es": "es-ES", "it": "it-IT", "pl": "pl-PL", "bg": "bg-BG", "cs": "cs-CZ", "kk": "kk-KZ",
+    "pt": "pt-PT", "nl": "nl-NL", "fi": "fi-FI", "sv": "sv-SE", "lv": "lv-LV", "lt": "lt-LT",
+    "et": "et-EE", "he": "he-IL", "ja": "ja-JP", "zh": "zh-CN",
+}
+FOOTNOTES_XML = (
+    f"<w:footnotes {nsdecls('w')}>"
+    '<w:footnote w:type="separator" w:id="-1"><w:p><w:pPr><w:spacing w:after="0" w:line="240" '
+    'w:lineRule="auto"/></w:pPr><w:r><w:separator/></w:r></w:p></w:footnote>'
+    '<w:footnote w:type="continuationSeparator" w:id="0"><w:p><w:pPr><w:spacing w:after="0" '
+    'w:line="240" w:lineRule="auto"/></w:pPr><w:r><w:continuationSeparator/></w:r></w:p></w:footnote>'
+    "</w:footnotes>"
+)
+FOOTNOTE_STYLES_XML = (
+    f'<w:style {nsdecls("w")} w:type="paragraph" w:styleId="FootnoteText">'
+    '<w:name w:val="footnote text"/><w:basedOn w:val="Normal"/><w:uiPriority w:val="99"/>'
+    '<w:unhideWhenUsed/><w:pPr><w:spacing w:after="0" w:line="240" w:lineRule="auto"/></w:pPr>'
+    '<w:rPr><w:sz w:val="20"/><w:szCs w:val="20"/></w:rPr></w:style>',
+    f'<w:style {nsdecls("w")} w:type="character" w:styleId="FootnoteReference">'
+    '<w:name w:val="footnote reference"/><w:basedOn w:val="DefaultParagraphFont"/>'
+    '<w:uiPriority w:val="99"/><w:unhideWhenUsed/><w:rPr><w:vertAlign w:val="superscript"/></w:rPr></w:style>',
+)
+WHITESPACE = re.compile(r"[ \t\r\n]+")  # not \s, which would also swallow non-breaking spaces
 
 
 def local(tag):
@@ -51,11 +84,11 @@ def get_href(el):
 
 
 def clean(text):
-    return re.sub(r"\s+", " ", text)
+    return WHITESPACE.sub(" ", text)
 
 
 def plain_text(el):
-    return clean("".join(el.itertext())).strip()
+    return clean("".join(el.itertext())).strip(" ")
 
 
 def find(el, *path):
@@ -67,16 +100,50 @@ def find(el, *path):
     return el
 
 
+def word_lang(code):
+    """Word language tag for an FB2 <lang> value, or None."""
+    code = (code or "").strip().replace("_", "-")
+    if not code:
+        return None
+    return LANG_TAGS.get(code.lower(), code)
+
+
+def footnote_mark_run(mark):
+    """A run holding a footnote reference (mark="footnoteReference") or the note's own number."""
+    run = OxmlElement("w:r")
+    rpr = OxmlElement("w:rPr")
+    rstyle = OxmlElement("w:rStyle")
+    rstyle.set(qn("w:val"), "FootnoteReference")
+    rpr.append(rstyle)
+    run.append(rpr)
+    run.append(OxmlElement(f"w:{mark}"))
+    return run
+
+
 class Converter:
-    def __init__(self, root):
+    def __init__(self, root, footnotes=True):
         self.root = root
         self.doc = Document()
+        self.sect_pr = self.doc.element.body.sectPr
+        self.styles = {}
+        self.target = None  # the <w:footnote> being written, or None for the document body
+        self.footnotes = None  # <w:footnotes> element, created on first use
+        self.next_footnote_id = 1
         # Kept as base64 text and decoded on use, so unused or corrupt images cost nothing.
         self.binaries = {
             b.get("id"): b.text or ""
             for b in root
             if local(b.tag) == "binary" and b.get("id")
         }
+        self.bodies = [b for b in root if local(b.tag) == "body"]
+        # Sections that note links can point to: those with an id in the additional bodies.
+        self.notes = {}
+        if footnotes:
+            for body in self.bodies[1:]:
+                for sec in body.iter():
+                    if local(sec.tag) == "section" and sec.get("id"):
+                        self.notes.setdefault(sec.get("id"), sec)
+        self.used_notes = set()
 
     def binary(self, el):
         """Decoded data for an <image> element, or None if missing or corrupt."""
@@ -88,6 +155,106 @@ class Converter:
         except ValueError as exc:
             print(f"Warning: skipped image {get_href(el)!r}: {exc}", file=sys.stderr)
             return None
+
+    def style(self, name):
+        if name not in self.styles:
+            self.styles[name] = self.doc.styles[name]
+        return self.styles[name]
+
+    def new_par(self, style=None):
+        """Append an empty paragraph to the body or to the footnote being written."""
+        p = OxmlElement("w:p")
+        if self.target is None:
+            # Document.add_paragraph searches the whole body for <w:sectPr> on every call,
+            # which makes long books take quadratic time.
+            self.sect_pr.addprevious(p)
+        else:
+            self.target.append(p)
+            style = style or "footnote text"
+        par = Paragraph(p, self.doc._body)
+        if style:
+            par.style = self.style(style)
+        return par
+
+    def heading(self, text, level):
+        par = self.new_par("Title" if level == 0 else f"Heading {min(level, 9)}")
+        par.add_run(text)
+        return par
+
+    def page_break(self):
+        self.new_par().add_run().add_break(WD_BREAK.PAGE)
+
+    # ---------- page and language ----------
+    def setup_page(self, lang):
+        section = self.doc.sections[0]
+        section.page_width, section.page_height = PAGE_WIDTH, PAGE_HEIGHT
+        section.left_margin = section.right_margin = MARGIN
+        section.top_margin = section.bottom_margin = MARGIN
+        settings = self.doc.settings.element
+        tab_stop = settings.find(qn("w:defaultTabStop"))
+        if tab_stop is not None:  # the schema puts autoHyphenation right after it
+            tab_stop.addnext(OxmlElement("w:autoHyphenation"))
+        if lang:
+            for el in self.doc.styles.element.xpath("w:docDefaults/w:rPrDefault/w:rPr/w:lang"):
+                el.set(qn("w:val"), lang)
+            theme_lang = settings.find(qn("w:themeFontLang"))
+            if theme_lang is not None:
+                theme_lang.set(qn("w:val"), lang)
+
+    # ---------- footnotes ----------
+    def footnotes_element(self):
+        if self.footnotes is None:
+            part = XmlPart(PackURI("/word/footnotes.xml"), CT.WML_FOOTNOTES,
+                           parse_xml(FOOTNOTES_XML), self.doc.part.package)
+            self.doc.part.relate_to(part, RT.FOOTNOTES)
+            for xml in FOOTNOTE_STYLES_XML:
+                self.doc.styles.element.append(parse_xml(xml))
+            settings = self.doc.settings.element
+            pr = parse_xml(f'<w:footnotePr {nsdecls("w")}><w:footnote w:id="-1"/><w:footnote w:id="0"/></w:footnotePr>')
+            compat = settings.find(qn("w:compat"))
+            if compat is not None:  # the schema puts footnotePr right before compat
+                compat.addprevious(pr)
+            self.footnotes = part.element
+        return self.footnotes
+
+    def footnote(self, par, link):
+        """Turn a note link into a Word footnote; return False if it cannot be one."""
+        sec = self.notes.get(get_href(link))
+        if sec is None or self.target is not None:  # unknown target, or a note inside a note
+            return False
+        fn = OxmlElement("w:footnote")
+        fn.set(qn("w:id"), str(self.next_footnote_id))
+        self.next_footnote_id += 1
+        self.footnotes_element().append(fn)
+        self.target = fn
+        try:
+            self.block(sec, 0)
+            if not len(fn):
+                self.new_par()
+        finally:
+            self.target = None
+        first = fn[0]
+        anchor = first.find(qn("w:pPr"))
+        space = OxmlElement("w:r")
+        space.append(OxmlElement("w:t"))
+        space[0].text = " "
+        space[0].set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+        if anchor is None:
+            first.insert(0, space)
+            first.insert(0, footnote_mark_run("footnoteRef"))
+        else:
+            anchor.addnext(space)
+            anchor.addnext(footnote_mark_run("footnoteRef"))
+        ref = footnote_mark_run("footnoteReference")
+        ref[-1].set(qn("w:id"), fn.get(qn("w:id")))
+        par._p.append(ref)
+        self.used_notes.add(sec)
+        return True
+
+    def fully_used(self, el):
+        """True if el holds notes and every one of them became a footnote."""
+        ids = [s for s in el.iter() if local(s.tag) == "section" and s.get("id") in self.notes]
+        return bool(ids) and all(s in self.used_notes for s in ids)
 
     # ---------- inline content ----------
     def put(self, par, text, fmt):
@@ -114,12 +281,14 @@ class Converter:
         for child in el:
             tag = local(child.tag)
             if tag == "image":
-                data = self.binary(child)
+                data = self.binary(child) if self.target is None else None  # no pictures in footnotes
                 if data:
                     try:
                         par.add_run().add_picture(io.BytesIO(data), height=Inches(0.25))
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        print(f"Warning: skipped image {get_href(child)!r}: {exc}", file=sys.stderr)
+            elif tag == "a" and child.get("type") == "note" and self.footnote(par, child):
+                pass  # the link text, such as [1], is replaced by Word's footnote number
             else:
                 new_fmt = fmt
                 if tag in INLINE_TAGS:
@@ -131,8 +300,15 @@ class Converter:
                 self.put(par, child.tail, fmt)
 
     def para(self, el, style=None, align=None, fmt=frozenset()):
-        par = self.doc.add_paragraph(style=style)
+        par = self.new_par(style)
         self.add_runs(par, el, fmt)
+        runs = par._p.findall(qn("w:r"))  # drop the indentation of pretty-printed source files
+        if runs:
+            first, last = runs[0].find(qn("w:t")), runs[-1].find(qn("w:t"))
+            if first is not None and first.text:
+                first.text = first.text.lstrip(" ")
+            if last is not None and last.text:
+                last.text = last.text.rstrip(" ")
         if align is not None:
             par.alignment = align
         return par
@@ -140,25 +316,37 @@ class Converter:
     # ---------- block content ----------
     def image(self, el):
         """Add a centered block image; return True if one was added."""
+        if self.target is not None:
+            print(f"Warning: skipped image {get_href(el)!r} inside a note", file=sys.stderr)
+            return False
         data = self.binary(el)
         if not data:
             return False
-        par = self.doc.add_paragraph()
+        par = self.new_par()
         try:
             pic = par.add_run().add_picture(io.BytesIO(data))
         except Exception as exc:
             par._element.getparent().remove(par._element)  # drop the empty paragraph
             print(f"Warning: skipped image {get_href(el)!r}: {exc}", file=sys.stderr)
             return False
-        if pic.width > MAX_IMAGE_WIDTH:
-            pic.height = int(pic.height * MAX_IMAGE_WIDTH / pic.width)
-            pic.width = MAX_IMAGE_WIDTH
+        if pic.width and pic.height:
+            scale = min(1, MAX_IMAGE_WIDTH / pic.width, MAX_IMAGE_HEIGHT / pic.height)
+            if scale < 1:
+                pic.width, pic.height = int(pic.width * scale), int(pic.height * scale)
         par.alignment = WD_ALIGN_PARAGRAPH.CENTER
         return True
 
     def table(self, el):
         rows = [r for r in el if local(r.tag) == "tr"]
         if not rows:
+            return
+        if self.target is not None:  # inside a footnote: one tab-separated line per row
+            for row_el in rows:
+                par = self.new_par()
+                for i, cell_el in enumerate(row_el):
+                    if i:
+                        par.add_run("\t")
+                    self.add_runs(par, cell_el)
             return
         cols = max(len(list(r)) for r in rows) or 1
         table = self.doc.add_table(rows=len(rows), cols=cols)
@@ -168,15 +356,26 @@ class Converter:
                 fmt = frozenset({"bold"}) if local(cell_el.tag) == "th" else frozenset()
                 self.add_runs(cell.paragraphs[0], cell_el, fmt)
 
-    def block(self, el, depth, style=None):
+    def block(self, el, depth, style=None, headings=True):
+        """Add the children of el. Section titles become headings only if headings is True."""
         for child in el:
             tag = local(child.tag)
             if tag == "section":
-                self.block(child, depth + 1)
+                if self.target is None and self.fully_used(child):
+                    continue  # all its notes are already footnotes
+                self.block(child, depth + 1, headings=headings)
             elif tag == "title":
+                if self.target is not None:
+                    continue  # a note's own label; Word numbers footnotes itself
                 text = " ".join(plain_text(p) for p in child if local(p.tag) == "p")
-                if text:
-                    self.doc.add_heading(text, level=min(depth, 9))
+                if not text:
+                    continue
+                if local(el.tag) == "body" or (headings and local(el.tag) == "section"):
+                    self.heading(text, depth)
+                else:  # poem, stanza and note titles stay out of the navigation pane
+                    for p in child:
+                        if local(p.tag) == "p":
+                            self.para(p, style, WD_ALIGN_PARAGRAPH.CENTER, frozenset({"bold"}))
             elif tag == "p":
                 self.para(child, style, WD_ALIGN_PARAGRAPH.JUSTIFY)
             elif tag == "v":
@@ -184,7 +383,7 @@ class Converter:
             elif tag == "subtitle":
                 self.para(child, align=WD_ALIGN_PARAGRAPH.CENTER, fmt=frozenset({"bold"}))
             elif tag == "empty-line":
-                self.doc.add_paragraph()
+                self.new_par()
             elif tag == "image":
                 self.image(child)
             elif tag in ("epigraph", "cite"):
@@ -193,7 +392,7 @@ class Converter:
                 self.block(child, depth, style)
             elif tag == "stanza":
                 self.block(child, depth, style)
-                self.doc.add_paragraph()
+                self.new_par()
             elif tag in ("text-author", "date"):
                 self.para(child, style, WD_ALIGN_PARAGRAPH.RIGHT, frozenset({"italic"}))
             elif tag == "table":
@@ -215,25 +414,32 @@ class Converter:
 
         self.doc.core_properties.title = book_title
         self.doc.core_properties.author = ", ".join(authors)
+        lang_el = find(info, "lang")
+        self.setup_page(word_lang(lang_el.text if lang_el is not None else None))
 
         cover = find(info, "coverpage")
         if cover is not None:
             added = [self.image(img) for img in cover if local(img.tag) == "image"]
             if any(added):
-                self.doc.add_paragraph().add_run().add_break(WD_BREAK.PAGE)
+                self.page_break()
 
-        bodies = [b for b in self.root if local(b.tag) == "body"]
-        for i, body in enumerate(bodies):
-            if i == 0 and find(body, "title") is None:
-                if book_title:
-                    self.doc.add_heading(book_title, level=0)
-                if authors:
-                    self.doc.add_paragraph(", ".join(authors)).alignment = WD_ALIGN_PARAGRAPH.CENTER
-            if i > 0:
-                self.doc.add_paragraph().add_run().add_break(WD_BREAK.PAGE)
-                if find(body, "title") is None and body.get("name") == "notes":
-                    self.doc.add_heading("Notes", level=1)
-            self.block(body, 0)
+        for i, body in enumerate(self.bodies):
+            if i == 0:
+                if find(body, "title") is None:
+                    if book_title:
+                        self.heading(book_title, 0)
+                    if authors:
+                        par = self.new_par()
+                        par.add_run(", ".join(authors))
+                        par.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                self.block(body, 0)
+                continue
+            if self.fully_used(body):
+                continue  # every note became a footnote
+            self.page_break()
+            if find(body, "title") is None and body.get("name") == "notes":
+                self.heading("Notes", 1)
+            self.block(body, 1, headings=False)
         return self.doc
 
 
@@ -274,8 +480,11 @@ def find_soffice():
     return None
 
 
-def convert_file(src, out):
-    """Convert src (.fb2 or .fb2.zip) to out; the format follows out's extension."""
+def convert_file(src, out, footnotes=True):
+    """Convert src (.fb2 or .fb2.zip) to out; the format follows out's extension.
+
+    With footnotes=False, notes stay a separate section at the end, as in version 0.2.0.
+    """
     src, out = Path(src), Path(out)
     fmt = out.suffix.lower().lstrip(".")
     if fmt not in FORMATS:
@@ -287,7 +496,7 @@ def convert_file(src, out):
     except ET.ParseError as exc:
         raise ConversionError(f"{src} is not a valid FB2 file: {exc}") from exc
     try:
-        doc = Converter(root).convert()
+        doc = Converter(root, footnotes).convert()
     except RecursionError as exc:
         raise ConversionError(f"{src} is nested too deeply to convert.") from exc
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -337,11 +546,13 @@ def main():
                     help="output file; its extension (.docx, .rtf or .pdf) sets the format")
     ap.add_argument("-f", "--format", choices=FORMATS, default="docx",
                     help="output format when no output file is given (default: docx)")
+    ap.add_argument("--no-footnotes", action="store_true",
+                    help="keep notes as a separate section at the end instead of Word footnotes")
     args = ap.parse_args()
 
     out = Path(args.output) if args.output else default_output(args.input, args.format)
     try:
-        convert_file(args.input, out)
+        convert_file(args.input, out, footnotes=not args.no_footnotes)
     except (ConversionError, OSError) as exc:
         sys.exit(f"Error: {exc}")
     print(f"Saved {out}")
