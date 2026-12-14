@@ -1,0 +1,500 @@
+"""The program's own EPUB writer for fb2_to_docx: EPUB 3 e-books without LibreOffice.
+
+Each chapter becomes its own page file, notes become pop-up footnotes where the reader
+supports them, web links stay clickable, and the book's details go into the e-book's metadata.
+Older readers find a classic table of contents (toc.ncx) as well as the EPUB 3 one.
+"""
+import base64
+import datetime
+import hashlib
+import re
+import uuid
+import zipfile
+from xml.sax.saxutils import escape, quoteattr
+
+from fb2_to_docx import (
+    INFO_LABELS, TOC_LABELS, book_info, clean, find, full_name, get_href, local, loads_fully,
+    plain_text, to_png)
+
+NOTE_HEADINGS = {"ru": "Примечания", "uk": "Примітки", "be": "Заўвагі"}
+IMAGE_TYPES = ((b"\xff\xd8", "image/jpeg", "jpg"), (b"\x89PNG", "image/png", "png"), (b"GIF8", "image/gif", "gif"))
+INLINE = {"strong": "strong", "emphasis": "em", "strikethrough": "s", "sup": "sup", "sub": "sub", "code": "code"}
+WEB_LINK = re.compile(r"^(https?://|mailto:)", re.I)
+LANG_CODE = re.compile(r"^[a-z]{2,3}(-[A-Za-z0-9]{2,8})*$")
+MAX_SPAN = 63
+STYLE = """\
+body { margin: 0 2%; line-height: 1.35; %FONT% }
+p { margin: 0; text-indent: 1.5em; text-align: justify; hyphens: auto; -webkit-hyphens: auto; }
+h1, h2, h3, h4, h5, h6 { text-align: center; margin: 1.2em 0 0.8em; hyphens: manual; page-break-after: avoid; }
+h1 { font-size: 1.5em; } h2 { font-size: 1.3em; } h3 { font-size: 1.15em; } h4, h5, h6 { font-size: 1em; }
+h1.book-title { font-size: 1.8em; margin-top: 3em; }
+p.authors { text-align: center; text-indent: 0; font-size: 1.2em; margin-top: 1em; }
+p.subtitle, p.poem-title { text-align: center; text-indent: 0; font-weight: bold; margin: 0.8em 0; }
+p.text-author, p.date { text-align: right; text-indent: 0; font-style: italic; }
+p.empty-line { text-indent: 0; }
+blockquote { margin: 1em 0 1em 2em; }
+blockquote.epigraph { margin-left: 35%; font-size: 0.95em; }
+div.poem { margin: 1em 0 1em 2em; }
+div.stanza { margin-bottom: 1em; }
+p.v { text-indent: 0; text-align: left; }
+div.image { text-align: center; margin: 1em 0; text-indent: 0; }
+div.image img { max-width: 100%; max-height: 95vh; }
+img.inline { height: 1em; }
+table { border-collapse: collapse; margin: 1em auto; }
+td, th { border: 1px solid #888; padding: 0.2em 0.4em; vertical-align: top; }
+td p, th p { text-indent: 0; text-align: left; }
+a.noteref { vertical-align: super; font-size: 0.75em; text-decoration: none; }
+aside { margin: 0.8em 0; }
+aside p { text-indent: 0; }
+p.info { text-indent: 0; text-align: left; }
+div.cover { text-align: center; }
+div.cover img { max-width: 100%; max-height: 98vh; }
+"""
+
+
+def attr(value):
+    return quoteattr(value)
+
+
+def span_attr(cell, name):
+    try:
+        value = max(1, min(int(cell.get(name) or 1), MAX_SPAN))
+    except ValueError:
+        return ""
+    return f' {name}="{value}"' if value > 1 else ""
+
+
+class EpubWriter:
+    def __init__(self, root, options):
+        self.root = root
+        self.options = options
+        self.details = book_info(root)
+        lang_el = find(root, "description", "title-info", "lang")
+        lang = (lang_el.text or "").strip() if lang_el is not None else ""
+        self.lang = lang.lower() if LANG_CODE.match(lang.lower()) else "und"
+        self.short_lang = self.lang.split("-")[0]
+        self.binaries = {b.get("id"): b for b in root if local(b.tag) == "binary" and b.get("id")}
+        self.images = {}  # FB2 picture name: (file name, media type), or None if it cannot be used
+        self.image_files = []  # (file name, media type, bytes)
+        self.cover = None  # file name of the cover picture
+        self.warnings = []
+        self.warned = set()
+        self.ids = {}  # FB2 id: (page file, id in the page)
+        self.note_ids = set()  # FB2 ids of notes, which become pop-up footnotes
+        self.refs = {}  # FB2 note id: (page file, id) of its first reference, for the way back
+        self.pages = []  # (file name, title, XHTML body)
+        self.toc = []  # (level, text, file name, id)
+        self.counter = 0
+        self.current = None  # the page being written
+
+    # ---------- helpers ----------
+    def new_id(self):
+        self.counter += 1
+        return f"id{self.counter}"
+
+    def warn(self, href, problem):
+        if (href, problem) in self.warned:
+            return
+        self.warned.add((href, problem))
+        name = href if len(href) <= 60 else href[:57] + "..."
+        self.warnings.append(f'Picture "{name}" {problem}')
+
+    def picture(self, el):
+        """The file name of a picture in the e-book, or None if it is left out."""
+        if not self.options.pictures:
+            return None
+        href = get_href(el) or "(no name)"
+        if href in self.images:
+            return self.images[href] and self.images[href][0]
+        binary = self.binaries.get(href)
+        try:
+            data = base64.b64decode(binary.text or "") if binary is not None else b""
+        except ValueError:
+            data = b""
+        if not data:
+            self.warn(href, "is missing from the book file, so it was left out.")
+            self.images[href] = None
+            return None
+        kind = next(((mt, ext) for magic, mt, ext in IMAGE_TYPES if data.startswith(magic)), None)
+        if kind is None or not (data.startswith(b"\xff\xd8") or loads_fully(data)):
+            png, problem = to_png(data)
+            if png is None:
+                self.warn(href, problem)
+                self.images[href] = None
+                return None
+            if problem:
+                self.warn(href, problem)
+            data, kind = png, ("image/png", "png")
+        name = f"images/img{len(self.image_files) + 1}.{kind[1]}"
+        self.image_files.append((name, kind[0], data))
+        self.images[href] = (name, kind[0])
+        return name
+
+    # ---------- planning: which page holds which id ----------
+    def plan(self):
+        bodies = [b for b in self.root if local(b.tag) == "body"]
+        pages = []  # (file name, kind, elements, depth)
+        if bodies:
+            main = bodies[0]
+            front = []
+            n = 0
+            for child in main:
+                if local(child.tag) == "section":
+                    if front:
+                        pages.append((f"text{n}.xhtml", "front", front, 0))
+                        n += 1
+                        front = []
+                    pages.append((f"text{n}.xhtml", "chapter", [child], 1))
+                    n += 1
+                else:
+                    front.append(child)
+            if front:
+                pages.append((f"text{n}.xhtml", "front", front, 0))
+        for i, body in enumerate(bodies[1:], 1):
+            pages.append((f"notes{i}.xhtml", "notes", [body], 0))
+        for name, kind, elements, _ in pages:
+            for el in elements:
+                for node in el.iter():
+                    if node.get("id") and node.get("id") not in self.ids:
+                        self.ids[node.get("id")] = (name, self.new_id())
+                        if kind == "notes" and local(node.tag) == "section":
+                            self.note_ids.add(node.get("id"))
+        return pages
+
+    # ---------- inline content ----------
+    def inline(self, el):
+        out = [escape(clean(el.text or ""))]
+        for child in el:
+            tag = local(child.tag)
+            if tag == "image":
+                name = self.picture(child)
+                if name:
+                    out.append(f'<img class="inline" src={attr(name)} alt=""/>')
+            elif tag == "a":
+                out.append(self.link(child))
+            elif tag in INLINE:
+                out.append(f"<{INLINE[tag]}>{self.inline(child)}</{INLINE[tag]}>")
+            else:
+                out.append(self.inline(child))
+            out.append(escape(clean(child.tail or "")))
+        return "".join(out)
+
+    def link(self, el):
+        href = next((v for k, v in el.attrib.items() if local(k) == "href"), "") or ""
+        text = self.inline(el)
+        if href.startswith("#") and href[1:] in self.ids:
+            target, target_id = self.ids[href[1:]]
+            target_href = attr(("" if target == self.current else target) + "#" + target_id)
+            if el.get("type") == "note" or href[1:] in self.note_ids:
+                ref_id = self.new_id()
+                self.refs.setdefault(href[1:], (self.current, ref_id))
+                return f'<a class="noteref" epub:type="noteref" id="{ref_id}" href={target_href}>{text}</a>'
+            return f"<a href={target_href}>{text}</a>"
+        if WEB_LINK.match(href):
+            return f"<a href={attr(href)}>{text}</a>"
+        return f"<sup>{text}</sup>" if el.get("type") == "note" else text
+
+    def para(self, el, cls=None, tag="p"):
+        id_attr = self.anchor(el)
+        cls_attr = f' class="{cls}"' if cls else ""
+        return f"<{tag}{id_attr}{cls_attr}>{self.inline(el)}</{tag}>"
+
+    def anchor(self, el):
+        return f' id="{self.ids[el.get("id")][1]}"' if el.get("id") in self.ids else ""
+
+    # ---------- blocks ----------
+    def heading(self, title_el, level, in_toc=True):
+        text = " ".join(plain_text(p) for p in title_el if local(p.tag) == "p")
+        if not text:
+            return ""
+        hid = self.new_id()
+        if in_toc and 1 <= level <= self.options.toc_levels:
+            self.toc.append((level, text, self.current, hid))
+        lines = "<br/>".join(self.inline(p) for p in title_el if local(p.tag) == "p")
+        if level == 0:
+            return f'<h1 class="book-title" id="{hid}">{lines}</h1>'
+        return f'<h{min(level, 6)} id="{hid}">{lines}</h{min(level, 6)}>'
+
+    def block(self, el, depth, notes=False):
+        out = []
+        for child in el:
+            tag = local(child.tag)
+            if tag == "section":
+                if notes and child.get("id") in self.note_ids:
+                    out.append(self.note(child))
+                else:
+                    inner = self.block(child, depth + 1, notes)
+                    out.append(f"<section{self.anchor(child)}>{inner}</section>")
+            elif tag == "title":
+                if local(el.tag) == "body" and depth == 0 and not self.options.title_page:
+                    continue
+                if local(el.tag) in ("body", "section"):
+                    out.append(self.heading(child, depth, in_toc=not notes))
+                else:
+                    out.extend(self.para(p, "poem-title") for p in child if local(p.tag) == "p")
+            elif tag == "p":
+                out.append(self.para(child))
+            elif tag == "v":
+                out.append(self.para(child, "v"))
+            elif tag == "subtitle":
+                out.append(self.para(child, "subtitle"))
+            elif tag in ("text-author", "date"):
+                out.append(self.para(child, tag))
+            elif tag == "empty-line":
+                out.append('<p class="empty-line"> </p>')
+            elif tag == "image":
+                name = self.picture(child)
+                if name:
+                    alt = next((v for k, v in child.attrib.items() if local(k) == "alt"), "")
+                    out.append(f'<div class="image"{self.anchor(child)}><img src={attr(name)} alt={attr(alt)}/></div>')
+            elif tag in ("epigraph", "cite"):
+                out.append(f'<blockquote class="{tag}"{self.anchor(child)}>{self.block(child, depth)}</blockquote>')
+            elif tag == "poem":
+                out.append(f'<div class="poem"{self.anchor(child)}>{self.block(child, depth)}</div>')
+            elif tag == "stanza":
+                out.append(f'<div class="stanza">{self.block(child, depth)}</div>')
+            elif tag == "annotation":
+                out.append(f"<div>{self.block(child, depth)}</div>")
+            elif tag == "table":
+                out.append(self.table(child))
+        return "".join(out)
+
+    def table(self, el):
+        rows = []
+        for row in el:
+            if local(row.tag) != "tr":
+                continue
+            cells = []
+            for cell in row:
+                tag = "th" if local(cell.tag) == "th" else "td"
+                spans = span_attr(cell, "colspan") + span_attr(cell, "rowspan")
+                cells.append(f"<{tag}{spans}>{self.inline(cell)}</{tag}>")
+            rows.append("<tr>" + "".join(cells) + "</tr>")
+        return f"<table{self.anchor(el)}>" + "".join(rows) + "</table>" if rows else ""
+
+    def note(self, section):
+        _, nid = self.ids[section.get("id")]
+        title = find(section, "title")
+        label = " ".join(plain_text(p) for p in title if local(p.tag) == "p") if title is not None else ""
+        back = self.refs.get(section.get("id"))
+        head = ""
+        if label:
+            mark = escape(label)
+            if back:
+                mark = f'<a href={attr(back[0] + "#" + back[1])}>{mark}</a>'
+            head = f"<p><strong>{mark}</strong></p>"
+        body = self.block(_Wrap(section), 2)
+        return f'<aside epub:type="footnote" id="{nid}">{head}{body}</aside>'
+
+    # ---------- pages ----------
+    def info_page(self):
+        details = self.details
+        labels = INFO_LABELS.get(self.short_lang, INFO_LABELS["en"])
+        lines = []
+        for seq in details["sequences"]:
+            number = ", " + labels["book"] + " " + seq["number"] if seq["number"] else ""
+            lines.append((labels["series"], seq["name"] + number))
+        if details["translators"]:
+            lines.append((labels["translator"], ", ".join(details["translators"])))
+        publish = details["publish"]
+        place = ", ".join(v for v in (publish["publisher"], publish["city"], publish["year"]) if v)
+        if place:
+            lines.append((labels["publisher"], place))
+        if publish["isbn"]:
+            lines.append(("ISBN", publish["isbn"]))
+        if not lines and details["annotation"] is None:
+            return
+        self.current = "info.xhtml"
+        html = "".join(f'<p class="info"><strong>{escape(k)}:</strong> {escape(v)}</p>' for k, v in lines)
+        if details["annotation"] is not None:
+            html += '<p class="empty-line"> </p>' + self.block(details["annotation"], 0)
+        self.pages.append(("info.xhtml", details["title"] or "Info", html))
+
+    def build_pages(self):
+        info = find(self.root, "description", "title-info")
+        cover = find(info, "coverpage")
+        if cover is not None and self.options.title_page:
+            img = next((c for c in cover if local(c.tag) == "image"), None)
+            name = self.picture(img) if img is not None else None
+            if name:
+                self.cover = name
+                self.pages.append(("cover.xhtml", "Cover",
+                                   f'<div class="cover"><img src={attr(name)} alt="Cover"/></div>'))
+        elif cover is not None and self.options.pictures:
+            img = next((c for c in cover if local(c.tag) == "image"), None)
+            if img is not None:  # no cover page, but readers still show it in their library
+                self.cover = self.picture(img)
+        if self.options.info_page:
+            self.info_page()
+        planned = self.plan()
+        bodies = [b for b in self.root if local(b.tag) == "body"]
+        if bodies and find(bodies[0], "title") is None and self.options.title_page:
+            authors = ", ".join(n for n in map(full_name, self.details["authors"]) if n)
+            html = f'<h1 class="book-title">{escape(self.details["title"])}</h1>'
+            if authors:
+                html += f'<p class="authors">{escape(authors)}</p>'
+            self.pages.append(("title.xhtml", self.details["title"], html))
+        notes_pages = []
+        for name, kind, elements, depth in planned:
+            self.current = name
+            if kind == "notes":
+                body = elements[0]
+                html = ""
+                if find(body, "title") is None:
+                    heading = NOTE_HEADINGS.get(self.short_lang, "Notes") if body.get("name") == "notes" else ""
+                    if heading:
+                        html = f"<h1>{escape(heading)}</h1>"
+                        self.toc.append((1, heading, name, ""))
+                notes_pages.append((name, body, html))
+                continue
+            if kind == "front":
+                html = self.block(_Wrap(bodies[0], elements), 0)
+                title = self.details["title"]
+            else:
+                section = elements[0]
+                html = f"<section{self.anchor(section)}>{self.block(section, depth)}</section>"
+                title_el = find(section, "title")
+                title = " ".join(plain_text(p) for p in title_el if local(p.tag) == "p") if title_el is not None else ""
+            self.pages.append((name, title or self.details["title"], html))
+        for name, body, html in notes_pages:  # after the text, so every reference is known
+            self.current = name
+            heading_html = html
+            html = heading_html + self.block(body, 0, notes=True)
+            self.pages.append((name, "Notes", html))
+
+    # ---------- files ----------
+    def xhtml(self, title, body):
+        return ('<?xml version="1.0" encoding="utf-8"?>\n<!DOCTYPE html>\n'
+                f'<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" '
+                f'lang="{self.lang}" xml:lang="{self.lang}">\n<head>\n<meta charset="utf-8"/>\n'
+                f"<title>{escape(title or 'Book')}</title>\n"
+                '<link rel="stylesheet" type="text/css" href="style.css"/>\n</head>\n'
+                f"<body>\n{body}\n</body>\n</html>\n")
+
+    def nav(self):
+        label = TOC_LABELS.get(self.short_lang, "Contents")
+        items = self.toc or [(1, self.details["title"] or "Book", self.pages[0][0] if self.pages else "", "")]
+        html = f'<nav epub:type="toc" id="toc"><h1>{escape(label)}</h1>' + nested(
+            items, lambda f, i: f + ("#" + i if i else "")) + "</nav>"
+        return self.xhtml(label, html)
+
+    def ncx(self, identifier):
+        points = []
+        for n, (level, text, name, hid) in enumerate(self.toc or [(1, self.details["title"] or "Book",
+                                                                    self.pages[0][0], "")], 1):
+            points.append((level, f'<navPoint id="p{n}" playOrder="{n}"><navLabel><text>{escape(text)}</text>'
+                                  f'</navLabel><content src={attr(name + ("#" + hid if hid else ""))}/>'))
+        body, stack = [], []
+        for level, opening in points:
+            while stack and stack[-1] >= level:
+                body.append("</navPoint>")
+                stack.pop()
+            body.append(opening)
+            stack.append(level)
+        body.extend("</navPoint>" for _ in stack)
+        return ('<?xml version="1.0" encoding="utf-8"?>\n<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" '
+                f'version="2005-1"><head><meta name="dtb:uid" content={attr(identifier)}/></head>'
+                f'<docTitle><text>{escape(self.details["title"] or "Book")}</text></docTitle>'
+                f'<navMap>{"".join(body)}</navMap></ncx>')
+
+    def identifier(self):
+        doc_id = find(self.root, "description", "document-info", "id")
+        seed = plain_text(doc_id) if doc_id is not None else ""
+        if not seed:
+            seed = self.details["title"] + "|" + "|".join(map(full_name, self.details["authors"]))
+        return "urn:uuid:" + str(uuid.UUID(hashlib.sha1(seed.encode("utf-8")).hexdigest()[:32]))
+
+    def opf(self, identifier):
+        d = self.details
+        meta = [f'<dc:identifier id="bookid">{escape(identifier)}</dc:identifier>',
+                f"<dc:title>{escape(d['title'] or 'Book')}</dc:title>",
+                f"<dc:language>{self.lang}</dc:language>"]
+        for n, author in enumerate(filter(None, map(full_name, d["authors"])), 1):
+            meta.append(f'<dc:creator id="author{n}">{escape(author)}</dc:creator>'
+                        f'<meta refines="#author{n}" property="role" scheme="marc:relators">aut</meta>')
+        for n, translator in enumerate(d["translators"], 1):
+            meta.append(f'<dc:contributor id="translator{n}">{escape(translator)}</dc:contributor>'
+                        f'<meta refines="#translator{n}" property="role" scheme="marc:relators">trl</meta>')
+        if d["annotation"] is not None:
+            text = " ".join(plain_text(p) for p in d["annotation"].iter() if local(p.tag) in ("p", "v"))
+            meta.append(f"<dc:description>{escape(text[:4000])}</dc:description>")
+        if d["publish"]["publisher"]:
+            meta.append(f"<dc:publisher>{escape(d['publish']['publisher'])}</dc:publisher>")
+        if d["sequences"]:
+            seq = d["sequences"][0]
+            meta.append(f'<meta property="belongs-to-collection" id="series">{escape(seq["name"])}</meta>'
+                        '<meta refines="#series" property="collection-type">series</meta>')
+            meta.append(f'<meta name="calibre:series" content={attr(seq["name"])}/>')
+            if re.fullmatch(r"\d+(\.\d+)?", seq["number"]):
+                meta.append(f'<meta refines="#series" property="group-position">{seq["number"]}</meta>'
+                            f'<meta name="calibre:series_index" content="{seq["number"]}"/>')
+        modified = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        meta.append(f'<meta property="dcterms:modified">{modified}</meta>')
+        items = ['<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>',
+                 '<item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>',
+                 '<item id="css" href="style.css" media-type="text/css"/>']
+        for n, (name, _, _) in enumerate(self.pages):
+            items.append(f'<item id="page{n}" href="{name}" media-type="application/xhtml+xml"/>')
+        for n, (name, media_type, _) in enumerate(self.image_files):
+            cover = ' properties="cover-image"' if name == self.cover else ""
+            items.append(f'<item id="img{n}" href="{name}" media-type="{media_type}"{cover}/>')
+            if cover:
+                meta.append(f'<meta name="cover" content="img{n}"/>')
+        spine = "".join(f'<itemref idref="page{n}"/>' for n in range(len(self.pages)))
+        return ('<?xml version="1.0" encoding="utf-8"?>\n'
+                '<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="bookid" '
+                f'xml:lang="{self.lang}">\n<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">'
+                f'{"".join(meta)}</metadata>\n<manifest>{"".join(items)}</manifest>\n'
+                f'<spine toc="ncx">{spine}</spine>\n</package>\n')
+
+    def write(self, out):
+        self.build_pages()
+        identifier = self.identifier()
+        font = f'font-family: "{self.options.font}", serif;' if self.options.font else ""
+        with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+            z.writestr(zipfile.ZipInfo("mimetype"), "application/epub+zip", zipfile.ZIP_STORED)
+            z.writestr("META-INF/container.xml",
+                       '<?xml version="1.0" encoding="utf-8"?>\n<container version="1.0" '
+                       'xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles>'
+                       '<rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>'
+                       "</rootfiles></container>")
+            z.writestr("OEBPS/content.opf", self.opf(identifier))
+            z.writestr("OEBPS/nav.xhtml", self.nav())
+            z.writestr("OEBPS/toc.ncx", self.ncx(identifier))
+            z.writestr("OEBPS/style.css", STYLE.replace("%FONT%", font))
+            for name, title, html in self.pages:
+                z.writestr("OEBPS/" + name, self.xhtml(title, html))
+            for name, _, data in self.image_files:
+                z.writestr("OEBPS/" + name, data, zipfile.ZIP_STORED)
+        return self.warnings
+
+
+class _Wrap(list):
+    """Some children of an element, so block() can walk them as if they were the element."""
+    def __init__(self, el, children=None):
+        super().__init__(children if children is not None else [c for c in el if local(c.tag) != "title"])
+        self.tag = el.tag
+
+
+def nested(entries, href):
+    """A nested <ol> list from (level, text, file, id) entries."""
+    out, stack = [], []
+    for level, text, name, hid in entries:
+        while stack and stack[-1] > level:
+            out.append("</li></ol>")
+            stack.pop()
+        if stack and stack[-1] == level:
+            out.append("</li>")
+        else:
+            out.append("<ol>")
+            stack.append(level)
+        out.append(f"<li><a href={attr(href(name, hid))}>{escape(text)}</a>")
+    while stack:
+        out.append("</li></ol>")
+        stack.pop()
+    return "".join(out)
+
+
+def write_epub(root, out, options):
+    """Write the book as an EPUB 3 e-book to out; return warnings in plain words."""
+    return EpubWriter(root, options).write(out)

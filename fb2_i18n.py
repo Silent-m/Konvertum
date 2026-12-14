@@ -57,6 +57,21 @@ RU = {
     "A5 (14.8 × 21 cm)": "A5 (14,8 × 21 см)",
     "B5 (17.6 × 25 cm)": "B5 (17,6 × 25 см)",
     "US Letter (21.6 × 27.9 cm)": "Letter, США (21,6 × 27,9 см)",
+    "EPUB and TXT files": "Файлы EPUB и TXT",
+    "Make EPUB files with:": "Создавать EPUB с помощью:",
+    "TXT file encoding:": "Кодировка файла TXT:",
+    "LibreOffice, as before": "LibreOffice, как раньше",
+    "This program itself (no LibreOffice needed)": "Самой программы (LibreOffice не нужен)",
+    "UTF-8 (recommended)": "UTF-8 (рекомендуется)",
+    "UTF-8 with a signature, for old Windows programs": "UTF-8 с подписью, для старых программ Windows",
+    "Windows-1251 (Cyrillic, for old e-readers)": "Windows-1251 (кириллица, для старых читалок)",
+    "KOI8-R (old Russian)": "KOI8-R (старая русская)",
+    "UTF-16": "UTF-16",
+    "Making EPUB files with LibreOffice is chosen in Settings, but LibreOffice is not "
+    "installed on this computer.\n\nUse this program's own EPUB maker instead? "
+    "It needs no LibreOffice.":
+        "В Настройках выбрано создавать EPUB с помощью LibreOffice, но LibreOffice на этом "
+        "компьютере не установлен.\n\nСоздавать EPUB самой программой? LibreOffice для этого не нужен.",
     "When converting many books at once": "При преобразовании нескольких книг сразу",
     "Name the results:": "Имена результатов:",
     "Same name as the book file": "Как у файла книги",
@@ -157,8 +172,12 @@ ERRORS = [
     (r"The output file must not be the input file\.", "Результат не может быть тем же файлом, что и книга."),
     (r"No \.fb2 file found inside (.+)", r"Внутри \1 нет файла .fb2"),
     (r"(.+) is too large to convert", r"\1: слишком большой файл, преобразовать нельзя"),
-    (r"Unsupported output format (.+); use \.docx, \.rtf, \.pdf or \.epub",
-     r"Неподдерживаемый формат результата \1; используйте .docx, .rtf, .pdf или .epub"),
+    (r"Unsupported output format (.+); use \.docx, \.rtf, \.pdf, \.epub or \.txt",
+     r"Неподдерживаемый формат результата \1; используйте .docx, .rtf, .pdf, .epub или .txt"),
+    (r"Some characters cannot be written in (\S+) \((\d+) different ones\) and became \"\?\"\. "
+     r"Choose UTF-8 to keep every character\.",
+     r"Некоторые символы нельзя записать в кодировке \1 (разных: \2), они заменены на «?». "
+     r"Выберите UTF-8, чтобы сохранить все символы."),
     (r"LibreOffice failed: (.*)", r"Ошибка LibreOffice: \1"),
     (r"LibreOffice could not create the (\S+) file\. ?(.*)", r"LibreOffice не смог создать файл \1. \2"),
 ]

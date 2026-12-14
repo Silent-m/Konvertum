@@ -419,7 +419,11 @@ def test_russian_window_texts(monkeypatch):
               "Series folder, then number and title", "war_and_peace.fb2 becomes war_and_peace.docx",
               "Font:", "Font size:", "Margins:", "Paper size:", "Standard (Calibri, headings Cambria)",
               "Narrow (1.5 cm)", "Normal (2 cm)", "Wide (2.5 cm)", "Very wide (3 cm)", "A4 (21 × 29.7 cm)",
-              "A5 (14.8 × 21 cm)", "B5 (17.6 × 25 cm)", "US Letter (21.6 × 27.9 cm)"}
+              "A5 (14.8 × 21 cm)", "B5 (17.6 × 25 cm)", "US Letter (21.6 × 27.9 cm)",
+              "Make EPUB files with:", "TXT file encoding:", "LibreOffice, as before",
+              "This program itself (no LibreOffice needed)", "UTF-8 (recommended)",
+              "UTF-8 with a signature, for old Windows programs", "Windows-1251 (Cyrillic, for old e-readers)",
+              "KOI8-R (old Russian)"}
     missing = sorted(t for t in texts if t not in fb2_i18n.RU and t not in {"1", "2", "3"})
     assert not missing
     assert fb2_i18n.tr("Convert") == "Convert"  # English unless Russian is chosen
@@ -555,3 +559,108 @@ def test_cover_thumbnail(tmp_path):
     assert thumb != template_thumbnail()
     assert Image.open(io.BytesIO(thumb)).size == (171, 256)
     assert zf.namelist().count("docProps/thumbnail.jpeg") == 1
+
+
+
+# ---------- 0.8.0: plain text and the built-in EPUB maker ----------
+NOTES_BOOK = ('<section id="c1"><title><p>One</p><p>Second line</p></title>'
+              '<p>Text with a note<a l:href="#n1" type="note">[1]</a> and <a l:href="https://example.org/">a link</a>.</p>'
+              '<poem><stanza><v>Line one</v><v>Line two</v></stanza></poem>'
+              '<epigraph><p>Quoted</p></epigraph><image l:href="#gone.png"/></section>'
+              '<section id="c2"><title><p>Two</p></title><p>Back to <a l:href="#c1">one</a>.</p>'
+              '<section><title><p>Two.1</p></title><p>Deeper</p></section></section>')
+NOTE = '<section id="n1"><title><p>1</p></title><p>The note.</p></section>'
+
+
+def test_text_output(tmp_path):
+    src = tmp_path / "book.fb2"
+    src.write_text(fb2(NOTES_BOOK, NOTE), encoding="utf-8")
+    out = m.convert_file(src, tmp_path / "book.txt")
+    raw = out.read_bytes()
+    text = raw.decode("utf-8")
+    assert not raw.startswith(b"\xef\xbb\xbf") and "\r\n" in text and "\n\n" not in text.replace("\r\n", "")
+    lines = text.split("\r\n")
+    assert "Book" == lines[0]
+    assert "One" in lines and "Second line" in lines
+    assert "Text with a note[1] and a link." in lines
+    assert "Line one" in lines and "    Quoted" in lines
+    assert "Примечания" in lines and "[1] The note." in lines
+
+
+@pytest.mark.parametrize("encoding, codec, bom", [
+    ("utf-8-bom", "utf-8", b"\xef\xbb\xbf"), ("windows-1251", "cp1251", b""), ("koi8-r", "koi8_r", b""),
+    ("utf-16", "utf-16", b"\xff\xfe")])
+def test_text_encodings(tmp_path, encoding, codec, bom):
+    src = tmp_path / "book.fb2"
+    src.write_text(fb2("<section><p>Привет, мир</p></section>"), encoding="utf-8")
+    report = []
+    out = m.convert_file(src, tmp_path / "book.txt", options=m.Options(text_encoding=encoding), report=report)
+    raw = out.read_bytes()
+    assert raw.startswith(bom) and "Привет, мир" in raw.decode(codec)
+    assert report == []
+
+
+def test_text_reports_lost_characters(tmp_path):
+    src = tmp_path / "book.fb2"
+    src.write_text(fb2("<section><p>Ελλάδα</p></section>"), encoding="utf-8")
+    report = []
+    m.convert_file(src, tmp_path / "book.txt", options=m.Options(text_encoding="windows-1251"), report=report)
+    assert len(report) == 1 and "cannot be written in windows-1251" in report[0]
+
+
+def test_text_encodings_match():
+    import fb2_text
+    assert tuple(fb2_text.TEXT_ENCODINGS) == m.TEXT_ENCODINGS
+
+
+def epub(tmp_path, text, **options):
+    src = tmp_path / "book.fb2"
+    src.write_text(text, encoding="utf-8")
+    report = []
+    out = m.convert_file(src, tmp_path / "book.epub", options=m.Options(epub_maker="builtin", **options),
+                         report=report)
+    return zipfile.ZipFile(out), report
+
+
+def test_builtin_epub(tmp_path):
+    import xml.etree.ElementTree as ET
+    zf, report = epub(tmp_path, fb2(NOTES_BOOK, NOTE))
+    names = zf.namelist()
+    assert names[0] == "mimetype" and zf.read("mimetype") == b"application/epub+zip"
+    assert zf.getinfo("mimetype").compress_type == zipfile.ZIP_STORED
+    for name in names:  # every page and list is well-formed XML
+        if name.endswith((".xhtml", ".opf", ".ncx", ".xml")):
+            ET.fromstring(zf.read(name))
+    pages = "".join(zf.read(n).decode() for n in names if n.endswith(".xhtml"))
+    assert 'epub:type="noteref"' in pages and 'epub:type="footnote"' in pages
+    assert 'href="https://example.org/"' in pages
+    assert "<h1" in pages and "<h2" in pages
+    nav = zf.read("OEBPS/nav.xhtml").decode()
+    assert "One Second line" in nav and "Two.1" in nav
+    opf = zf.read("OEBPS/content.opf").decode()
+    assert "<dc:language>ru</dc:language>" in opf and "<dc:title>Book</dc:title>" in opf
+    assert report == ['Picture "gone.png" is missing from the book file, so it was left out.']
+
+
+def test_builtin_epub_details_and_cover(tmp_path):
+    zf, _ = epub(tmp_path, book_with_details(), info_page=True)
+    opf = zf.read("OEBPS/content.opf").decode()
+    assert 'properties="cover-image"' in opf and "calibre:series" in opf and "Переводов" in opf
+    assert "First line. Second line." in opf  # the annotation as the description
+    assert "Серия:" in zf.read("OEBPS/info.xhtml").decode()
+
+
+def test_builtin_epub_keeps_joined_cells(tmp_path):
+    zf, _ = epub(tmp_path, fb2(TABLES))
+    pages = "".join(zf.read(n).decode() for n in zf.namelist() if n.endswith(".xhtml"))
+    assert 'rowspan="2"' in pages and 'colspan="2"' in pages and 'colspan="9"' in pages
+
+
+def test_builtin_epub_without_pictures_or_title_page(tmp_path):
+    zf, report = epub(tmp_path, book_with_details(), pictures=False, title_page=False)
+    assert not any(n.startswith("OEBPS/images/") for n in zf.namelist())
+    assert "OEBPS/cover.xhtml" not in zf.namelist() and report == []
+
+
+def test_epub_maker_is_libreoffice_by_default():
+    assert m.Options().epub_maker == "libreoffice" and m.Options().text_encoding == "utf-8"

@@ -50,6 +50,17 @@ PAPER_CHOICES = {
     "B5 (17.6 × 25 cm)": "b5",
     "US Letter (21.6 × 27.9 cm)": "letter",
 }
+ENCODING_CHOICES = {
+    "UTF-8 (recommended)": "utf-8",
+    "UTF-8 with a signature, for old Windows programs": "utf-8-bom",
+    "Windows-1251 (Cyrillic, for old e-readers)": "windows-1251",
+    "KOI8-R (old Russian)": "koi8-r",
+    "UTF-16": "utf-16",
+}
+EPUB_CHOICES = {
+    "LibreOffice, as before": "libreoffice",
+    "This program itself (no LibreOffice needed)": "builtin",
+}
 NAME_CHOICES = {  # how the results are named when many books are converted at once
     "Same name as the book file": "{file}",
     "Author folder, then the title": r"{last} {first}\{title}",
@@ -111,6 +122,8 @@ class App:
         self.font_size = tk.StringVar(value=str(DEFAULT_FONT_SIZE))
         self.margins = tk.StringVar(value="Normal (2 cm)")
         self.paper = tk.StringVar(value=next(iter(PAPER_CHOICES)))
+        self.encoding = tk.StringVar(value=next(iter(ENCODING_CHOICES)))
+        self.epub_maker = tk.StringVar(value=next(iter(EPUB_CHOICES)))
         self.status = tk.StringVar(value="")  # progress and results; empty until something happens
         self.sources = []  # files or folders chosen with the buttons
         self.sources_text = ""  # what the input box showed for them
@@ -242,8 +255,15 @@ class App:
             ttk.Label(page, text=tr(label)).grid(row=row, column=0, sticky="w")
             choice_box(page, var, keys, width).grid(row=row, column=1, sticky="w", padx=5, pady=3)
 
+        files = ttk.LabelFrame(frame, text=tr("EPUB and TXT files"), padding=(10, 5))
+        files.grid(row=2, column=0, sticky="ew", pady=(10, 0))
+        ttk.Label(files, text=tr("Make EPUB files with:")).grid(row=0, column=0, sticky="w")
+        choice_box(files, self.epub_maker, list(EPUB_CHOICES), 40).grid(row=0, column=1, sticky="w", padx=5, pady=3)
+        ttk.Label(files, text=tr("TXT file encoding:")).grid(row=1, column=0, sticky="w")
+        choice_box(files, self.encoding, list(ENCODING_CHOICES), 40).grid(row=1, column=1, sticky="w", padx=5, pady=3)
+
         many = ttk.LabelFrame(frame, text=tr("When converting many books at once"), padding=(10, 5))
-        many.grid(row=2, column=0, sticky="ew", pady=(10, 0))
+        many.grid(row=3, column=0, sticky="ew", pady=(10, 0))
         ttk.Label(many, text=tr("Name the results:")).grid(row=0, column=0, sticky="w")
         choice_box(many, self.names, list(NAME_CHOICES), 36).grid(row=0, column=1, sticky="w", padx=5, pady=3)
         example = ttk.Label(many, foreground="gray")
@@ -257,7 +277,7 @@ class App:
             "write", win.example_trace))
 
         window = ttk.Frame(frame)
-        window.grid(row=3, column=0, sticky="w", pady=(10, 0), padx=(11, 0))
+        window.grid(row=4, column=0, sticky="w", pady=(10, 0), padx=(11, 0))
         ttk.Label(window, text=tr("Window language:")).pack(side="left")
         codes = list(LANGUAGES)
         language = ttk.Combobox(window, values=list(LANGUAGES.values()), width=10, state="readonly")
@@ -266,8 +286,8 @@ class App:
         language.pack(side="left", padx=5)
 
         ttk.Label(frame, text=tr("These settings apply to the next conversion."), foreground="gray").grid(
-            row=4, column=0, sticky="w", pady=(10, 0))
-        ttk.Button(frame, text=tr("Close"), command=win.destroy).grid(row=5, column=0, sticky="e", pady=(10, 0))
+            row=5, column=0, sticky="w", pady=(10, 0))
+        ttk.Button(frame, text=tr("Close"), command=win.destroy).grid(row=6, column=0, sticky="e", pady=(10, 0))
         center(win, self.root)
 
     def set_language(self, code):
@@ -293,6 +313,8 @@ class App:
             paper=PAPER_CHOICES[self.paper.get()],
             info_page=self.info_page.get(),
             cover_thumbnail=self.cover_thumbnail.get(),
+            text_encoding=ENCODING_CHOICES[self.encoding.get()],
+            epub_maker=EPUB_CHOICES[self.epub_maker.get()],
         )
 
     def chosen(self):
@@ -344,7 +366,15 @@ class App:
 
     def format_changed(self):
         fmt = self.fmt.get()
-        if fmt != "docx" and find_soffice() is None:
+        builtin_epub = EPUB_CHOICES[self.epub_maker.get()] == "builtin"
+        if fmt == "epub" and not builtin_epub and find_soffice() is None:
+            if messagebox.askyesno(TITLE, tr(
+                    "Making EPUB files with LibreOffice is chosen in Settings, but LibreOffice is not "
+                    "installed on this computer.\n\nUse this program's own EPUB maker instead? "
+                    "It needs no LibreOffice."), parent=self.root):
+                self.epub_maker.set(next(k for k, v in EPUB_CHOICES.items() if v == "builtin"))
+                builtin_epub = True
+        if fmt not in ("docx", "txt") and not (fmt == "epub" and builtin_epub) and find_soffice() is None:
             if messagebox.askyesno(TITLE, tr(
                     "{format} needs the free program LibreOffice, which is not installed on this computer.\n\n"
                     "Open the LibreOffice download page?", format=fmt.upper()), parent=self.root):

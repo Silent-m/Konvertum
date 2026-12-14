@@ -1,6 +1,6 @@
 # FB2 to DOCX
 
-A small tool that converts FictionBook 2 (`.fb2`) e-books to Microsoft Word (`.docx`), RTF or PDF documents, or to EPUB e-books. It has a command line and a simple window interface.
+A small tool that converts FictionBook 2 (`.fb2`) e-books to Microsoft Word (`.docx`), RTF or PDF documents, to EPUB e-books, or to plain text (`.txt`). It has a command line and a simple window interface.
 
 ## Download
 
@@ -9,14 +9,14 @@ Ready-to-run programs that need no Python are on the [Releases](https://github.c
 - **Windows:** `FB2Converter.exe`. It is not code-signed, so Windows SmartScreen may show "Windows protected your PC". Click **More info**, then **Run anyway**.
 - **Linux:** `fb2converter`. Make it executable once with `chmod +x fb2converter`, then start it.
 
-RTF, PDF and EPUB output need [LibreOffice](https://www.libreoffice.org/) installed. DOCX output works without it.
+RTF and PDF output need [LibreOffice](https://www.libreoffice.org/) installed. EPUB output needs it too, unless you choose in Settings to make EPUB files with this program itself. DOCX and TXT output work without it.
 
 ## Requirements
 
 - Python 3.8 or newer
 - [python-docx](https://python-docx.readthedocs.io/) 1.1 or newer
 - [Pillow](https://python-pillow.org/) 10.3 or newer, for pictures in formats Word cannot show directly (such as WebP) and for pictures that are cut off. Without it, such pictures are left out.
-- [LibreOffice](https://www.libreoffice.org/), only for RTF, PDF and EPUB output
+- [LibreOffice](https://www.libreoffice.org/), only for RTF and PDF output, and for EPUB output unless `--epub-maker builtin` is chosen
 - tkinter, only for the window interface. It is included with Python on Windows and macOS. On Linux you may need to install it separately, for example `sudo apt install python3-tk`.
 
 ```
@@ -31,6 +31,7 @@ python fb2_to_docx.py book.fb2.zip            # zipped input is supported
 python fb2_to_docx.py book.fb2 out/my.docx    # explicit output path
 python fb2_to_docx.py book.fb2 book.pdf       # the output extension sets the format
 python fb2_to_docx.py book.fb2 book.epub      # e-book for readers and phones
+python fb2_to_docx.py book.fb2 book.txt       # plain text
 python fb2_to_docx.py -f rtf book.fb2         # writes book.rtf
 python fb2_to_docx.py --no-footnotes book.fb2  # notes stay a section at the end
 python fb2_to_docx.py --no-toc book.fb2        # no table of contents
@@ -54,11 +55,17 @@ python fb2_to_docx.py --margins 2.5 book.fb2       # page margins in cm (default
 python fb2_to_docx.py --paper a5 book.fb2          # a4 (default), a5, b5 or letter
 python fb2_to_docx.py --info-page book.fb2         # a page with the annotation, series, translator and publisher
 python fb2_to_docx.py --cover-thumbnail book.fb2   # the cover as the file's picture in Windows Explorer (DOCX only)
+python fb2_to_docx.py --epub-maker builtin book.fb2 book.epub  # make the EPUB without LibreOffice
+python fb2_to_docx.py --encoding windows-1251 book.fb2 book.txt  # text encoding (default utf-8)
 ```
 
 `--page-breaks 2` starts chapters and their level-2 headings on new pages, and so on.
 
 The information page comes after the cover and before the title. Its labels (Series, Translated by, Published by) are in the book's language for Russian, Ukrainian and Belarusian books, and in English otherwise. The annotation also becomes the document's comments, and the series its subject, which Windows Explorer shows in the file's details.
+
+`--epub-maker` chooses who makes EPUB files: `libreoffice` (the default, as before) or `builtin`, this program itself. The built-in maker needs no LibreOffice and writes a standard EPUB 3 e-book: one file part per chapter, the book's own table of contents for the reader's menu, notes as pop-up notes (on readers that support them) with a link back, clickable web links, joined table cells, the cover, the book's series, translator, annotation and publisher in the e-book's details, and the font if one is chosen. Page size, margins, page breaks and font size are left to the e-book reader.
+
+Plain text (`.txt`) holds the title and authors, then the text, one line per paragraph, with blank lines around headings and between stanzas. Quotes are indented, table cells are separated by ` | `, and notes come at the end as `[1] text`, marked `[1]` in the text. `--encoding` chooses the encoding: `utf-8` (the default), `utf-8-bom` (UTF-8 with a signature that old Windows programs such as Notepad before 2019 need), `windows-1251`, `koi8-r` or `utf-16`. Lines end with Windows line breaks. Characters that the chosen encoding cannot hold become `?`, and the converter says how many different ones were replaced.
 
 #### Many books at once
 
@@ -78,15 +85,15 @@ The pattern fields are `{title}`, `{author}` (last and first name of the first a
 python fb2_gui.py
 ```
 
-Choose the input file and the output format (DOCX, RTF, PDF or EPUB). Then pick where to save the result, or keep the suggested path, and click **Convert**.
+Choose the input file and the output format (DOCX, RTF, PDF, EPUB or TXT). Then pick where to save the result, or keep the suggested path, and click **Convert**.
 
 To convert many books at once, choose several files with **Files…**, or a whole folder with **Folder…**, then choose the output folder. If some results already exist, the program asks whether to replace them or keep them.
 
-The **Settings** menu, next to **Help**, holds the choices described above: how many heading levels the table of contents lists, which headings start a new page, leaving out pictures or the cover and title page, blue underlined contents links, the information page and the cover thumbnail. Under **Page and text** it sets the font, the font size, the margins and the paper size. It also sets how the results are named when many books are converted at once: the same name as the book file (the default), a folder for each author with the titles inside, "Author - Title", or a folder for each series. All settings start the same as version 0.5.0.
+The **Settings** menu, next to **Help**, holds the choices described above: how many heading levels the table of contents lists, which headings start a new page, leaving out pictures or the cover and title page, blue underlined contents links, the information page and the cover thumbnail. Under **Page and text** it sets the font, the font size, the margins and the paper size. Under **EPUB and TXT files** it chooses who makes EPUB files (LibreOffice, as before, or this program itself) and the encoding of TXT files. It also sets how the results are named when many books are converted at once: the same name as the book file (the default), a folder for each author with the titles inside, "Author - Title", or a folder for each series. All settings start the same as version 0.5.0.
 
 Settings also has **Window language**: English (the default) or Russian. The window changes at once, and the program remembers the choice for the next start, in `%APPDATA%\FB2Converter\settings.json` on Windows or `~/.config/FB2Converter/settings.json` on Linux. That file is only written when you change the language. In Russian, **Help > Readme** shows the Russian version of this Readme (`README.ru.md`). The book itself is not translated.
 
-If you choose RTF, PDF or EPUB and LibreOffice is not installed, the window says so and offers to open the LibreOffice download page.
+If you choose RTF or PDF and LibreOffice is not installed, the window says so and offers to open the LibreOffice download page. If you choose EPUB and LibreOffice is not installed, the window offers to make EPUB files with this program itself instead.
 
 If some pictures could not be shown, a message lists each one and says why, for example that it is missing from the book file.
 
@@ -100,7 +107,7 @@ To build a single-file `FB2Converter.exe` that runs without Python, run this on 
 build_exe.bat
 ```
 
-It installs PyInstaller and Pillow, draws the icon and the logo, and writes `dist\FB2Converter.exe`. The executable is not code-signed, so Windows SmartScreen may warn on first start. RTF, PDF and EPUB output still need LibreOffice on the computer that runs it.
+It installs PyInstaller and Pillow, draws the icon and the logo, and writes `dist\FB2Converter.exe`. The executable is not code-signed, so Windows SmartScreen may warn on first start. RTF and PDF output, and EPUB output made by LibreOffice, still need LibreOffice on the computer that runs it.
 
 ### Linux executable
 
@@ -146,14 +153,16 @@ Body paragraphs (`p`), including those in quotes and notes, are justified. Headi
 ## Limitations
 
 - Pictures inside notes are skipped, and tables inside notes become plain lines of text.
-- Web links are not clickable. (Note links become footnotes.)
+- Web links are not clickable in DOCX, RTF and PDF files. (Note links become footnotes.) In EPUB files made by this program itself they are.
 - A `colspan` that reaches past the table's last column is cut back to it.
 - If the same note is referenced several times, only the first reference becomes a footnote; the others stay a raised marker such as [1].
 - For safety, book files that declare XML entities, `.fb2` files over 512 MB and pictures over 80 million pixels are refused or left out.
 - Pictures in formats Word cannot show, such as WebP, are converted to PNG. A cut-off picture is shown as far as it goes. Pictures that are missing from the book file, damaged beyond use, or SVG drawings are left out; the converter says which ones and why (in the window, or as warnings on the command line).
-- The table of contents lists the chapters as clickable links, without page numbers. To add page numbers in Word, right-click the table and choose **Update Field**, or use **References > Update Table**, then save. EPUB files have no table of contents in the text, because e-book readers show their own.
+- The table of contents lists the chapters as clickable links, without page numbers. To add page numbers in Word, right-click the table and choose **Update Field**, or use **References > Update Table**, then save. EPUB files have no table of contents in the text, because e-book readers show their own. A TXT file has none either.
 - Only the first `.fb2` file inside a zip archive is converted.
-- RTF, PDF and EPUB files are created from the DOCX output by LibreOffice, so their layout follows LibreOffice's rendering.
+- RTF and PDF files, and EPUB files unless made by this program itself, are created from the DOCX output by LibreOffice, so their layout follows LibreOffice's rendering.
+- EPUB files made by this program itself leave the page size, margins, page breaks and font size to the e-book reader. The information page is included; the Explorer cover picture is for DOCX files only.
+- TXT files have no pictures, and bold or italic text becomes plain text.
 - Books with structural errors, such as a tag that is never closed, cannot be converted. Smaller faults are repaired: a wrong or missing encoding line, a stray `&`, web-page character codes such as `&nbsp;`, and invisible control characters. The converter says what it repaired.
 
 ## Tests

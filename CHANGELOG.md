@@ -4,6 +4,14 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses [Semantic Versioning](https://semver.org/).
 
+## [0.8.0]
+
+### Added
+- Plain-text output: choose TXT in the window, or give a `.txt` output name. The text keeps the headings, verse, quotes (indented) and tables (cells separated by ` | `), and the notes come at the end as `[1] text`. The encoding is chosen in Settings (on the command line `--encoding`): UTF-8 (the default), UTF-8 with a signature for old Windows programs, Windows-1251, KOI8-R or UTF-16. Characters the chosen encoding cannot hold become `?`, and the program says how many different ones were replaced.
+- EPUB files made by this program itself, without LibreOffice, chosen in Settings (on the command line `--epub-maker builtin`). The e-book has one part per chapter, the book's table of contents in the reader's menu, pop-up notes with a link back, clickable web links, joined table cells, the cover, and the series, translator, annotation and publisher in its details. It passes the official EPUB checker (epubcheck) without errors. LibreOffice stays the default, so EPUB files come out as before unless you choose otherwise.
+- If you choose EPUB in the window and LibreOffice is not installed, the window offers to make the EPUB with this program itself instead.
+- Russian versions of all the new window texts.
+
 ## [0.7.0]
 
 ### Added

@@ -4,7 +4,7 @@
 RTF, PDF and EPUB output require LibreOffice.
 
 Usage:
-    python fb2_to_docx.py book.fb2 [output.docx|output.rtf|output.pdf|output.epub]
+    python fb2_to_docx.py book.fb2 [output.docx|output.rtf|output.pdf|output.epub|output.txt]
     python fb2_to_docx.py -f pdf book.fb2
     python fb2_to_docx.py books/ -o converted --names "{last} {first}\\{title}"
 """
@@ -33,8 +33,10 @@ from docx.oxml.ns import nsdecls, qn
 from docx.shared import Cm, Inches, RGBColor
 from docx.text.paragraph import Paragraph
 
-__version__ = "0.7.0"
-FORMATS = ("docx", "rtf", "pdf", "epub")
+__version__ = "0.8.0"
+FORMATS = ("docx", "rtf", "pdf", "epub", "txt")
+TEXT_ENCODINGS = ("utf-8", "utf-8-bom", "windows-1251", "koi8-r", "utf-16")  # for .txt output
+EPUB_MAKERS = ("libreoffice", "builtin")
 PAPER_SIZES = {  # width and height in cm
     "a4": (21, 29.7),
     "a5": (14.8, 21),
@@ -224,6 +226,8 @@ class Options:
     paper: str = "a4"  # a key of PAPER_SIZES
     info_page: bool = False  # a page with the annotation, series, translator and publisher
     cover_thumbnail: bool = False  # the cover as the picture Windows Explorer shows for the file
+    text_encoding: str = "utf-8"  # for .txt output: a name in TEXT_ENCODINGS
+    epub_maker: str = "libreoffice"  # "builtin" makes EPUB files without LibreOffice
 
     def __post_init__(self):
         self.font = (self.font or "").strip()
@@ -231,6 +235,10 @@ class Options:
             raise ValueError("font must be a plain font name")
         if not 6 <= self.font_size <= 72:
             raise ValueError("font_size must be 6 to 72 points")
+        if self.text_encoding not in TEXT_ENCODINGS:
+            raise ValueError("text_encoding must be one of " + ", ".join(TEXT_ENCODINGS))
+        if self.epub_maker not in EPUB_MAKERS:
+            raise ValueError("epub_maker must be one of " + ", ".join(EPUB_MAKERS))
         if self.paper not in PAPER_SIZES:
             raise ValueError("paper must be one of " + ", ".join(PAPER_SIZES))
         if not 0.5 <= self.margins <= min(PAPER_SIZES[self.paper]) / 4:
@@ -1028,9 +1036,24 @@ def convert_file(src, out, footnotes=True, toc=True, report=None, options=None, 
         raise ConversionError("The output file must not be the input file.")
     fmt = out.suffix.lower().lstrip(".")
     if fmt not in FORMATS:
-        raise ConversionError(f"Unsupported output format {out.suffix!r}; use .docx, .rtf, .pdf or .epub")
+        raise ConversionError(f"Unsupported output format {out.suffix!r}; use .docx, .rtf, .pdf, .epub or .txt")
     if root is None:
         root = load_book(src, report)
+    if fmt == "txt" or (fmt == "epub" and options.epub_maker == "builtin"):
+        if fmt == "txt":
+            from fb2_text import write_text as write
+        else:
+            from fb2_epub import write_epub as write
+        out.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            warnings = write(root, out, options)
+        except RecursionError as exc:
+            raise ConversionError(f"{src} is nested too deeply to convert.") from exc
+        for message in warnings:
+            print(f"Warning: {message}", file=sys.stderr)
+        if report is not None:
+            report.extend(warnings)
+        return out
     try:
         # E-book readers show their own table of contents, so EPUB gets none in the text.
         converter = Converter(root, options=dataclasses.replace(options, toc=options.toc and fmt != "epub"))
@@ -1202,7 +1225,7 @@ def main():
                "or folders, and optionally -o FOLDER and --names PATTERN.")
     ap.add_argument("input", nargs="+",
                     help="input .fb2 or .fb2.zip file(s) or folder(s); for one book, an output "
-                         "file may follow, whose extension (.docx, .rtf, .pdf or .epub) sets the format")
+                         "file may follow, whose extension (.docx, .rtf, .pdf, .epub or .txt) sets the format")
     ap.add_argument("-f", "--format", choices=FORMATS, default=None,
                     help="output format when no output file is given (default: docx)")
     ap.add_argument("-o", "--out-dir", help="folder for the results when converting many books "
@@ -1235,6 +1258,11 @@ def main():
                     help="add a page with the annotation, series, translators and publisher")
     ap.add_argument("--cover-thumbnail", action="store_true",
                     help="store the cover as the picture Windows Explorer shows for a .docx file")
+    ap.add_argument("--encoding", choices=TEXT_ENCODINGS, default="utf-8",
+                    help="character encoding of .txt output (default: utf-8)")
+    ap.add_argument("--epub-maker", choices=EPUB_MAKERS, default="libreoffice",
+                    help="make EPUB files with LibreOffice (default) or with this program's own "
+                         "writer (builtin), which needs no LibreOffice")
     args = ap.parse_args()
 
     try:
@@ -1243,7 +1271,8 @@ def main():
             page_breaks=0 if args.page_breaks == "never" else levels(args.page_breaks),
             pictures=not args.no_pictures, title_page=not args.no_title_page, blue_links=args.blue_links,
             font=args.font, font_size=args.font_size, margins=args.margins, paper=args.paper,
-            info_page=args.info_page, cover_thumbnail=args.cover_thumbnail)
+            info_page=args.info_page, cover_thumbnail=args.cover_thumbnail,
+            text_encoding=args.encoding, epub_maker=args.epub_maker)
     except ValueError as exc:
         ap.error(str(exc))
     inputs = args.input
