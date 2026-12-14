@@ -428,7 +428,7 @@ def test_russian_window_texts(monkeypatch):
     assert not missing
     assert fb2_i18n.tr("Convert") == "Convert"  # English unless Russian is chosen
     monkeypatch.setattr(fb2_i18n, "language", "ru")
-    assert fb2_i18n.tr("Converting book {number} of {total}…", number=2, total=5) == "Преобразование книги 2 из 5…"
+    assert fb2_i18n.tr("Converting book {number} of {total}…", number=2, total=5) == "Конвертирование книги 2 из 5…"
 
 
 @pytest.mark.parametrize("english, russian", [
@@ -442,6 +442,11 @@ def test_russian_window_texts(monkeypatch):
      "Для формата PDF нужна программа LibreOffice, а она не найдена. Она бесплатная: "
      "https://www.libreoffice.org/download/"),
     ("x.fb2 is not a valid FB2 file: bad tag, line 3", "x.fb2 — неправильный файл FB2: bad tag, line 3"),
+    ("A Word file can only be converted to FB2; the result's name must end in .fb2.",
+     "Файл Word можно конвертировать только в FB2; имя результата должно оканчиваться на .fb2."),
+    ('Picture "a.emf" is a drawing in a format that FB2 cannot hold (such as EMF or WMF), so it was left out.',
+     "Рисунок «a.emf» — это рисунок в формате, который FB2 не поддерживает (например, EMF или WMF), "
+     "поэтому он пропущен."),
     ("Something new", "Something new"),
 ])
 def test_russian_messages(monkeypatch, english, russian):
@@ -664,3 +669,170 @@ def test_builtin_epub_without_pictures_or_title_page(tmp_path):
 
 def test_epub_maker_is_libreoffice_by_default():
     assert m.Options().epub_maker == "libreoffice" and m.Options().text_encoding == "utf-8"
+
+
+# ---------- 0.9.0: Word to FB2, remembered folder and format ----------
+FB = "{http://www.gribuser.ru/xml/fictionbook/2.0}"
+HREF = "{http://www.w3.org/1999/xlink}href"
+
+
+def word_to_fb2(tmp_path, doc, name="doc.docx"):
+    src = tmp_path / name
+    doc.save(src)
+    report = []
+    out = m.convert_file(src, m.default_output(src), report=report)
+    assert out.suffix == ".fb2"
+    import xml.etree.ElementTree as ET
+    return ET.parse(out).getroot(), report
+
+
+def check_sections(el):
+    """The FB2 rule: a section holds either subsections or text, and no empty sections."""
+    for sec in el.iter(FB + "section"):
+        kinds = {c.tag for c in sec} - {FB + "title", FB + "epigraph", FB + "image", FB + "annotation"}
+        assert kinds, "empty section"
+        assert not (FB + "section" in kinds and len(kinds) > 1), "section mixes text and subsections"
+
+
+def rich_document():
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
+    doc = Document()
+    doc.core_properties.title = "Пробный документ"
+    doc.core_properties.author = "Иван Сергеевич Тургенев; Lev Tester"
+    doc.core_properties.comments = "Аннотация."
+    doc.add_paragraph("Пробный документ", style="Title")
+    doc.add_paragraph("Вступление.")
+    doc.add_heading("Первая глава", 1)
+    doc.add_paragraph("Эпиграф.", style="Quote")
+    doc.add_paragraph("Автор", style="Quote").alignment = WD_ALIGN_PARAGRAPH.RIGHT
+    p = doc.add_paragraph("Текст, ")
+    p.add_run("жирный").bold = True
+    p.add_run(", ")
+    p.add_run("курсив").italic = True
+    p.add_run().add_break()
+    p.add_run("вторая строка. Ссылка: ")
+    rid = doc.part.relate_to("https://example.org/",
+                             "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink",
+                             is_external=True)
+    link = OxmlElement("w:hyperlink")
+    link.set(qn("r:id"), rid)
+    run = OxmlElement("w:r")
+    t = OxmlElement("w:t")
+    t.text = "пример"
+    run.append(t)
+    link.append(run)
+    p._p.append(link)
+    for text in ("Яблоки", "Груши"):
+        doc.add_paragraph(text, style="List Bullet")
+    doc.add_heading("Подраздел", 2)
+    buf = io.BytesIO(png(4, 4))
+    doc.add_picture(buf)
+    doc.add_paragraph("Подпись.")
+    doc.add_heading("Вторая глава", 1)
+    table = doc.add_table(rows=2, cols=2)
+    table.cell(0, 0).merge(table.cell(0, 1)).text = "Шапка"
+    table.cell(1, 0).text, table.cell(1, 1).text = "1", "2"
+    return doc
+
+
+def test_word_to_fb2(tmp_path):
+    root, report = word_to_fb2(tmp_path, rich_document())
+    assert report == []
+    info = root.find(f"{FB}description/{FB}title-info")
+    assert info.findtext(f"{FB}book-title") == "Пробный документ"
+    assert [a.findtext(f"{FB}last-name") for a in info.findall(f"{FB}author")] == ["Тургенев", "Tester"]
+    assert info.find(f"{FB}author/{FB}middle-name").text == "Сергеевич"
+    assert info.findtext(f"{FB}lang") == "ru" and info.findtext(f"{FB}annotation/{FB}p") == "Аннотация."
+    body = root.find(f"{FB}body")
+    assert body.findtext(f"{FB}title/{FB}p") == "Пробный документ"
+    check_sections(body)
+    texts = ["".join(p.itertext()) for p in body.iter(FB + "p")]
+    assert "Вступление." in texts and "• Яблоки" in texts and "вторая строка. Ссылка: пример" in texts
+    epigraph = body.find(f".//{FB}epigraph")
+    assert epigraph.findtext(f"{FB}p") == "Эпиграф." and epigraph.findtext(f"{FB}text-author") == "Автор"
+    assert body.find(f".//{FB}strong").text == "жирный" and body.find(f".//{FB}emphasis").text == "курсив"
+    assert body.find(f".//{FB}a").get(HREF) == "https://example.org/"
+    assert body.find(f".//{FB}td").get("colspan") == "2"
+    image = body.find(f".//{FB}image")
+    binary = root.find(f"{FB}binary")
+    assert image.get(HREF) == "#" + binary.get("id") and binary.get("content-type") == "image/png"
+
+
+def test_word_template_texts_are_left_out(tmp_path):
+    doc = Document()  # python-docx fills in author "python-docx" and comments "generated by python-docx"
+    doc.add_paragraph("Text.")
+    root, report = word_to_fb2(tmp_path, doc)
+    info = root.find(f"{FB}description/{FB}title-info")
+    assert info.find(f"{FB}annotation") is None
+    assert "python-docx" not in "".join(info.find(f"{FB}author").itertext())
+
+
+def test_fb2_to_word_and_back(tmp_path):
+    src = tmp_path / "book.fb2"
+    src.write_text(book_with_details(), encoding="utf-8")
+    m.convert_file(src, tmp_path / "book.docx", options=m.Options(info_page=True))
+    report = []
+    out = m.convert_file(tmp_path / "book.docx", tmp_path / "back.fb2", report=report)
+    root = m.load_book(out)
+    info = m.book_info(root)
+    assert info["title"] == "Book" and info["series"] == "Образцы" and info["number"] == "7"
+    assert info["translators"] == ["Пётр Переводов"]
+    assert info["publish"] == {"publisher": "Пример", "city": "Москва", "year": "2026", "isbn": "978-5"}
+    assert [p.text for p in info["annotation"]] == ["First line. Second line."]
+    check_sections(root.find(f"{FB}body"))
+    assert root.find(f"{FB}description/{FB}title-info/{FB}coverpage") is not None
+    # The book's own table of contents and information page are not repeated in the text.
+    text = "".join(root.find(f"{FB}body").itertext())
+    assert "Серия:" not in text and "Содержание" not in text
+
+
+def test_word_footnotes_become_notes(tmp_path):
+    src = tmp_path / "book.fb2"
+    src.write_text(fb2(NOTES_BOOK, NOTE), encoding="utf-8")
+    m.convert_file(src, tmp_path / "book.docx")
+    out = m.convert_file(tmp_path / "book.docx", tmp_path / "back.fb2")
+    root = m.load_book(out)
+    link = root.find(f".//{FB}a[@type='note']")
+    notes = root.findall(f"{FB}body")[1]
+    assert notes.get("name") == "notes" and link.get(HREF) == "#" + notes.find(f"{FB}section").get("id")
+    assert "The note." in "".join(notes.itertext())
+
+
+@pytest.mark.parametrize("name, data, message", [
+    ("old.doc", b"\xd0\xcf\x11\xe0", "save it as .docx"),
+    ("broken.docx", b"not a zip", "is not a valid Word file"),
+])
+def test_unreadable_word_files(tmp_path, name, data, message):
+    src = tmp_path / name
+    src.write_bytes(data)
+    with pytest.raises(m.ConversionError, match=message):
+        m.convert_file(src, tmp_path / "out.fb2")
+
+
+def test_word_file_only_becomes_fb2(tmp_path):
+    src = tmp_path / "doc.docx"
+    Document().save(src)
+    assert m.default_output(src, "pdf") == tmp_path / "doc.fb2"
+    with pytest.raises(m.ConversionError, match="only be converted to FB2"):
+        m.convert_file(src, tmp_path / "doc.txt")
+
+
+def test_many_books_with_word_files(tmp_path):
+    (tmp_path / "a.fb2").write_text(fb2("<section><p>x</p></section>"), encoding="utf-8")
+    Document().save(tmp_path / "b.docx")
+    plan = m.plan_batch(m.find_books([tmp_path / "a.fb2", tmp_path / "b.docx"]), tmp_path / "out", "txt")
+    assert [out.name for _, out, _ in plan] == ["a.txt", "b.fb2"]
+    # A folder is searched for FB2 books only, so earlier Word results are not converted back.
+    assert m.find_books([tmp_path]) == [tmp_path / "a.fb2"]
+
+
+def test_settings_are_kept_together(monkeypatch, tmp_path):
+    import fb2_i18n
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    assert fb2_i18n.load_settings() == {}
+    assert fb2_i18n.save_language("ru")
+    assert fb2_i18n.save_settings(format="pdf", input_folder="C:\\Books")
+    assert fb2_i18n.load_settings() == {"language": "ru", "format": "pdf", "input_folder": "C:\\Books"}
+    monkeypatch.setattr(fb2_i18n, "language", "en")

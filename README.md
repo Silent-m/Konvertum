@@ -1,6 +1,6 @@
 # FB2 to DOCX
 
-A small tool that converts FictionBook 2 (`.fb2`) e-books to Microsoft Word (`.docx`), RTF or PDF documents, to EPUB e-books, or to plain text (`.txt`). It has a command line and a simple window interface.
+A small tool that converts FictionBook 2 (`.fb2`) e-books to Microsoft Word (`.docx`), RTF or PDF documents, to EPUB e-books, or to plain text (`.txt`). It also turns Word (`.docx`) files into FB2 books. It has a command line and a simple window interface.
 
 ## Download
 
@@ -32,6 +32,7 @@ python fb2_to_docx.py book.fb2 out/my.docx    # explicit output path
 python fb2_to_docx.py book.fb2 book.pdf       # the output extension sets the format
 python fb2_to_docx.py book.fb2 book.epub      # e-book for readers and phones
 python fb2_to_docx.py book.fb2 book.txt       # plain text
+python fb2_to_docx.py story.docx             # Word file to story.fb2
 python fb2_to_docx.py -f rtf book.fb2         # writes book.rtf
 python fb2_to_docx.py --no-footnotes book.fb2  # notes stay a section at the end
 python fb2_to_docx.py --no-toc book.fb2        # no table of contents
@@ -67,6 +68,19 @@ The information page comes after the cover and before the title. Its labels (Ser
 
 Plain text (`.txt`) holds the title and authors, then the text, one line per paragraph, with blank lines around headings and between stanzas. Quotes are indented, table cells are separated by ` | `, and notes come at the end as `[1] text`, marked `[1]` in the text. `--encoding` chooses the encoding: `utf-8` (the default), `utf-8-bom` (UTF-8 with a signature that old Windows programs such as Notepad before 2019 need), `windows-1251`, `koi8-r` or `utf-16`. Lines end with Windows line breaks. Characters that the chosen encoding cannot hold become `?`, and the converter says how many different ones were replaced.
 
+#### Word to FB2
+
+A Word file (`.docx`) is converted the other way, to an FB2 book named like the Word file. None of the settings apply to it.
+
+- Headings (Word's Heading 1, Heading 2 and so on) become the book's chapters and sections, nested by level. Text before the first heading becomes an untitled first section.
+- Bold, italic, struck-out, raised and lowered text, monospaced text, web links and links inside the document are kept.
+- Word footnotes and endnotes become FB2 notes, numbered [1], [2] and so on.
+- Pictures are kept; GIF, BMP, TIFF and WebP pictures are turned into PNG. A picture that stands before any text becomes the cover.
+- Tables are kept, with joined cells. Quotes (Word's Quote style) become quotes, or epigraphs when they come right after a heading; a right-aligned line in a quote becomes its author. Text boxes are placed after the paragraph that holds them.
+- Lists keep their bullets and numbers as text.
+- The book's title, authors, language and annotation come from the Word file's details (**File > Info** in Word). If the details have no title, a Title-style paragraph at the start is used, and failing that the file name. Several authors are separated with `;` or `,`.
+- A Word file made by this program from an FB2 book comes back without its table of contents, title page and book information page, and the series, translator and publisher go back into the book's details.
+
 #### Many books at once
 
 Give several books, or a folder (its subfolders are included). Each result is named by a pattern built from the book's own details:
@@ -85,13 +99,13 @@ The pattern fields are `{title}`, `{author}` (last and first name of the first a
 python fb2_gui.py
 ```
 
-Choose the input file and the output format (DOCX, RTF, PDF, EPUB or TXT). Then pick where to save the result, or keep the suggested path, and click **Convert**.
+Choose the input file and the output format (DOCX, RTF, PDF, EPUB or TXT). Then pick where to save the result, or keep the suggested path, and click **Convert**. A Word file (`.docx`) can be chosen too: it always becomes an FB2 book, so the format buttons are greyed out while it is chosen.
 
-To convert many books at once, choose several files with **Files…**, or a whole folder with **Folder…**, then choose the output folder. If some results already exist, the program asks whether to replace them or keep them.
+To convert many books at once, choose several files with **Files…**, or a whole folder with **Folder…**, then choose the output folder. A folder is searched for FB2 books only, not for Word files, so that earlier results are not converted back. If some results already exist, the program asks whether to replace them or keep them.
 
 The **Settings** menu, next to **Help**, holds the choices described above: how many heading levels the table of contents lists, which headings start a new page, leaving out pictures or the cover and title page, blue underlined contents links, the information page and the cover thumbnail. Under **Page and text** it sets the font, the font size, the margins and the paper size. Under **EPUB and TXT files** it chooses who makes EPUB files (LibreOffice, as before, or this program itself) and the encoding of TXT files. It also sets how the results are named when many books are converted at once: the same name as the book file (the default), a folder for each author with the titles inside, "Author - Title", or a folder for each series. All settings start the same as version 0.5.0.
 
-Settings also has **Window language**: English (the default) or Russian. The window changes at once, and the program remembers the choice for the next start, in `%APPDATA%\FB2Converter\settings.json` on Windows or `~/.config/FB2Converter/settings.json` on Linux. That file is only written when you change the language. In Russian, **Help > Readme** shows the Russian version of this Readme (`README.ru.md`). The book itself is not translated.
+Settings also has **Window language**: English (the default) or Russian. The window changes at once, and the program remembers the choice for the next start, in `%APPDATA%\FB2Converter\settings.json` on Windows or `~/.config/FB2Converter/settings.json` on Linux. The same file keeps the format and the folders of the last successful conversion: at the next start that format is already chosen, **Files…** and **Folder…** open in the folder of the last books, and **Save as…** opens where the last result was saved. The first time, and until a conversion succeeds, everything is as before: DOCX is chosen and the dialogs open in their usual place. Nothing is written to that file until you change the language or a conversion succeeds. In Russian, **Help > Readme** shows the Russian version of this Readme (`README.ru.md`). The book itself is not translated.
 
 If you choose RTF or PDF and LibreOffice is not installed, the window says so and offers to open the LibreOffice download page. If you choose EPUB and LibreOffice is not installed, the window offers to make EPUB files with this program itself instead.
 
@@ -163,6 +177,7 @@ Body paragraphs (`p`), including those in quotes and notes, are justified. Headi
 - RTF and PDF files, and EPUB files unless made by this program itself, are created from the DOCX output by LibreOffice, so their layout follows LibreOffice's rendering.
 - EPUB files made by this program itself leave the page size, margins, page breaks and font size to the e-book reader. The information page is included; the Explorer cover picture is for DOCX files only.
 - TXT files have no pictures, and bold or italic text becomes plain text.
+- Word to FB2: Word drawings (shapes, charts, SmartArt) and EMF or WMF pictures are left out, and the converter says so. Comments, headers, footers, page layout, fonts, colours and underlining are not kept. Old `.doc` files and files saved as "Strict Open XML" cannot be read; save them in Word as an ordinary `.docx` first. The book's genre is set to "unrecognised"; change it in an FB2 editor if you like.
 - Books with structural errors, such as a tag that is never closed, cannot be converted. Smaller faults are repaired: a wrong or missing encoding line, a stray `&`, web-page character codes such as `&nbsp;`, and invisible control characters. The converter says what it repaired.
 
 ## Tests

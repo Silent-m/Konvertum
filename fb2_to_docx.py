@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Convert FB2 (FictionBook 2) books to DOCX, RTF, PDF or EPUB.
+"""Convert FB2 (FictionBook 2) books to DOCX, RTF, PDF, EPUB or TXT, and Word files to FB2.
 
-RTF, PDF and EPUB output require LibreOffice.
+RTF and PDF output require LibreOffice, and EPUB output too unless the built-in maker is chosen.
 
 Usage:
     python fb2_to_docx.py book.fb2 [output.docx|output.rtf|output.pdf|output.epub|output.txt]
     python fb2_to_docx.py -f pdf book.fb2
+    python fb2_to_docx.py book.docx [output.fb2]
     python fb2_to_docx.py books/ -o converted --names "{last} {first}\\{title}"
 """
 import argparse
@@ -33,7 +34,7 @@ from docx.oxml.ns import nsdecls, qn
 from docx.shared import Cm, Inches, RGBColor
 from docx.text.paragraph import Paragraph
 
-__version__ = "0.8.0"
+__version__ = "0.9.0"
 FORMATS = ("docx", "rtf", "pdf", "epub", "txt")
 TEXT_ENCODINGS = ("utf-8", "utf-8-bom", "windows-1251", "koi8-r", "utf-16")  # for .txt output
 EPUB_MAKERS = ("libreoffice", "builtin")
@@ -989,10 +990,21 @@ def parse_fb2(raw, report=None):
         return root
 
 
+def is_word(src):
+    """True for a Word file, which is converted the other way, to FB2."""
+    return Path(src).suffix.lower() in (".docx", ".doc")
+
+
+def output_format(src, fmt):
+    """The format of the result for src: FB2 for a Word file, otherwise fmt."""
+    return "fb2" if is_word(src) else fmt
+
+
 def default_output(src, fmt="docx"):
-    """Output path next to src, without the .fb2/.zip extensions."""
+    """Output path next to src, without the .fb2/.zip (or .docx) extensions."""
     src = Path(src)
-    return src.with_name(re.sub(r"(\.fb2)?(\.zip)?$", "", src.name, flags=re.I) + "." + fmt)
+    fmt = output_format(src, fmt)
+    return src.with_name(re.sub(r"(\.fb2)?(\.zip)?$|\.docx?$", "", src.name, count=1, flags=re.I) + "." + fmt)
 
 
 def find_soffice():
@@ -1020,8 +1032,20 @@ def load_book(src, report=None):
         raise ConversionError(f"{src} is not a valid FB2 file: {exc}") from exc
 
 
+def word_book(src):
+    """(FB2 tree, warnings) made from the Word file src."""
+    from docx_to_fb2 import DocxError, docx_book
+    try:
+        return docx_book(src, __version__, INFO_LABELS)
+    except DocxError as exc:
+        raise ConversionError(str(exc)) from exc
+    except OSError as exc:
+        raise ConversionError(f"Cannot read {src}: {exc}") from exc
+
+
 def convert_file(src, out, footnotes=True, toc=True, report=None, options=None, root=None):
     """Convert src (.fb2 or .fb2.zip) to out; the format follows out's extension.
+    A Word file (.docx) is converted the other way, to an FB2 file; options do not apply to it.
 
     If report is a list, plain-language warnings (such as pictures left out) are added to it.
 
@@ -1035,6 +1059,18 @@ def convert_file(src, out, footnotes=True, toc=True, report=None, options=None, 
     if out.exists() and out.resolve() == src.resolve():
         raise ConversionError("The output file must not be the input file.")
     fmt = out.suffix.lower().lstrip(".")
+    if is_word(src):
+        if fmt != "fb2":
+            raise ConversionError("A Word file can only be converted to FB2; the result's name must end in .fb2.")
+        root, warnings = word_book(src)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        from docx_to_fb2 import write_fb2
+        write_fb2(root, out)
+        for message in warnings:
+            print(f"Warning: {message}", file=sys.stderr)
+        if report is not None:
+            report.extend(warnings)
+        return out
     if fmt not in FORMATS:
         raise ConversionError(f"Unsupported output format {out.suffix!r}; use .docx, .rtf, .pdf, .epub or .txt")
     if root is None:
@@ -1178,15 +1214,20 @@ def plan_batch(books, out_dir, fmt, pattern="{file}"):
     plan, taken = [], set()
     for src in map(Path, books):
         base = Path(out_dir) if out_dir else src.parent
+        fmt_here = output_format(src, fmt)
         try:
-            rel = name_from_pattern(pattern, src, book_info(load_book(src)))
+            if is_word(src):
+                root = word_book(src)[0]
+            else:
+                root = load_book(src)
+            rel = name_from_pattern(pattern, src, book_info(root))
         except ConversionError as exc:
             plan.append((src, None, exc))
             continue
-        out = base / rel.with_name(rel.name + "." + fmt)
+        out = base / rel.with_name(rel.name + "." + fmt_here)
         n = 2
         while str(out).lower() in taken or out.resolve() == src.resolve():
-            out = base / rel.with_name(f"{rel.name} ({n}).{fmt}")
+            out = base / rel.with_name(f"{rel.name} ({n}).{fmt_here}")
             n += 1
         taken.add(str(out).lower())
         plan.append((src, out, None))
@@ -1220,12 +1261,13 @@ def levels(text):
 
 def main():
     ap = argparse.ArgumentParser(
-        description="Convert FB2 books to DOCX, RTF, PDF or EPUB",
+        description="Convert FB2 books to DOCX, RTF, PDF, EPUB or TXT, and Word (.docx) files to FB2",
         epilog="One book: fb2_to_docx.py book.fb2 [output.docx]. Many books: give several files "
                "or folders, and optionally -o FOLDER and --names PATTERN.")
     ap.add_argument("input", nargs="+",
-                    help="input .fb2 or .fb2.zip file(s) or folder(s); for one book, an output "
-                         "file may follow, whose extension (.docx, .rtf, .pdf, .epub or .txt) sets the format")
+                    help="input .fb2 or .fb2.zip file(s) or folder(s), or .docx file(s) to make FB2 books; "
+                         "for one book, an output file may follow, whose extension (.docx, .rtf, .pdf, .epub "
+                         "or .txt) sets the format")
     ap.add_argument("-f", "--format", choices=FORMATS, default=None,
                     help="output format when no output file is given (default: docx)")
     ap.add_argument("-o", "--out-dir", help="folder for the results when converting many books "
@@ -1277,7 +1319,7 @@ def main():
         ap.error(str(exc))
     inputs = args.input
     single_out = None
-    if (len(inputs) == 2 and Path(inputs[1]).suffix.lower().lstrip(".") in FORMATS
+    if (len(inputs) == 2 and Path(inputs[1]).suffix.lower().lstrip(".") in FORMATS + ("fb2",)
             and not Path(inputs[0]).is_dir() and not Path(inputs[1]).is_dir() and not args.out_dir):
         inputs, single_out = inputs[:1], Path(inputs[1])
     if len(inputs) == 1 and not Path(inputs[0]).is_dir() and not args.out_dir:

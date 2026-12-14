@@ -25,10 +25,10 @@ RU = {
     "Output folder:": "Папка результатов:",
     "Save as…": "Сохранить как…",
     "Choose…": "Выбрать…",
-    "Convert": "Преобразовать",
+    "Convert": "Конвертировать",
     # settings window
     "{title} – Settings": "{title} – Настройки",
-    "The converted book": "Преобразованная книга",
+    "The converted book": "Конвертированная книга",
     "Levels in the table of contents:": "Уровней в оглавлении:",
     "Start on a new page:": "С новой страницы:",
     "All": "Все",
@@ -72,7 +72,7 @@ RU = {
     "It needs no LibreOffice.":
         "В Настройках выбрано создавать EPUB с помощью LibreOffice, но LibreOffice на этом "
         "компьютере не установлен.\n\nСоздавать EPUB самой программой? LibreOffice для этого не нужен.",
-    "When converting many books at once": "При преобразовании нескольких книг сразу",
+    "When converting many books at once": "При конвертировании сразу нескольких книг",
     "Name the results:": "Имена результатов:",
     "Same name as the book file": "Как у файла книги",
     "Author folder, then the title": "Папка автора, в ней название",
@@ -81,7 +81,7 @@ RU = {
     "war_and_peace.fb2 becomes war_and_peace.docx": "voyna_i_mir.fb2 станет voyna_i_mir.docx",
     "For example: {example}": "Например: {example}",
     "Window language:": "Язык окна:",
-    "These settings apply to the next conversion.": "Настройки действуют при следующем преобразовании.",
+    "These settings apply to the next conversion.": "Настройки действуют при следующем конвертировании.",
     "Close": "Закрыть",
     # other windows and dialogs
     "{title} – Readme": "{title} – Описание",
@@ -89,6 +89,10 @@ RU = {
     "About {title}": "О программе {title}",
     "Choose one or more FB2 files": "Выберите один или несколько файлов FB2",
     "FictionBook files": "Книги FictionBook",
+    "Books and Word files": "Книги и файлы Word",
+    "Word files (become FB2 books)": "Файлы Word (станут книгами FB2)",
+    "Ready. A Word file becomes an FB2 book.": "Готово к работе. Файл Word станет книгой FB2.",
+    "FB2 book": "Книга FB2",
     "All files": "Все файлы",
     "Choose a folder with FB2 books (subfolders are included)":
         "Выберите папку с книгами FB2 (вложенные папки тоже)",
@@ -101,15 +105,15 @@ RU = {
     "Ready. The names of the results can be chosen in Settings.":
         "Готово к работе. Имена результатов выбираются в Настройках.",
     "Reading the books…": "Чтение книг…",
-    "Converting…": "Преобразование…",
-    "Converting book {number} of {total}…": "Преобразование книги {number} из {total}…",
-    "Converting {total} books…": "Преобразование книг: {total}…",
+    "Converting…": "Конвертирование…",
+    "Converting book {number} of {total}…": "Конвертирование книги {number} из {total}…",
+    "Converting {total} books…": "Конвертирование книг: {total}…",
     "Saved {path}": "Сохранено: {path}",
     "Saved {path} (see the notes)": "Сохранено: {path} (см. замечания)",
-    "Conversion failed.": "Преобразование не удалось.",
-    "Nothing was converted.": "Ничего не преобразовано.",
+    "Conversion failed.": "Конвертирование не удалось.",
+    "Nothing was converted.": "Ничего не конвертировано.",
     "{done} converted, {kept} kept, {failed} failed.":
-        "Преобразовано: {done}, оставлено: {kept}, не удалось: {failed}.",
+        "Конвертировано: {done}, оставлено: {kept}, не удалось: {failed}.",
     # messages
     "{format} needs the free program LibreOffice, which is not installed on this computer.\n\n"
     "Open the LibreOffice download page?":
@@ -121,16 +125,16 @@ RU = {
     "{existing} of the {total} results already exist, for example:\n{path}\n\n"
     "Yes: replace them.\nNo: keep them and convert only the others.\nCancel: convert nothing.":
         "{existing} из {total} результатов уже есть, например:\n{path}\n\n"
-        "Да: заменить их.\nНет: оставить их и преобразовать только остальные.\n"
-        "Отмена: ничего не преобразовывать.",
-    "1 book was converted.": "Преобразована 1 книга.",
-    "{count} books were converted.": "Преобразовано книг: {count}.",
+        "Да: заменить их.\nНет: оставить их и конвертировать только остальные.\n"
+        "Отмена: ничего не конвертировать.",
+    "1 book was converted.": "Конвертирована 1 книга.",
+    "{count} books were converted.": "Конвертировано книг: {count}.",
     "The first one: {path}": "Первая: {path}",
     "{count} of the results already existed and were kept.":
         "Уже были и оставлены без изменений: {count}.",
-    "1 book could not be converted:": "Не удалось преобразовать 1 книгу:",
-    "{count} books could not be converted:": "Не удалось преобразовать книг: {count}:",
-    "The book was converted, with these notes:": "Книга преобразована, с такими замечаниями:",
+    "1 book could not be converted:": "Не удалось конвертировать 1 книгу:",
+    "{count} books could not be converted:": "Не удалось конвертировать книг: {count}:",
+    "The book was converted, with these notes:": "Книга конвертирована, с такими замечаниями:",
     "…and {count} more.": "…и ещё {count}.",
 }
 
@@ -143,9 +147,13 @@ PICTURE_PROBLEMS = {
     "is damaged or in an unknown format, so it was left out.":
         "повреждён или в неизвестном формате, поэтому он пропущен.",
     "is an SVG drawing, which cannot be converted, so it was left out.":
-        "— это рисунок SVG, его нельзя преобразовать, поэтому он пропущен.",
+        "— это рисунок SVG, его нельзя конвертировать, поэтому он пропущен.",
     "is in a format that Word cannot show, so it was left out.":
         "в формате, который Word не показывает, поэтому он пропущен.",
+    "is not stored in the Word file, so it was left out.":
+        "не хранится в файле Word, поэтому он пропущен.",
+    "is a drawing in a format that FB2 cannot hold (such as EMF or WMF), so it was left out.":
+        "— это рисунок в формате, который FB2 не поддерживает (например, EMF или WMF), поэтому он пропущен.",
     "is cut off in the book file; the part that is there is shown.":
         "обрезан в файле книги; показана сохранившаяся часть.",
     "is far too large (more than 80 million pixels), so it was left out for safety.":
@@ -168,10 +176,10 @@ ERRORS = [
      r"Для формата \1 нужна программа LibreOffice, а она не найдена. Она бесплатная: \2"),
     (r"Cannot read (.+?): (.*)", r"Не удаётся прочитать \1: \2"),
     (r"(.+) is not a valid FB2 file: (.*)", r"\1 — неправильный файл FB2: \2"),
-    (r"(.+) is nested too deeply to convert\.", r"\1: слишком глубокая вложенность, преобразовать нельзя."),
+    (r"(.+) is nested too deeply to convert\.", r"\1: слишком глубокая вложенность, конвертировать нельзя."),
     (r"The output file must not be the input file\.", "Результат не может быть тем же файлом, что и книга."),
     (r"No \.fb2 file found inside (.+)", r"Внутри \1 нет файла .fb2"),
-    (r"(.+) is too large to convert", r"\1: слишком большой файл, преобразовать нельзя"),
+    (r"(.+) is too large to convert", r"\1: слишком большой файл, конвертировать нельзя"),
     (r"Unsupported output format (.+); use \.docx, \.rtf, \.pdf, \.epub or \.txt",
      r"Неподдерживаемый формат результата \1; используйте .docx, .rtf, .pdf, .epub или .txt"),
     (r"Some characters cannot be written in (\S+) \((\d+) different ones\) and became \"\?\"\. "
@@ -179,6 +187,17 @@ ERRORS = [
      r"Некоторые символы нельзя записать в кодировке \1 (разных: \2), они заменены на «?». "
      r"Выберите UTF-8, чтобы сохранить все символы."),
     (r"LibreOffice failed: (.*)", r"Ошибка LibreOffice: \1"),
+    (r"A Word file can only be converted to FB2; the result's name must end in \.fb2\.",
+     "Файл Word можно конвертировать только в FB2; имя результата должно оканчиваться на .fb2."),
+    (r"(.+) is not a valid Word file: (.*)", r"\1 — неправильный файл Word: \2"),
+    (r"(.+) is saved as \"Strict Open XML\", which cannot be read\. Open it in Word and save it as an "
+     r"ordinary Word document \(\.docx\) first\.",
+     r"\1 сохранён в формате «Strict Open XML», который не читается. Откройте его в Word и сохраните "
+     r"как обычный документ Word (.docx)."),
+    (r"Old Word \.doc files cannot be read\. Open the file in Word and save it as \.docx first\.",
+     "Старые файлы Word .doc не читаются. Откройте файл в Word и сохраните его как .docx."),
+    (r"A chart or shape drawn in Word cannot be converted, so it was left out\.",
+     "Диаграмму или фигуру, нарисованную в Word, конвертировать нельзя, поэтому она пропущена."),
     (r"LibreOffice could not create the (\S+) file\. ?(.*)", r"LibreOffice не смог создать файл \1. \2"),
 ]
 
@@ -228,18 +247,30 @@ def load_language():
     return language
 
 
-def save_language(code):
-    """Remember the window language for the next start; returns False if it could not be saved."""
-    global language
-    language = code
+def load_settings():
+    """Everything saved in the settings file; empty if there is none."""
+    try:
+        data = json.loads(settings_file().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def save_settings(**values):
+    """Add values to the settings file; returns False if it could not be saved."""
     path = settings_file()
     try:
-        data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-        if not isinstance(data, dict):
-            data = {}
-        data["language"] = code
+        data = load_settings()
+        data.update(values)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
         return True
     except (OSError, ValueError):
         return False
+
+
+def save_language(code):
+    """Remember the window language for the next start; returns False if it could not be saved."""
+    global language
+    language = code
+    return save_settings(language=code)

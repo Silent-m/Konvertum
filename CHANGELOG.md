@@ -4,6 +4,17 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses [Semantic Versioning](https://semver.org/).
 
+## [0.9.0]
+
+### Added
+- Word to FB2: choose a Word file (`.docx`), and it becomes an FB2 book with the same name (on the command line: `fb2_to_docx.py story.docx`). Headings become chapters and sections, footnotes and endnotes become notes, and pictures, tables (with joined cells), quotes, links, lists and bold or italic text are kept. The title, authors, language and annotation come from the Word file's details. The FB2 books it writes pass the official FB2 schema check. A Word file made by this program from an FB2 book comes back without its table of contents, title page and book information page.
+- The window remembers the format and the folders of the last successful conversion: at the next start that format is already chosen, and the file dialogs open in the last folders. The first time everything is as before.
+- A ready-made Linux program (`fb2converter`) on the download page, next to the Windows one.
+- Russian versions of all the new window texts and messages.
+
+### Changed
+- Russian texts say «конвертировать» instead of «преобразовать» throughout.
+
 ## [0.8.0]
 
 ### Added

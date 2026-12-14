@@ -15,7 +15,7 @@ import fb2_i18n
 from fb2_i18n import LANGUAGES, message, tr
 from fb2_to_docx import (
     ALL_LEVELS, DEFAULT_FONT_SIZE, FORMATS, LIBREOFFICE_URL, Options, __version__, convert_file, convert_many,
-    default_output, find_books, find_soffice, plan_batch)
+    default_output, find_books, find_soffice, is_word, plan_batch)
 
 TITLE = "FB2 Converter"
 TOC_CHOICES = {"1": 1, "2": 2, "3": 3, "All": ALL_LEVELS}
@@ -109,7 +109,11 @@ class App:
         root.resizable(True, False)
         self.src = tk.StringVar()
         self.out = tk.StringVar()
-        self.fmt = tk.StringVar(value="docx")
+        # The format and folders of the last conversion, remembered between starts.
+        saved = fb2_i18n.load_settings()
+        self.fmt = tk.StringVar(value=saved.get("format") if saved.get("format") in FORMATS else "docx")
+        self.input_dir = saved.get("input_folder") if isinstance(saved.get("input_folder"), str) else None
+        self.output_dir = saved.get("output_folder") if isinstance(saved.get("output_folder"), str) else None
         self.names = tk.StringVar(value=next(iter(NAME_CHOICES)))
         self.toc_levels = tk.StringVar(value="3")
         self.breaks = tk.StringVar(value="Never")
@@ -165,9 +169,12 @@ class App:
         ttk.Label(frame, text=tr("Format:")).grid(row=1, column=0, sticky="w", pady=5)
         formats = ttk.Frame(frame)
         formats.grid(row=1, column=1, sticky="w", padx=5)
+        self.format_buttons = []
         for fmt in FORMATS:
-            ttk.Radiobutton(formats, text=fmt.upper(), value=fmt, variable=self.fmt,
-                            command=self.format_changed).pack(side="left", padx=(0, 10))
+            button = ttk.Radiobutton(formats, text=fmt.upper(), value=fmt, variable=self.fmt,
+                                     command=self.format_changed)
+            button.pack(side="left", padx=(0, 10))
+            self.format_buttons.append(button)
 
         self.out_label = ttk.Label(frame, text=tr("Output:"))
         self.out_label.grid(row=3, column=0, sticky="w")
@@ -328,10 +335,17 @@ class App:
         sources = self.chosen()
         return len(sources) > 1 or any(p.is_dir() for p in sources)
 
+    def word_only(self):
+        """True when every chosen file is a Word file, which always becomes an FB2 book."""
+        sources = self.chosen()
+        return bool(sources) and all(is_word(p) for p in sources)
+
     def update_mode(self):
         batch = self.is_batch()
         self.out_label.config(text=tr("Output folder:") if batch else tr("Output:"))
         self.out_button.config(text=tr("Choose…") if batch else tr("Save as…"))
+        for button in self.format_buttons:  # the format does not apply to Word files
+            button.state(["disabled"] if self.word_only() else ["!disabled"])
 
     def set_sources(self, sources):
         self.sources = sources
@@ -347,20 +361,21 @@ class App:
             self.status.set(tr("Ready. The names of the results can be chosen in Settings."))
         else:
             self.out.set(str(default_output(sources[0], self.fmt.get())))
-            self.status.set(tr("Ready."))
+            self.status.set(tr("Ready. A Word file becomes an FB2 book.") if is_word(sources[0]) else tr("Ready."))
         self.update_mode()
 
     def pick_input(self):
         paths = filedialog.askopenfilenames(
-            title=tr("Choose one or more FB2 files"), parent=self.root,
-            filetypes=[(tr("FictionBook files"), "*.fb2 *.zip"), (tr("All files"), "*.*")],
+            title=tr("Choose one or more FB2 files"), parent=self.root, initialdir=self.start_dir(self.input_dir),
+            filetypes=[(tr("Books and Word files"), "*.fb2 *.zip *.docx"), (tr("FictionBook files"), "*.fb2 *.zip"),
+                       (tr("Word files (become FB2 books)"), "*.docx"), (tr("All files"), "*.*")],
         )
         if paths:
             self.set_sources([Path(p) for p in paths])
 
     def pick_folder(self):
         path = filedialog.askdirectory(title=tr("Choose a folder with FB2 books (subfolders are included)"),
-                                       parent=self.root)
+                                       parent=self.root, initialdir=self.start_dir(self.input_dir))
         if path:
             self.set_sources([Path(path)])
 
@@ -381,29 +396,32 @@ class App:
                 webbrowser.open(LIBREOFFICE_URL)
             self.fmt.set("docx")
             fmt = "docx"
-        if self.out.get().strip() and not self.is_batch():
+        if self.out.get().strip() and not self.is_batch() and not self.word_only():
             self.out.set(str(Path(self.out.get().strip()).with_suffix("." + fmt)))
 
     def pick_output(self):
         if self.is_batch():
             path = filedialog.askdirectory(title=tr("Choose the folder for the results"), parent=self.root,
-                                           initialdir=self.out.get().strip() or None)
+                                           initialdir=self.out.get().strip() or self.start_dir(self.output_dir))
             if path:
                 self.out.set(path)
             return
         fmt = self.fmt.get()
         current = Path(self.out.get().strip()) if self.out.get().strip() else None
         others = [f for f in FORMATS if f != fmt]
+        types = [(tr("{format} document", format=f.upper()), "*." + f) for f in [fmt] + others]
+        if self.word_only():
+            fmt, types = "fb2", [(tr("FB2 book"), "*.fb2")]
         path = filedialog.asksaveasfilename(
             title=tr("Save as"), parent=self.root,
             defaultextension="." + fmt,
-            filetypes=[(tr("{format} document", format=f.upper()), "*." + f) for f in [fmt] + others],
-            initialdir=str(current.parent) if current else None,
+            filetypes=types,
+            initialdir=str(current.parent) if current else self.start_dir(self.output_dir),
             initialfile=current.name if current else None,
         )
         if path:
             ext = Path(path).suffix.lower().lstrip(".")
-            if ext in FORMATS:
+            if ext in FORMATS and not self.word_only():
                 self.fmt.set(ext)
             self.out.set(path)
             self.confirmed = path
@@ -475,6 +493,8 @@ class App:
             return
         self.button.state(["!disabled"])
         kind, value, extra = self.result
+        if kind in ("ok", "many"):
+            self.remember(value if kind == "ok" else (value[0][0][1] if value[0] else None))
         if kind == "ok":
             self.status.set(tr("Saved {path} (see the notes)" if extra else "Saved {path}", path=value))
             if extra:
@@ -486,6 +506,25 @@ class App:
         else:
             self.status.set(tr("Conversion failed."))
             messagebox.showerror(TITLE, message(value), parent=self.root)
+
+    @staticmethod
+    def start_dir(folder):
+        """folder, if it still exists, for a file dialog to open in; otherwise the usual place."""
+        return folder if folder and Path(folder).is_dir() else None
+
+    def remember(self, out):
+        """Keep the format and folders of a successful conversion for the next start."""
+        if out is None:
+            return
+        sources = self.chosen()
+        if sources:
+            first = sources[0]
+            self.input_dir = str(first if first.is_dir() else first.parent.resolve())
+        self.output_dir = str(Path(out).parent.resolve())
+        values = {"input_folder": self.input_dir, "output_folder": self.output_dir}
+        if not self.word_only():
+            values["format"] = self.fmt.get()
+        fb2_i18n.save_settings(**values)
 
     def ask_and_convert(self, plan, options):
         outputs = [out for _, out, _ in plan if out is not None]

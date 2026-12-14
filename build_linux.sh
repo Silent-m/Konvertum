@@ -3,7 +3,8 @@
 set -e
 python3 -m venv .venv
 PY=.venv/bin/python
-$PY -m pip install -r requirements.txt pyinstaller pillow
+$PY -m pip install --upgrade pip
+$PY -m pip install -r requirements.txt pyinstaller
 $PY make_icon.py
 $PY make_logo.py
 $PY -m PyInstaller --noconfirm --clean --onefile --windowed --name fb2converter \
@@ -14,7 +15,7 @@ cat > dist/fb2converter.desktop <<EOF
 [Desktop Entry]
 Type=Application
 Name=FB2 Converter
-Comment=Convert FB2 books to DOCX, RTF or PDF
+Comment=Convert FB2 books to DOCX, RTF, PDF, EPUB or TXT, and Word files to FB2
 Exec="$PWD/dist/fb2converter"
 Icon=$PWD/dist/fb2converter.png
 Terminal=false
