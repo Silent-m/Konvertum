@@ -720,7 +720,7 @@ class Book:
             elif kind == "image":
                 for bid in item[1]:
                     etree.SubElement(sec, fb("image"), {HREF: "#" + bid})
-            elif kind == "table":
+            elif kind in ("table", "poem"):
                 if item[1] is not None:
                     sec.append(item[1])
             elif kind == "cite":

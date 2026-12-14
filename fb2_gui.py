@@ -14,8 +14,8 @@ from tkinter import filedialog, messagebox, scrolledtext, ttk
 import fb2_i18n
 from fb2_i18n import LANGUAGES, message, tr
 from fb2_to_docx import (
-    ALL_LEVELS, DEFAULT_FONT_SIZE, FORMATS, LIBREOFFICE_URL, Options, __version__, convert_file, convert_many,
-    default_output, find_books, find_soffice, is_word, plan_batch)
+    ALL_LEVELS, DEFAULT_FONT_SIZE, EPUB_FORMATS, FORMATS, LIBREOFFICE_URL, Options, __version__, convert_file,
+    convert_many, default_output, find_books, find_soffice, formats_for, is_epub, is_other, is_word, plan_batch)
 
 TITLE = "FB2 Converter"
 TOC_CHOICES = {"1": 1, "2": 2, "3": 3, "All": ALL_LEVELS}
@@ -112,6 +112,7 @@ class App:
         # The format and folders of the last conversion, remembered between starts.
         saved = fb2_i18n.load_settings()
         self.fmt = tk.StringVar(value=saved.get("format") if saved.get("format") in FORMATS else "docx")
+        self.book_fmt = self.fmt.get()  # the format last chosen for FB2 books, kept while FB2 is chosen
         self.input_dir = saved.get("input_folder") if isinstance(saved.get("input_folder"), str) else None
         self.output_dir = saved.get("output_folder") if isinstance(saved.get("output_folder"), str) else None
         self.names = tk.StringVar(value=next(iter(NAME_CHOICES)))
@@ -170,11 +171,11 @@ class App:
         formats = ttk.Frame(frame)
         formats.grid(row=1, column=1, sticky="w", padx=5)
         self.format_buttons = []
-        for fmt in FORMATS:
+        for fmt in FORMATS + ("fb2",):  # FB2 can be chosen only for Word files and EPUB books
             button = ttk.Radiobutton(formats, text=fmt.upper(), value=fmt, variable=self.fmt,
                                      command=self.format_changed)
             button.pack(side="left", padx=(0, 10))
-            self.format_buttons.append(button)
+            self.format_buttons.append((fmt, button))
 
         self.out_label = ttk.Label(frame, text=tr("Output:"))
         self.out_label.grid(row=3, column=0, sticky="w")
@@ -335,17 +336,31 @@ class App:
         sources = self.chosen()
         return len(sources) > 1 or any(p.is_dir() for p in sources)
 
-    def word_only(self):
-        """True when every chosen file is a Word file, which always becomes an FB2 book."""
+    def others_only(self):
+        """True when every chosen file is a Word file or an EPUB book, so FB2 can be chosen."""
         sources = self.chosen()
-        return bool(sources) and all(is_word(p) for p in sources)
+        return bool(sources) and all(is_other(p) and not p.is_dir() for p in sources)
+
+    def allowed_formats(self):
+        """The formats that can be chosen for the chosen files. A Word file can only become FB2, and an
+        EPUB book FB2, DOCX, RTF, PDF or TXT. When FB2 books are chosen too, their formats apply, and a
+        Word file or EPUB book that cannot become the chosen format becomes FB2."""
+        if not self.others_only():
+            return FORMATS
+        allowed = EPUB_FORMATS
+        for src in self.chosen():
+            allowed = tuple(f for f in allowed if f in formats_for(src))
+        return allowed
 
     def update_mode(self):
         batch = self.is_batch()
         self.out_label.config(text=tr("Output folder:") if batch else tr("Output:"))
         self.out_button.config(text=tr("Choose…") if batch else tr("Save as…"))
-        for button in self.format_buttons:  # the format does not apply to Word files
-            button.state(["disabled"] if self.word_only() else ["!disabled"])
+        allowed = self.allowed_formats()
+        if self.fmt.get() not in allowed:
+            self.fmt.set(self.book_fmt if self.book_fmt in allowed else allowed[0])
+        for fmt, button in self.format_buttons:
+            button.state(["!disabled"] if fmt in allowed else ["disabled"])
 
     def set_sources(self, sources):
         self.sources = sources
@@ -355,20 +370,30 @@ class App:
             self.sources_text = tr("{count} files: ", count=len(sources)) + "; ".join(p.name for p in sources)
         self.src.set(self.sources_text)
         self.confirmed = None
+        if self.others_only():
+            self.fmt.set("fb2")  # the usual result for Word files and EPUB books
+        self.update_mode()
         if self.is_batch():
             first = sources[0]
             self.out.set(str(first if first.is_dir() else first.parent))
             self.status.set(tr("Ready. The names of the results can be chosen in Settings."))
         else:
             self.out.set(str(default_output(sources[0], self.fmt.get())))
-            self.status.set(tr("Ready. A Word file becomes an FB2 book.") if is_word(sources[0]) else tr("Ready."))
+            if is_word(sources[0]):
+                self.status.set(tr("Ready. A Word file becomes an FB2 book."))
+            elif is_epub(sources[0]):
+                self.status.set(tr("Ready. An EPUB book can become an FB2 book or a DOCX, RTF, PDF or TXT file."))
+            else:
+                self.status.set(tr("Ready."))
         self.update_mode()
 
     def pick_input(self):
         paths = filedialog.askopenfilenames(
             title=tr("Choose one or more FB2 files"), parent=self.root, initialdir=self.start_dir(self.input_dir),
-            filetypes=[(tr("Books and Word files"), "*.fb2 *.zip *.docx"), (tr("FictionBook files"), "*.fb2 *.zip"),
-                       (tr("Word files (become FB2 books)"), "*.docx"), (tr("All files"), "*.*")],
+            filetypes=[(tr("Books, Word files and EPUB"), "*.fb2 *.zip *.docx *.epub"),
+                       (tr("FictionBook files"), "*.fb2 *.zip"),
+                       (tr("Word files (become FB2 books)"), "*.docx"),
+                       (tr("EPUB books"), "*.epub"), (tr("All files"), "*.*")],
         )
         if paths:
             self.set_sources([Path(p) for p in paths])
@@ -381,6 +406,8 @@ class App:
 
     def format_changed(self):
         fmt = self.fmt.get()
+        if fmt in FORMATS:
+            self.book_fmt = fmt
         builtin_epub = EPUB_CHOICES[self.epub_maker.get()] == "builtin"
         if fmt == "epub" and not builtin_epub and find_soffice() is None:
             if messagebox.askyesno(TITLE, tr(
@@ -396,7 +423,7 @@ class App:
                 webbrowser.open(LIBREOFFICE_URL)
             self.fmt.set("docx")
             fmt = "docx"
-        if self.out.get().strip() and not self.is_batch() and not self.word_only():
+        if self.out.get().strip() and not self.is_batch():
             self.out.set(str(Path(self.out.get().strip()).with_suffix("." + fmt)))
 
     def pick_output(self):
@@ -408,10 +435,9 @@ class App:
             return
         fmt = self.fmt.get()
         current = Path(self.out.get().strip()) if self.out.get().strip() else None
-        others = [f for f in FORMATS if f != fmt]
-        types = [(tr("{format} document", format=f.upper()), "*." + f) for f in [fmt] + others]
-        if self.word_only():
-            fmt, types = "fb2", [(tr("FB2 book"), "*.fb2")]
+        others = [f for f in self.allowed_formats() if f != fmt]
+        types = [(tr("FB2 book") if f == "fb2" else tr("{format} document", format=f.upper()), "*." + f)
+                 for f in [fmt] + others]
         path = filedialog.asksaveasfilename(
             title=tr("Save as"), parent=self.root,
             defaultextension="." + fmt,
@@ -421,8 +447,10 @@ class App:
         )
         if path:
             ext = Path(path).suffix.lower().lstrip(".")
-            if ext in FORMATS and not self.word_only():
+            if ext in self.allowed_formats():
                 self.fmt.set(ext)
+                if ext in FORMATS:
+                    self.book_fmt = ext
             self.out.set(path)
             self.confirmed = path
 
@@ -522,7 +550,7 @@ class App:
             self.input_dir = str(first if first.is_dir() else first.parent.resolve())
         self.output_dir = str(Path(out).parent.resolve())
         values = {"input_folder": self.input_dir, "output_folder": self.output_dir}
-        if not self.word_only():
+        if self.fmt.get() in FORMATS:  # FB2 is not kept: it is chosen by itself for Word files and EPUB books
             values["format"] = self.fmt.get()
         fb2_i18n.save_settings(**values)
 

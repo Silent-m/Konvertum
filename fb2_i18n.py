@@ -89,7 +89,10 @@ RU = {
     "About {title}": "О программе {title}",
     "Choose one or more FB2 files": "Выберите один или несколько файлов FB2",
     "FictionBook files": "Книги FictionBook",
-    "Books and Word files": "Книги и файлы Word",
+    "Books, Word files and EPUB": "Книги, файлы Word и EPUB",
+    "EPUB books": "Книги EPUB",
+    "Ready. An EPUB book can become an FB2 book or a DOCX, RTF, PDF or TXT file.":
+        "Готово к работе. Книгу EPUB можно конвертировать в книгу FB2 или в файл DOCX, RTF, PDF или TXT.",
     "Word files (become FB2 books)": "Файлы Word (станут книгами FB2)",
     "Ready. A Word file becomes an FB2 book.": "Готово к работе. Файл Word станет книгой FB2.",
     "FB2 book": "Книга FB2",
@@ -150,6 +153,8 @@ PICTURE_PROBLEMS = {
         "— это рисунок SVG, его нельзя конвертировать, поэтому он пропущен.",
     "is in a format that Word cannot show, so it was left out.":
         "в формате, который Word не показывает, поэтому он пропущен.",
+    "is not stored in the book, so it was left out.":
+        "не хранится в книге, поэтому он пропущен.",
     "is not stored in the Word file, so it was left out.":
         "не хранится в файле Word, поэтому он пропущен.",
     "is a drawing in a format that FB2 cannot hold (such as EMF or WMF), so it was left out.":
@@ -199,6 +204,19 @@ ERRORS = [
     (r"A chart or shape drawn in Word cannot be converted, so it was left out\.",
      "Диаграмму или фигуру, нарисованную в Word, конвертировать нельзя, поэтому она пропущена."),
     (r"LibreOffice could not create the (\S+) file\. ?(.*)", r"LibreOffice не смог создать файл \1. \2"),
+    (r"An EPUB book can be converted to FB2, DOCX, RTF, PDF or TXT; the result's name must end in "
+     r"\.fb2, \.docx, \.rtf, \.pdf or \.txt\.",
+     "Книгу EPUB можно конвертировать в FB2, DOCX, RTF, PDF или TXT; имя результата должно оканчиваться "
+     "на .fb2, .docx, .rtf, .pdf или .txt."),
+    (r"(.+) is not a valid EPUB book: (.*)", r"\1 — неправильная книга EPUB: \2"),
+    (r"(.+) is copy-protected \(DRM\), so it cannot be read\. "
+     r"Only EPUB books without copy protection can be converted\.",
+     r"Книга \1 защищена от копирования (DRM), поэтому её нельзя прочитать. "
+     r"Конвертировать можно только книги EPUB без защиты от копирования."),
+    (r'Page "(.*)" has errors; it was read as far as possible\.',
+     r"На странице «\1» есть ошибки; она прочитана, насколько это возможно."),
+    (r'Page "(.*)" could not be read \((.*)\), so it was left out\.',
+     r"Страницу «\1» не удалось прочитать (\2), поэтому она пропущена."),
 ]
 
 language = "en"

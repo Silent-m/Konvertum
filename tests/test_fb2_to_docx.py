@@ -836,3 +836,190 @@ def test_settings_are_kept_together(monkeypatch, tmp_path):
     assert fb2_i18n.save_settings(format="pdf", input_folder="C:\\Books")
     assert fb2_i18n.load_settings() == {"language": "ru", "format": "pdf", "input_folder": "C:\\Books"}
     monkeypatch.setattr(fb2_i18n, "language", "en")
+
+
+# ---------- 0.10.0: EPUB to FB2 ----------
+CONTAINER = ('<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+             '<rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>'
+             '</rootfiles></container>')
+XHTML = '<?xml version="1.0" encoding="utf-8"?><html xmlns="http://www.w3.org/1999/xhtml"><head><title>x</title></head><body>{}</body></html>'
+
+
+def make_epub(path, pages, extra=None, metadata=""):
+    """A hand-made EPUB 2 book with an NCX table of contents; pages are (file name, nav title, body)."""
+    items = "".join(f'<item id="p{i}" href="{name}" media-type="application/xhtml+xml"/>'
+                    for i, (name, _, _) in enumerate(pages))
+    spine = "".join(f'<itemref idref="p{i}"/>' for i in range(len(pages)))
+    points = "".join(f'<navPoint id="n{i}" playOrder="{i + 1}"><navLabel><text>{title}</text></navLabel>'
+                     f'<content src="{name}"/></navPoint>' for i, (name, title, _) in enumerate(pages))
+    opf = ('<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="id">'
+           '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:opf="http://www.idpf.org/2007/opf">'
+           '<dc:title>Сказка</dc:title><dc:creator opf:role="aut">Иван Петров</dc:creator>'
+           f'<dc:language>ru</dc:language><dc:identifier id="id">x1</dc:identifier>{metadata}</metadata>'
+           f'<manifest><item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>{items}</manifest>'
+           f'<spine toc="ncx">{spine}</spine></package>')
+    ncx = ('<?xml version="1.0"?><ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">'
+           f'<head/><docTitle><text>Сказка</text></docTitle><navMap>{points}</navMap></ncx>')
+    with zipfile.ZipFile(path, "w") as zf:
+        zf.writestr("mimetype", "application/epub+zip", compress_type=zipfile.ZIP_STORED)
+        zf.writestr("META-INF/container.xml", CONTAINER)
+        zf.writestr("OEBPS/content.opf", opf)
+        zf.writestr("OEBPS/toc.ncx", ncx)
+        for name, _, body in pages:
+            zf.writestr("OEBPS/" + name, XHTML.format(body))
+        for name, data in (extra or {}).items():
+            zf.writestr(name, data)
+    return path
+
+
+HAND_PAGES = [
+    ("one.xhtml", "Глава первая",
+     '<p>Начало<a href="notes.xhtml#f1" id="r1"><sup>1</sup></a> и <i>курсив</i>.</p>'
+     '<div class="poem"><p>Строка один<br/>Строка два</p><p class="text-author">Автор</p></div>'
+     '<blockquote><p>Цитата</p></blockquote><p style="text-align:center">* * *</p><p>Конец.</p>'),
+    ("two.xhtml", "Глава вторая", "<h2>Глава вторая</h2><p>Текст второй главы.</p>"),
+    ("notes.xhtml", "Примечания",
+     '<aside epub:type="footnote" id="f1" xmlns:epub="http://www.idpf.org/2007/ops">'
+     '<p><a href="one.xhtml#r1">1</a> Текст сноски.</p></aside>'),
+]
+
+
+def epub_to_fb2(tmp_path, src):
+    report = []
+    out = m.convert_file(src, m.default_output(src), report=report)
+    assert out.suffix == ".fb2"
+    return m.load_book(out), report
+
+
+def test_fb2_to_epub_and_back(tmp_path):
+    src = tmp_path / "book.fb2"
+    src.write_text(book_with_details(), encoding="utf-8")
+    book = m.convert_file(src, tmp_path / "copy.epub", options=m.Options(epub_maker="builtin", info_page=True))
+    root, _ = epub_to_fb2(tmp_path, book)
+    info = m.book_info(root)
+    assert info["title"] == "Book" and info["series"] == "Образцы" and info["number"] == "7"
+    assert info["translators"] == ["Пётр Переводов"]
+    assert info["publish"] == {"publisher": "Пример", "city": "Москва", "year": "2026", "isbn": "978-5"}
+    assert [p.text for p in info["annotation"]] == ["First line. Second line."]
+    assert root.find(f"{FB}description/{FB}title-info/{FB}coverpage") is not None
+    body = root.find(f"{FB}body")
+    check_sections(body)
+    titles = [" ".join("".join(t.itertext()).split()) for t in body.iter(f"{FB}title")]
+    assert {"One", "One.1", "One.1.1", "Two"} <= set(titles)
+    text = "".join(body.itertext())
+    assert "Серия:" not in text and "Содержание" not in text
+
+
+def test_fb2_to_epub_and_back_keeps_notes_and_poems(tmp_path):
+    src = tmp_path / "book.fb2"
+    src.write_text(fb2(NOTES_BOOK, NOTE), encoding="utf-8")
+    book = m.convert_file(src, tmp_path / "copy.epub", options=m.Options(epub_maker="builtin"))
+    root, _ = epub_to_fb2(tmp_path, book)
+    link = root.find(f".//{FB}a[@type='note']")
+    notes = root.findall(f"{FB}body")[1]
+    assert notes.get("name") == "notes" and link.get(HREF) == "#" + notes.find(f"{FB}section").get("id")
+    assert "The note." in "".join(notes.itertext())
+    assert [v.text for v in root.iter(f"{FB}v")] == ["Line one", "Line two"]
+    assert "Quoted" in "".join(root.find(f".//{FB}cite").itertext())
+    check_sections(root.find(f"{FB}body"))
+
+
+def test_hand_made_epub(tmp_path):
+    src = make_epub(tmp_path / "tale.epub", HAND_PAGES,
+                    metadata='<meta name="calibre:series" content="Сказки"/>'
+                             '<meta name="calibre:series_index" content="2.0"/>')
+    root, report = epub_to_fb2(tmp_path, src)
+    assert report == []
+    info = m.book_info(root)
+    assert info["title"] == "Сказка" and info["series"] == "Сказки" and info["number"] == "2"
+    assert root.find(f".//{FB}title-info/{FB}lang").text == "ru"
+    body = root.find(f"{FB}body")
+    check_sections(body)
+    titles = ["".join(t.itertext()).strip() for t in body.iter(f"{FB}title")]
+    assert titles.count("Глава первая") == 1 and titles.count("Глава вторая") == 1
+    assert [v.text for v in body.iter(f"{FB}v")] == ["Строка один", "Строка два"]
+    assert body.find(f".//{FB}poem/{FB}text-author").text == "Автор"
+    assert body.find(f".//{FB}cite") is not None and body.find(f".//{FB}subtitle") is not None
+    assert body.find(f".//{FB}emphasis").text == "курсив"
+    notes = root.findall(f"{FB}body")[1]
+    assert "".join(notes.itertext()).strip().endswith("Текст сноски.")
+    assert "Примечания" not in "".join(body.itertext())
+    link = body.find(f".//{FB}a[@type='note']")
+    assert link.get(HREF) == "#" + notes.find(f"{FB}section").get("id")
+
+
+def test_copy_protected_epub(tmp_path):
+    encryption = ('<encryption xmlns="urn:oasis:names:tc:opendocument:xmlns:container" '
+                  'xmlns:enc="http://www.w3.org/2001/04/xmlenc#"><enc:EncryptedData>'
+                  '<enc:EncryptionMethod Algorithm="http://www.w3.org/2001/04/xmlenc#aes128-cbc"/>'
+                  '<enc:CipherData><enc:CipherReference URI="OEBPS/one.xhtml"/></enc:CipherData>'
+                  '</enc:EncryptedData></encryption>')
+    src = make_epub(tmp_path / "locked.epub", HAND_PAGES, {"META-INF/encryption.xml": encryption})
+    with pytest.raises(m.ConversionError, match="copy-protected"):
+        m.convert_file(src, tmp_path / "locked.fb2")
+
+
+def test_broken_epub(tmp_path):
+    src = tmp_path / "broken.epub"
+    src.write_bytes(b"not a zip")
+    with pytest.raises(m.ConversionError, match="is not a valid EPUB book"):
+        m.convert_file(src, tmp_path / "broken.fb2")
+
+
+def test_epub_formats(tmp_path):
+    src = make_epub(tmp_path / "tale.epub", HAND_PAGES)
+    assert m.default_output(src) == tmp_path / "tale.fb2"
+    assert m.default_output(src, "docx") == tmp_path / "tale.docx"
+    assert m.default_output(src, "epub") == tmp_path / "tale.fb2"  # an EPUB book is not made again
+    with pytest.raises(m.ConversionError, match="can be converted to FB2, DOCX, RTF, PDF or TXT"):
+        m.convert_file(src, tmp_path / "again.epub")
+    plan = m.plan_batch(m.find_books([src]), tmp_path / "out", "pdf")
+    assert [out.name for _, out, _ in plan] == ["tale.pdf"]
+    plan = m.plan_batch(m.find_books([src]), tmp_path / "out", "epub")
+    assert [out.name for _, out, _ in plan] == ["tale.fb2"]
+
+
+def test_epub_to_word(tmp_path):
+    src = make_epub(tmp_path / "tale.epub", HAND_PAGES)
+    report = []
+    doc = Document(m.convert_file(src, tmp_path / "tale.docx", report=report))
+    assert report == []
+    text = [p.text for p in doc.paragraphs]
+    assert "Глава первая" in text and "Глава вторая" in text and "Конец." in text
+    assert doc.core_properties.title == "Сказка" and doc.core_properties.author == "Иван Петров"
+    xml = zipfile.ZipFile(tmp_path / "tale.docx").read("word/footnotes.xml").decode()
+    assert "Текст сноски." in xml
+
+
+def test_epub_to_text(tmp_path):
+    src = make_epub(tmp_path / "tale.epub", HAND_PAGES)
+    out = m.convert_file(src, tmp_path / "tale.txt", options=m.Options(text_encoding="windows-1251"))
+    text = out.read_bytes().decode("cp1251")
+    assert "Глава вторая" in text and "Строка один" in text and "[1] Текст сноски." in text
+
+
+def test_epub_on_the_command_line(tmp_path, monkeypatch):
+    src = make_epub(tmp_path / "tale.epub", HAND_PAGES)
+    monkeypatch.setattr(sys, "argv", ["fb2_to_docx.py", str(src)])
+    m.main()
+    assert (tmp_path / "tale.fb2").exists()
+    monkeypatch.setattr(sys, "argv", ["fb2_to_docx.py", "-f", "txt", str(src)])
+    m.main()
+    assert (tmp_path / "tale.txt").exists()
+
+
+@pytest.mark.parametrize("english, russian", [
+    ("An EPUB book can be converted to FB2, DOCX, RTF, PDF or TXT; the result's name must end in .fb2, .docx, "
+     ".rtf, .pdf or .txt.", "Книгу EPUB можно конвертировать в FB2, DOCX, RTF, PDF или TXT; имя результата "
+     "должно оканчиваться на .fb2, .docx, .rtf, .pdf или .txt."),
+    ("x.epub is copy-protected (DRM), so it cannot be read. Only EPUB books without copy protection can be "
+     "converted.", "Книга x.epub защищена от копирования (DRM), поэтому её нельзя прочитать. Конвертировать "
+     "можно только книги EPUB без защиты от копирования."),
+    ("x.epub is not a valid EPUB book: no list of contents", "x.epub — неправильная книга EPUB: no list of contents"),
+    ('Page "a.xhtml" has errors; it was read as far as possible.',
+     "На странице «a.xhtml» есть ошибки; она прочитана, насколько это возможно."),
+])
+def test_russian_epub_messages(monkeypatch, english, russian):
+    import fb2_i18n
+    monkeypatch.setattr(fb2_i18n, "language", "ru")
+    assert fb2_i18n.message(english) == russian

@@ -4,6 +4,15 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses [Semantic Versioning](https://semver.org/).
 
+## [0.10.0]
+
+### Added
+- EPUB to FB2: choose an EPUB e-book (`.epub`), and it becomes an FB2 book with the same name (on the command line: `fb2_to_docx.py novel.epub`). Chapters come from the book's headings or its table of contents; footnotes and endnotes become notes; pictures, tables (with joined cells), verse, quotes, links, lists and bold or italic text are kept. The title, authors, translators, annotation, series, publisher, ISBN and cover come from the book's details. The book's own cover, title, contents and notes pages are not repeated in the text. The FB2 books it writes pass the official FB2 schema check.
+- EPUB to Word, RTF, PDF or TXT: choose an EPUB book and then DOCX, RTF, PDF or TXT instead of FB2 (on the command line, give an output name such as `novel.docx`). The book goes through FB2, so all the settings apply.
+- The window has a new FB2 button. It is chosen by itself for a Word file or an EPUB book, and it cannot be chosen for FB2 books.
+- A copy-protected (DRM) EPUB gives a plain message saying it cannot be read.
+- Russian versions of all the new window texts and messages.
+
 ## [0.9.0]
 
 ### Added

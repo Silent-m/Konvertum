@@ -1,0 +1,1167 @@
+"""EPUB to FictionBook 2 (.fb2).
+
+Chapters and their headings become nested sections, footnotes and endnotes become FB2 notes,
+and pictures, tables, links, quotes, lists and bold, italic, struck-out, raised and lowered text
+are kept. The title, authors, language, annotation, series and publisher come from the book's
+details. Copy-protected (DRM) books cannot be read.
+"""
+import base64
+import datetime
+import io
+import posixpath
+import re
+import uuid
+import zipfile
+from pathlib import Path
+from types import SimpleNamespace
+from urllib.parse import unquote, urlsplit
+
+from lxml import etree
+
+from docx_to_fb2 import (
+    FB, HREF, KEPT_PICTURES, NOTES_TITLES, XLINK, Book, Inline, fb, fix_section, local, strip_unused_ids)
+
+MAX_EPUB_SIZE = 512 * 1024 * 1024  # all files of the book together, unpacked
+CONVERTIBLE_PICTURES = {"gif", "bmp", "tiff", "webp"}
+FONT_OBFUSCATION = ("http://www.idpf.org/2008/embedding", "http://ns.adobe.com/pdf/enc#RC")
+EPUB_NS = "http://www.idpf.org/2007/ops"
+HEADINGS = {"h1": 1, "h2": 2, "h3": 3, "h4": 4, "h5": 5, "h6": 6}
+BLOCKS = {"p", "div", "section", "article", "main", "aside", "header", "footer", "nav", "blockquote",
+          "ul", "ol", "li", "dl", "dt", "dd", "table", "figure", "figcaption", "pre", "hr", "address",
+          "center", "body", "hgroup", "details", "summary", "form", "fieldset", "caption"} | set(HEADINGS)
+SKIPPED = {"script", "style", "head", "title", "meta", "link", "noscript", "template", "rt", "rp",
+           "object", "embed", "iframe", "video", "audio", "math", "button", "input", "select", "textarea"}
+WHITESPACE = re.compile(r"[ \t\r\n\f]+")  # not \s, which would also swallow non-breaking spaces
+NOTE_LABEL = re.compile(r"^\s*[\[(]?(\d{1,4}|[*†‡]{1,3}|[a-z])[\])]?\s*$", re.I)
+NOTE_CLASS = re.compile(r"foot-?note|end-?note|\bnote\b|\bfn\d*\b", re.I)
+EXTERNAL = re.compile(r"^(https?|ftp|mailto|tel):", re.I)
+SERIES_SUBJECT = re.compile(r"^(.+), (?:book|книга|кніга) (\S+)$")
+ISBN = re.compile(r"(?:urn:)?isbn:?\s*([0-9Xx-]{10,17})$", re.I)
+
+
+class EpubError(Exception):
+    """The file is not an EPUB book this converter can read."""
+
+
+def attr(el, name):
+    """An attribute that may carry the epub: prefix, such as epub:type."""
+    for key in (name, "{%s}%s" % (EPUB_NS, name), "epub:" + name):
+        if el.get(key) is not None:
+            return el.get(key)
+    return ""
+
+
+def tag(el):
+    return local(el.tag).lower() if isinstance(el.tag, str) else ""
+
+
+def words(value):
+    return set((value or "").lower().split())
+
+
+def style_value(el, prop):
+    m = re.search(r"(?:^|;)\s*%s\s*:\s*([^;]+)" % prop, el.get("style") or "", re.I)
+    return m.group(1).strip().lower() if m else ""
+
+
+def is_note_block(el):
+    kinds = words(attr(el, "type")) | words(el.get("role")) | {w.replace("doc-", "") for w in words(el.get("role"))}
+    return bool(kinds & {"footnote", "endnote", "rearnote", "note"})
+
+
+def rstrip_line(el):
+    """Remove trailing spaces at the end of a line element."""
+    last = el
+    while len(last) and not (last[-1].tail or "").strip():
+        if last[-1].tail:
+            last[-1].tail = ""
+        if local(last[-1].tag) == "image" or (last[-1].text or "").strip() or len(last[-1]):
+            last = last[-1]
+            continue
+        break
+    if last is not el and (last.tail or "").strip():
+        last.tail = last.tail.rstrip()
+    elif not len(last) and last.text:
+        last.text = last.text.rstrip()
+
+
+class Epub:
+    """Reads one EPUB file and builds the FB2 tree. version names this program in the
+    book's details; labels are the labels of fb2_to_docx's book information page."""
+
+    def __init__(self, src, version="", labels=None):
+        self.src = Path(src)
+        self.version = version
+        self.labels = labels or {}
+        self.warnings = []
+        try:
+            self.zip = zipfile.ZipFile(self.src)
+            infos = self.zip.infolist()
+        except (OSError, zipfile.BadZipFile) as exc:
+            raise EpubError(f"{src} is not a valid EPUB book: {exc}") from exc
+        if sum(i.file_size for i in infos) > MAX_EPUB_SIZE:
+            raise EpubError(f"{src} is too large to convert")
+        self.names = {i.filename for i in infos}
+        self.check_protection()
+        try:
+            container = self.xml("META-INF/container.xml")
+            rootfile = next((el.get("full-path") for el in container.iter() if tag(el) == "rootfile"), None)
+            if not rootfile:
+                raise KeyError("no package file")
+            self.opf_path = unquote(rootfile)
+            self.opf = self.xml(self.opf_path)
+        except (KeyError, etree.XMLSyntaxError, ValueError) as exc:
+            raise EpubError(f"{src} is not a valid EPUB book: {exc}") from exc
+        self.read_package()
+        self.binaries = {}  # file name in the book -> (binary id, content type, bytes)
+        self.ids = {}  # (file, id) -> FB2 id
+        self.notes = []  # (number, element)
+        self.note_numbers = {}  # note element -> number
+        self.consumed = set()  # note elements, which are left out of the text
+        self.pending_anchors = []
+        self.in_note = False
+
+    # ---------- reading the package ----------
+    def check_protection(self):
+        if "META-INF/encryption.xml" not in self.names:
+            return
+        try:
+            enc = etree.fromstring(self.zip.read("META-INF/encryption.xml"), self.parser())
+        except (etree.XMLSyntaxError, KeyError, ValueError):
+            enc = None
+        protected = enc is None
+        for data in (enc.iter() if enc is not None else []):
+            if tag(data) != "encrypteddata":
+                continue
+            method = next((m.get("Algorithm", "") for m in data.iter() if tag(m) == "encryptionmethod"), "")
+            uri = next((m.get("URI", "") for m in data.iter() if tag(m) == "cipherreference"), "")
+            font = re.search(r"\.(otf|ttf|woff2?)$", uri, re.I) or method in FONT_OBFUSCATION
+            if not font:
+                protected = True
+        if protected:
+            raise EpubError(f"{self.src} is copy-protected (DRM), so it cannot be read. "
+                            f"Only EPUB books without copy protection can be converted.")
+
+    @staticmethod
+    def parser(recover=False):
+        return etree.XMLParser(resolve_entities=False, no_network=True, recover=recover, huge_tree=False)
+
+    def read(self, name):
+        return self.zip.read(name)
+
+    def xml(self, name):
+        return etree.fromstring(self.read(name), self.parser())
+
+    def page(self, name):
+        """The XHTML page name, parsed leniently: broken pages are read as far as possible."""
+        data = self.read(name)
+        try:
+            return etree.fromstring(data, self.parser())
+        except etree.XMLSyntaxError:
+            pass
+        root = None
+        try:
+            root = etree.fromstring(data, self.parser(recover=True))
+        except etree.XMLSyntaxError:
+            pass
+        if root is None or not any(tag(el) == "body" for el in root.iter()):
+            from lxml import html
+            root = html.fromstring(data)
+        self.warnings.append(f'Page "{posixpath.basename(name)}" has errors; it was read as far as possible.')
+        return root
+
+    def resolve(self, base, href):
+        """The file name in the book and the fragment for a link href in the file base."""
+        parts = urlsplit(href)
+        path = unquote(parts.path)
+        name = posixpath.normpath(posixpath.join(posixpath.dirname(base), path)) if path else base
+        return name.lstrip("/"), unquote(parts.fragment)
+
+    def read_package(self):
+        meta = next((el for el in self.opf if tag(el) == "metadata"), None)
+        self.meta = meta if meta is not None else etree.Element("metadata")
+        self.manifest = {}  # id -> (file name, media type, properties)
+        self.by_name = {}
+        for el in self.opf.iter():
+            if tag(el) == "item" and el.get("href") is not None:
+                name = self.resolve(self.opf_path, el.get("href"))[0]
+                item = (name, (el.get("media-type") or "").lower(), words(el.get("properties")))
+                self.manifest[el.get("id")] = item
+                self.by_name[name] = item
+        self.spine = []
+        ncx = None
+        for el in self.opf.iter():
+            if tag(el) == "spine":
+                ncx = el.get("toc")
+            elif tag(el) == "itemref" and el.get("idref") in self.manifest:
+                name, media, _ = self.manifest[el.get("idref")]
+                if ("html" in media or name.lower().endswith((".xhtml", ".html", ".htm"))) and name in self.names:
+                    if name not in self.spine:
+                        self.spine.append(name)
+        if not self.spine:
+            raise EpubError(f"{self.src} is not a valid EPUB book: it has no pages")
+        self.nav_name = next((n for n, m, p in self.manifest.values() if "nav" in p), None)
+        self.ncx_name = self.manifest[ncx][0] if ncx in self.manifest else next(
+            (n for n, m, p in self.manifest.values() if m == "application/x-dtbncx+xml"), None)
+        self.toc = self.read_toc()  # [(file, fragment, title, depth)]
+
+    def read_toc(self):
+        entries = []
+        try:
+            if self.nav_name and self.nav_name in self.names:
+                nav_page = self.page(self.nav_name)
+                nav = next((el for el in nav_page.iter() if tag(el) == "nav" and "toc" in words(attr(el, "type"))),
+                           None)
+                if nav is not None:
+                    def walk(ol, depth):
+                        for li in ol:
+                            if tag(li) != "li":
+                                continue
+                            a = next((c for c in li if tag(c) in ("a", "span")), None)
+                            if a is not None and a.get("href"):
+                                name, frag = self.resolve(self.nav_name, a.get("href"))
+                                entries.append((name, frag, " ".join("".join(a.itertext()).split()), depth))
+                            for sub in li:
+                                if tag(sub) == "ol":
+                                    walk(sub, depth + 1)
+                    for ol in nav:
+                        if tag(ol) == "ol":
+                            walk(ol, 1)
+            if not entries and self.ncx_name and self.ncx_name in self.names:
+                ncx = self.xml(self.ncx_name)
+
+                def walk_ncx(parent, depth):
+                    for point in parent:
+                        if tag(point) != "navpoint":
+                            continue
+                        label = next((t for t in point.iter() if tag(t) == "text"), None)
+                        content = next((c for c in point if tag(c) == "content"), None)
+                        if content is not None and content.get("src"):
+                            name, frag = self.resolve(self.ncx_name, content.get("src"))
+                            text = " ".join("".join(label.itertext()).split()) if label is not None else ""
+                            entries.append((name, frag, text, depth))
+                        walk_ncx(point, depth + 1)
+                for nav_map in ncx.iter():
+                    if tag(nav_map) == "navmap":
+                        walk_ncx(nav_map, 1)
+        except (KeyError, etree.XMLSyntaxError, ValueError):
+            pass
+        return entries
+
+    # ---------- details of the book ----------
+    def details(self):
+        dc = {}
+        refines = {}  # id -> {property: value}
+        named = {}
+        for el in self.meta.iter():
+            name = tag(el)
+            if name == "meta":
+                if el.get("refines"):
+                    refines.setdefault(el.get("refines").lstrip("#"), {})[el.get("property", "")] = (el.text or "").strip()
+                elif el.get("name"):
+                    named[el.get("name")] = el.get("content", "")
+                elif el.get("property"):
+                    named.setdefault(el.get("property"), (el.text or "").strip())
+                    if el.get("property") == "belongs-to-collection":
+                        dc.setdefault("collections", []).append(el)
+            elif isinstance(el.tag, str) and el.tag.startswith("{http://purl.org/dc/elements/1.1/}"):
+                dc.setdefault(name, []).append(el)
+
+        def role(el):
+            value = refines.get(el.get("id"), {}).get("role") or el.get("{http://www.idpf.org/2007/opf}role") \
+                or el.get("role") or ""
+            return value.lower()
+
+        def text(el):
+            return " ".join("".join(el.itertext()).split())
+
+        authors = [text(el) for el in dc.get("creator", []) if role(el) in ("", "aut") and text(el)]
+        translators = [text(el) for el in dc.get("creator", []) + dc.get("contributor", [])
+                       if role(el) == "trl" and text(el)]
+        titles = dc.get("title", [])
+        main = next((t for t in titles if refines.get(t.get("id"), {}).get("title-type") == "main"), None)
+        title = text(main if main is not None else titles[0]) if titles else ""
+        series = []
+        for el in dc.get("collections", []):
+            ref = refines.get(el.get("id"), {})
+            if ref.get("collection-type", "series") == "series" and (el.text or "").strip():
+                series.append(((el.text or "").strip(), ref.get("group-position", "")))
+        if not series and named.get("calibre:series"):
+            series.append((named["calibre:series"], named.get("calibre:series_index", "")))
+        series = [(name, number[:-2] if number.endswith(".0") else number) for name, number in series]
+        isbn = ""
+        for el in dc.get("identifier", []):
+            value = text(el)
+            scheme = (el.get("{http://www.idpf.org/2007/opf}scheme") or el.get("scheme") or "").lower()
+            m = ISBN.match(value)
+            digits = re.sub(r"[\s-]", "", m.group(1) if m else value)
+            if m or scheme == "isbn" or re.fullmatch(r"97[89]\d{10}|\d{9}[\dXx]", digits):
+                isbn = m.group(1) if m else value
+                break
+        date = next((text(el) for el in dc.get("date", []) if re.match(r"\d{4}", text(el))), "")
+        description = ""
+        if dc.get("description"):
+            description = self.description_text("".join(dc["description"][0].itertext()))
+        return {
+            "title": title,
+            "authors": authors,
+            "translators": translators,
+            "language": next((text(el) for el in dc.get("language", []) if text(el)), ""),
+            "description": description,
+            "subjects": [text(el) for el in dc.get("subject", []) if text(el)],
+            "publisher": next((text(el) for el in dc.get("publisher", []) if text(el)), ""),
+            "year": date[:4],
+            "isbn": isbn,
+            "series": series,
+            "cover": named.get("cover", ""),
+            "date": date,
+        }
+
+    @staticmethod
+    def description_text(value):
+        """Plain lines from a description, which may hold HTML."""
+        if "<" in value:
+            try:
+                from lxml import html
+                frag = html.fragment_fromstring(value, create_parent="div")
+                lines = []
+                for el in frag.iter():
+                    if el.tag in ("p", "div", "li") or el is frag:
+                        own = (el.text or "") + "".join(
+                            "".join(c.itertext()) + (c.tail or "") for c in el if c.tag not in ("p", "div", "li"))
+                        if own.strip():
+                            lines.append(" ".join(own.split()))
+                return "\n".join(lines)
+            except (etree.ParserError, ValueError):
+                value = re.sub(r"<[^>]+>", " ", value)
+        return "\n".join(" ".join(line.split()) for line in value.splitlines() if line.strip())
+
+    # ---------- style sheets ----------
+    def read_css(self):
+        """Text styles given to classes in the book's style sheets, such as .italic { font-style: italic }."""
+        self.css = {}
+        for name, media, _ in self.manifest.values():
+            if media != "text/css" or name not in self.names:
+                continue
+            try:
+                text = self.read(name).decode("utf-8", "replace")
+            except KeyError:
+                continue
+            text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+            for selectors, body in re.findall(r"([^{}@]+)\{([^{}]*)\}", text):
+                decls = {}
+                for decl in body.split(";"):
+                    prop, _, value = decl.partition(":")
+                    prop = prop.strip().lower()
+                    if prop in ("font-style", "font-weight", "text-align", "vertical-align", "text-decoration",
+                                "text-decoration-line"):
+                        decls[prop.replace("-line", "")] = value.strip().lower().replace("!important", "").strip()
+                if not decls:
+                    continue
+                for selector in selectors.split(","):
+                    m = re.fullmatch(r"\s*(?:[a-z0-9]+)?\.([\w-]+)\s*", selector, re.I)
+                    if m:
+                        self.css.setdefault(m.group(1), {}).update(decls)
+
+    def style(self, el, prop):
+        """The value of a text style of el, from its style attribute or its classes."""
+        value = style_value(el, prop)
+        if value:
+            return value
+        for cls in (el.get("class") or "").split():
+            if prop in self.css.get(cls, {}):
+                value = self.css[cls][prop]
+        return value
+
+    # ---------- pictures ----------
+    def picture(self, name):
+        """The binary id for the picture file name in the book, or None."""
+        if name in self.binaries:
+            return self.binaries[name][0]
+        shown = posixpath.basename(name)
+        if name not in self.names:
+            self.warnings.append(f'Picture "{shown}" is not stored in the book, so it was left out.')
+            return None
+        data = self.read(name)
+        if data.startswith(b"\xff\xd8"):
+            ctype = "image/jpeg"
+        elif data.startswith(b"\x89PNG"):
+            ctype = "image/png"
+        elif b"<svg" in data[:1024]:
+            self.warnings.append(f'Picture "{shown}" is an SVG drawing, which cannot be converted, so it was left out.')
+            return None
+        else:
+            try:
+                from PIL import Image
+                with Image.open(io.BytesIO(data)) as img:
+                    if (img.format or "").lower() not in CONVERTIBLE_PICTURES:
+                        raise ValueError(img.format)
+                    img.seek(0)
+                    out = io.BytesIO()
+                    img.convert("RGBA" if img.mode in ("P", "RGBA", "LA") else "RGB").save(out, "PNG")
+                ctype, data = "image/png", out.getvalue()
+            except Exception:  # Pillow missing, or the picture is damaged
+                self.warnings.append(f'Picture "{shown}" is damaged or in an unknown format, so it was left out.')
+                return None
+        bid = f"img{len(self.binaries) + 1}.{KEPT_PICTURES[ctype]}"
+        self.binaries[name] = (bid, ctype, data)
+        return bid
+
+    def image_name(self, el, base):
+        """The file name of the picture an <img> or SVG <image> element shows, or None."""
+        href = el.get("src") if tag(el) == "img" else (el.get(HREF) or el.get("href"))
+        if not href or href.startswith("data:"):
+            return None
+        return self.resolve(base, href)[0]
+
+    # ---------- notes and links ----------
+    def fb2_id(self, key):
+        if key not in self.ids:
+            self.ids[key] = f"b{len(self.ids) + 1}"
+        return self.ids[key]
+
+    def find_notes(self, pages):
+        """Decide which links are note references, and which elements hold the notes."""
+        by_id = {}
+        for name, root in pages.items():
+            for el in root.iter():
+                if isinstance(el.tag, str) and el.get("id"):
+                    by_id.setdefault((name, el.get("id")), el)
+        self.by_id = by_id
+        self.note_of_link = {}  # <a> element -> note element
+        self.targets = set()
+        self.backlinks = set()
+        candidates = []
+        for name, root in pages.items():
+            for a in root.iter():
+                if tag(a) != "a" or not a.get("href") or EXTERNAL.match(a.get("href")):
+                    continue
+                target = self.resolve(name, a.get("href"))
+                candidates.append((name, a, target, self.note_target(a, by_id.get(target))))
+        # A link from a note back to its reference is no note itself.
+        refs = set()
+        for name, a, target, note in candidates:
+            node = a
+            while note is not None and node is not None and tag(node) not in BLOCKS:
+                if node.get("id"):
+                    refs.add((name, node.get("id")))
+                node = node.getparent()
+        for name, a, target, note in candidates:
+            if target in refs:
+                self.backlinks.add(target)
+                continue
+            if note is not None:
+                self.note_of_link[a] = note
+            else:
+                self.targets.add(target)
+
+    def note_target(self, a, target):
+        """The element holding the note that the link a points to, or None if a is no note link."""
+        if target is None:
+            return None
+        flags = words(attr(a, "type")) | words(a.get("role")) | words(a.get("class"))
+        label = "".join(a.itertext())
+        explicit = bool(flags & {"noteref", "doc-noteref", "footnote-ref", "noteref"}) or \
+            any(NOTE_CLASS.search(c) for c in flags)
+        block = target
+        while block is not None and tag(block) not in BLOCKS:
+            block = block.getparent()
+        if block is None or tag(block) in HEADINGS or tag(block) == "body":
+            return None
+        holder = block
+        node = block
+        while node is not None:
+            if is_note_block(node):
+                holder = node
+                explicit = True
+                break
+            node = node.getparent()
+        if not explicit:
+            if not NOTE_LABEL.match(label) or len("".join(holder.itertext())) < 2:
+                return None
+            if tag(holder) in ("section", "body", "article", "main"):
+                return None
+        if tag(holder) in ("section", "body") and not is_note_block(holder):
+            return None
+        if tag(holder) == "p" and tag(target) not in ("p",) and not is_note_block(holder):
+            # A note label in its own paragraph, followed by the note's text: take both.
+            following = holder.getnext()
+            if following is not None and len(" ".join("".join(holder.itertext()).split())) <= 6 and \
+                    tag(following) == "p" and following.get("id") is None:
+                holder = (holder, following)
+        return holder
+
+    def note_number(self, note):
+        if note not in self.note_numbers:
+            self.note_numbers[note] = len(self.notes) + 1
+            self.notes.append((self.note_numbers[note], note))
+            for el in (note if isinstance(note, tuple) else (note,)):
+                self.consumed.add(el)
+        return self.note_numbers[note]
+
+    def is_backlink(self, a, page):
+        if "backlink" in words(a.get("role")) | words(attr(a, "type")) or "footnote-back" in words(a.get("class")):
+            return True
+        if not a.get("href") or EXTERNAL.match(a.get("href")):
+            return False
+        return self.resolve(page, a.get("href")) in self.backlinks
+
+    # ---------- inline content ----------
+    def inline(self, el, out, page, fmt=frozenset(), skip_text=False):
+        """Write the content of el (not its tail) into out."""
+        if not skip_text:
+            out.text(self.clean(el.text), fmt)
+        for child in el:
+            self.inline_child(child, out, page, fmt)
+            out.text(self.clean(child.tail), fmt)
+
+    def clean(self, text):
+        return WHITESPACE.sub(" ", text) if text else ""
+
+    def inline_child(self, el, out, page, fmt):
+        name = tag(el)
+        if not name or name in SKIPPED:
+            return
+        if el.get("id") and (page, el.get("id")) in self.targets:
+            out.anchors.append(self.fb2_id((page, el.get("id"))))
+        if name == "a":
+            if el in self.note_of_link:
+                out.note(self.note_number(self.note_of_link[el]))
+                return
+            if self.is_backlink(el, page):
+                return
+            if self.in_note and NOTE_LABEL.match("".join(el.itertext())) and not EXTERNAL.match(el.get("href") or ""):
+                return  # the note's own number, linking back to the text
+            href = el.get("href") or ""
+            if href and EXTERNAL.match(href):
+                out.open_link(href)
+                self.inline(el, out, page, fmt)
+                out.close_link()
+                return
+            if href:
+                target = self.resolve(page, href)
+                if target[0] in self.spine:
+                    out.open_link("#" + self.fb2_id(target))
+                    self.inline(el, out, page, fmt)
+                    out.close_link()
+                    return
+            self.inline(el, out, page, fmt)
+            return
+        if name == "br":
+            out.line_break()
+            return
+        if name in ("img", "image"):
+            picture = self.image_name(el, page)
+            bid = self.picture(picture) if picture else None
+            if bid:
+                out.image(bid)
+            return
+        if name == "svg":
+            for img in el.iter():
+                if tag(img) == "image":
+                    self.inline_child(img, out, page, fmt)
+            return
+        if name == "ruby":
+            out.text(self.clean("".join(t for c in [el] for t in self.ruby_base(c))), fmt)
+            return
+        if name == "pre":
+            self.pre_lines(el, out, fmt)
+            return
+        new = set(fmt)
+        cls = words(el.get("class"))
+        if name in ("b", "strong") or self.style(el, "font-weight") in ("bold", "bolder", "600", "700", "800", "900") \
+                or cls & {"bold", "strong"}:
+            new.add("strong")
+        if name in ("i", "em", "cite", "var", "dfn") or self.style(el, "font-style") in ("italic", "oblique") \
+                or cls & {"italic", "emphasis", "italics"}:
+            new.add("emphasis")
+        if name in ("s", "strike", "del") or "line-through" in self.style(el, "text-decoration"):
+            new.add("strikethrough")
+        if name == "sup" or self.style(el, "vertical-align") == "super":
+            new.add("sup")
+        if name == "sub" or self.style(el, "vertical-align") == "sub":
+            new.add("sub")
+        if name in ("code", "tt", "kbd", "samp"):
+            new.add("code")
+        if name in BLOCKS and name not in ("span",):
+            if out.has_text():
+                out.line_break()
+        self.inline(el, out, page, frozenset(new))
+        if name in BLOCKS and name in ("p", "div", "li"):
+            out.line_break()
+
+    def ruby_base(self, el):
+        if el.text:
+            yield el.text
+        for c in el:
+            if tag(c) not in ("rt", "rp"):
+                yield from self.ruby_base(c)
+            if c.tail:
+                yield c.tail
+
+    def pre_lines(self, el, out, fmt):
+        text = "".join(el.itertext()).strip("\n")
+        for i, line in enumerate(text.split("\n")):
+            if i:
+                out.line_break()
+            out.text(line.replace("\t", "    "), set(fmt) | {"code"})
+
+    def new_inline(self, target=None):
+        out = Inline(self, target)
+        if self.pending_anchors and target is None:
+            out.anchors.extend(self.pending_anchors)
+            self.pending_anchors = []
+        return out
+
+    def finish(self, out):
+        for line in out.line_els:
+            rstrip_line(line)
+        return out
+
+    # ---------- blocks ----------
+    def blocks(self, el, page, ctx=None):
+        """Block items of the content of el: ("heading", level, Inline), ("p"/"cite", Inline,
+        alignment), ("table", element), ("image", ids), ("empty",)."""
+        ctx = ctx or {}
+        items = []
+        run = None  # loose text and inline elements between blocks
+
+        def flush():
+            nonlocal run
+            if run is not None:
+                items.extend(self.paragraph_item(run, ctx, ""))
+                run = None
+
+        if (el.text or "").strip():
+            run = self.new_inline()
+            run.text(self.clean(el.text))
+        for child in el:
+            name = tag(child)
+            if child in self.consumed:
+                pass
+            elif name in BLOCKS or name in ("img", "svg") and self.standalone(child):
+                flush()
+                items += self.block(child, page, ctx)
+            elif name and name not in SKIPPED:
+                if run is None:
+                    run = self.new_inline()
+                self.inline_child(child, run, page, frozenset())
+            if (child.tail or "").strip():
+                if run is None:
+                    run = self.new_inline()
+                run.text(self.clean(child.tail))
+        flush()
+        return items
+
+    def standalone(self, el):
+        parent = el.getparent()
+        return parent is not None and tag(parent) in ("body", "div", "section", "figure", "article", "main")
+
+    def only_notes(self, el):
+        """True if el holds notes and nothing else but headings and rules."""
+        consumed = self.consumed
+        if not any(e in consumed for e in el.iter()):
+            return False
+
+        def rest(node):
+            if node in consumed or tag(node) in HEADINGS or tag(node) in SKIPPED:
+                return ""
+            text = node.text or "" if tag(node) != "a" or not self.is_backlink(node, "") else ""
+            return text + "".join(rest(c) + (c.tail or "") for c in node if isinstance(c.tag, str))
+        return not rest(el).strip()
+
+    def alignment(self, el):
+        align = (el.get("align") or self.style(el, "text-align")).lower()
+        cls = words(el.get("class"))
+        if align in ("right", "end") or cls & {"right", "text-author", "author", "signature", "align-right", "sign"}:
+            return "right"
+        return align
+
+    def block(self, el, page, ctx):
+        name = tag(el)
+        if el.get("id") and (page, el.get("id")) in self.targets:
+            self.pending_anchors.append(self.fb2_id((page, el.get("id"))))
+        cls = words(el.get("class")) | words(attr(el, "type"))
+        if name in ("nav",) and ({"toc", "landmarks", "page-list"} & words(attr(el, "type"))):
+            return []
+        if name in HEADINGS:
+            out = self.new_inline()
+            self.inline(el, out, page)
+            self.finish(out)
+            if not out.has_text():
+                return [("image", out.images)] if out.images else []
+            if ctx.get("cite"):
+                return [("cite", out, "")]
+            return [("heading", HEADINGS[name], out)]
+        if name == "hr":
+            return [("empty",)]
+        if name in ("img", "svg"):
+            out = self.new_inline()
+            self.inline_child(el, out, page, frozenset())
+            return [("image", out.images)] if out.images else []
+        if name == "table":
+            return [("table", self.table(el, page))]
+        if name == "pre":
+            out = self.new_inline()
+            self.pre_lines(el, out, frozenset())
+            return [("cite" if ctx.get("cite") else "p", out, "")]
+        if name in ("ul", "ol"):
+            return self.list_items(el, page, ctx)
+        if cls & {"poem", "verse", "poetry"} and name in ("div", "section", "blockquote", "aside"):
+            poem = self.poem(el, page)
+            if poem is not None:
+                return [("poem", poem)]
+        if name in ("blockquote",) or cls & {"epigraph", "cite", "quote", "blockquote", "poem", "stanza", "verse"}:
+            if name in ("p",) and not any(tag(c) in BLOCKS for c in el):
+                out = self.new_inline()
+                self.inline(el, out, page)
+                return self.paragraph_item(out, {**ctx, "cite": True}, self.alignment(el))
+            return self.blocks(el, page, {**ctx, "cite": True})
+        if name in ("section", "article", "main", "body", "div", "aside", "header", "footer", "nav", "figure",
+                    "li", "dd", "dt", "center", "address", "details", "summary", "hgroup", "fieldset", "form",
+                    "dl", "figcaption", "caption", "p") and any(tag(c) in BLOCKS or tag(c) == "svg" for c in el):
+            if self.only_notes(el):
+                return []
+            return self.blocks(el, page, ctx)
+        out = self.new_inline()
+        self.inline(el, out, page)
+        if cls & {"subtitle", "subheading", "subhead"} or re.fullmatch(r"\s*(\*\s*){3}|\s*⁂\s*", out.plain()) or (
+                (cls & {"centered", "center"} or (self.style(el, "text-align") or "").strip() == "center")
+                and re.fullmatch(r"[*\s⁂•~-]+", out.plain() or "x")):
+            ctx = {**ctx, "subtitle": True}
+        return self.paragraph_item(out, ctx, self.alignment(el))
+
+    def poem(self, el, page):
+        """An FB2 <poem> from a block marked as a poem, or None if it has no lines."""
+        title, stanzas, authors, date = [], [], [], None
+        loose = None
+
+        def lines_of(node):
+            out = self.new_inline()
+            self.inline(node, out, page)
+            self.finish(out)
+            return out.lines()
+
+        def add_lines(stanza, node):
+            for line in lines_of(node):
+                line.tag = fb("v")
+                stanza.append(line)
+
+        for child in el:
+            name = tag(child)
+            cls = words(child.get("class"))
+            if not name or name in SKIPPED:
+                continue
+            if name in HEADINGS or cls & {"poem-title", "title"} or any("title" in c for c in cls):
+                title += lines_of(child)
+                loose = None
+            elif cls & {"text-author", "author", "signature"} or self.alignment(child) == "right":
+                authors += lines_of(child)
+            elif cls & {"date"}:
+                date = " ".join("".join(child.itertext()).split())
+            elif name in ("div", "section", "blockquote") or cls & {"stanza"}:
+                stanza = etree.Element(fb("stanza"))
+                for sub in child:
+                    if tag(sub) and tag(sub) not in SKIPPED:
+                        add_lines(stanza, sub)
+                if not len(stanza):
+                    add_lines(stanza, child)
+                if len(stanza):
+                    stanzas.append(stanza)
+                loose = None
+            elif any(tag(c) == "br" for c in child):
+                stanza = etree.Element(fb("stanza"))
+                add_lines(stanza, child)
+                if len(stanza):
+                    stanzas.append(stanza)
+                loose = None
+            elif not "".join(child.itertext()).strip():
+                loose = None
+            else:
+                if loose is None:
+                    loose = etree.Element(fb("stanza"))
+                    stanzas.append(loose)
+                add_lines(loose, child)
+        stanzas = [s for s in stanzas if len(s)]
+        if not stanzas:
+            return None
+        poem = etree.Element(fb("poem"))
+        if title:
+            head = etree.SubElement(poem, fb("title"))
+            for line in title:
+                line.tag = fb("p")
+                head.append(line)
+        poem.extend(stanzas)
+        for line in authors:
+            line.tag = fb("text-author")
+            poem.append(line)
+        if date:
+            etree.SubElement(poem, fb("date")).text = date
+        return poem
+
+    def paragraph_item(self, out, ctx, align):
+        self.finish(out)
+        if not out.has_text():
+            if out.images:
+                return [("image", out.images)]
+            return [("empty",)] if not out.anchors else [("empty",)]
+        if ctx.get("subtitle") and not ctx.get("cite"):
+            return [("subtitle", out, align)]
+        return [("cite" if ctx.get("cite") else "p", out, align)]
+
+    def list_items(self, el, page, ctx):
+        items = []
+        number = int(el.get("start")) if (el.get("start") or "").lstrip("-").isdigit() else 1
+        kind = el.get("type") or ""
+        for li in el:
+            if tag(li) != "li":
+                if tag(li) in ("ul", "ol"):
+                    items += self.list_items(li, page, ctx)
+                continue
+            if li in self.consumed:
+                continue
+            if (li.get("value") or "").isdigit():
+                number = int(li.get("value"))
+            prefix = "• " if tag(el) == "ul" else f"{self.list_label(number, kind)} "
+            number += 1
+            if li.get("id") and (page, li.get("id")) in self.targets:
+                self.pending_anchors.append(self.fb2_id((page, li.get("id"))))
+            if any(tag(c) in BLOCKS for c in li):
+                sub = self.blocks(li, page, ctx)
+                for i, item in enumerate(sub):
+                    if item[0] in ("p", "cite"):
+                        first = item[1].line_els[0]
+                        first.text = prefix + (first.text or "")
+                        break
+                items += sub
+            else:
+                out = self.new_inline()
+                out.text(prefix)
+                self.inline(li, out, page)
+                items += self.paragraph_item(out, ctx, "")
+        return items
+
+    @staticmethod
+    def list_label(number, kind):
+        if kind in ("a", "A") and 1 <= number <= 26:
+            label = chr(ord("a") + number - 1)
+            return (label.upper() if kind == "A" else label) + ")"
+        if kind in ("i", "I") and 1 <= number < 40:
+            romans = [(10, "x"), (9, "ix"), (5, "v"), (4, "iv"), (1, "i")]
+            label, n = "", number
+            for value, letters in romans:
+                while n >= value:
+                    label, n = label + letters, n - value
+            return (label.upper() if kind == "I" else label) + "."
+        return f"{number}."
+
+    def table(self, el, page):
+        table = etree.Element(fb("table"))
+        rows = [tr for tr in el.iter() if tag(tr) == "tr" and self.owner_table(tr) is el]
+        for tr in rows:
+            row = etree.SubElement(table, fb("tr"))
+            for td in tr:
+                if tag(td) not in ("td", "th"):
+                    continue
+                cell = etree.SubElement(row, fb(tag(td)))
+                for key in ("colspan", "rowspan"):
+                    if (td.get(key) or "").isdigit() and int(td.get(key)) > 1:
+                        cell.set(key, td.get(key))
+                align = self.alignment(td)
+                if align in ("left", "right", "center"):
+                    cell.set("align", align)
+                out = Inline(self, cell)
+                self.inline(td, out, page)
+                out.finish_cell()
+                rstrip_line(cell)
+            if not len(row):
+                table.remove(row)
+        return table if len(table) else None
+
+    @staticmethod
+    def owner_table(tr):
+        node = tr.getparent()
+        while node is not None and tag(node) != "table":
+            node = node.getparent()
+        return node
+
+    # ---------- pages ----------
+    def is_toc_page(self, root, name):
+        """True for a page that only lists links to other pages, as a table of contents does."""
+        body = next((el for el in root.iter() if tag(el) == "body"), root)
+        links = [a for a in body.iter() if tag(a) == "a" and a.get("href")]
+        inside = [a for a in links if self.resolve(name, a.get("href"))[0] in self.spine
+                  and self.resolve(name, a.get("href"))[0] != name]
+        if len(inside) < 3:
+            return False
+        total = len(" ".join("".join(body.itertext()).split()))
+        linked = sum(len(" ".join("".join(a.itertext()).split())) for a in inside)
+        return linked >= 0.6 * total
+
+    def is_title_page(self, root, info):
+        """True for a title page that only repeats the book's details: title, authors, publisher."""
+        known = {info["title"], info["publisher"], info["date"], info["year"], info["isbn"]}
+        known |= set(info["authors"]) | set(info["translators"]) | {s[0] for s in info["series"]}
+        known = {" ".join(k.lower().split()) for k in known if k}
+        body = next((el for el in root.iter() if tag(el) == "body"), root)
+        lines = []
+        for el in body.iter():
+            if tag(el) in BLOCKS and not any(tag(c) in BLOCKS for c in el):
+                text = " ".join("".join(el.itertext()).lower().split())
+                if text:
+                    lines.append(text)
+        return bool(lines) and info["title"].lower() in " ".join(lines) and all(line in known for line in lines)
+
+    def cover_page(self, root, name, cover):
+        """The picture of a page that only shows the cover, or None."""
+        body = next((el for el in root.iter() if tag(el) == "body"), root)
+        if "".join(t for t in body.itertext() if t).strip():
+            return None
+        pictures = [self.image_name(el, name) for el in body.iter() if tag(el) in ("img", "image")]
+        pictures = [p for p in pictures if p]
+        if len(pictures) != 1:
+            return None
+        if cover and pictures[0] != cover:
+            return None
+        return pictures[0]
+
+    # ---------- the book ----------
+    def build(self):
+        info = self.details()
+        self.read_css()
+        cover_name = None
+        if info["cover"] in self.manifest:
+            cover_name = self.manifest[info["cover"]][0]
+        cover_name = next((n for n, m, p in self.manifest.values() if "cover-image" in p), cover_name)
+        pages = self.pages = {}
+        for name in self.spine:
+            if name == self.nav_name and len(self.spine) > 1:
+                continue
+            try:
+                pages[name] = self.page(name)
+            except (KeyError, ValueError, etree.ParserError) as exc:
+                self.warnings.append(f'Page "{posixpath.basename(name)}" could not be read ({exc}), '
+                                     f'so it was left out.')
+        self.find_notes(pages)
+        toc_titles = {}
+        for name, frag, title, depth in self.toc:
+            if not frag and name not in toc_titles and title:
+                toc_titles[name] = (title, depth)
+        headed = {name for name, root in pages.items() if any(tag(el) in HEADINGS for el in root.iter())}
+
+        items = []
+        cover = None
+        first = True
+        title_page = None  # the heading of a title page, which becomes the book's own title
+        for position, (name, root) in enumerate(pages.items()):
+            if first and cover is None:
+                picture = self.cover_page(root, name, cover_name)
+                if picture:
+                    cover = self.picture(picture)
+                    first = False
+                    continue
+            first = False
+            if cover_name and self.cover_page(root, name, cover_name):
+                continue
+            if self.is_toc_page(root, name):
+                continue
+            if position < 3 and self.is_title_page(root, info):
+                heading = next((el for el in root.iter() if tag(el) in HEADINGS), None)
+                if heading is not None and title_page is None:
+                    title_page = self.finish(self.new_inline())
+                    self.inline(heading, title_page, name)
+                    self.finish(title_page)
+                continue
+            body = next((el for el in root.iter() if tag(el) == "body"), root)
+            if self.only_notes(body):
+                continue
+            if (name, "") in self.targets:
+                self.pending_anchors.append(self.fb2_id((name, "")))
+            page_items = self.blocks(body, name)
+            if name not in headed and name in toc_titles and any(i[0] != "empty" for i in page_items):
+                title, depth = toc_titles[name]
+                first = next((n for n, i in enumerate(page_items) if i[0] != "empty"), None)
+                if page_items[first][0] in ("p", "subtitle") and \
+                        " ".join(page_items[first][1].plain().split()) == title:
+                    page_items[first] = ("heading", depth, page_items[first][1])  # the title, styled by hand
+                else:
+                    out = self.new_inline()
+                    out.text(title)
+                    page_items.insert(0, ("heading", depth, out))
+            if self.pending_anchors:  # a link to a page without text
+                self.pending_anchors = []
+            items += page_items
+        if cover is None and cover_name:
+            cover = self.picture(cover_name)
+
+        # Heading levels as used, without gaps: h1, h3 become 1, 2.
+        levels = sorted({i[1] for i in items if i[0] == "heading"})
+        rank = {level: n + 1 for n, level in enumerate(levels)}
+        items = [("heading", rank[i[1]], i[2]) if i[0] == "heading" else i for i in items]
+        while items and items[0][0] == "empty":
+            items.pop(0)
+
+        # The book information page that the program's own EPUB maker writes.
+        found = {}
+        start = next((n for n, i in enumerate(items[:40]) if i[0] == "heading"), None)
+        fake_core = SimpleNamespace(author="", comments=info["description"])
+        if start and Book.info_lines(SimpleNamespace(labels=self.labels), items[:start], fake_core, found):
+            del items[:start]
+        else:
+            found = {}
+        # A first heading that names the book, followed only by quotes, is the book's own title.
+        body_title = None
+        title = info["title"] or self.src.stem
+        if items and items[0][0] == "heading":
+            text = items[0][2].plain().lower()
+            following = next((n for n, i in enumerate(items[1:], 1) if i[0] not in ("cite", "empty", "image")), None)
+            if title.lower() in text and following is not None and items[following][0] == "heading":
+                body_title = items.pop(0)[2]
+        if body_title is None and title_page is not None and title_page.has_text():
+            body_title = title_page
+        lang = self.language(info["language"], items)
+
+        root = etree.Element(fb("FictionBook"), nsmap={None: FB, "l": XLINK})
+        desc = etree.SubElement(root, fb("description"))
+        title_info = etree.SubElement(desc, fb("title-info"))
+        etree.SubElement(title_info, fb("genre")).text = "unrecognised"
+        for name in info["authors"] or ["Unknown"]:
+            self.person(title_info, "author", name)
+        etree.SubElement(title_info, fb("book-title")).text = title
+        if info["description"]:
+            annotation = etree.SubElement(title_info, fb("annotation"))
+            for line in info["description"].splitlines():
+                etree.SubElement(annotation, fb("p")).text = line
+        if info["subjects"]:
+            etree.SubElement(title_info, fb("keywords")).text = ", ".join(info["subjects"])
+        if cover:
+            page = etree.SubElement(title_info, fb("coverpage"))
+            etree.SubElement(page, fb("image"), {HREF: "#" + cover})
+        etree.SubElement(title_info, fb("lang")).text = lang
+        for name in info["translators"] or found.get("translator", []):
+            self.person(title_info, "translator", name)
+        for name, number in info["series"] or found.get("series", []):
+            seq = etree.SubElement(title_info, fb("sequence"), name=name)
+            if number.isdigit():
+                seq.set("number", number)
+        doc_info = etree.SubElement(desc, fb("document-info"))
+        etree.SubElement(etree.SubElement(doc_info, fb("author")), fb("nickname")).text = "FB2 Converter"
+        etree.SubElement(doc_info, fb("program-used")).text = f"FB2 Converter {self.version}".strip()
+        today = datetime.date.today()
+        etree.SubElement(doc_info, fb("date"), value=today.isoformat()).text = today.isoformat()
+        etree.SubElement(doc_info, fb("id")).text = str(uuid.uuid4())
+        etree.SubElement(doc_info, fb("version")).text = "1.0"
+        publish = {"publisher": info["publisher"], "city": "", "year": info["year"], "isbn": info["isbn"]}
+        if found.get("publisher"):
+            publish.update({k: found[k] for k in ("publisher", "city", "year") if found.get(k)})
+        if found.get("isbn"):
+            publish["isbn"] = found["isbn"]
+        if publish["publisher"] or publish["isbn"]:
+            pub = etree.SubElement(desc, fb("publish-info"))
+            for key in ("publisher", "city", "year", "isbn"):
+                if publish[key]:
+                    etree.SubElement(pub, fb(key)).text = publish[key]
+
+        body = etree.SubElement(root, fb("body"))
+        if body_title is not None:
+            body_title.into_title(etree.SubElement(body, fb("title")))
+        self.sections(body, items)
+        if self.notes:
+            notes = etree.SubElement(root, fb("body"), name="notes")
+            head = etree.SubElement(notes, fb("title"))
+            etree.SubElement(head, fb("p")).text = NOTES_TITLES.get(lang, "Notes")
+            i = 0
+            while i < len(self.notes):
+                number, note = self.notes[i]
+                i += 1
+                sec = etree.SubElement(notes, fb("section"), id=f"n{number}")
+                etree.SubElement(etree.SubElement(sec, fb("title")), fb("p")).text = str(number)
+                note_items = []
+                for el in (note if isinstance(note, tuple) else (note,)):
+                    page = self.page_of(el)
+                    self.consumed.discard(el)
+                    self.in_note = True
+                    note_items += self.block(el, page, {})
+                    self.in_note = False
+                    self.consumed.add(el)
+                note_items = self.strip_label(note_items, number)
+                self.sections_content(sec, [("p", n[2], "") if n[0] == "heading" else n for n in note_items])
+                fix_section(sec)
+        for bid, ctype, data in self.binaries.values():
+            el = etree.SubElement(root, fb("binary"), id=bid)
+            el.set("content-type", ctype)
+            el.text = base64.b64encode(data).decode("ascii")
+        return root
+
+    def page_of(self, el):
+        top = el.getroottree().getroot()
+        return next((name for name, root in self.pages.items() if root is top), "")
+
+    @staticmethod
+    def strip_label(items, number):
+        """Leave out a note's own number at its start, such as "1" or "[1]"."""
+        while items and items[0][0] in ("p", "heading", "cite"):
+            out = items[0][2] if items[0][0] == "heading" else items[0][1]
+            text = out.plain()
+            if NOTE_LABEL.match(text):
+                items.pop(0)
+                continue
+            m = re.match(r"^\s*(?:[\[(]?%d[\])]?[.)]?|[.):])\s+" % number, text)
+            if m:
+                first = out.line_els[0]
+                strip_start(first, m.end())
+            break
+        while items and items[0][0] == "empty":
+            items.pop(0)
+        return items
+
+    def language(self, lang, items):
+        lang = (lang or "").split("-")[0].lower()
+        sample = " ".join((i[2] if i[0] == "heading" else i[1]).plain()
+                          for i in items[:200] if i[0] in ("p", "heading", "cite"))
+        cyrillic = len(re.findall("[а-яё]", sample, re.I))
+        latin = len(re.findall("[a-z]", sample, re.I))
+        if not re.fullmatch(r"[a-z]{2,3}", lang):
+            lang = "ru" if cyrillic > latin else "en"
+        return lang
+
+    # The section building is the same as for Word files.
+    person = Book.person
+    sections = Book.sections
+    sections_content = Book.sections_content
+
+
+def strip_start(el, count):
+    """Remove the first count characters of text from the line el."""
+    def walk(node):
+        nonlocal count
+        if count <= 0:
+            return
+        text = node.text or ""
+        cut = min(count, len(text))
+        node.text = text[cut:]
+        count -= cut
+        for child in list(node):
+            if count <= 0:
+                return
+            walk(child)
+            tail = child.tail or ""
+            cut = min(count, len(tail))
+            child.tail = tail[cut:]
+            count -= cut
+    walk(el)
+    if el.text:
+        el.text = el.text.lstrip()
+
+
+def epub_book(src, version="", labels=None):
+    """(FB2 root, warnings) for the EPUB file src; raises EpubError if it cannot be read."""
+    book = Epub(src, version, labels)
+    try:
+        root = book.build()
+    except RecursionError as exc:
+        raise EpubError(f"{src} is nested too deeply to convert.") from exc
+    except (KeyError, zipfile.BadZipFile, etree.XMLSyntaxError) as exc:
+        raise EpubError(f"{src} is not a valid EPUB book: {exc}") from exc
+    strip_unused_ids(root)
+    return root, book.warnings
