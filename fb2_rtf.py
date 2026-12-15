@@ -1,0 +1,639 @@
+"""The program's own RTF writer for fb2_to_docx: RTF files without LibreOffice.
+
+The book is first laid out as the Word document the program makes, with every setting applied,
+and that document is then written out in Rich Text Format. So the RTF file has the same page
+size, margins, fonts, font size, headings, page breaks, pictures, tables with joined cells,
+footnotes and clickable table of contents as the DOCX file. Word, LibreOffice, WordPad and other
+word processors open it.
+"""
+import copy
+import struct
+
+from docx.opc.constants import RELATIONSHIP_TYPE as RT
+
+W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+R = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
+A = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
+WP = "{http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing}"
+EMU_PER_TWIP = 635
+# Windows language numbers for the language tags the converter uses (fb2_to_docx.LANG_TAGS).
+LCIDS = {
+    "ru-RU": 1049, "uk-UA": 1058, "be-BY": 1059, "en-US": 1033, "en-GB": 2057, "de-DE": 1031,
+    "fr-FR": 1036, "es-ES": 3082, "it-IT": 1040, "pl-PL": 1045, "bg-BG": 1026, "cs-CZ": 1029,
+    "kk-KZ": 1087, "pt-PT": 2070, "nl-NL": 1043, "fi-FI": 1035, "sv-SE": 1053, "lv-LV": 1062,
+    "lt-LT": 1063, "et-EE": 1061, "he-IL": 1037, "ja-JP": 1041, "zh-CN": 2052,
+}
+FONT_FAMILIES = {  # RTF font family of well-known fonts; others are \fnil
+    "calibri": "swiss", "arial": "swiss", "verdana": "swiss", "segoe ui": "swiss", "tahoma": "swiss",
+    "carlito": "swiss", "liberation sans": "swiss", "dejavu sans": "swiss", "noto sans": "swiss",
+    "cambria": "roman", "times new roman": "roman", "georgia": "roman", "caladea": "roman",
+    "liberation serif": "roman", "dejavu serif": "roman", "noto serif": "roman", "palatino linotype": "roman",
+    "courier new": "modern", "consolas": "modern", "liberation mono": "modern", "dejavu sans mono": "modern",
+}
+ALIGN = {"left": r"\ql", "start": r"\ql", "center": r"\qc", "right": r"\qr", "end": r"\qr",
+         "both": r"\qj", "distribute": r"\qd"}
+BORDER_KINDS = {"single": r"\brdrs", "double": r"\brdrdb", "dotted": r"\brdrdot", "dashed": r"\brdrdash",
+                "thick": r"\brdrth"}
+
+
+def text(value):
+    """value as RTF text: the special characters escaped, everything beyond ASCII as \\uN."""
+    out = []
+    for ch in value:
+        code = ord(ch)
+        if ch in "\\{}":
+            out.append("\\" + ch)
+        elif ch == "\t":
+            out.append(r"\tab ")
+        elif ch == "\n":
+            out.append(r"\line ")
+        elif ch == " ":
+            out.append(r"\~")
+        elif ch == "­":
+            out.append(r"\-")
+        elif ch == "‑":
+            out.append(r"\_")
+        elif 32 <= code < 128:
+            out.append(ch)
+        elif code < 32:
+            continue  # other control characters have no place in text
+        elif code < 0x10000:
+            out.append(f"\\u{code if code < 32768 else code - 65536}?")
+        else:  # beyond the 16-bit range: a pair of UTF-16 halves, as Word writes it
+            code -= 0x10000
+            for half in (0xD800 + (code >> 10), 0xDC00 + (code & 0x3FF)):
+                out.append(f"\\u{half - 65536}?")
+    return "".join(out)
+
+
+def on(el):
+    """True if a Word on/off property (<w:b/>, <w:b w:val="0"/>, ...) is on."""
+    return el.get(W + "val", "true") not in ("0", "false", "off")
+
+
+def png_size(data):
+    if data[:8] == b"\x89PNG\r\n\x1a\n" and len(data) >= 24:
+        return struct.unpack(">II", data[16:24])
+    return None
+
+
+def jpeg_size(data):
+    i = 2
+    while i + 9 < len(data):
+        if data[i] != 0xFF:
+            i += 1
+            continue
+        marker = data[i + 1]
+        if marker in (0xD8, 0x01) or 0xD0 <= marker <= 0xD7 or marker == 0xFF:
+            i += 1 if marker == 0xFF else 2
+            continue
+        length = struct.unpack(">H", data[i + 2:i + 4])[0]
+        if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
+            height, width = struct.unpack(">HH", data[i + 5:i + 9])
+            return width, height
+        i += 2 + length
+    return None
+
+
+class RtfWriter:
+    def __init__(self, doc):
+        self.doc = doc
+        self.part = doc.part
+        self.fonts = {}  # font name -> number
+        self.colors = {}  # "RRGGBB" -> number (from 1; 0 is the automatic colour)
+        self.style_numbers = {}  # style id -> RTF style number
+        self.bookmarks = {}  # bookmark id -> name
+        self.footnotes = {}
+        self.props_cache = {}
+        self.theme_fonts = self.read_theme()
+        self.font(self.theme_fonts["minor"])  # font 0, the default
+        styles_el = doc.styles.element
+        self.style_els = {s.get(W + "styleId"): s for s in styles_el.iter(W + "style")}
+        defaults = styles_el.find(W + "docDefaults")
+        self.default_ppr = defaults.find(f"{W}pPrDefault/{W}pPr") if defaults is not None else None
+        self.default_rpr = defaults.find(f"{W}rPrDefault/{W}rPr") if defaults is not None else None
+        self.default_para = next((s.get(W + "styleId") for s in self.style_els.values()
+                                  if s.get(W + "type") == "paragraph" and on_default(s)), "Normal")
+        self.style_numbers[self.default_para] = 0
+        footnotes_part = next((p for r, p in self.part.related_parts.items()
+                               if self.part.rels[r].reltype == RT.FOOTNOTES), None)
+        if footnotes_part is not None:
+            from lxml import etree
+            root = getattr(footnotes_part, "element", None)
+            if root is None:
+                root = etree.fromstring(footnotes_part.blob)
+            self.footnotes = {fn.get(W + "id"): fn for fn in root.iter(W + "footnote")}
+        self.lang = None
+        if self.default_rpr is not None:
+            lang = self.default_rpr.find(W + "lang")
+            if lang is not None:
+                self.lang = LCIDS.get(lang.get(W + "val"))
+
+    # ---------- fonts, colours and styles ----------
+    def read_theme(self):
+        fonts = {"major": "Cambria", "minor": "Calibri"}
+        try:
+            theme = self.part.part_related_by(RT.THEME)
+        except KeyError:
+            return fonts
+        from lxml import etree
+        try:
+            root = etree.fromstring(theme.blob)
+        except etree.XMLSyntaxError:
+            return fonts
+        for kind in ("major", "minor"):
+            latin = root.find(f".//{A}{kind}Font/{A}latin")
+            if latin is not None and latin.get("typeface"):
+                fonts[kind] = latin.get("typeface")
+        return fonts
+
+    def font(self, name):
+        if name not in self.fonts:
+            self.fonts[name] = len(self.fonts)
+        return self.fonts[name]
+
+    def color(self, value):
+        value = value.upper()
+        if value not in self.colors:
+            self.colors[value] = len(self.colors) + 1
+        return self.colors[value]
+
+    def style_chain(self, style_id, kind):
+        """The <w:style> elements from the most basic to style_id itself."""
+        chain, seen = [], set()
+        while style_id and style_id not in seen and style_id in self.style_els:
+            seen.add(style_id)
+            el = self.style_els[style_id]
+            if el.get(W + "type") != kind:
+                break
+            chain.insert(0, el)
+            based = el.find(W + "basedOn")
+            style_id = based.get(W + "val") if based is not None else None
+        return chain
+
+    def merged(self, parts, tag):
+        """The properties under tag (pPr or rPr) of all parts, later ones winning: {name: element}."""
+        props = {}
+        for part in parts:
+            if part is None:
+                continue
+            pr = part if part.tag == W + tag else part.find(W + tag)
+            if pr is None:
+                continue
+            for child in pr:
+                name = child.tag[len(W):] if child.tag.startswith(W) else None
+                if name in (None, "rPr", "pPrChange", "rPrChange", "sectPr"):
+                    continue
+                if name in ("spacing", "ind") and name in props:  # attributes add up
+                    joined = copy.deepcopy(props[name])
+                    for key, value in child.attrib.items():
+                        joined.set(key, value)
+                    props[name] = joined
+                else:
+                    props[name] = child
+        return props
+
+    def para_props(self, style_id, table_styles=()):
+        """(paragraph properties, character properties) of a paragraph style, with the defaults and,
+        in a table, the table style's look for text."""
+        key = (style_id, tuple(t.get(W + "styleId") for t in table_styles))
+        if key not in self.props_cache:
+            chain = list(table_styles) + self.style_chain(style_id or self.default_para, "paragraph")
+            self.props_cache[key] = (self.merged([self.default_ppr] + chain, "pPr"),
+                                     self.merged([self.default_rpr] + chain, "rPr"))
+        pprops, rprops = self.props_cache[key]
+        return dict(pprops), dict(rprops)  # copies, as callers add to them
+
+    def ppr_rtf(self, props):
+        out = []
+        jc = props.get("jc")
+        if jc is not None:
+            out.append(ALIGN.get(jc.get(W + "val"), ""))
+        spacing = props.get("spacing")
+        if spacing is not None:
+            before, after = spacing.get(W + "before"), spacing.get(W + "after")
+            if before:
+                out.append(rf"\sb{int(before)}")
+            if after:
+                out.append(rf"\sa{int(after)}")
+            line, rule = spacing.get(W + "line"), spacing.get(W + "lineRule", "auto")
+            if line:
+                if rule == "exact":
+                    out.append(rf"\sl-{int(line)}\slmult0")
+                elif rule == "atLeast":
+                    out.append(rf"\sl{int(line)}\slmult0")
+                else:
+                    out.append(rf"\sl{int(line)}\slmult1")
+        ind = props.get("ind")
+        if ind is not None:
+            left = ind.get(W + "left") or ind.get(W + "start")
+            right = ind.get(W + "right") or ind.get(W + "end")
+            if left:
+                out.append(rf"\li{int(left)}")
+            if right:
+                out.append(rf"\ri{int(right)}")
+            if ind.get(W + "firstLine"):
+                out.append(rf"\fi{int(ind.get(W + 'firstLine'))}")
+            elif ind.get(W + "hanging"):
+                out.append(rf"\fi-{int(ind.get(W + 'hanging'))}")
+        for name, word in (("keepNext", r"\keepn"), ("keepLines", r"\keep"), ("pageBreakBefore", r"\pagebb"),
+                           ("widowControl", r"\widctlpar"), ("contextualSpacing", r"\contextualspace")):
+            if name in props and on(props[name]):
+                out.append(word)
+        outline = props.get("outlineLvl")
+        if outline is not None and outline.get(W + "val", "9") not in ("9",):
+            out.append(rf"\outlinelevel{int(outline.get(W + 'val'))}")
+        bdr = props.get("pBdr")
+        if bdr is not None:
+            for side, word in (("top", "t"), ("left", "l"), ("bottom", "b"), ("right", "r")):
+                b = bdr.find(W + side)
+                if b is not None and b.get(W + "val") not in (None, "nil", "none"):
+                    out.append(rf"\brdr{word}" + self.border(b))
+        return "".join(out)
+
+    def border(self, b):
+        kind = BORDER_KINDS.get(b.get(W + "val"), r"\brdrs")
+        width = max(2, int(int(b.get(W + "sz", "4")) * 2.5))
+        out = rf"{kind}\brdrw{width}"
+        if b.get(W + "space"):
+            out += rf"\brsp{int(b.get(W + 'space')) * 20}"
+        color = b.get(W + "color")
+        if color and color != "auto":
+            out += rf"\brdrcf{self.color(color)}"
+        return out
+
+    def font_of(self, fonts):
+        for theme in ("asciiTheme", "hAnsiTheme"):
+            value = fonts.get(W + theme)
+            if value:
+                return self.theme_fonts["major" if value.startswith("major") else "minor"]
+        return fonts.get(W + "ascii") or fonts.get(W + "hAnsi")
+
+    def rpr_rtf(self, props):
+        out = []
+        fonts = props.get("rFonts")
+        name = self.font_of(fonts) if fonts is not None else None
+        out.append(rf"\f{self.font(name or self.theme_fonts['minor'])}")
+        size = props.get("sz")
+        out.append(rf"\fs{int(size.get(W + 'val')) if size is not None else 20}")
+        for tag, word in (("b", r"\b"), ("i", r"\i"), ("strike", r"\strike"), ("dstrike", r"\striked1"),
+                          ("caps", r"\caps"), ("smallCaps", r"\scaps"), ("vanish", r"\v")):
+            if tag in props and on(props[tag]):
+                out.append(word)
+        u = props.get("u")
+        if u is not None and u.get(W + "val", "single") != "none":
+            out.append(r"\uld" if u.get(W + "val") == "double" else r"\ul")
+        va = props.get("vertAlign")
+        if va is not None:
+            out.append({"superscript": r"\super", "subscript": r"\sub"}.get(va.get(W + "val"), ""))
+        color = props.get("color")
+        if color is not None and color.get(W + "val") not in (None, "auto"):
+            out.append(rf"\cf{self.color(color.get(W + 'val'))}")
+        spacing = props.get("spacing")
+        if spacing is not None and spacing.get(W + "val"):
+            out.append(rf"\expndtw{int(spacing.get(W + 'val'))}")
+        kern = props.get("kern")
+        if kern is not None and kern.get(W + "val"):
+            out.append(rf"\kerning{int(kern.get(W + 'val'))}")
+        lang = props.get("lang")
+        lcid = LCIDS.get(lang.get(W + "val")) if lang is not None else None
+        if lcid:
+            out.append(rf"\lang{lcid}")
+        return "".join(out)
+
+    def style_number(self, style_id):
+        if style_id not in self.style_numbers:
+            self.style_numbers[style_id] = max(self.style_numbers.values()) + 1
+        return self.style_numbers[style_id]
+
+    def stylesheet(self):
+        entries = []
+        for style_id, number in sorted(self.style_numbers.items(), key=lambda item: item[1]):
+            el = self.style_els.get(style_id)
+            if el is None:
+                continue
+            name_el = el.find(W + "name")
+            name = name_el.get(W + "val") if name_el is not None else style_id
+            if el.get(W + "type") == "character":
+                props = self.merged([self.default_rpr] + self.style_chain(style_id, "character"), "rPr")
+                entries.append(rf"{{\*\cs{number}\additive {self.rpr_rtf(props)} {text(name)};}}")
+                continue
+            ppr, rpr = self.para_props(style_id)
+            head = rf"{{\s{number}" if number else "{"
+            based = el.find(W + "basedOn")
+            extra = ""
+            if based is not None and based.get(W + "val") in self.style_numbers:
+                extra += rf"\sbasedon{self.style_numbers[based.get(W + 'val')]}"
+            nxt = el.find(W + "next")
+            if nxt is not None and nxt.get(W + "val") in self.style_numbers:
+                extra += rf"\snext{self.style_numbers[nxt.get(W + 'val')]}"
+            entries.append(rf"{head}{self.ppr_rtf(ppr)}{self.rpr_rtf(rpr)}{extra} {text(name)};}}")
+        return r"{\stylesheet" + "".join(entries) + "}"
+
+    # ---------- content ----------
+    def paragraph(self, p, out, end=r"\par", in_table=False, table_styles=(), new_page=False):
+        ppr = p.find(W + "pPr")
+        style_el = ppr.find(W + "pStyle") if ppr is not None else None
+        style_id = style_el.get(W + "val") if style_el is not None else self.default_para
+        if style_id not in self.style_els:
+            style_id = self.default_para
+        pprops, rprops = self.para_props(style_id, table_styles)
+        if ppr is not None:
+            pprops.update(self.merged([ppr], "pPr"))
+            if ppr.find(W + "rPr") is not None:  # the paragraph mark's own look, as for an empty line
+                rprops = dict(rprops, **self.merged([ppr.find(W + "rPr")], "rPr"))
+        number = self.style_number(style_id)
+        out.append(r"\pard\plain" + (rf"\s{number}" if number else "") + (r"\intbl" if in_table else "")
+                   + self.ppr_rtf(pprops) + (r"\pagebb" if new_page else "") + self.rpr_rtf(rprops) + " ")
+        self.inline(p, out, rprops)
+        out.append(end + "\n")
+
+    def inline(self, el, out, base):
+        for child in el:
+            tag = child.tag
+            if tag == W + "r":
+                self.run(child, out, base)
+            elif tag == W + "hyperlink":
+                anchor, rid = child.get(W + "anchor"), child.get(R + "id")
+                target = None
+                if anchor:
+                    target = r"\\l " + '"' + text(anchor) + '"'
+                elif rid and rid in self.part.rels and self.part.rels[rid].is_external:
+                    target = '"' + text(self.part.rels[rid].target_ref) + '"'
+                if target is None:
+                    self.inline(child, out, base)
+                    continue
+                out.append(r"{\field{\*\fldinst HYPERLINK " + target + r"}{\fldrslt ")
+                self.inline(child, out, base)
+                out.append("}}")
+            elif tag == W + "bookmarkStart":
+                name = child.get(W + "name", "")
+                self.bookmarks[child.get(W + "id")] = name
+                if name and not name.startswith("_GoBack"):
+                    out.append(r"{\*\bkmkstart " + text(name) + "}")
+            elif tag == W + "bookmarkEnd":
+                name = self.bookmarks.get(child.get(W + "id"))
+                if name and not name.startswith("_GoBack"):
+                    out.append(r"{\*\bkmkend " + text(name) + "}")
+            elif tag in (W + "smartTag", W + "ins", W + "fldSimple", W + "customXml"):
+                if tag == W + "fldSimple" and child.get(W + "instr"):
+                    out.append(r"{\field{\*\fldinst " + text(child.get(W + "instr")) + r"}{\fldrslt ")
+                    self.inline(child, out, base)
+                    out.append("}}")
+                else:
+                    self.inline(child, out, base)
+
+    def run(self, r, out, base):
+        rpr = r.find(W + "rPr")
+        props = dict(base)
+        if rpr is not None:
+            rstyle = rpr.find(W + "rStyle")
+            if rstyle is not None and rstyle.get(W + "val") in self.style_els:
+                chain = self.style_chain(rstyle.get(W + "val"), "character")
+                props.update(self.merged(chain, "rPr"))
+            props.update(self.merged([rpr], "rPr"))
+        look = self.rpr_rtf(props)
+        if rpr is not None and rpr.find(W + "rStyle") is not None:
+            sid = rpr.find(W + "rStyle").get(W + "val")
+            if sid in self.style_els:
+                look = rf"\cs{self.style_number(sid)}" + look
+        parts = []
+        for child in r:
+            tag = child.tag
+            if tag == W + "t":
+                parts.append(text(child.text or ""))
+            elif tag == W + "tab":
+                parts.append(r"\tab ")
+            elif tag == W + "br":
+                kind = child.get(W + "type")
+                parts.append(r"\page " if kind == "page" else r"\column " if kind == "column" else r"\line ")
+            elif tag == W + "noBreakHyphen":
+                parts.append(r"\_")
+            elif tag == W + "softHyphen":
+                parts.append(r"\-")
+            elif tag == W + "footnoteRef":
+                parts.append(r"\chftn ")
+            elif tag == W + "footnoteReference":  # the number, then the note in its own group
+                out.append("{" + look + " " + "".join(parts) + r"\chftn}" + self.footnote(child.get(W + "id")))
+                parts = []
+            elif tag == W + "drawing":
+                parts.append(self.picture(child))
+            elif tag == W + "fldChar":
+                kind = child.get(W + "fldCharType")
+                parts.append({"begin": r"{\field{\*\fldinst ", "separate": r"}{\fldrslt ", "end": "}}"}[kind]
+                             if kind in ("begin", "separate", "end") else "")
+            elif tag == W + "instrText":
+                parts.append(text(child.text or ""))
+        if parts:
+            fields = [p for p in parts if p.startswith((r"{\field", r"}{\fldrslt", "}}"))]
+            if fields and len(fields) == len(parts):
+                out.append("".join(parts))  # field marks stay outside the run's own group
+            else:
+                out.append("{" + look + " " + "".join(parts) + "}")
+
+    def footnote(self, fid):
+        fn = self.footnotes.get(fid)
+        out = [r"{\footnote"]
+        if fn is not None:
+            paras = [p for p in fn if p.tag == W + "p"]
+            for i, p in enumerate(paras):
+                self.paragraph(p, out, end="" if i == len(paras) - 1 else r"\par")
+        out.append("}")
+        return "".join(out)
+
+    def picture(self, drawing):
+        blip = drawing.find(f".//{A}blip")
+        extent = drawing.find(f".//{WP}extent")
+        if blip is None or extent is None:
+            return ""
+        rid = blip.get(R + "embed")
+        try:
+            data = self.part.related_parts[rid].blob
+        except KeyError:
+            return ""
+        size = png_size(data)
+        kind = r"\pngblip"
+        if size is None and data[:2] == b"\xff\xd8":
+            kind, size = r"\jpegblip", jpeg_size(data)
+        if size is None:  # GIF, BMP, TIFF: kept as PNG
+            from fb2_to_docx import to_png
+            png, _ = to_png(data)
+            if png is None:
+                return ""
+            data, size = png, png_size(png)
+        width = int(extent.get("cx", "0")) // EMU_PER_TWIP
+        height = int(extent.get("cy", "0")) // EMU_PER_TWIP
+        hexdata = data.hex()
+        lines = "\n".join(hexdata[i:i + 128] for i in range(0, len(hexdata), 128))
+        return (rf"{{\pict{kind}\picw{size[0]}\pich{size[1]}\picwgoal{width}\pichgoal{height}"
+                f"\n{lines}\n}}")
+
+    def table(self, tbl, out):
+        tpr = tbl.find(W + "tblPr")
+        style_id = None
+        if tpr is not None and tpr.find(W + "tblStyle") is not None:
+            style_id = tpr.find(W + "tblStyle").get(W + "val")
+        chain = self.style_chain(style_id, "table") if style_id else []
+        borders, margin = {}, 108
+        for el in chain + ([tpr] if tpr is not None else []):
+            source = el if el.tag == W + "tblPr" else el.find(W + "tblPr")
+            if source is None:
+                continue
+            found = source.find(W + "tblBorders")
+            if found is not None:
+                for b in found:
+                    borders[b.tag[len(W):]] = b
+            left = source.find(f"{W}tblCellMar/{W}left")
+            if left is None:
+                left = source.find(f"{W}tblCellMar/{W}start")
+            if left is not None and left.get(W + "w"):
+                margin = int(left.get(W + "w"))
+        grid = [int(g.get(W + "w", "0")) for g in tbl.iter(W + "gridCol")]
+        if not grid or not all(grid):
+            width = 9000
+            columns = max(1, len(grid))
+            grid = [width // columns] * columns
+        rows = [tr for tr in tbl if tr.tag == W + "tr"]
+        for n, tr in enumerate(rows):
+            defs, cells = [rf"\trowd\trgaph{margin}\trleft-{margin}"], []
+            col, edge = 0, -margin
+            for tc in (c for c in tr if c.tag == W + "tc"):
+                tcpr = tc.find(W + "tcPr")
+                span, vmerge = 1, None
+                if tcpr is not None:
+                    gs = tcpr.find(W + "gridSpan")
+                    if gs is not None:
+                        span = max(1, int(gs.get(W + "val", "1")))
+                    vm = tcpr.find(W + "vMerge")
+                    if vm is not None:
+                        vmerge = vm.get(W + "val", "continue")
+                cell = ""
+                if vmerge == "restart":
+                    cell += r"\clvmgf"
+                elif vmerge == "continue":
+                    cell += r"\clvmrg"
+                for side, word, inner in (("top", "t", "insideH"), ("left", "l", "insideV"),
+                                          ("bottom", "b", "insideH"), ("right", "r", "insideV")):
+                    outer = ((side == "top" and n == 0) or (side == "bottom" and n == len(rows) - 1)
+                             or (side == "left" and col == 0) or (side == "right" and col + span >= len(grid)))
+                    b = borders.get(side if outer else inner)
+                    if b is None and outer and side in ("left", "right"):
+                        b = borders.get("start" if side == "left" else "end")
+                    if b is not None and b.get(W + "val") not in (None, "nil", "none"):
+                        cell += rf"\clbrdr{word}" + self.border(b)
+                col += span
+                edge = sum(grid[:col]) - margin if col <= len(grid) else edge + 1000
+                defs.append(cell + rf"\cellx{edge}")
+                paras = []
+                for item in tc:
+                    if item.tag == W + "p":
+                        paras.append(item)
+                part = []
+                for i, p in enumerate(paras):
+                    self.paragraph(p, part, end=r"\cell" if i == len(paras) - 1 else r"\par",
+                                   in_table=True, table_styles=chain)
+                if not paras:
+                    part.append(r"\pard\plain\intbl\cell" + "\n")
+                cells.append("".join(part))
+            row_def = "".join(defs)
+            out.append(row_def + "\n" + "".join(cells) + row_def + r"\row" + "\n")
+        out.append(r"\pard" + "\n")
+
+    def body(self):
+        out = []
+        held = None  # a paragraph that holds only a page break
+        for el in self.doc.element.body:
+            if el.tag == W + "p":
+                if held is not None:  # the next page starts with this paragraph, without an empty line
+                    self.paragraph(el, out, new_page=True)
+                    held = None
+                elif only_page_break(el):
+                    held = el
+                else:
+                    self.paragraph(el, out)
+            elif el.tag == W + "tbl":
+                if held is not None:
+                    self.paragraph(held, out)
+                    held = None
+                self.table(el, out)
+        return out
+
+    # ---------- the whole file ----------
+    def page(self):
+        sect = self.doc.element.body.find(W + "sectPr")
+        out = []
+        if sect is not None:
+            size = sect.find(W + "pgSz")
+            if size is not None:
+                out.append(rf"\paperw{int(size.get(W + 'w'))}\paperh{int(size.get(W + 'h'))}")
+                if size.get(W + "orient") == "landscape":
+                    out.append(r"\landscape")
+            margins = sect.find(W + "pgMar")
+            if margins is not None:
+                for side, word in (("left", "margl"), ("right", "margr"), ("top", "margt"), ("bottom", "margb")):
+                    if margins.get(W + side):
+                        out.append(rf"\{word}{abs(int(margins.get(W + side)))}")
+        return "".join(out)
+
+    def info(self):
+        props = self.doc.core_properties
+        out = []
+        for word, value in (("title", props.title), ("author", props.author), ("subject", props.subject),
+                            ("doccomm", props.comments)):
+            if value and value != "generated by python-docx":  # python-docx's own placeholder
+                out.append(rf"{{\{word} {text(value)}}}")
+        return r"{\info" + "".join(out) + "}" if out else ""
+
+    def write(self, out):
+        body = "".join(self.body())
+        settings = self.doc.settings.element
+        tab = settings.find(W + "defaultTabStop")
+        head = [r"{\rtf1\ansi\ansicpg1252\deff0\uc1"]
+        if self.lang:
+            head.append(rf"\deflang{self.lang}")
+        stylesheet = self.stylesheet()  # before the font and colour tables, which it adds to
+        fonts = []
+        for name, number in self.fonts.items():
+            family = FONT_FAMILIES.get(name.lower(), "nil")
+            fonts.append(rf"{{\f{number}\f{family}\fcharset0\fprq2 {text(name)};}}")
+        head.append(r"{\fonttbl" + "".join(fonts) + "}")
+        colors = "".join(rf"\red{int(c[0:2], 16)}\green{int(c[2:4], 16)}\blue{int(c[4:6], 16)};"
+                         for c in self.colors)
+        head.append(r"{\colortbl;" + colors + "}")
+        head.append(stylesheet)
+        head.append(self.info())
+        head.append("\n" + self.page())
+        head.append(rf"\deftab{int(tab.get(W + 'val'))}" if tab is not None and tab.get(W + "val") else "")
+        if settings.find(W + "autoHyphenation") is not None and on(settings.find(W + "autoHyphenation")):
+            head.append(r"\hyphauto1")
+        head.append(r"{\*\ftnsep \pard\plain\sa0\sl240\slmult1 {\chftnsep}\par}"
+                    r"{\*\ftnsepc \pard\plain\sa0\sl240\slmult1 {\chftnsepc}\par}")  # the short line above footnotes
+        head.append(r"\widowctrl\ftnbj\ftnnar\ftnrstcont\fet0\viewkind1\sectd\sbknone" + self.page() + "\n")
+        data = "".join(head) + body + "}"
+        with open(out, "w", encoding="ascii", newline="\r\n") as f:
+            f.write(data)
+
+
+def only_page_break(p):
+    """True if the paragraph p holds a page break and nothing else."""
+    breaks = 0
+    for child in p:
+        if child.tag == W + "pPr":
+            continue
+        if child.tag != W + "r":
+            return False
+        for item in child:
+            if item.tag == W + "br" and item.get(W + "type") == "page":
+                breaks += 1
+            elif item.tag != W + "rPr":
+                return False
+    return breaks == 1
+
+
+def on_default(style):
+    return style.get(W + "default") in ("1", "true", "on")
+
+
+def write_rtf(doc, out):
+    """Write the Word document doc (made by fb2_to_docx.Converter) as an RTF file out."""
+    RtfWriter(doc).write(out)

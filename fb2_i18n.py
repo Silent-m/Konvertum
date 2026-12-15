@@ -57,7 +57,8 @@ RU = {
     "A5 (14.8 × 21 cm)": "A5 (14,8 × 21 см)",
     "B5 (17.6 × 25 cm)": "B5 (17,6 × 25 см)",
     "US Letter (21.6 × 27.9 cm)": "US Letter (21,6 × 27,9 см)",
-    "PDF, EPUB and TXT files": "Файлы PDF, EPUB и TXT",
+    "RTF, PDF, EPUB and TXT files": "Файлы RTF, PDF, EPUB и TXT",
+    "Make RTF files with:": "Чем создавать RTF:",
     "Make PDF files with:": "Чем создавать PDF:",
     "Make EPUB files with:": "Чем создавать EPUB:",
     "TXT file encoding:": "Кодировка файлов TXT:",
@@ -83,6 +84,11 @@ RU = {
     "It needs no LibreOffice.":
         "В Настройках выбрано создавать PDF с помощью LibreOffice, но LibreOffice на этом "
         "компьютере не установлен.\n\nСоздавать PDF самой программой? LibreOffice для этого не нужен.",
+    "Making RTF files with LibreOffice is chosen in Settings, but LibreOffice is not "
+    "installed on this computer.\n\nUse this program's own RTF maker instead? "
+    "It needs no LibreOffice.":
+        "В Настройках выбрано создавать RTF с помощью LibreOffice, но LibreOffice на этом "
+        "компьютере не установлен.\n\nСоздавать RTF самой программой? LibreOffice для этого не нужен.",
     "When converting many books at once": "При конвертировании сразу нескольких книг",
     "File names:": "Названия файлов:",
     "Same name as the book file": "Как файл книги",

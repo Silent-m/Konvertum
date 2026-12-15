@@ -139,6 +139,7 @@ class App:
         self.epub_maker = tk.StringVar(value=next(iter(EPUB_CHOICES)))
         self.epub_spacing = tk.StringVar(value=next(iter(SPACING_CHOICES)))
         self.pdf_maker = tk.StringVar(value=next(iter(EPUB_CHOICES)))
+        self.rtf_maker = tk.StringVar(value=next(iter(EPUB_CHOICES)))
         self.status = tk.StringVar(value="")  # progress and results; empty until something happens
         self.sources = []  # files or folders chosen with the buttons
         self.sources_text = ""  # what the input box showed for them
@@ -273,9 +274,10 @@ class App:
             ttk.Label(page, text=tr(label)).grid(row=row, column=0, sticky="w")
             choice_box(page, var, keys, width).grid(row=row, column=1, sticky="w", padx=5, pady=3)
 
-        files = ttk.LabelFrame(frame, text=tr("PDF, EPUB and TXT files"), padding=(10, 5))
+        files = ttk.LabelFrame(frame, text=tr("RTF, PDF, EPUB and TXT files"), padding=(10, 5))
         files.grid(row=2, column=0, sticky="ew", pady=(10, 0))
         for row, (label, var, keys) in enumerate((
+                ("Make RTF files with:", self.rtf_maker, list(EPUB_CHOICES)),
                 ("Make PDF files with:", self.pdf_maker, list(EPUB_CHOICES)),
                 ("Make EPUB files with:", self.epub_maker, list(EPUB_CHOICES)),
                 ("EPUB line spacing:", self.epub_spacing, list(SPACING_CHOICES)),
@@ -338,6 +340,7 @@ class App:
             epub_maker=EPUB_CHOICES[self.epub_maker.get()],
             epub_spacing=SPACING_CHOICES[self.epub_spacing.get()],
             pdf_maker=EPUB_CHOICES[self.pdf_maker.get()],
+            rtf_maker=EPUB_CHOICES[self.rtf_maker.get()],
         )
 
     def chosen(self):
@@ -423,19 +426,23 @@ class App:
         fmt = self.fmt.get()
         if fmt in FORMATS:
             self.book_fmt = fmt
-        makers = {"epub": self.epub_maker, "pdf": self.pdf_maker}
+        makers = {"epub": self.epub_maker, "pdf": self.pdf_maker, "rtf": self.rtf_maker}
         builtin = fmt in makers and EPUB_CHOICES[makers[fmt].get()] == "builtin"
         if fmt in makers and not builtin and find_soffice() is None:
-            question = ("Making EPUB files with LibreOffice is chosen in Settings, but LibreOffice is not "
+            question = {
+                "epub": "Making EPUB files with LibreOffice is chosen in Settings, but LibreOffice is not "
                         "installed on this computer.\n\nUse this program's own EPUB maker instead? "
-                        "It needs no LibreOffice.") if fmt == "epub" else (
-                        "Making PDF files with LibreOffice is chosen in Settings, but LibreOffice is not "
-                        "installed on this computer.\n\nUse this program's own PDF maker instead? "
-                        "It needs no LibreOffice.")
+                        "It needs no LibreOffice.",
+                "pdf": "Making PDF files with LibreOffice is chosen in Settings, but LibreOffice is not "
+                       "installed on this computer.\n\nUse this program's own PDF maker instead? "
+                       "It needs no LibreOffice.",
+                "rtf": "Making RTF files with LibreOffice is chosen in Settings, but LibreOffice is not "
+                       "installed on this computer.\n\nUse this program's own RTF maker instead? "
+                       "It needs no LibreOffice."}[fmt]
             if messagebox.askyesno(TITLE, tr(question), parent=self.root):
                 makers[fmt].set(next(k for k, v in EPUB_CHOICES.items() if v == "builtin"))
                 builtin = True
-        if fmt not in ("docx", "txt") and not builtin and find_soffice() is None:
+        if fmt in makers and not builtin and find_soffice() is None:
             if messagebox.askyesno(TITLE, tr(
                     "{format} needs the free program LibreOffice, which is not installed on this computer.\n\n"
                     "Open the LibreOffice download page?", format=fmt.upper()), parent=self.root):

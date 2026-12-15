@@ -2,7 +2,7 @@
 """Convert FB2 (FictionBook 2) books to DOCX, RTF, PDF, EPUB or TXT, Word files to FB2, and EPUB books
 to FB2, DOCX, RTF, PDF or TXT.
 
-RTF output requires LibreOffice, and PDF and EPUB output too unless the built-in maker is chosen.
+RTF, PDF and EPUB files are made by this program itself; LibreOffice can be chosen to make them instead.
 
 Usage:
     python fb2_to_docx.py book.fb2 [output.docx|output.rtf|output.pdf|output.epub|output.txt]
@@ -37,7 +37,7 @@ from docx.oxml.ns import nsdecls, qn
 from docx.shared import Cm, Inches, RGBColor
 from docx.text.paragraph import Paragraph
 
-__version__ = "0.12.0"
+__version__ = "0.13.0"
 FORMATS = ("docx", "rtf", "pdf", "epub", "txt")
 # What an EPUB book can become: an FB2 book (the first choice) or the formats an FB2 book can become.
 EPUB_FORMATS = ("fb2", "docx", "rtf", "pdf", "txt")
@@ -45,6 +45,7 @@ TEXT_ENCODINGS = ("utf-8", "utf-8-bom", "windows-1251", "koi8-r", "utf-16")  # f
 EPUB_MAKERS = ("libreoffice", "builtin")
 EPUB_SPACINGS = ("standard", "1.5", "double", "reader")  # line spacing of the program's own EPUB
 PDF_MAKERS = ("libreoffice", "builtin")
+RTF_MAKERS = ("libreoffice", "builtin")
 PAPER_SIZES = {  # width and height in cm
     "a4": (21, 29.7),
     "a5": (14.8, 21),
@@ -238,6 +239,7 @@ class Options:
     epub_maker: str = "builtin"  # this program's own EPUB maker; "libreoffice" uses LibreOffice
     pdf_maker: str = "builtin"  # this program's own PDF maker; "libreoffice" uses LibreOffice
     epub_spacing: str = "standard"  # line spacing of the program's own EPUB: a name in EPUB_SPACINGS
+    rtf_maker: str = "builtin"  # this program's own RTF maker; "libreoffice" uses LibreOffice
 
     def __post_init__(self):
         self.font = (self.font or "").strip()
@@ -253,6 +255,8 @@ class Options:
             raise ValueError("epub_spacing must be one of " + ", ".join(EPUB_SPACINGS))
         if self.pdf_maker not in PDF_MAKERS:
             raise ValueError("pdf_maker must be one of " + ", ".join(PDF_MAKERS))
+        if self.rtf_maker not in RTF_MAKERS:
+            raise ValueError("rtf_maker must be one of " + ", ".join(RTF_MAKERS))
         if self.paper not in PAPER_SIZES:
             raise ValueError("paper must be one of " + ", ".join(PAPER_SIZES))
         if not 0.5 <= self.margins <= min(PAPER_SIZES[self.paper]) / 4:
@@ -1225,11 +1229,15 @@ def convert_file(src, out, footnotes=True, toc=True, report=None, options=None, 
     if fmt == "docx":
         doc.save(out)
         return out
+    if fmt == "rtf" and options.rtf_maker == "builtin":
+        from fb2_rtf import write_rtf
+        write_rtf(doc, out)
+        return out
 
     soffice = find_soffice()
     if soffice is None:
         hint = (f" Or let this program make the {fmt.upper()} file itself: --{fmt}-maker builtin "
-                f"(in the window: Settings)." if fmt in ("pdf", "epub") else "")
+                f"(in the window: Settings)." if fmt in ("pdf", "epub", "rtf") else "")
         raise ConversionError(f"{fmt.upper()} output needs LibreOffice, which was not found. "
                               f"It is free: {LIBREOFFICE_URL}" + hint)
     with tempfile.TemporaryDirectory() as tmp:
@@ -1442,6 +1450,9 @@ def main():
     ap.add_argument("--pdf-maker", choices=PDF_MAKERS, default="builtin",
                     help="make PDF files with this program's own writer (builtin, the default), which "
                          "needs no LibreOffice, or with LibreOffice")
+    ap.add_argument("--rtf-maker", choices=RTF_MAKERS, default="builtin",
+                    help="make RTF files with this program's own writer (builtin, the default), which "
+                         "needs no LibreOffice, or with LibreOffice")
     args = ap.parse_args()
 
     try:
@@ -1452,7 +1463,7 @@ def main():
             font=args.font, font_size=args.font_size, margins=args.margins, paper=args.paper,
             info_page=args.info_page, cover_thumbnail=args.cover_thumbnail,
             text_encoding=args.encoding, epub_maker=args.epub_maker, pdf_maker=args.pdf_maker,
-            epub_spacing=args.epub_spacing)
+            epub_spacing=args.epub_spacing, rtf_maker=args.rtf_maker)
     except ValueError as exc:
         ap.error(str(exc))
     inputs = args.input

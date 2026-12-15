@@ -4,6 +4,15 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses [Semantic Versioning](https://semver.org/).
 
+## [0.13.0]
+
+### Added
+- RTF files without LibreOffice: this program makes them itself, by default. The RTF file holds the same document as the DOCX file: paper size, margins, fonts, font size, headings, page breaks, cover, pictures, tables with joined cells, footnotes, the clickable table of contents and the book's language for spelling and hyphenation. Word, LibreOffice and WordPad open it.
+- In Settings, under **RTF, PDF, EPUB and TXT files**, the choice **Make RTF files with:** this program itself (the default) or LibreOffice; on the command line `--rtf-maker builtin` or `--rtf-maker libreoffice`.
+
+### Changed
+- No format needs LibreOffice any more unless it is chosen in Settings. If LibreOffice is chosen for RTF, PDF or EPUB files and is not installed, the window offers this program's own maker instead.
+
 ## [0.12.0]
 
 ### Added
