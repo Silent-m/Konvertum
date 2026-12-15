@@ -1023,3 +1023,103 @@ def test_russian_epub_messages(monkeypatch, english, russian):
     import fb2_i18n
     monkeypatch.setattr(fb2_i18n, "language", "ru")
     assert fb2_i18n.message(english) == russian
+
+
+# ---------- 0.11.0: PDF without LibreOffice ----------
+def pdf(tmp_path, text, **options):
+    pytest.importorskip("reportlab")
+    import fb2_pdf
+    if not fb2_pdf.font_index():
+        pytest.skip("no TrueType fonts on this computer")
+    src = tmp_path / "book.fb2"
+    src.write_text(text, encoding="utf-8")
+    root = m.load_book(src)
+    writer = fb2_pdf.PdfWriter(root, m.Options(pdf_maker="builtin", **options))
+    out = tmp_path / "book.pdf"
+    report = writer.write(out)
+    return writer, out.read_bytes(), report
+
+
+def long_notes_book(count=40):
+    words = "Съешь же ещё этих мягких французских булок да выпей чаю. " * 12
+    body = "".join(f'<p>{words}Сноска<a l:href="#n{i}" type="note">[{i}]</a>.</p>' for i in range(1, count + 1))
+    notes = "".join(f'<section id="n{i}"><title><p>{i}</p></title><p>Текст сноски {i}. {words[:40 * (i % 4)]}</p>'
+                    "</section>" for i in range(1, count + 1))
+    return fb2(f"<section><title><p>Глава</p></title>{body}</section>", notes)
+
+
+def test_builtin_pdf(tmp_path):
+    writer, data, report = pdf(tmp_path, fb2(NOTES_BOOK, NOTE))
+    assert data.startswith(b"%PDF-") and b"/Outlines" in data and b"/Helvetica" not in data
+    assert writer.footnoted == {"n1": 1} and writer.note_pages[1][0] == writer.note_pages[1][1]
+    entries = writer.toc_object._entries
+    assert [(e[0], e[1]) for e in entries] == [(0, "One Second line"), (0, "Two"), (1, "Two.1")]
+    assert report == ['Picture "gone.png" is missing from the book file, so it was left out.']
+
+
+def test_builtin_pdf_footnotes_stay_on_their_page(tmp_path):
+    writer, _, _ = pdf(tmp_path, long_notes_book())
+    assert len(writer.note_pages) == 40
+    assert all(mark == text for mark, text in writer.note_pages.values())
+    assert max(text for _, text in writer.note_pages.values()) > 3  # the book has many pages
+
+
+def test_builtin_pdf_endnotes(tmp_path):
+    body = ('<section><title><p>T</p></title><table><tr><td>Cell<a l:href="#n1" type="note">[1]</a></td></tr></table>'
+            '<p>Text<a l:href="#n2" type="note">[2]</a></p></section>')
+    notes = ('<section id="n1"><title><p>1</p></title><p>From a table.</p></section>'
+             '<section id="n2"><title><p>2</p></title><p>Footnote.</p></section>'
+             '<section id="n3"><title><p>3</p></title><p>Nobody points here.</p></section>')
+    writer, _, _ = pdf(tmp_path, fb2(body, notes))
+    assert writer.footnoted == {"n2": 1}
+    writer, _, _ = pdf(tmp_path, fb2(body, notes), footnotes=False)
+    assert writer.footnoted == {}
+
+
+def test_builtin_pdf_tables_details_and_layout(tmp_path):
+    writer, data, _ = pdf(tmp_path, book_with_details(), info_page=True, paper="a5", margins=1.5, font_size=12)
+    assert b"/MediaBox [ 0 0 419.5276 595.2756 ]" in data
+    writer, data, _ = pdf(tmp_path, fb2(TABLES), toc=False, pictures=False, title_page=False)
+    assert data.startswith(b"%PDF-") and writer.toc_flow is None and writer.pictures == {}
+
+
+def test_builtin_pdf_missing_font(tmp_path):
+    _, _, report = pdf(tmp_path, fb2("<section><p>Текст</p></section>"), font="No Such Font 123")
+    assert len(report) == 1 and report[0].startswith('The font "No Such Font 123" was not found on this computer, so ')
+
+
+def test_pdf_maker_is_libreoffice_by_default():
+    assert m.Options().pdf_maker == "libreoffice"
+    with pytest.raises(ValueError):
+        m.Options(pdf_maker="other")
+
+
+def test_russian_pdf_messages(monkeypatch):
+    import fb2_i18n
+    monkeypatch.setattr(fb2_i18n, "language", "ru")
+    assert fb2_i18n.message(
+        "PDF output needs LibreOffice, which was not found. It is free: https://www.libreoffice.org/download/ "
+        "Or let this program make the PDF file itself: --pdf-maker builtin (in the window: Settings).") == (
+        "Для формата PDF нужна программа LibreOffice, а она не найдена. Она бесплатная: "
+        "https://www.libreoffice.org/download/ Или пусть эта программа сама создаст файл PDF: --pdf-maker "
+        "builtin (в окне: «Настройки»).")
+    assert fb2_i18n.message('The font "X" was not found on this computer, so Arial was used.') == (
+        "Шрифт «X» не найден на этом компьютере, поэтому использован Arial.")
+    assert fb2_i18n.message("3 different characters are not in the font Arial, so they show as empty boxes "
+                            "(for example: ぁあぃ).") == (
+        "Символов, которых нет в шрифте Arial, поэтому на их месте пустые квадратики: 3 (например: ぁあぃ).")
+
+
+def test_builtin_pdf_huge_paragraph(tmp_path):
+    pytest.importorskip("reportlab")
+    import fb2_pdf
+    markup = "<b>" + "слово " * 3000 + "</b><i>" + "x" * 9000 + '</i> <a href="#k">ссылка</a> конец'
+    parts = fb2_pdf.split_markup(markup)
+    assert len(parts) > 3 and all(p.count("<b>") == p.count("</b>") for p in parts)
+    assert "".join(re.sub("<[^>]+>", "", p) for p in parts).replace(" ", "") == re.sub(
+        "<[^>]+>", "", markup).replace(" ", "")
+    assert '<a href="#k">ссылка</a>' in parts[-1]
+    words = "Слово " * 4000
+    writer, data, _ = pdf(tmp_path, fb2(f'<section><p>{words}<a l:href="#n1" type="note">[1]</a> {words}</p></section>',
+                                        NOTE))
+    assert writer.note_pages[1][0] == writer.note_pages[1][1]

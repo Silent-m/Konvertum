@@ -57,10 +57,11 @@ RU = {
     "A5 (14.8 × 21 cm)": "A5 (14,8 × 21 см)",
     "B5 (17.6 × 25 cm)": "B5 (17,6 × 25 см)",
     "US Letter (21.6 × 27.9 cm)": "Letter, США (21,6 × 27,9 см)",
-    "EPUB and TXT files": "Файлы EPUB и TXT",
+    "PDF, EPUB and TXT files": "Файлы PDF, EPUB и TXT",
+    "Make PDF files with:": "Создавать PDF с помощью:",
     "Make EPUB files with:": "Создавать EPUB с помощью:",
     "TXT file encoding:": "Кодировка файла TXT:",
-    "LibreOffice, as before": "LibreOffice, как раньше",
+    "LibreOffice, as before": "LibreOffice",
     "This program itself (no LibreOffice needed)": "Самой программы (LibreOffice не нужен)",
     "UTF-8 (recommended)": "UTF-8 (рекомендуется)",
     "UTF-8 with a signature, for old Windows programs": "UTF-8 с подписью, для старых программ Windows",
@@ -72,8 +73,13 @@ RU = {
     "It needs no LibreOffice.":
         "В Настройках выбрано создавать EPUB с помощью LibreOffice, но LibreOffice на этом "
         "компьютере не установлен.\n\nСоздавать EPUB самой программой? LibreOffice для этого не нужен.",
+    "Making PDF files with LibreOffice is chosen in Settings, but LibreOffice is not "
+    "installed on this computer.\n\nUse this program's own PDF maker instead? "
+    "It needs no LibreOffice.":
+        "В Настройках выбрано создавать PDF с помощью LibreOffice, но LibreOffice на этом "
+        "компьютере не установлен.\n\nСоздавать PDF самой программой? LibreOffice для этого не нужен.",
     "When converting many books at once": "При конвертировании сразу нескольких книг",
-    "Name the results:": "Имена результатов:",
+    "Name the results:": "Названия файлов:",
     "Same name as the book file": "Как у файла книги",
     "Author folder, then the title": "Папка автора, в ней название",
     "Author - Title": "Автор - Название",
@@ -106,7 +112,7 @@ RU = {
     # status line
     "Ready.": "Готово к работе.",
     "Ready. The names of the results can be chosen in Settings.":
-        "Готово к работе. Имена результатов выбираются в Настройках.",
+        "Готово к работе. Названия файлов выбираются в Настройках.",
     "Reading the books…": "Чтение книг…",
     "Converting…": "Конвертирование…",
     "Converting book {number} of {total}…": "Конвертирование книги {number} из {total}…",
@@ -177,6 +183,10 @@ REPAIRS = [
     (r"minor fixes", "мелкие исправления"),
 ]
 ERRORS = [
+    (r"(.+) output needs LibreOffice, which was not found\. It is free: (\S+) Or let this program make the "
+     r"\S+ file itself: (--\S+ builtin) \(in the window: Settings\)\.",
+     r"Для формата \1 нужна программа LibreOffice, а она не найдена. Она бесплатная: \2 Или пусть эта "
+     r"программа сама создаст файл \1: \3 (в окне: «Настройки»)."),
     (r"(.+) output needs LibreOffice, which was not found\. It is free: (\S+)",
      r"Для формата \1 нужна программа LibreOffice, а она не найдена. Она бесплатная: \2"),
     (r"Cannot read (.+?): (.*)", r"Не удаётся прочитать \1: \2"),
@@ -217,6 +227,18 @@ ERRORS = [
      r"На странице «\1» есть ошибки; она прочитана, насколько это возможно."),
     (r'Page "(.*)" could not be read \((.*)\), so it was left out\.',
      r"Страницу «\1» не удалось прочитать (\2), поэтому она пропущена."),
+    (r'The font "(.*)" was not found on this computer, so (.+) was used\.',
+     r"Шрифт «\1» не найден на этом компьютере, поэтому использован \2."),
+    (r"(\d+) different characters are not in the font (.+?), so they show as empty boxes \(for example: (.*)\)\.",
+     r"Символов, которых нет в шрифте \2, поэтому на их месте пустые квадратики: \1 (например: \3)."),
+    (r"No font for the PDF was found on this computer\. Install a TrueType font such as DejaVu Sans or "
+     r"Liberation Sans, or choose LibreOffice in Settings\.",
+     "На этом компьютере не найден шрифт для PDF. Установите шрифт TrueType, например DejaVu Sans или "
+     "Liberation Sans, или выберите LibreOffice в «Настройках»."),
+    (r"A part of the book \(such as a very large table\) does not fit on a page, so the PDF could not be made\. "
+     r"Choose LibreOffice in Settings to make the PDF of this book\.",
+     "Часть книги (например, очень большая таблица) не помещается на страницу, поэтому PDF не создан. "
+     "Выберите LibreOffice в «Настройках», чтобы создать PDF этой книги."),
 ]
 
 language = "en"

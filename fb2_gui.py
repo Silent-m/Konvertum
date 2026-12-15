@@ -129,6 +129,7 @@ class App:
         self.paper = tk.StringVar(value=next(iter(PAPER_CHOICES)))
         self.encoding = tk.StringVar(value=next(iter(ENCODING_CHOICES)))
         self.epub_maker = tk.StringVar(value=next(iter(EPUB_CHOICES)))
+        self.pdf_maker = tk.StringVar(value=next(iter(EPUB_CHOICES)))
         self.status = tk.StringVar(value="")  # progress and results; empty until something happens
         self.sources = []  # files or folders chosen with the buttons
         self.sources_text = ""  # what the input box showed for them
@@ -263,12 +264,14 @@ class App:
             ttk.Label(page, text=tr(label)).grid(row=row, column=0, sticky="w")
             choice_box(page, var, keys, width).grid(row=row, column=1, sticky="w", padx=5, pady=3)
 
-        files = ttk.LabelFrame(frame, text=tr("EPUB and TXT files"), padding=(10, 5))
+        files = ttk.LabelFrame(frame, text=tr("PDF, EPUB and TXT files"), padding=(10, 5))
         files.grid(row=2, column=0, sticky="ew", pady=(10, 0))
-        ttk.Label(files, text=tr("Make EPUB files with:")).grid(row=0, column=0, sticky="w")
-        choice_box(files, self.epub_maker, list(EPUB_CHOICES), 40).grid(row=0, column=1, sticky="w", padx=5, pady=3)
-        ttk.Label(files, text=tr("TXT file encoding:")).grid(row=1, column=0, sticky="w")
-        choice_box(files, self.encoding, list(ENCODING_CHOICES), 40).grid(row=1, column=1, sticky="w", padx=5, pady=3)
+        for row, (label, var, keys) in enumerate((
+                ("Make PDF files with:", self.pdf_maker, list(EPUB_CHOICES)),
+                ("Make EPUB files with:", self.epub_maker, list(EPUB_CHOICES)),
+                ("TXT file encoding:", self.encoding, list(ENCODING_CHOICES)))):
+            ttk.Label(files, text=tr(label)).grid(row=row, column=0, sticky="w")
+            choice_box(files, var, keys, 40).grid(row=row, column=1, sticky="w", padx=5, pady=3)
 
         many = ttk.LabelFrame(frame, text=tr("When converting many books at once"), padding=(10, 5))
         many.grid(row=3, column=0, sticky="ew", pady=(10, 0))
@@ -323,6 +326,7 @@ class App:
             cover_thumbnail=self.cover_thumbnail.get(),
             text_encoding=ENCODING_CHOICES[self.encoding.get()],
             epub_maker=EPUB_CHOICES[self.epub_maker.get()],
+            pdf_maker=EPUB_CHOICES[self.pdf_maker.get()],
         )
 
     def chosen(self):
@@ -408,15 +412,19 @@ class App:
         fmt = self.fmt.get()
         if fmt in FORMATS:
             self.book_fmt = fmt
-        builtin_epub = EPUB_CHOICES[self.epub_maker.get()] == "builtin"
-        if fmt == "epub" and not builtin_epub and find_soffice() is None:
-            if messagebox.askyesno(TITLE, tr(
-                    "Making EPUB files with LibreOffice is chosen in Settings, but LibreOffice is not "
-                    "installed on this computer.\n\nUse this program's own EPUB maker instead? "
-                    "It needs no LibreOffice."), parent=self.root):
-                self.epub_maker.set(next(k for k, v in EPUB_CHOICES.items() if v == "builtin"))
-                builtin_epub = True
-        if fmt not in ("docx", "txt") and not (fmt == "epub" and builtin_epub) and find_soffice() is None:
+        makers = {"epub": self.epub_maker, "pdf": self.pdf_maker}
+        builtin = fmt in makers and EPUB_CHOICES[makers[fmt].get()] == "builtin"
+        if fmt in makers and not builtin and find_soffice() is None:
+            question = ("Making EPUB files with LibreOffice is chosen in Settings, but LibreOffice is not "
+                        "installed on this computer.\n\nUse this program's own EPUB maker instead? "
+                        "It needs no LibreOffice.") if fmt == "epub" else (
+                        "Making PDF files with LibreOffice is chosen in Settings, but LibreOffice is not "
+                        "installed on this computer.\n\nUse this program's own PDF maker instead? "
+                        "It needs no LibreOffice.")
+            if messagebox.askyesno(TITLE, tr(question), parent=self.root):
+                makers[fmt].set(next(k for k, v in EPUB_CHOICES.items() if v == "builtin"))
+                builtin = True
+        if fmt not in ("docx", "txt") and not builtin and find_soffice() is None:
             if messagebox.askyesno(TITLE, tr(
                     "{format} needs the free program LibreOffice, which is not installed on this computer.\n\n"
                     "Open the LibreOffice download page?", format=fmt.upper()), parent=self.root):

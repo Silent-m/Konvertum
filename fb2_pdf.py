@@ -1,0 +1,986 @@
+"""The program's own PDF writer for fb2_to_docx: PDF files without LibreOffice.
+
+The pages look like the Word document the program makes: the same page size, margins, fonts,
+font size and headings. Notes become footnotes at the bottom of the page, the table of
+contents gets page numbers and clickable entries, and the chapters appear in the PDF reader's
+bookmarks. Fonts are taken from the computer (on Windows, Word's Calibri and Cambria) and
+embedded in the file, so the PDF looks the same everywhere.
+"""
+import base64
+import io
+import os
+import re
+import shutil
+import struct
+import sys
+import tempfile
+from xml.sax.saxutils import escape
+
+from reportlab.lib import colors
+from reportlab.lib.enums import TA_CENTER, TA_JUSTIFY, TA_LEFT, TA_RIGHT
+from reportlab.lib.styles import ParagraphStyle
+from reportlab.lib.units import cm
+from reportlab.lib.utils import ImageReader
+from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.ttfonts import TTFont
+from reportlab.platypus import (
+    BaseDocTemplate, Flowable, Frame, Image, PageBreak, PageTemplate, Paragraph, Spacer, Table,
+    TableStyle)
+from reportlab.platypus.doctemplate import LayoutError
+from reportlab.platypus.flowables import PageBreakIfNotEmpty
+from reportlab.platypus.tableofcontents import TableOfContents
+
+from fb2_to_docx import (
+    ConversionError, INFO_LABELS, PAPER_SIZES, TOC_LABELS, book_info, clean, find, full_name, get_href, local,
+    loads_fully, plain_text, table_layout, to_png)
+
+NOTE_HEADINGS = {"ru": "Примечания", "uk": "Примітки", "be": "Заўвагі"}
+INLINE = {"strong": ("<b>", "</b>"), "emphasis": ("<i>", "</i>"), "strikethrough": ("<strike>", "</strike>"),
+          "sup": ("<super>", "</super>"), "sub": ("<sub>", "</sub>"), "code": ('<font face="FbMono">', "</font>")}
+WEB_LINK = re.compile(r"^(https?://|mailto:)", re.I)
+# Word's standard fonts first, then fonts with the same letter widths (Carlito, Caladea), then
+# common fonts that have Cyrillic letters.
+BODY_FONTS = ("Calibri", "Carlito", "Segoe UI", "Arial", "Liberation Sans", "DejaVu Sans", "Noto Sans", "Verdana")
+HEADING_FONTS = ("Cambria", "Caladea", "Times New Roman", "Liberation Serif", "DejaVu Serif", "Noto Serif",
+                 "Georgia")
+MONO_FONTS = ("Courier New", "Consolas", "Liberation Mono", "DejaVu Sans Mono", "Noto Sans Mono")
+# Word's default template: (size in points at 11-point body text, colour, bold, italic, space before)
+HEADING_LOOK = {0: (26, "#17365D", False, False, 0), 1: (14, "#365F91", True, False, 24),
+                2: (13, "#4F81BD", True, False, 10), 3: (11, "#4F81BD", True, False, 10)}
+DEEP_HEADING = (11, "#4F81BD", True, True, 10)
+LINK_COLOR = "#0563C1"
+MAX_NOTE_SHARE = 0.4  # a footnote taller than this part of the page goes to the notes at the end
+SEPARATOR = 10  # points above the footnotes, with a short line
+
+
+NO_FONT = ("No font for the PDF was found on this computer. Install a TrueType font such as DejaVu Sans or "
+           "Liberation Sans, or choose LibreOffice in Settings.")
+
+
+# ---------- fonts ----------
+def font_dirs():
+    if sys.platform.startswith("win"):
+        windir = os.environ.get("WINDIR", r"C:\Windows")
+        dirs = [os.path.join(windir, "Fonts")]
+        if os.environ.get("LOCALAPPDATA"):
+            dirs.append(os.path.join(os.environ["LOCALAPPDATA"], "Microsoft", "Windows", "Fonts"))
+        return dirs
+    if sys.platform == "darwin":
+        return ["/System/Library/Fonts", "/Library/Fonts", os.path.expanduser("~/Library/Fonts")]
+    return ["/usr/share/fonts", "/usr/local/share/fonts", os.path.expanduser("~/.local/share/fonts"),
+            os.path.expanduser("~/.fonts")]
+
+
+def font_faces(path):
+    """[(face index, family, bold, italic)] of the TrueType faces in a .ttf or .ttc file."""
+    faces = []
+    with open(path, "rb") as f:
+        head = f.read(12)
+        if head[:4] == b"ttcf":
+            count = struct.unpack(">I", head[8:12])[0]
+            offsets = struct.unpack(f">{min(count, 64)}I", f.read(4 * min(count, 64)))
+        else:
+            offsets = (0,)
+        for index, offset in enumerate(offsets):
+            f.seek(offset)
+            header = f.read(12)
+            if len(header) < 12:
+                continue
+            tables = {}
+            for _ in range(struct.unpack(">H", header[4:6])[0]):
+                rec = f.read(16)
+                if len(rec) < 16:
+                    break
+                tables[rec[:4]] = struct.unpack(">II", rec[8:16])
+            if not {b"glyf", b"name", b"head", b"cmap"} <= set(tables):
+                continue  # PostScript outlines (CFF), which cannot be embedded here
+            f.seek(tables[b"head"][0] + 44)
+            mac_style = struct.unpack(">H", f.read(2))[0]
+            f.seek(tables[b"name"][0])
+            name_data = f.read(tables[b"name"][1])
+            family = name_of(name_data, 16) or name_of(name_data, 1)
+            if family:
+                faces.append((index, family, bool(mac_style & 1), bool(mac_style & 2)))
+    return faces
+
+
+def name_of(data, name_id):
+    """The English (or else any Windows) name with name_id from a font's name table."""
+    if len(data) < 6:
+        return ""
+    count, start = struct.unpack(">HH", data[2:6])
+    found = {}
+    for i in range(count):
+        rec = data[6 + 12 * i:18 + 12 * i]
+        if len(rec) < 12:
+            break
+        platform, encoding, lang, nid, length, offset = struct.unpack(">HHHHHH", rec)
+        if nid == name_id and platform == 3 and encoding in (0, 1):
+            raw = data[start + offset:start + offset + length]
+            found[lang] = raw.decode("utf-16-be", "replace")
+    return found.get(0x409) or next(iter(found.values()), "")
+
+
+_FONT_INDEX = None
+
+
+def font_index():
+    """{family in lower case: {(bold, italic): (path, face index)}} of the computer's fonts."""
+    global _FONT_INDEX
+    if _FONT_INDEX is None:
+        index = {}
+        for folder in font_dirs():
+            for top, _, files in os.walk(folder):
+                for name in files:
+                    if not name.lower().endswith((".ttf", ".ttc")):
+                        continue
+                    path = os.path.join(top, name)
+                    try:
+                        faces = font_faces(path)
+                    except (OSError, struct.error):
+                        continue
+                    for face, family, bold, italic in faces:
+                        index.setdefault(family.lower(), {}).setdefault((bold, italic), (path, face))
+        _FONT_INDEX = index
+    return _FONT_INDEX
+
+
+def register_family(alias, family):
+    """Register the four styles of family as alias, alias-B, alias-I and alias-BI; True if it worked."""
+    styles = font_index().get(family.lower())
+    if not styles:
+        return False
+    regular = styles.get((False, False)) or next(iter(styles.values()))
+    names = {}
+    for key, suffix in (((False, False), ""), ((True, False), "-B"), ((False, True), "-I"), ((True, True), "-BI")):
+        path, face = styles.get(key) or (styles.get((True, False)) if key == (True, True) else None) or regular
+        try:
+            pdfmetrics.registerFont(TTFont(alias + suffix, path, subfontIndex=face))
+        except Exception:  # damaged, or the font's maker does not allow embedding it
+            if key == (False, False):
+                return False
+            pdfmetrics.registerFont(TTFont(alias + suffix, regular[0], subfontIndex=regular[1]))
+        names[key] = alias + suffix
+    pdfmetrics.registerFontFamily(alias, normal=names[(False, False)], bold=names[(True, False)],
+                                  italic=names[(False, True)], boldItalic=names[(True, True)])
+    return True
+
+
+def coverage(family, chars):
+    """How many of chars the regular style of family has, or -1 if it cannot be used."""
+    styles = font_index().get(family.lower())
+    if not styles:
+        return -1
+    path, face = styles.get((False, False)) or next(iter(styles.values()))
+    try:
+        known = TTFont("FbTest", path, subfontIndex=face).face.charToGlyph
+    except Exception:
+        return -1
+    return sum(1 for c in chars if ord(c) in known)
+
+
+def first_family(alias, families, chars=()):
+    """The first of families that has all of chars (or else the one with the most), registered as
+    alias; or None."""
+    best, best_count = None, -1
+    for family in families:
+        count = coverage(family, chars)
+        if count > best_count:
+            best, best_count = family, count
+            if count == len(chars):
+                break
+    for family in ([best] if best else []) + [f for f in families if f != best]:
+        if register_family(alias, family):
+            return family
+    return None
+
+
+# ---------- page layout with footnotes ----------
+class Note:
+    """A footnote: its number and the flowables of its text."""
+
+    def __init__(self, number, flows):
+        self.number = number
+        self.flows = flows
+        self.height = 0
+
+
+class WithNotes(Flowable):
+    """A paragraph with note references. Its footnotes need room at the bottom of the page where
+    the paragraph ends up, so the paragraph claims that room as well; once it is placed, the room
+    moves to the bottom of the page (see BookDoc.afterFlowable)."""
+
+    def __init__(self, para, notes, doc):
+        super().__init__()
+        self.para = para
+        self.notes = notes
+        self.doc = doc
+        self.notes_height = 0
+
+    def notes_needed(self, width):
+        height = 0 if self.doc.page_notes else SEPARATOR
+        for note in self.notes:
+            note.height = sum(f.wrap(width, 1e6)[1] + f.getSpaceAfter() for f in note.flows)
+            height += note.height
+        return height
+
+    def wrap(self, aw, ah):
+        self.notes_height = self.notes_needed(aw)
+        w, h = self.para.wrap(aw, max(ah - self.notes_height, 1))
+        self.width, self.height = w, h + self.notes_height
+        return self.width, self.height
+
+    def split(self, aw, ah):
+        need = self.notes_needed(aw)
+        parts = self.para.split(aw, ah - need) if ah - need > 0 else []
+        if len(parts) < 2:
+            return []
+        first, rest = [], []
+        numbers = note_marks(parts[0])
+        for note in self.notes:
+            (first if note.number in numbers else rest).append(note)
+        out = [WithNotes(parts[0], first, self.doc) if first else parts[0]]
+        out.extend(WithNotes(p, rest, self.doc) if rest and i == 0 else p for i, p in enumerate(parts[1:]))
+        return out
+
+    def drawOn(self, canvas, x, y, _sW=0):
+        self.para.drawOn(canvas, x, y + self.notes_height, _sW)
+        self.doc.page_notes.extend(self.notes)
+        for note in self.notes:
+            self.doc.writer.note_pages[note.number] = (self.doc.page, None)
+        self.doc.notes_shift += self.notes_height
+
+    def getSpaceBefore(self):
+        return self.para.getSpaceBefore()
+
+    def getSpaceAfter(self):
+        return self.para.getSpaceAfter()
+
+
+def note_marks(para):
+    """The footnote numbers whose marks are in a (split) paragraph."""
+    found = set()
+    for frag in getattr(para, "frags", []) or []:
+        found.update(note_numbers(frag))
+    bl = getattr(para, "blPara", None)
+    for line in getattr(bl, "lines", []) or []:
+        for word in getattr(line, "words", []) or []:
+            found.update(note_numbers(word))
+        for frag in (line[1] if isinstance(line, tuple) else []):
+            found.update(note_numbers(frag))
+    return found
+
+
+def note_numbers(frag):
+    link = getattr(frag, "link", None) or []
+    if isinstance(link, (list, tuple)):
+        targets = [getattr(item, "link", item) for item in link]
+    else:
+        targets = [link]
+    found = set()
+    for target in targets:
+        m = re.match(r"^#fbfn(\d+)$", str(target or ""))
+        if m:
+            found.add(int(m.group(1)))
+    return found
+
+
+class BookDoc(BaseDocTemplate):
+    def __init__(self, filename, writer, **kw):
+        super().__init__(filename, **kw)
+        self.writer = writer
+        self.page_notes = []
+        self.notes_shift = 0
+        self.last_level = 0
+        frame = Frame(self.leftMargin, self.bottomMargin, self.width, self.height, id="text",
+                      leftPadding=0, rightPadding=0, topPadding=0, bottomPadding=0)
+        self.addPageTemplates([PageTemplate("page", [frame], onPage=self.page_start,
+                                            onPageEnd=self.page_end)])
+
+    def page_start(self, canvas, doc):
+        self.page_notes = []
+        self.notes_shift = 0
+        for frame in doc.pageTemplate.frames:
+            frame._geom()  # undo the room the last page's footnotes took
+
+    def page_end(self, canvas, doc):
+        w = self.writer
+        if self.page_notes:
+            y = self.bottomMargin + sum(n.height for n in self.page_notes)
+            canvas.saveState()
+            canvas.setLineWidth(0.5)
+            canvas.line(self.leftMargin, y + SEPARATOR * 0.6, self.leftMargin + self.width / 3, y + SEPARATOR * 0.6)
+            canvas.restoreState()
+            for note in self.page_notes:
+                w.note_pages[note.number] = (w.note_pages[note.number][0], canvas.getPageNumber())
+                for f in note.flows:
+                    _, h = f.wrap(self.width, 1e6)
+                    y -= h
+                    f.drawOn(canvas, self.leftMargin, y)
+                    y -= f.getSpaceAfter()
+        if w.page_numbers and not (canvas.getPageNumber() == 1 and w.has_cover):
+            canvas.saveState()
+            canvas.setFont("FbBody", w.size * 0.82)
+            canvas.drawCentredString(self.leftMargin + self.width / 2, self.bottomMargin / 2,
+                                     str(canvas.getPageNumber()))
+            canvas.restoreState()
+
+    def afterFlowable(self, flowable):
+        if self.notes_shift:
+            self.frame._y += self.notes_shift
+            self.frame._y1p += self.notes_shift
+            self.notes_shift = 0
+        entry = getattr(flowable, "toc_entry", None)
+        if entry is None and isinstance(flowable, WithNotes):
+            entry = getattr(flowable.para, "toc_entry", None)
+        if entry:
+            level, text, key, in_toc = entry
+            outline_level = min(max(level - 1, 0), self.last_level + 1)
+            self.canv.addOutlineEntry(text, key, level=outline_level, closed=outline_level >= 1)
+            self.last_level = outline_level
+            if in_toc:
+                self.notify("TOCEntry", (level - 1, escape(text), self.page, key))
+
+    def handle_documentBegin(self):
+        self.last_level = -1
+        super().handle_documentBegin()
+
+
+# ---------- the writer ----------
+class PdfWriter:
+    def __init__(self, root, options):
+        self.root = root
+        self.options = options
+        self.details = book_info(root)
+        lang_el = find(root, "description", "title-info", "lang")
+        self.lang = ((lang_el.text or "").strip().lower() if lang_el is not None else "")
+        self.short_lang = self.lang.split("-")[0]
+        self.binaries = {b.get("id"): b for b in root if local(b.tag) == "binary" and b.get("id")}
+        self.bodies = [b for b in root if local(b.tag) == "body"]
+        self.warnings = []
+        self.warned = set()
+        self.pictures = {}  # FB2 picture name: (bytes, width in points, height in points) or None
+        self.tmp = None  # folder for pictures inside lines of text
+        self.inline_files = {}
+        self.size = options.font_size
+        self.page_w, self.page_h = (v * cm for v in PAPER_SIZES[options.paper])
+        self.margin = options.margins * cm
+        self.text_w = self.page_w - 2 * self.margin
+        self.text_h = self.page_h - 2 * self.margin
+        self.has_cover = False
+        self.page_numbers = True
+        self.notes = {}  # note section id: section, for notes that may become footnotes
+        if options.footnotes:
+            for body in self.bodies[1:]:
+                for sec in body.iter():
+                    if local(sec.tag) == "section" and sec.get("id"):
+                        self.notes.setdefault(sec.get("id"), sec)
+        self.footnoted = {}  # note section id: footnote number
+        self.long_notes = set()  # notes too long for the page bottom
+        self.note_pages = {}  # footnote number: (page of its mark, page of its text), for checks
+        self.pending = []  # footnotes of the paragraph being written
+        self.counter = 0
+        self.in_cell = 0  # inside a table cell or a footnote: no footnotes there
+        self.used_ids = set()
+        self.doc = None
+        self.chars = set()
+
+    # ---------- helpers ----------
+    def warn(self, href, problem):
+        if (href, problem) in self.warned:
+            return
+        self.warned.add((href, problem))
+        name = href if len(href) <= 60 else href[:57] + "..."
+        self.warnings.append(f'Picture "{name}" {problem}')
+
+    def new_key(self):
+        self.counter += 1
+        return f"fbk{self.counter}"
+
+    def setup_fonts(self):
+        wanted = self.options.font
+        if wanted:
+            family = first_family("FbBody", (wanted,)) if coverage(wanted, ()) >= 0 else None
+            if family:
+                register_family("FbHead", family)
+                self.fonts = (family, family)
+            else:
+                body = first_family("FbBody", BODY_FONTS, self.book_chars)
+                head = first_family("FbHead", HEADING_FONTS, self.book_chars) or body
+                if body is None:
+                    raise ConversionError(NO_FONT)
+                if head == body:
+                    register_family("FbHead", body)
+                self.warnings.append(f'The font "{wanted}" was not found on this computer, so {body} was used.')
+                self.fonts = (body, head)
+        else:
+            body = first_family("FbBody", BODY_FONTS, self.book_chars)
+            if body is None:
+                raise ConversionError(NO_FONT)
+            head = first_family("FbHead", HEADING_FONTS, self.book_chars)
+            if head is None:
+                register_family("FbHead", body)
+                head = body
+            self.fonts = (body, head)
+        if not first_family("FbMono", MONO_FONTS, self.book_chars):
+            register_family("FbMono", self.fonts[0])
+
+    def styles(self):
+        s, k = self.size, self.size / 11
+        base = dict(fontName="FbBody", fontSize=s, leading=s * 1.38)
+        self.st = {
+            "p": ParagraphStyle("p", alignment=TA_JUSTIFY, spaceAfter=s * 10 / 11, **base),
+            "v": ParagraphStyle("v", alignment=TA_LEFT, spaceAfter=0, **base),
+            "center": ParagraphStyle("center", alignment=TA_CENTER, spaceAfter=s * 10 / 11, **base),
+            "right": ParagraphStyle("right", alignment=TA_RIGHT, spaceAfter=s * 10 / 11, **base),
+            "left": ParagraphStyle("left", alignment=TA_LEFT, spaceAfter=s * 10 / 11, **base),
+            "cell": ParagraphStyle("cell", alignment=TA_LEFT, fontName="FbBody", fontSize=s, leading=s * 1.2),
+            "note": ParagraphStyle("note", alignment=TA_JUSTIFY, fontName="FbBody", fontSize=s * 10 / 11,
+                                   leading=s * 10 / 11 * 1.2, spaceAfter=0),
+            "toc_head": ParagraphStyle("toc_head", fontName="FbHead-B", fontSize=14 * k, leading=14 * k * 1.25,
+                                       textColor=colors.HexColor("#365F91"), spaceBefore=24 * k, spaceAfter=6 * k),
+        }
+        for level in range(0, 10):
+            size, color, bold, italic, before = HEADING_LOOK.get(level, DEEP_HEADING)
+            font = "FbHead" + ("-BI" if bold and italic else "-B" if bold else "-I" if italic else "")
+            self.st[f"h{level}"] = ParagraphStyle(
+                f"h{level}", fontName=font, fontSize=size * k, leading=size * k * 1.25, alignment=TA_LEFT,
+                textColor=colors.HexColor(color), spaceBefore=before * k, spaceAfter=(15 if level == 0 else 4) * k,
+                keepWithNext=1)
+
+    # ---------- pictures ----------
+    def picture(self, el):
+        """(bytes, width, height in points) of a picture, or None if it is left out."""
+        if not self.options.pictures:
+            return None
+        href = get_href(el) or "(no name)"
+        if href in self.pictures:
+            return self.pictures[href]
+        binary = self.binaries.get(href)
+        try:
+            data = base64.b64decode(binary.text or "") if binary is not None else b""
+        except ValueError:
+            data = b""
+        result = None
+        if not data:
+            self.warn(href, "is missing from the book file, so it was left out.")
+        else:
+            if not (data.startswith(b"\xff\xd8") or (data.startswith(b"\x89PNG") and loads_fully(data))):
+                png, problem = to_png(data)
+                if png is None:
+                    self.warn(href, problem)
+                    data = None
+                else:
+                    if problem:
+                        self.warn(href, problem)
+                    data = png
+            if data:
+                try:
+                    reader = ImageReader(io.BytesIO(data))
+                    w, h = reader.getSize()
+                    result = (data, w * 0.75, h * 0.75)  # 96 pixels to the inch, as Word does
+                except Exception:
+                    self.warn(href, "is damaged or in an unknown format, so it was left out.")
+        self.pictures[href] = result
+        return result
+
+    def image(self, el):
+        pic = self.picture(el)
+        if pic is None:
+            return None
+        data, w, h = pic
+        scale = min(1, self.text_w / w, self.text_h * 0.9 / h)
+        img = Image(io.BytesIO(data), width=w * scale, height=h * scale)
+        img.hAlign = "CENTER"
+        img.spaceAfter = self.size * 10 / 11
+        return img
+
+    def inline_image(self, el):
+        pic = self.picture(el)
+        if pic is None:
+            return ""
+        data, w, h = pic
+        href = get_href(el)
+        if href not in self.inline_files:
+            if self.tmp is None:
+                self.tmp = tempfile.mkdtemp(prefix="fb2pdf")
+            ext = "jpg" if data[:2] == b"\xff\xd8" else "png"
+            path = os.path.join(self.tmp, f"i{len(self.inline_files)}.{ext}")
+            with open(path, "wb") as f:
+                f.write(data)
+            self.inline_files[href] = path
+        height = self.size * 1.3  # about the height of a line, as in the Word document
+        width = w * height / h
+        return f'<img src="{escape(self.inline_files[href])}" width="{width:.1f}" height="{height:.1f}" valign="middle"/>'
+
+    # ---------- inline content ----------
+    def text(self, value):
+        value = clean(value)
+        self.chars.update(value)
+        return escape(value)
+
+    def inline(self, el):
+        out = [self.text(el.text or "")]
+        for child in el:
+            tag = local(child.tag)
+            if tag == "image":
+                out.append(self.inline_image(child))
+            elif tag == "a":
+                out.append(self.link(child))
+            elif tag in INLINE:
+                start, end = INLINE[tag]
+                out.append(start + self.inline(child) + end)
+            else:
+                out.append(self.inline(child))
+            out.append(self.text(child.tail or ""))
+        return "".join(out)
+
+    def link(self, el):
+        href = get_href(el) or ""
+        target = href if href and not WEB_LINK.match(href) else None
+        is_note = el.get("type") == "note" or (target in self.notes)
+        if (is_note and target in self.notes and target not in self.footnoted and target not in self.long_notes
+                and not self.in_cell):
+            sec = self.notes[target]
+            number = len(self.footnoted) + 1
+            flows = self.note_flows(sec, number)
+            height = sum(f.wrap(self.text_w, 1e6)[1] for f in flows)
+            if height <= self.text_h * MAX_NOTE_SHARE:
+                self.footnoted[target] = number
+                self.pending.append(Note(number, flows))
+                return (f'<a name="fbref{number}"/><super><a href="#fbfn{number}">{number}</a></super>')
+            self.long_notes.add(target)
+        text = self.inline(el)
+        if target is not None and target in self.ids:
+            if target in self.footnoted:
+                n = self.footnoted[target]
+                return f'<super><a href="#fbfn{n}">{n}</a></super>'
+            mark = f'<a href="#{self.ids[target]}">{text}</a>'
+            if is_note:
+                ref = self.new_key()
+                self.backlinks.setdefault(target, ref)
+                return f'<a name="{ref}"/><super>{mark}</super>'
+            return mark
+        if WEB_LINK.match(href):
+            return f'<a href="{escape(href)}">{text}</a>'
+        return f"<super>{text}</super>" if is_note else text
+
+    def note_flows(self, sec, number):
+        """The footnote text for a note section: the number, then its paragraphs."""
+        self.in_cell += 1
+        saved = self.pending
+        self.pending = []
+        flows = self.blocks(sec, 2, note=True)
+        self.pending = saved
+        self.in_cell -= 1
+        flows = [f for f in flatten(flows) if isinstance(f, Paragraph)] or [Paragraph("", self.st["note"])]
+        mark = f'<a name="fbfn{number}"/><super><a href="#fbref{number}">{number}</a></super> '
+        first = flows[0]
+        flows[0] = Paragraph(mark + first.text, self.st["note"])
+        return flows
+
+    def para(self, el, style="p", prefix="", suffix=""):
+        markup = self.inline(el).strip()
+        if el.get("id") in self.ids:
+            prefix = f'<a name="{self.ids[el.get("id")]}"/>' + prefix
+        return self.make_para(prefix + markup + suffix, style)
+
+    def make_para(self, markup, style, split=True):
+        style = self.st[style] if isinstance(style, str) else style
+        if split and len(markup) > CHUNK * 2:
+            # A huge paragraph is laid out in parts: each page would otherwise lay out all the rest again.
+            parts = split_markup(markup)
+            if len(parts) > 1:
+                inner = ParagraphStyle(style.name + "-part", parent=style, spaceBefore=0, spaceAfter=0)
+                last = ParagraphStyle(style.name + "-end", parent=style, spaceBefore=0)
+                flows = [Paragraph(parts[0], ParagraphStyle(style.name + "-start", parent=style, spaceAfter=0))]
+                flows += [Paragraph(x, inner) for x in parts[1:-1]] + [Paragraph(parts[-1], last)]
+                if self.pending and not self.in_cell:
+                    notes, self.pending = self.pending, []
+                    by_part = [[n for n in notes if f'"#fbfn{n.number}"' in x] for x in parts]
+                    flows = [WithNotes(f, ns, self.doc) if ns else f for f, ns in zip(flows, by_part)]
+                return Parts(flows)
+        p = Paragraph(markup or "&nbsp;", style)
+        if self.pending and not self.in_cell:
+            notes, self.pending = self.pending, []
+            return WithNotes(p, notes, self.doc)
+        return p
+
+    # ---------- blocks ----------
+    def heading(self, title_el, level, in_toc=True, anchor=None):
+        lines = [self.inline(p).strip() for p in title_el if local(p.tag) == "p"]
+        text = " ".join(plain_text(p) for p in title_el if local(p.tag) == "p")
+        if not text:
+            return []
+        out = []
+        if self.main_body and 1 <= level <= self.options.page_breaks:
+            out.append(PageBreakIfNotEmpty())
+        key = self.new_key()
+        mark = f'<a name="{key}"/>' + (f'<a name="{anchor}"/>' if anchor else "")
+        para = self.make_para(mark + "<br/>".join(x for x in lines if x), f"h{min(level, 9)}", split=False)
+        target = para.para if isinstance(para, WithNotes) else para
+        if level >= 1:
+            target.toc_entry = (level, text, key, in_toc and level <= self.options.toc_levels)
+            if in_toc and level <= self.options.toc_levels and self.toc_flow is not None and not self.toc_placed:
+                out.extend(self.toc_flow)
+                self.toc_placed = True
+        out.append(para)
+        return out
+
+    def blocks(self, el, depth, style=None, note=False, headings=True):
+        out = []
+        st = style or ("note" if note else "p")
+        for child in el:
+            tag = local(child.tag)
+            anchor = self.ids.get(child.get("id")) if child.get("id") else None
+            if anchor and tag not in ("p", "title", "section", "v", "subtitle"):
+                out.append(AnchorFlowable(anchor))
+            if tag == "section":
+                if not note and self.done(child):
+                    continue
+                inner = self.blocks(child, depth + 1, style, note, headings)
+                if anchor and not any(isinstance(f, (Paragraph, WithNotes)) for f in inner[:1]):
+                    out.append(AnchorFlowable(anchor))
+                elif anchor:
+                    out.append(AnchorFlowable(anchor))
+                out.extend(inner)
+            elif tag == "title":
+                if note:
+                    continue  # the note's own label: the footnote number takes its place
+                if local(el.tag) == "body" and depth == 0 and not self.options.title_page:
+                    continue
+                if local(el.tag) == "body" or (headings and local(el.tag) == "section"):
+                    out.extend(self.heading(child, depth, in_toc=self.main_body))
+                else:
+                    out.extend(self.para(p, "center", "<b>", "</b>") for p in child if local(p.tag) == "p")
+            elif tag == "p":
+                out.append(self.para(child, st))
+            elif tag == "v":
+                out.append(self.para(child, "v" if not note else "note"))
+            elif tag == "subtitle":
+                out.append(self.para(child, "center", "<b>", "</b>"))
+            elif tag == "empty-line":
+                out.append(Spacer(1, self.size))
+            elif tag == "image":
+                img = self.image(child)
+                if img is not None and not note:
+                    out.append(img)
+            elif tag in ("epigraph", "cite"):
+                out.extend(self.blocks(child, depth, self.quote_style(note), note))
+            elif tag in ("poem", "annotation"):
+                out.extend(self.blocks(child, depth, style, note))
+            elif tag == "stanza":
+                out.extend(self.blocks(child, depth, style, note))
+                out.append(Spacer(1, self.size * 0.6))
+            elif tag in ("text-author", "date"):
+                out.append(self.para(child, "right", "<i>", "</i>"))
+            elif tag == "table":
+                table = self.table(child)
+                if table is not None and not note:
+                    out.append(table)
+        return out
+
+    def quote_style(self, note):
+        name = "quote_note" if note else "quote"
+        if name not in self.st:
+            parent = self.st["note" if note else "p"]
+            self.st[name] = ParagraphStyle(name, parent=parent, fontName="FbBody-I")
+        return self.st[name]
+
+    def table(self, el):
+        rows = [r for r in el if local(r.tag) == "tr"]
+        if not rows:
+            return None
+        places, cols = table_layout(rows)
+        grid = [["" for _ in range(cols)] for _ in rows]
+        commands = [("GRID", (0, 0), (-1, -1), 0.5, colors.black), ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                    ("FONTNAME", (0, 0), (-1, -1), "FbBody")]
+        self.in_cell += 1
+        for cell_el, r, c, rowspan, colspan in places:
+            markup = self.inline(cell_el).strip()
+            if local(cell_el.tag) == "th":
+                markup = f"<b>{markup}</b>"
+            grid[r][c] = Paragraph(markup or "&nbsp;", self.st["cell"])
+            if rowspan > 1 or colspan > 1:
+                commands.append(("SPAN", (c, r), (c + colspan - 1, r + rowspan - 1)))
+        self.in_cell -= 1
+        table = Table(grid, colWidths=[self.text_w / cols] * cols, style=TableStyle(commands), hAlign="CENTER",
+                      splitInRow=1)
+        table.spaceAfter = self.size * 10 / 11
+        return table
+
+    def done(self, sec):
+        """True if sec holds notes and every one of them became a footnote."""
+        ids = [s.get("id") for s in sec.iter() if local(s.tag) == "section" and s.get("id") in self.notes]
+        return bool(ids) and all(i in self.footnoted for i in ids)
+
+    # ---------- pages ----------
+    def info_page(self):
+        details = self.details
+        labels = INFO_LABELS.get(self.short_lang, INFO_LABELS["en"])
+        lines = []
+        for seq in details["sequences"]:
+            number = ", " + labels["book"] + " " + seq["number"] if seq["number"] else ""
+            lines.append((labels["series"], seq["name"] + number))
+        if details["translators"]:
+            lines.append((labels["translator"], ", ".join(details["translators"])))
+        publish = details["publish"]
+        place = ", ".join(v for v in (publish["publisher"], publish["city"], publish["year"]) if v)
+        if place:
+            lines.append((labels["publisher"], place))
+        if publish["isbn"]:
+            lines.append(("ISBN", publish["isbn"]))
+        if not lines and details["annotation"] is None:
+            return []
+        out = [Paragraph(f"<b>{self.text(k)}:</b> {self.text(v)}", self.st["left"]) for k, v in lines]
+        if details["annotation"] is not None:
+            out.append(Spacer(1, self.size))
+            out.extend(self.blocks(details["annotation"], 0))
+        out.append(PageBreak())
+        return out
+
+    def story(self):
+        out = []
+        info = find(self.root, "description", "title-info")
+        cover = find(info, "coverpage")
+        if cover is not None and self.options.title_page:
+            img = next((c for c in cover if local(c.tag) == "image"), None)
+            pic = self.picture(img) if img is not None else None
+            if pic:
+                data, w, h = pic
+                scale = min(self.text_w / w, self.text_h / h)
+                image = Image(io.BytesIO(data), width=w * scale, height=h * scale)
+                image.hAlign = "CENTER"
+                out.extend([image, PageBreak()])
+                self.has_cover = True
+        if self.options.info_page:
+            out.extend(self.info_page())
+        if self.options.toc:
+            label = TOC_LABELS.get(self.short_lang, "Contents")
+            toc = TableOfContents(dotsMinLevel=0)
+            levels = []
+            for level in range(9):
+                color = LINK_COLOR if self.options.blue_links else "#000000"
+                levels.append(ParagraphStyle(f"toc{level}", fontName="FbBody", fontSize=self.size,
+                                             leading=self.size * 1.3, leftIndent=level * 0.39 * cm,
+                                             firstLineIndent=0, spaceAfter=self.size * 5 / 11,
+                                             textColor=colors.HexColor(color)))
+            toc.levelStyles = levels
+            toc.tableStyle = TableStyle(list(toc.tableStyle.getCommands()) + [("FONTNAME", (0, 0), (-1, -1), "FbBody")])
+            self.toc_flow = [Paragraph(escape(label), self.st["toc_head"]), toc]
+            self.toc_object = toc
+        else:
+            self.toc_flow = None
+        self.toc_placed = False
+        self.backlinks = {}
+        for i, body in enumerate(self.bodies):
+            if i == 0:
+                self.main_body = True
+                if find(body, "title") is None and self.options.title_page:
+                    if self.details["title"]:
+                        out.append(Paragraph(self.text(self.details["title"]), self.st["h0"]))
+                    authors = ", ".join(n for n in map(full_name, self.details["authors"]) if n)
+                    if authors:
+                        out.append(Paragraph(self.text(authors), self.st["center"]))
+                out.extend(self.blocks(body, 0))
+                self.main_body = False
+                continue
+            if self.done(body):
+                continue
+            out.append(PageBreakIfNotEmpty())
+            if find(body, "title") is None and body.get("name") == "notes":
+                title = NOTE_HEADINGS.get(self.short_lang, "Notes")
+                key = self.new_key()
+                para = Paragraph(f'<a name="{key}"/>' + escape(title), self.st["h1"])
+                para.toc_entry = (1, title, key, False)
+                out.append(para)
+            out.extend(self.end_notes(body))
+        return out
+
+    def end_notes(self, body):
+        """The notes that did not become footnotes, with their own labels and a link back."""
+        out = []
+        for child in body:
+            tag = local(child.tag)
+            if tag == "section" and child.get("id") in self.notes and child.get("id") in self.footnoted:
+                continue
+            if tag == "section" and self.done(child):
+                continue
+            if tag == "section":
+                title = find(child, "title")
+                label = " ".join(plain_text(p) for p in title if local(p.tag) == "p") if title is not None else ""
+                anchor = self.ids.get(child.get("id"))
+                inner = self.blocks(child, 2, note=False, headings=False)
+                if label:
+                    back = self.backlinks.get(child.get("id"))
+                    mark = self.text(label)
+                    if back:
+                        mark = f'<a href="#{back}">{mark}</a>'
+                    head = (f'<a name="{anchor}"/>' if anchor else "") + f"<b>{mark}</b>"
+                    inner = [p for p in inner if not (isinstance(p, Paragraph) and p.style.name == "center"
+                                                      and plain_from(p.text) == label)]
+                    out.append(Paragraph(head, self.st["left"]))
+                elif anchor:
+                    out.append(AnchorFlowable(anchor))
+                out.extend(inner)
+            elif tag == "title":
+                out.extend(self.heading(child, 1, in_toc=False))
+            else:
+                out.extend(self.blocks(_Wrap([child]), 1))
+        return out
+
+    def plan_ids(self):
+        self.ids = {}
+        for body in self.bodies:
+            for node in body.iter():
+                if node.get("id") and node.get("id") not in self.ids:
+                    self.ids[node.get("id")] = f"fbid{len(self.ids) + 1}"
+
+    def check_glyphs(self):
+        try:
+            face = pdfmetrics.getFont("FbBody").face
+            known = face.charToGlyph
+        except Exception:
+            return
+        missing = sorted(c for c in self.chars if ord(c) > 32 and ord(c) not in known and c not in "\u00ad")
+        if missing:
+            sample = "".join(missing[:10])
+            self.warnings.append(f"{len(missing)} different characters are not in the font {self.fonts[0]}, so "
+                                 f"they show as empty boxes (for example: {sample}).")
+
+    def write(self, out):
+        letters = set()
+        for el in [find(self.root, "description", "title-info")] + self.bodies:
+            if el is not None:
+                for text in el.itertext():
+                    letters.update(text)
+        self.book_chars = {c for c in letters if c.isalpha()}
+        self.setup_fonts()
+        self.styles()
+        self.plan_ids()
+        authors = ", ".join(n for n in map(full_name, self.details["authors"]) if n)
+        subject = ""
+        if self.details["sequences"]:
+            seq = self.details["sequences"][0]
+            subject = seq["name"] + (" " + seq["number"] if seq["number"] else "")
+        kw = dict(pagesize=(self.page_w, self.page_h), leftMargin=self.margin, rightMargin=self.margin,
+                  topMargin=self.margin, bottomMargin=self.margin, title=self.details["title"],
+                  author=authors, subject=subject, creator="FB2 Converter", producer="FB2 Converter",
+                  initialFontName="FbBody", initialFontSize=self.size)
+        if self.lang:
+            kw["lang"] = self.lang
+        try:
+            self.doc = BookDoc(str(out), self, **kw)
+            story = flatten(self.story())
+            self.check_glyphs()
+            try:
+                if self.toc_flow is not None and self.toc_placed:
+                    self.doc.multiBuild(story)
+                else:
+                    self.doc.build(story)
+            except LayoutError as exc:
+                raise ConversionError(TOO_LARGE) from exc
+        finally:
+            if self.tmp:
+                shutil.rmtree(self.tmp, ignore_errors=True)
+        return self.warnings
+
+
+CHUNK = 4000  # characters of markup in one part of a huge paragraph
+TAG = re.compile(r"(<[^>]*>)")
+
+
+def split_markup(markup):
+    """Paragraph markup cut into parts of about CHUNK characters, at spaces where possible; tags open
+    at a cut are closed before it and opened again after it."""
+    parts, current, size, stack = [], [], 0, []
+    for token in TAG.split(markup):
+        if not token:
+            continue
+        if token.startswith("<"):
+            current.append(token)
+            size += len(token)
+            name = re.match(r"</?\s*(\w+)", token)
+            if token.endswith("/>") or not name:
+                continue
+            if token.startswith("</"):
+                for i in range(len(stack) - 1, -1, -1):
+                    if stack[i][0] == name.group(1):
+                        del stack[i]
+                        break
+            else:
+                stack.append((name.group(1), token))
+            continue
+        while size + len(token) > CHUNK:
+            room = max(CHUNK - size, 0)
+            cut = token.rfind(" ", 0, room + 1)
+            if cut <= 0:
+                cut = token.find(" ", room)
+            if cut <= 0 and size == 0:
+                cut = min(len(token), CHUNK)  # a single huge word
+            if cut <= 0:
+                break
+            if "a" in [n for n, _ in stack]:
+                break  # never cut inside a link
+            current.append(token[:cut])
+            parts.append("".join(current) + "".join(f"</{n}>" for n, _ in reversed(stack)))
+            token = token[cut:].lstrip(" ") if token[cut:cut + 1] == " " else token[cut:]
+            current, size = [t for _, t in stack], sum(len(t) for _, t in stack)
+        current.append(token)
+        size += len(token)
+    if current:
+        parts.append("".join(current))
+    return [p for p in parts if TAG.sub("", p).strip() or "<img" in p] or [markup]
+
+
+class Parts(list):
+    """The parts of a huge paragraph, which go into the story one after another."""
+
+
+def flatten(flows):
+    out = []
+    for f in flows:
+        if isinstance(f, Parts):
+            out.extend(f)
+        else:
+            out.append(f)
+    return out
+
+
+TOO_LARGE = ("A part of the book (such as a very large table) does not fit on a page, so the PDF could not be "
+             "made. Choose LibreOffice in Settings to make the PDF of this book.")
+
+
+class AnchorFlowable(Flowable):
+    """An invisible place that links can point to."""
+
+    def __init__(self, name):
+        super().__init__()
+        self.name = name
+        self.width = self.height = 0
+
+    def wrap(self, aw, ah):
+        return 0, 0
+
+    def draw(self):
+        self.canv.bookmarkHorizontal(self.name, 0, 0)
+
+
+class _Wrap(list):
+    """A stand-in element holding some children, for blocks()."""
+
+    def __init__(self, children):
+        super().__init__(children)
+        self.tag = "section"
+
+    def get(self, name, default=None):
+        return default
+
+
+def plain_from(markup):
+    return re.sub(r"<[^>]+>", "", markup).strip()
+
+
+def write_pdf(root, out, options):
+    """Write the FB2 tree root as a PDF file; return the warnings."""
+    return PdfWriter(root, options).write(out)

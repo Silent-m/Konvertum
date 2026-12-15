@@ -2,7 +2,7 @@
 """Convert FB2 (FictionBook 2) books to DOCX, RTF, PDF, EPUB or TXT, Word files to FB2, and EPUB books
 to FB2, DOCX, RTF, PDF or TXT.
 
-RTF and PDF output require LibreOffice, and EPUB output too unless the built-in maker is chosen.
+RTF output requires LibreOffice, and PDF and EPUB output too unless the built-in maker is chosen.
 
 Usage:
     python fb2_to_docx.py book.fb2 [output.docx|output.rtf|output.pdf|output.epub|output.txt]
@@ -36,12 +36,13 @@ from docx.oxml.ns import nsdecls, qn
 from docx.shared import Cm, Inches, RGBColor
 from docx.text.paragraph import Paragraph
 
-__version__ = "0.10.0"
+__version__ = "0.11.0"
 FORMATS = ("docx", "rtf", "pdf", "epub", "txt")
 # What an EPUB book can become: an FB2 book (the first choice) or the formats an FB2 book can become.
 EPUB_FORMATS = ("fb2", "docx", "rtf", "pdf", "txt")
 TEXT_ENCODINGS = ("utf-8", "utf-8-bom", "windows-1251", "koi8-r", "utf-16")  # for .txt output
 EPUB_MAKERS = ("libreoffice", "builtin")
+PDF_MAKERS = ("libreoffice", "builtin")
 PAPER_SIZES = {  # width and height in cm
     "a4": (21, 29.7),
     "a5": (14.8, 21),
@@ -233,6 +234,7 @@ class Options:
     cover_thumbnail: bool = False  # the cover as the picture Windows Explorer shows for the file
     text_encoding: str = "utf-8"  # for .txt output: a name in TEXT_ENCODINGS
     epub_maker: str = "libreoffice"  # "builtin" makes EPUB files without LibreOffice
+    pdf_maker: str = "libreoffice"  # "builtin" makes PDF files without LibreOffice
 
     def __post_init__(self):
         self.font = (self.font or "").strip()
@@ -244,6 +246,8 @@ class Options:
             raise ValueError("text_encoding must be one of " + ", ".join(TEXT_ENCODINGS))
         if self.epub_maker not in EPUB_MAKERS:
             raise ValueError("epub_maker must be one of " + ", ".join(EPUB_MAKERS))
+        if self.pdf_maker not in PDF_MAKERS:
+            raise ValueError("pdf_maker must be one of " + ", ".join(PDF_MAKERS))
         if self.paper not in PAPER_SIZES:
             raise ValueError("paper must be one of " + ", ".join(PAPER_SIZES))
         if not 0.5 <= self.margins <= min(PAPER_SIZES[self.paper]) / 4:
@@ -1120,9 +1124,12 @@ def convert_file(src, out, footnotes=True, toc=True, report=None, options=None, 
         raise ConversionError(f"Unsupported output format {out.suffix!r}; use .docx, .rtf, .pdf, .epub or .txt")
     if root is None:
         root = load_book(src, report)
-    if fmt == "txt" or (fmt == "epub" and options.epub_maker == "builtin"):
+    if (fmt == "txt" or (fmt == "epub" and options.epub_maker == "builtin")
+            or (fmt == "pdf" and options.pdf_maker == "builtin")):
         if fmt == "txt":
             from fb2_text import write_text as write
+        elif fmt == "pdf":
+            from fb2_pdf import write_pdf as write
         else:
             from fb2_epub import write_epub as write
         out.parent.mkdir(parents=True, exist_ok=True)
@@ -1150,8 +1157,10 @@ def convert_file(src, out, footnotes=True, toc=True, report=None, options=None, 
 
     soffice = find_soffice()
     if soffice is None:
+        hint = (f" Or let this program make the {fmt.upper()} file itself: --{fmt}-maker builtin "
+                f"(in the window: Settings)." if fmt in ("pdf", "epub") else "")
         raise ConversionError(f"{fmt.upper()} output needs LibreOffice, which was not found. "
-                              f"It is free: {LIBREOFFICE_URL}")
+                              f"It is free: {LIBREOFFICE_URL}" + hint)
     with tempfile.TemporaryDirectory() as tmp:
         tmp_docx = Path(tmp) / "book.docx"
         doc.save(tmp_docx)
@@ -1352,6 +1361,9 @@ def main():
     ap.add_argument("--epub-maker", choices=EPUB_MAKERS, default="libreoffice",
                     help="make EPUB files with LibreOffice (default) or with this program's own "
                          "writer (builtin), which needs no LibreOffice")
+    ap.add_argument("--pdf-maker", choices=PDF_MAKERS, default="libreoffice",
+                    help="make PDF files with LibreOffice (default) or with this program's own "
+                         "writer (builtin), which needs no LibreOffice")
     args = ap.parse_args()
 
     try:
@@ -1361,7 +1373,7 @@ def main():
             pictures=not args.no_pictures, title_page=not args.no_title_page, blue_links=args.blue_links,
             font=args.font, font_size=args.font_size, margins=args.margins, paper=args.paper,
             info_page=args.info_page, cover_thumbnail=args.cover_thumbnail,
-            text_encoding=args.encoding, epub_maker=args.epub_maker)
+            text_encoding=args.encoding, epub_maker=args.epub_maker, pdf_maker=args.pdf_maker)
     except ValueError as exc:
         ap.error(str(exc))
     inputs = args.input

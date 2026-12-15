@@ -4,6 +4,17 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses [Semantic Versioning](https://semver.org/).
 
+## [0.11.0]
+
+### Added
+- PDF without LibreOffice: in Settings, under **PDF, EPUB and TXT files**, choose to make PDF files with this program itself (on the command line `--pdf-maker builtin`). The pages look like the Word document, with the same paper, margins, fonts and headings. Notes become footnotes at the bottom of their page, the table of contents has page numbers and clickable entries, chapters appear in the PDF reader's bookmarks, and web links are clickable. The fonts are embedded, and Russian and other Cyrillic books show correctly. LibreOffice stays the default.
+- If PDF is chosen in the window and LibreOffice is not installed, the window offers the program's own PDF maker.
+- Russian versions of all the new window texts and messages.
+
+### Changed
+- The Windows program is much smaller (about 20 MB instead of 35 MB): the build leaves out parts it never used, such as a maths library and an AVIF picture reader.
+- Russian window texts: «Имена результатов» is now «Названия файлов», and «LibreOffice, как раньше» is now «LibreOffice».
+
 ## [0.10.0]
 
 ### Added
