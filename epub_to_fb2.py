@@ -89,13 +89,13 @@ class Epub:
     """Reads one EPUB file and builds the FB2 tree. version names this program in the
     book's details; labels are the labels of fb2_to_docx's book information page."""
 
-    def __init__(self, src, version="", labels=None):
+    def __init__(self, src, version="", labels=None, data=None):  # data: the file's bytes, if not on disk
         self.src = Path(src)
         self.version = version
         self.labels = labels or {}
         self.warnings = []
         try:
-            self.zip = zipfile.ZipFile(self.src)
+            self.zip = zipfile.ZipFile(self.src if data is None else data)
             infos = self.zip.infolist()
         except (OSError, zipfile.BadZipFile) as exc:
             raise EpubError(f"{src} is not a valid EPUB book: {exc}") from exc
@@ -1154,9 +1154,10 @@ def strip_start(el, count):
         el.text = el.text.lstrip()
 
 
-def epub_book(src, version="", labels=None):
-    """(FB2 root, warnings) for the EPUB file src; raises EpubError if it cannot be read."""
-    book = Epub(src, version, labels)
+def epub_book(src, version="", labels=None, data=None):
+    """(FB2 root, warnings) for the EPUB file src; raises EpubError if it cannot be read.
+    data, if given, is a file object with the book (for a book inside a zip archive)."""
+    book = Epub(src, version, labels, data)
     try:
         root = book.build()
     except RecursionError as exc:

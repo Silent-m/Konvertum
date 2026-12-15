@@ -9,13 +9,15 @@ import threading
 import tkinter as tk
 import webbrowser
 from pathlib import Path
-from tkinter import filedialog, messagebox, scrolledtext, ttk
+from tkinter import filedialog, scrolledtext, ttk
 
 import fb2_i18n
 from fb2_i18n import LANGUAGES, message, tr
+import fb2_dialogs as messagebox  # own windows: the system's boxes ignore the chosen language
 from fb2_to_docx import (
     ALL_LEVELS, DEFAULT_FONT_SIZE, EPUB_FORMATS, FORMATS, LIBREOFFICE_URL, Options, __version__, convert_file,
-    convert_many, default_output, find_books, find_soffice, formats_for, is_epub, is_other, is_word, plan_batch)
+    convert_many, default_output, find_books, find_soffice, formats_for, holds_books, is_epub, is_other, is_word,
+    plan_batch)
 
 TITLE = "FB2 Converter"
 TOC_CHOICES = {"1": 1, "2": 2, "3": 3, "All": ALL_LEVELS}
@@ -58,8 +60,14 @@ ENCODING_CHOICES = {
     "UTF-16": "utf-16",
 }
 EPUB_CHOICES = {
-    "LibreOffice, as before": "libreoffice",
-    "This program itself (no LibreOffice needed)": "builtin",
+    "This program itself (no LibreOffice needed)": "builtin",  # the first one is chosen at the start
+    "LibreOffice": "libreoffice",
+}
+SPACING_CHOICES = {  # line spacing of EPUB files made by this program itself
+    "Standard": "standard",
+    "1.5": "1.5",
+    "Double": "double",
+    "Left to the e-book reader": "reader",
 }
 NAME_CHOICES = {  # how the results are named when many books are converted at once
     "Same name as the book file": "{file}",
@@ -129,6 +137,7 @@ class App:
         self.paper = tk.StringVar(value=next(iter(PAPER_CHOICES)))
         self.encoding = tk.StringVar(value=next(iter(ENCODING_CHOICES)))
         self.epub_maker = tk.StringVar(value=next(iter(EPUB_CHOICES)))
+        self.epub_spacing = tk.StringVar(value=next(iter(SPACING_CHOICES)))
         self.pdf_maker = tk.StringVar(value=next(iter(EPUB_CHOICES)))
         self.status = tk.StringVar(value="")  # progress and results; empty until something happens
         self.sources = []  # files or folders chosen with the buttons
@@ -223,7 +232,7 @@ class App:
             pass  # logo not generated yet
         ttk.Label(frame, text=f"{TITLE} {__version__}").pack()
         ttk.Label(frame, text="International Stupid Machines").pack(pady=(2, 12))
-        ttk.Button(frame, text="OK", command=win.destroy).pack()
+        ttk.Button(frame, text=tr("OK"), command=win.destroy).pack()
         center(win, self.root)
 
     def show_settings(self):
@@ -269,13 +278,14 @@ class App:
         for row, (label, var, keys) in enumerate((
                 ("Make PDF files with:", self.pdf_maker, list(EPUB_CHOICES)),
                 ("Make EPUB files with:", self.epub_maker, list(EPUB_CHOICES)),
+                ("EPUB line spacing:", self.epub_spacing, list(SPACING_CHOICES)),
                 ("TXT file encoding:", self.encoding, list(ENCODING_CHOICES)))):
             ttk.Label(files, text=tr(label)).grid(row=row, column=0, sticky="w")
             choice_box(files, var, keys, 40).grid(row=row, column=1, sticky="w", padx=5, pady=3)
 
         many = ttk.LabelFrame(frame, text=tr("When converting many books at once"), padding=(10, 5))
         many.grid(row=3, column=0, sticky="ew", pady=(10, 0))
-        ttk.Label(many, text=tr("Name the results:")).grid(row=0, column=0, sticky="w")
+        ttk.Label(many, text=tr("File names:")).grid(row=0, column=0, sticky="w")
         choice_box(many, self.names, list(NAME_CHOICES), 36).grid(row=0, column=1, sticky="w", padx=5, pady=3)
         example = ttk.Label(many, foreground="gray")
         example.grid(row=1, column=0, columnspan=2, sticky="w")
@@ -289,7 +299,7 @@ class App:
 
         window = ttk.Frame(frame)
         window.grid(row=4, column=0, sticky="w", pady=(10, 0), padx=(11, 0))
-        ttk.Label(window, text=tr("Window language:")).pack(side="left")
+        ttk.Label(window, text=tr("Language:")).pack(side="left")
         codes = list(LANGUAGES)
         language = ttk.Combobox(window, values=list(LANGUAGES.values()), width=10, state="readonly")
         language.current(codes.index(fb2_i18n.language))
@@ -326,6 +336,7 @@ class App:
             cover_thumbnail=self.cover_thumbnail.get(),
             text_encoding=ENCODING_CHOICES[self.encoding.get()],
             epub_maker=EPUB_CHOICES[self.epub_maker.get()],
+            epub_spacing=SPACING_CHOICES[self.epub_spacing.get()],
             pdf_maker=EPUB_CHOICES[self.pdf_maker.get()],
         )
 
@@ -338,7 +349,7 @@ class App:
 
     def is_batch(self):
         sources = self.chosen()
-        return len(sources) > 1 or any(p.is_dir() for p in sources)
+        return len(sources) > 1 or any(p.is_dir() or holds_books(p) for p in sources)
 
     def others_only(self):
         """True when every chosen file is a Word file or an EPUB book, so FB2 can be chosen."""

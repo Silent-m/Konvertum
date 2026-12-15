@@ -133,6 +133,23 @@ def test_zipped_input_and_default_output(tmp_path):
     assert "Zipped" in [p.text for p in Document(out).paragraphs]
 
 
+def test_zip_with_several_books(tmp_path):
+    src = tmp_path / "stories.zip"
+    with zipfile.ZipFile(src, "w") as zf:
+        zf.writestr("a.fb2", fb2("<section><p>First</p></section>"))
+        zf.writestr("more/b.fb2", fb2("<section><p>Second</p></section>"))
+        zf.writestr("notes.txt", "not a book")
+    assert m.holds_books(src)
+    books = m.find_books([src])
+    assert [b.name for b in books] == ["a.fb2", "b.fb2"]
+    plan = m.plan_batch(books, None, "docx")
+    assert [out.name for _, out, _ in plan] == ["a.docx", "b.docx"]
+    assert all(out.parent == tmp_path for _, out, _ in plan)
+    done, _, failed = m.convert_many(plan)
+    assert len(done) == 2 and not failed
+    assert "Second" in [p.text for p in Document(tmp_path / "b.docx").paragraphs]
+
+
 def test_invalid_xml_is_reported(tmp_path):
     src = tmp_path / "bad.fb2"
     src.write_text("<FictionBook><body>", encoding="utf-8")
@@ -244,7 +261,7 @@ def test_valid_book_gets_no_repair_note(tmp_path):
 def test_epub_output(tmp_path):
     src = tmp_path / "book.fb2"
     src.write_text(fb2(TWO_CHAPTERS), encoding="utf-8")
-    out = m.convert_file(src, tmp_path / "book.epub")
+    out = m.convert_file(src, tmp_path / "book.epub", options=m.Options(epub_maker="libreoffice"))
     with zipfile.ZipFile(out) as zf:
         assert zf.read("mimetype") == b"application/epub+zip"
         opf = next(zf.read(n).decode() for n in zf.namelist() if n.endswith(".opf"))
@@ -420,7 +437,8 @@ def test_russian_window_texts(monkeypatch):
               "Font:", "Font size:", "Margins:", "Paper size:", "Standard (Calibri, headings Cambria)",
               "Narrow (1.5 cm)", "Normal (2 cm)", "Wide (2.5 cm)", "Very wide (3 cm)", "A4 (21 × 29.7 cm)",
               "A5 (14.8 × 21 cm)", "B5 (17.6 × 25 cm)", "US Letter (21.6 × 27.9 cm)",
-              "Make EPUB files with:", "TXT file encoding:", "LibreOffice, as before",
+              "Make EPUB files with:", "TXT file encoding:", "LibreOffice",
+              "EPUB line spacing:", "Standard", "1.5", "Double", "Left to the e-book reader",
               "This program itself (no LibreOffice needed)", "UTF-8 (recommended)",
               "UTF-8 with a signature, for old Windows programs", "Windows-1251 (Cyrillic, for old e-readers)",
               "KOI8-R (old Russian)"}
@@ -441,7 +459,7 @@ def test_russian_window_texts(monkeypatch):
     ("PDF output needs LibreOffice, which was not found. It is free: https://www.libreoffice.org/download/",
      "Для формата PDF нужна программа LibreOffice, а она не найдена. Она бесплатная: "
      "https://www.libreoffice.org/download/"),
-    ("x.fb2 is not a valid FB2 file: bad tag, line 3", "x.fb2 — неправильный файл FB2: bad tag, line 3"),
+    ("x.fb2 is not a valid FB2 file: bad tag, line 3", "x.fb2 — повреждённый файл FB2: bad tag, line 3"),
     ("A Word file can only be converted to FB2; the result's name must end in .fb2.",
      "Файл Word можно конвертировать только в FB2; имя результата должно оканчиваться на .fb2."),
     ('Picture "a.emf" is a drawing in a format that FB2 cannot hold (such as EMF or WMF), so it was left out.',
@@ -655,6 +673,43 @@ def test_builtin_epub_details_and_cover(tmp_path):
     assert "Серия:" in zf.read("OEBPS/info.xhtml").decode()
 
 
+def test_zipped_epub(tmp_path):
+    zf, _ = epub(tmp_path, fb2("<section><p>Inside the zip</p></section>"))
+    zf.close()
+    src = tmp_path / "novel.epub.zip"
+    with zipfile.ZipFile(src, "w") as z:
+        z.write(tmp_path / "book.epub", "novel.epub")
+    assert m.is_epub(src) and not m.holds_books(src)
+    out = m.default_output(src)
+    assert out.name == "novel.fb2"
+    m.convert_file(src, out)
+    assert "Inside the zip" in out.read_text(encoding="utf-8")
+
+
+def test_builtin_epub_library_details(tmp_path):
+    text = book_with_details().replace(
+        "<book-title>", '<genre>sf_fantasy</genre><genre>unrecognised</genre>'
+                        '<date value="2001-05-03">2001</date><book-title>', 1)
+    zf, _ = epub(tmp_path, text)
+    opf = zf.read("OEBPS/content.opf").decode()
+    assert "<dc:subject>sf_fantasy</dc:subject>" in opf and "unrecognised" not in opf
+    assert "<dc:date>2001-05-03</dc:date>" in opf
+    assert '<reference type="cover"' in opf
+
+
+def test_builtin_epub_line_spacing(tmp_path):
+    for spacing, css in (("standard", "line-height: 1.35;"), ("1.5", "line-height: 1.5;"),
+                         ("double", "line-height: 2;"), ("reader", None)):
+        sub = tmp_path / spacing
+        sub.mkdir()
+        zf, _ = epub(sub, fb2("<section><p>x</p></section>"), epub_spacing=spacing)
+        with zf:
+            style = zf.read("OEBPS/style.css").decode()
+        assert (css in style) if css else ("line-height" not in style)
+    with pytest.raises(ValueError):
+        m.Options(epub_spacing="3")
+
+
 def test_builtin_epub_keeps_joined_cells(tmp_path):
     zf, _ = epub(tmp_path, fb2(TABLES))
     pages = "".join(zf.read(n).decode() for n in zf.namelist() if n.endswith(".xhtml"))
@@ -667,8 +722,8 @@ def test_builtin_epub_without_pictures_or_title_page(tmp_path):
     assert "OEBPS/cover.xhtml" not in zf.namelist() and report == []
 
 
-def test_epub_maker_is_libreoffice_by_default():
-    assert m.Options().epub_maker == "libreoffice" and m.Options().text_encoding == "utf-8"
+def test_epub_maker_is_builtin_by_default():
+    assert m.Options().epub_maker == "builtin" and m.Options().text_encoding == "utf-8"
 
 
 # ---------- 0.9.0: Word to FB2, remembered folder and format ----------
@@ -1088,10 +1143,19 @@ def test_builtin_pdf_missing_font(tmp_path):
     assert len(report) == 1 and report[0].startswith('The font "No Such Font 123" was not found on this computer, so ')
 
 
-def test_pdf_maker_is_libreoffice_by_default():
-    assert m.Options().pdf_maker == "libreoffice"
+def test_pdf_maker_is_builtin_by_default(tmp_path, monkeypatch):
+    import sys
+    import fb2_i18n
+    assert m.Options().pdf_maker == "builtin"
     with pytest.raises(ValueError):
         m.Options(pdf_maker="other")
+    src = tmp_path / "book.fb2"
+    src.write_text(fb2(TWO_CHAPTERS), encoding="utf-8")
+    monkeypatch.setitem(sys.modules, "fb2_pdf", None)  # as if the ReportLab package were not installed
+    with pytest.raises(m.ConversionError, match="ReportLab") as error:
+        m.convert_file(src, tmp_path / "book.pdf")
+    monkeypatch.setattr(fb2_i18n, "language", "ru")
+    assert fb2_i18n.message(str(error.value)).startswith("Для создания PDF")
 
 
 def test_russian_pdf_messages(monkeypatch):

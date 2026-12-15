@@ -25,9 +25,11 @@ desktop.ini
 books/
 *.fb2
 *.fb2.zip
+*.zip
 *.docx
 *.rtf
 *.pdf
+*.epub
 ~$*.docx
 
 # Personal notes

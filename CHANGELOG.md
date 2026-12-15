@@ -4,6 +4,20 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses [Semantic Versioning](https://semver.org/).
 
+## [0.12.0]
+
+### Added
+- Zip archives: a zip holding an EPUB book is read like the book itself, and a zip holding several FB2 or EPUB books is converted like a folder, each book to its own result.
+- EPUB files made by this program itself carry the genres, the book's date and the ISBN, and readers show the cover in their library and as the cover page.
+- EPUB line spacing in Settings (on the command line `--epub-spacing`): standard, 1.5, double, or left to the e-book reader. The font chosen in Settings applies to these EPUB files too.
+
+### Changed
+- Clearer Russian window texts, for example «Начинать с новой страницы:», «Не включать рисунки», «Чем создавать PDF:», «Формат:», «Как файл книги» and «Книга конвертирована. Замечания:».
+- Shorter English Settings labels: "Language:", "File names:" and "LibreOffice".
+- PDF and EPUB files are now made by this program itself by default, so they need no LibreOffice. LibreOffice can still be chosen in Settings (on the command line `--pdf-maker libreoffice` or `--epub-maker libreoffice`), and RTF still needs it. Files made this way look somewhat different from those of version 0.11.0.
+- In Russian, the buttons of the question and message windows are Russian too («Да», «Нет», «Отмена», «ОК»): the program now draws these windows itself, because the system's follow the Windows language.
+- Safer reading of damaged or hostile files: XML entities are refused in UTF-16 books too, Word footnotes and numbering are parsed with safe settings, and a damaged zip archive or an unusual text encoding gives a plain message instead of stopping a many-book run.
+
 ## [0.11.0]
 
 ### Added

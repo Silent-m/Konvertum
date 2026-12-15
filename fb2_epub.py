@@ -22,8 +22,9 @@ INLINE = {"strong": "strong", "emphasis": "em", "strikethrough": "s", "sup": "su
 WEB_LINK = re.compile(r"^(https?://|mailto:)", re.I)
 LANG_CODE = re.compile(r"^[a-z]{2,3}(-[A-Za-z0-9]{2,8})*$")
 MAX_SPAN = 63
+LINE_HEIGHTS = {"standard": "1.35", "1.5": "1.5", "double": "2", "reader": ""}  # "" leaves it to the reader
 STYLE = """\
-body { margin: 0 2%; line-height: 1.35; %FONT% }
+body { margin: 0 2%; %SPACING% %FONT% }
 p { margin: 0; text-indent: 1.5em; text-align: justify; hyphens: auto; -webkit-hyphens: auto; }
 h1, h2, h3, h4, h5, h6 { text-align: center; margin: 1.2em 0 0.8em; hyphens: manual; page-break-after: avoid; }
 h1 { font-size: 1.5em; } h2 { font-size: 1.3em; } h3 { font-size: 1.15em; } h4, h5, h6 { font-size: 1em; }
@@ -420,6 +421,19 @@ class EpubWriter:
             meta.append(f"<dc:description>{escape(text[:4000])}</dc:description>")
         if d["publish"]["publisher"]:
             meta.append(f"<dc:publisher>{escape(d['publish']['publisher'])}</dc:publisher>")
+        info = find(self.root, "description", "title-info")
+        for genre in (g for g in (info if info is not None else ()) if local(g.tag) == "genre"):
+            code = plain_text(genre)
+            if code and code != "unrecognised":
+                meta.append(f"<dc:subject>{escape(code)}</dc:subject>")
+        date_el = find(info, "date")
+        if date_el is not None:
+            date = (date_el.get("value") or plain_text(date_el)).strip()
+            if re.fullmatch(r"\d{4}(-\d{2}(-\d{2})?)?", date):
+                meta.append(f"<dc:date>{date}</dc:date>")
+        isbn = re.sub(r"\s+", "", d["publish"]["isbn"])
+        if isbn:
+            meta.append(f'<dc:identifier id="isbn">urn:isbn:{escape(isbn)}</dc:identifier>')
         if d["sequences"]:
             seq = d["sequences"][0]
             meta.append(f'<meta property="belongs-to-collection" id="series">{escape(seq["name"])}</meta>'
@@ -441,11 +455,13 @@ class EpubWriter:
             if cover:
                 meta.append(f'<meta name="cover" content="img{n}"/>')
         spine = "".join(f'<itemref idref="page{n}"/>' for n in range(len(self.pages)))
+        guide = ('<guide><reference type="cover" title="Cover" href="cover.xhtml"/></guide>\n'
+                 if any(p[0] == "cover.xhtml" for p in self.pages) else "")
         return ('<?xml version="1.0" encoding="utf-8"?>\n'
                 '<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="bookid" '
                 f'xml:lang="{self.lang}">\n<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">'
                 f'{"".join(meta)}</metadata>\n<manifest>{"".join(items)}</manifest>\n'
-                f'<spine toc="ncx">{spine}</spine>\n</package>\n')
+                f'<spine toc="ncx">{spine}</spine>\n{guide}</package>\n')
 
     def write(self, out):
         self.build_pages()
@@ -461,7 +477,9 @@ class EpubWriter:
             z.writestr("OEBPS/content.opf", self.opf(identifier))
             z.writestr("OEBPS/nav.xhtml", self.nav())
             z.writestr("OEBPS/toc.ncx", self.ncx(identifier))
-            z.writestr("OEBPS/style.css", STYLE.replace("%FONT%", font))
+            height = LINE_HEIGHTS[self.options.epub_spacing]
+            spacing = f"line-height: {height};" if height else ""
+            z.writestr("OEBPS/style.css", STYLE.replace("%FONT%", font).replace("%SPACING%", spacing))
             for name, title, html in self.pages:
                 z.writestr("OEBPS/" + name, self.xhtml(title, html))
             for name, _, data in self.image_files:

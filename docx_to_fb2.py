@@ -80,6 +80,11 @@ def split_name(name):
     return parts[0], " ".join(parts[1:-1]), parts[-1], None
 
 
+def safe_parser():
+    """An XML parser that expands no entities and fetches nothing, for parts of an untrusted file."""
+    return etree.XMLParser(resolve_entities=False, no_network=True)
+
+
 def is_strict(src):
     """True for a .docx file saved in Word's "Strict Open XML" variant."""
     try:
@@ -153,7 +158,7 @@ class Book:
         for rel in self.part.rels.values():
             if rel.reltype == reltype and not rel.is_external:
                 self.note_part[kind] = rel.target_part
-                root = etree.fromstring(rel.target_part.blob)
+                root = etree.fromstring(rel.target_part.blob, safe_parser())
                 return {n.get(w("id")): n for n in root.iterfind(w(kind))
                         if n.get(w("type")) in (None, "normal")}
         return {}
@@ -164,7 +169,7 @@ class Book:
         for rel in self.part.rels.values():
             if rel.reltype != RT_NUMBERING or rel.is_external:
                 continue
-            root = etree.fromstring(rel.target_part.blob)
+            root = etree.fromstring(rel.target_part.blob, safe_parser())
             abstract = {}
             for ab in root.iterfind(w("abstractNum")):
                 abstract[ab.get(w("abstractNumId"))] = {

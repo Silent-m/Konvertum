@@ -23,6 +23,7 @@ import subprocess
 import sys
 import tempfile
 import zipfile
+import zlib
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -36,12 +37,13 @@ from docx.oxml.ns import nsdecls, qn
 from docx.shared import Cm, Inches, RGBColor
 from docx.text.paragraph import Paragraph
 
-__version__ = "0.11.0"
+__version__ = "0.12.0"
 FORMATS = ("docx", "rtf", "pdf", "epub", "txt")
 # What an EPUB book can become: an FB2 book (the first choice) or the formats an FB2 book can become.
 EPUB_FORMATS = ("fb2", "docx", "rtf", "pdf", "txt")
 TEXT_ENCODINGS = ("utf-8", "utf-8-bom", "windows-1251", "koi8-r", "utf-16")  # for .txt output
 EPUB_MAKERS = ("libreoffice", "builtin")
+EPUB_SPACINGS = ("standard", "1.5", "double", "reader")  # line spacing of the program's own EPUB
 PDF_MAKERS = ("libreoffice", "builtin")
 PAPER_SIZES = {  # width and height in cm
     "a4": (21, 29.7),
@@ -233,8 +235,9 @@ class Options:
     info_page: bool = False  # a page with the annotation, series, translator and publisher
     cover_thumbnail: bool = False  # the cover as the picture Windows Explorer shows for the file
     text_encoding: str = "utf-8"  # for .txt output: a name in TEXT_ENCODINGS
-    epub_maker: str = "libreoffice"  # "builtin" makes EPUB files without LibreOffice
-    pdf_maker: str = "libreoffice"  # "builtin" makes PDF files without LibreOffice
+    epub_maker: str = "builtin"  # this program's own EPUB maker; "libreoffice" uses LibreOffice
+    pdf_maker: str = "builtin"  # this program's own PDF maker; "libreoffice" uses LibreOffice
+    epub_spacing: str = "standard"  # line spacing of the program's own EPUB: a name in EPUB_SPACINGS
 
     def __post_init__(self):
         self.font = (self.font or "").strip()
@@ -246,6 +249,8 @@ class Options:
             raise ValueError("text_encoding must be one of " + ", ".join(TEXT_ENCODINGS))
         if self.epub_maker not in EPUB_MAKERS:
             raise ValueError("epub_maker must be one of " + ", ".join(EPUB_MAKERS))
+        if self.epub_spacing not in EPUB_SPACINGS:
+            raise ValueError("epub_spacing must be one of " + ", ".join(EPUB_SPACINGS))
         if self.pdf_maker not in PDF_MAKERS:
             raise ValueError("pdf_maker must be one of " + ", ".join(PDF_MAKERS))
         if self.paper not in PAPER_SIZES:
@@ -897,7 +902,47 @@ class ConversionError(Exception):
     """A conversion problem that can be reported to the user."""
 
 
+def zip_books(path):
+    """Names of the FB2 and EPUB books inside the zip archive path, in archive order; [] if path is
+    not a zip archive. Odd names (absolute, with "..", or Mac resource copies) are skipped."""
+    path = Path(path)
+    if path.suffix.lower() != ".zip" or not path.is_file():
+        return []
+    try:
+        with zipfile.ZipFile(path) as zf:
+            names = zf.namelist()
+    except (OSError, zipfile.BadZipFile):
+        return []
+    return [n for n in names if n.lower().endswith((".fb2", ".epub"))
+            and not n.startswith(("/", "__MACOSX/")) and ".." not in n.split("/")
+            and ":" not in n and "\\" not in n]
+
+
+def holds_books(path):
+    """True for a zip archive with several books, which is converted like a folder."""
+    return len(zip_books(path)) > 1
+
+
+def zip_member(src):
+    """(archive, member name) when src names a book inside a zip archive, such as
+    stories.zip/a.fb2 from find_books; otherwise None."""
+    src = Path(src)
+    if src.exists():
+        return None
+    for parent in src.parents:
+        if parent.suffix.lower() == ".zip" and parent.is_file():
+            return parent, src.relative_to(parent).as_posix()
+    return None
+
+
 def read_fb2(path):
+    inside = zip_member(path)
+    if inside is not None:
+        archive, name = inside
+        with zipfile.ZipFile(archive) as zf:
+            if zf.getinfo(name).file_size > MAX_FB2_SIZE:
+                raise ConversionError(f"{name} inside {archive} is too large to convert")
+            return zf.read(name)
     if zipfile.is_zipfile(path):
         with zipfile.ZipFile(path) as zf:
             name = next((n for n in zf.namelist() if n.lower().endswith(".fb2")), None)
@@ -974,19 +1019,22 @@ def repair_xml(raw):
 
 
 ENTITY_DECLARATION = re.compile(rb"<!ENTITY", re.I)
+ENTITIES_REFUSED = "the file declares XML entities, which FB2 books never use; refused for safety"
 
 
 def parse_fb2(raw, report=None):
     """Parse FB2 bytes; if they are not valid XML, try repair_xml before giving up."""
     # FB2 books never declare entities. Refusing them blocks "billion laughs" memory bombs
     # on Python builds whose XML parser has no protection of its own.
-    head = raw.decode("utf-16", "ignore").encode() if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else raw
-    if ENTITY_DECLARATION.search(head):
-        raise ET.ParseError("the file declares XML entities, which FB2 books never use; refused for safety")
+    # Zero bytes are dropped first, so a UTF-16 book is checked with or without a byte-order mark.
+    if ENTITY_DECLARATION.search(raw.replace(b"\x00", b"")):
+        raise ET.ParseError(ENTITIES_REFUSED)
     try:
         return ET.fromstring(raw)  # honours the file's declared encoding
-    except (ET.ParseError, LookupError) as first_error:
+    except (ET.ParseError, LookupError, ValueError) as first_error:  # ValueError: a multi-byte encoding
         text, fixes = repair_xml(raw)
+        if re.search("<!ENTITY", text, re.I):  # one that shows only after an unusual encoding is decoded
+            raise ET.ParseError(ENTITIES_REFUSED) from None
         try:
             root = ET.fromstring(text)
         except ET.ParseError:
@@ -1004,8 +1052,13 @@ def is_word(src):
 
 
 def is_epub(src):
-    """True for an EPUB book, which is converted to FB2 or, through FB2, to the other formats."""
-    return Path(src).suffix.lower() == ".epub"
+    """True for an EPUB book, which is converted to FB2 or, through FB2, to the other formats.
+    A zip archive holding just one EPUB book counts as that book."""
+    src = Path(src)
+    if src.suffix.lower() == ".zip":
+        books = zip_books(src)
+        return len(books) == 1 and books[0].lower().endswith(".epub")
+    return src.suffix.lower() == ".epub"
 
 
 def is_other(src):
@@ -1031,7 +1084,7 @@ def default_output(src, fmt=None):
     """Output path next to src, without the .fb2/.zip (or .docx, .epub) extensions."""
     src = Path(src)
     fmt = output_format(src, fmt)
-    return src.with_name(re.sub(r"(\.fb2)?(\.zip)?$|\.docx?$|\.epub$", "", src.name, count=1, flags=re.I)
+    return src.with_name(re.sub(r"(\.fb2|\.epub)?(\.zip)?$|\.docx?$", "", src.name, count=1, flags=re.I)
                          + "." + fmt)
 
 
@@ -1054,9 +1107,10 @@ def load_book(src, report=None):
     """Read and parse src (.fb2 or .fb2.zip); return the XML root."""
     try:
         return parse_fb2(read_fb2(src), report)
-    except (OSError, zipfile.BadZipFile, RuntimeError) as exc:  # RuntimeError: encrypted zip
+    except (OSError, KeyError, EOFError, zipfile.BadZipFile, zlib.error,
+            RuntimeError) as exc:  # RuntimeError: encrypted zip; zlib.error, EOFError: damaged zip
         raise ConversionError(f"Cannot read {src}: {exc}") from exc
-    except ET.ParseError as exc:
+    except (ET.ParseError, LookupError, ValueError) as exc:  # the last two: an encoding that cannot be read
         raise ConversionError(f"{src} is not a valid FB2 file: {exc}") from exc
 
 
@@ -1072,13 +1126,25 @@ def word_book(src):
 
 
 def epub_book(src):
-    """(FB2 tree, warnings) made from the EPUB book src."""
+    """(FB2 tree, warnings) made from the EPUB book src, which may also be inside a zip archive."""
     from epub_to_fb2 import EpubError, epub_book as read_epub
     try:
-        return read_epub(src, __version__, INFO_LABELS)
+        inside = zip_member(src)
+        if inside is None and Path(src).suffix.lower() == ".zip":
+            names = zip_books(src)
+            inside = (Path(src), names[0]) if names else None
+        data = None
+        if inside is not None:
+            archive, name = inside
+            with zipfile.ZipFile(archive) as zf:
+                if zf.getinfo(name).file_size > MAX_FB2_SIZE:
+                    raise ConversionError(f"{name} inside {archive} is too large to convert")
+                data = io.BytesIO(zf.read(name))
+        return read_epub(src, __version__, INFO_LABELS, data=data)
     except EpubError as exc:
         raise ConversionError(str(exc)) from exc
-    except OSError as exc:
+    except (OSError, KeyError, EOFError, zipfile.BadZipFile, zlib.error,
+            RuntimeError) as exc:  # RuntimeError: encrypted zip; zlib.error, EOFError: damaged zip
         raise ConversionError(f"Cannot read {src}: {exc}") from exc
 
 
@@ -1129,7 +1195,12 @@ def convert_file(src, out, footnotes=True, toc=True, report=None, options=None, 
         if fmt == "txt":
             from fb2_text import write_text as write
         elif fmt == "pdf":
-            from fb2_pdf import write_pdf as write
+            try:
+                from fb2_pdf import write_pdf as write
+            except ImportError as exc:  # run from the source code without the ReportLab package
+                raise ConversionError(
+                    "Making PDF files needs the ReportLab package, which is not installed (pip install "
+                    "reportlab). Or choose LibreOffice: --pdf-maker libreoffice (in the window: Settings).") from exc
         else:
             from fb2_epub import write_epub as write
         out.parent.mkdir(parents=True, exist_ok=True)
@@ -1212,10 +1283,13 @@ def find_books(paths):
     books = []
     for path in map(Path, paths):
         if path.is_dir():
-            books += sorted(p for p in path.rglob("*")
-                            if p.is_file() and p.suffix.lower() in BOOK_SUFFIXES)
+            found = sorted(p for p in path.rglob("*")
+                           if p.is_file() and p.suffix.lower() in BOOK_SUFFIXES)
         else:
-            books.append(path)
+            found = [path]
+        for book in found:  # a zip archive with several books counts like a folder
+            names = zip_books(book)
+            books += [book / n for n in names] if len(names) > 1 else [book]
     seen, unique = set(), []
     for book in books:
         key = book.resolve()
@@ -1267,7 +1341,8 @@ def plan_batch(books, out_dir, fmt, pattern="{file}"):
     details and read again when converted, so a big folder does not fill the memory."""
     plan, taken = [], set()
     for src in map(Path, books):
-        base = Path(out_dir) if out_dir else src.parent
+        inside = zip_member(src)  # a book inside a zip archive: results go next to the archive
+        base = Path(out_dir) if out_dir else (inside[0].parent if inside else src.parent)
         fmt_here = output_format(src, fmt)
         try:
             if is_other(src):
@@ -1358,12 +1433,15 @@ def main():
                     help="store the cover as the picture Windows Explorer shows for a .docx file")
     ap.add_argument("--encoding", choices=TEXT_ENCODINGS, default="utf-8",
                     help="character encoding of .txt output (default: utf-8)")
-    ap.add_argument("--epub-maker", choices=EPUB_MAKERS, default="libreoffice",
-                    help="make EPUB files with LibreOffice (default) or with this program's own "
-                         "writer (builtin), which needs no LibreOffice")
-    ap.add_argument("--pdf-maker", choices=PDF_MAKERS, default="libreoffice",
-                    help="make PDF files with LibreOffice (default) or with this program's own "
-                         "writer (builtin), which needs no LibreOffice")
+    ap.add_argument("--epub-maker", choices=EPUB_MAKERS, default="builtin",
+                    help="make EPUB files with this program's own writer (builtin, the default), which "
+                         "needs no LibreOffice, or with LibreOffice")
+    ap.add_argument("--epub-spacing", choices=EPUB_SPACINGS, default="standard",
+                    help="line spacing of EPUB files made by this program itself; 'reader' leaves it "
+                         "to the e-book reader (default: standard)")
+    ap.add_argument("--pdf-maker", choices=PDF_MAKERS, default="builtin",
+                    help="make PDF files with this program's own writer (builtin, the default), which "
+                         "needs no LibreOffice, or with LibreOffice")
     args = ap.parse_args()
 
     try:
@@ -1373,7 +1451,8 @@ def main():
             pictures=not args.no_pictures, title_page=not args.no_title_page, blue_links=args.blue_links,
             font=args.font, font_size=args.font_size, margins=args.margins, paper=args.paper,
             info_page=args.info_page, cover_thumbnail=args.cover_thumbnail,
-            text_encoding=args.encoding, epub_maker=args.epub_maker, pdf_maker=args.pdf_maker)
+            text_encoding=args.encoding, epub_maker=args.epub_maker, pdf_maker=args.pdf_maker,
+            epub_spacing=args.epub_spacing)
     except ValueError as exc:
         ap.error(str(exc))
     inputs = args.input
@@ -1381,7 +1460,10 @@ def main():
     if (len(inputs) == 2 and Path(inputs[1]).suffix.lower().lstrip(".") in FORMATS + ("fb2",)
             and not Path(inputs[0]).is_dir() and not Path(inputs[1]).is_dir() and not args.out_dir):
         inputs, single_out = inputs[:1], Path(inputs[1])
-    if len(inputs) == 1 and not Path(inputs[0]).is_dir() and not args.out_dir:
+    if single_out is not None and holds_books(inputs[0]):
+        ap.error(f"{inputs[0]} holds several books; give an output folder with -o instead of an output file")
+    if (len(inputs) == 1 and not Path(inputs[0]).is_dir() and not args.out_dir
+            and not holds_books(inputs[0])):
         out = single_out or default_output(inputs[0], args.format)
         try:
             convert_file(inputs[0], out, options=options)
