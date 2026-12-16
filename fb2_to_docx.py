@@ -18,6 +18,7 @@ import html
 import io
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -37,7 +38,7 @@ from docx.oxml.ns import nsdecls, qn
 from docx.shared import Cm, Inches, RGBColor
 from docx.text.paragraph import Paragraph
 
-__version__ = "0.13.0"
+__version__ = "0.13.1"
 FORMATS = ("docx", "rtf", "pdf", "epub", "txt")
 # What an EPUB book can become: an FB2 book (the first choice) or the formats an FB2 book can become.
 EPUB_FORMATS = ("fb2", "docx", "rtf", "pdf", "txt")
@@ -1093,17 +1094,23 @@ def default_output(src, fmt=None):
 
 
 def find_soffice():
-    for name in ("soffice", "libreoffice"):
-        path = shutil.which(name)
-        if path:
-            return path
+    """LibreOffice's program: first in the usual install folders, then in the folders of the PATH.
+    The current folder is never searched (Windows would otherwise look there first), so a program
+    named soffice that happens to lie next to the books is never started."""
     for path in (
         r"C:\Program Files\LibreOffice\program\soffice.exe",
         r"C:\Program Files (x86)\LibreOffice\program\soffice.exe",
         "/Applications/LibreOffice.app/Contents/MacOS/soffice",
     ):
-        if Path(path).exists():
+        if Path(path).is_file():
             return path
+    folders = [d for d in os.environ.get("PATH", "").split(os.pathsep) if d and os.path.isabs(d)]
+    names = ("soffice.exe", "soffice.com") if os.name == "nt" else ("soffice", "libreoffice")
+    for name in names:
+        for folder in folders:
+            path = os.path.join(folder, name)
+            if os.path.isfile(path) and os.access(path, os.X_OK):
+                return path
     return None
 
 
@@ -1127,6 +1134,12 @@ def word_book(src):
         raise ConversionError(str(exc)) from exc
     except OSError as exc:
         raise ConversionError(f"Cannot read {src}: {exc}") from exc
+    except MemoryError as exc:
+        raise ConversionError(f"{src} is too large to convert: the computer ran out of memory.") from exc
+    except RecursionError as exc:
+        raise ConversionError(f"{src} is nested too deeply to convert.") from exc
+    except Exception as exc:  # a damaged file can upset the Word reader in many unforeseen ways
+        raise ConversionError(f"{src} is not a valid Word file: {type(exc).__name__}: {exc}") from exc
 
 
 def epub_book(src):
@@ -1147,9 +1160,17 @@ def epub_book(src):
         return read_epub(src, __version__, INFO_LABELS, data=data)
     except EpubError as exc:
         raise ConversionError(str(exc)) from exc
+    except ConversionError:
+        raise
+    except MemoryError as exc:
+        raise ConversionError(f"{src} is too large to convert: the computer ran out of memory.") from exc
+    except RecursionError as exc:
+        raise ConversionError(f"{src} is nested too deeply to convert.") from exc
     except (OSError, KeyError, EOFError, zipfile.BadZipFile, zlib.error,
             RuntimeError) as exc:  # RuntimeError: encrypted zip; zlib.error, EOFError: damaged zip
         raise ConversionError(f"Cannot read {src}: {exc}") from exc
+    except Exception as exc:  # a damaged book can upset the EPUB reader in many unforeseen ways
+        raise ConversionError(f"{src} is not a valid EPUB book: {type(exc).__name__}: {exc}") from exc
 
 
 def fb2_source(src):
@@ -1173,6 +1194,32 @@ def convert_file(src, out, footnotes=True, toc=True, report=None, options=None, 
     src, out = Path(src), Path(out)
     if out.exists() and out.resolve() == src.resolve():
         raise ConversionError("The output file must not be the input file.")
+    # The result is first written under a temporary name in the same folder and only then given its
+    # real name. So a failed conversion never leaves a half-written file, and a file of the same name
+    # that is being replaced stays as it was until the new one is complete.
+    out.parent.mkdir(parents=True, exist_ok=True)
+    part = out.with_name(f"~{secrets.token_hex(4)}.part{out.suffix}")
+    try:
+        write_result(src, part, options, report, root)
+        try:
+            os.replace(part, out)
+        except PermissionError:
+            # Windows cannot replace a file that another program holds open (it can still be
+            # written into, as earlier versions did); the new result is complete, so copy it in.
+            shutil.copyfile(part, out)
+    except MemoryError as exc:
+        raise ConversionError(f"{src} is too large to convert: the computer ran out of memory.") from exc
+    finally:
+        if part.exists():
+            try:
+                part.unlink()
+            except OSError:
+                pass
+    return out
+
+
+def write_result(src, out, options, report, root):
+    """The work of convert_file; the result is written to out."""
     fmt = out.suffix.lower().lstrip(".")
     if is_other(src):
         if fmt not in formats_for(src):
@@ -1347,7 +1394,9 @@ def plan_batch(books, out_dir, fmt, pattern="{file}"):
     """[(src, out, error)] for each book; names that clash get " (2)", " (3)"...
     Without out_dir, each result goes next to its book. Books are read here only for their
     details and read again when converted, so a big folder does not fill the memory."""
-    plan, taken = [], set()
+    plan = []
+    # The books themselves are never written over, even if a result would get the same name.
+    taken = {str(Path(book).resolve()).lower() for book in books}
     for src in map(Path, books):
         inside = zip_member(src)  # a book inside a zip archive: results go next to the archive
         base = Path(out_dir) if out_dir else (inside[0].parent if inside else src.parent)
@@ -1363,10 +1412,11 @@ def plan_batch(books, out_dir, fmt, pattern="{file}"):
             continue
         out = base / rel.with_name(rel.name + "." + fmt_here)
         n = 2
-        while str(out).lower() in taken or out.resolve() == src.resolve():
+        while str(out).lower() in taken or str(out.resolve()).lower() in taken:
             out = base / rel.with_name(f"{rel.name} ({n}).{fmt_here}")
             n += 1
         taken.add(str(out).lower())
+        taken.add(str(out.resolve()).lower())
         plan.append((src, out, None))
     return plan
 
@@ -1389,7 +1439,13 @@ def convert_many(plan, options=None, replace=True, progress=None):
             done.append((src, out))
         except (ConversionError, OSError) as exc:
             failed.append((src, str(exc)))
+        except Exception as exc:  # an unforeseen fault in one book must not stop the others
+            failed.append((src, f"{src_name(src)} could not be converted ({type(exc).__name__}: {exc})."))
     return done, skipped, failed
+
+
+def src_name(src):
+    return Path(src).name
 
 
 def levels(text):
@@ -1480,6 +1536,8 @@ def main():
             convert_file(inputs[0], out, options=options)
         except (ConversionError, OSError) as exc:
             sys.exit(f"Error: {exc}")
+        except Exception as exc:  # an unforeseen fault: a short message instead of a crash report
+            sys.exit(f"Error: {src_name(inputs[0])} could not be converted ({type(exc).__name__}: {exc}).")
         print(f"Saved {out}")
         return
 

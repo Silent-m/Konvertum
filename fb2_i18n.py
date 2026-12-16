@@ -214,7 +214,10 @@ ERRORS = [
     (r"No \.fb2 file found inside (.+)", r"Внутри \1 нет файла .fb2"),
     (r"(.+) inside (.+) is too large to convert",
      r"\1 внутри \2: слишком большой файл, конвертировать нельзя"),
+    (r"(.+) is too large to convert: the computer ran out of memory\.",
+     r"\1: слишком большой файл, конвертировать нельзя — не хватило памяти компьютера."),
     (r"(.+) is too large to convert", r"\1: слишком большой файл, конвертировать нельзя"),
+    (r"(.+) could not be converted \((.*)\)\.", r"\1 не удалось конвертировать (\2)."),
     (r"Unsupported output format (.+); use \.docx, \.rtf, \.pdf, \.epub or \.txt",
      r"Неподдерживаемый формат результата \1; используйте .docx, .rtf, .pdf, .epub или .txt"),
     (r"Some characters cannot be written in (\S+) \((\d+) different ones\) and became \"\?\"\. "

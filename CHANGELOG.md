@@ -4,6 +4,21 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses [Semantic Versioning](https://semver.org/).
 
+## [0.13.1]
+
+### Security
+- A Word file that unpacks to more than 512 MB (a "zip bomb": a small file holding gigabytes of packed data) is refused with a plain message, as FB2 and EPUB books already were, instead of filling the computer's memory.
+- Pictures in Word files and EPUB books over 80 million pixels are left out for safety, as in FB2 books, and the notes say so.
+- Word to FB2 keeps only web, e-mail and phone links (`http`, `https`, `ftp`, `mailto`, `tel`) and links inside the book; links to files on the computer or the network, or to programs, become plain text.
+- In PDF files made by this program itself, a web link is kept exactly as written and cannot change the look of the text around it.
+- LibreOffice, when chosen in Settings, is looked for only in its usual install folders and in the folders of the system's PATH, never in the current folder.
+
+### Fixed
+- A result is written under a temporary name first and gets its real name only when complete: a failed conversion leaves no half-written file and does not harm a file of the same name that was to be replaced.
+- When many books are converted, a result never takes the name of one of the books being converted (for example, an EPUB book in a zip next to an FB2 book of the same name); it gets " (2)" instead.
+- PDF files made by this program itself: a table with very many columns no longer stops the conversion.
+- A damaged Word file or EPUB book that upsets the reader in an unforeseen way gives a plain "not a valid Word file" or "not a valid EPUB book" message; running out of memory gives a "too large to convert" message; on the command line an unforeseen fault gives one short line, and one failing book does not stop a many-book run.
+
 ## [0.13.0]
 
 ### Added

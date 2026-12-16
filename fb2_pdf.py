@@ -38,6 +38,7 @@ NOTE_HEADINGS = {"ru": "Примечания", "uk": "Примітки", "be": "
 INLINE = {"strong": ("<b>", "</b>"), "emphasis": ("<i>", "</i>"), "strikethrough": ("<strike>", "</strike>"),
           "sup": ("<super>", "</super>"), "sub": ("<sub>", "</sub>"), "code": ('<font face="FbMono">', "</font>")}
 WEB_LINK = re.compile(r"^(https?://|mailto:)", re.I)
+QUOTES = {'"': "&quot;", "'": "&#39;"}  # so a link cannot add attributes of its own to the markup
 # Word's standard fonts first, then fonts with the same letter widths (Carlito, Caladea), then
 # common fonts that have Cyrillic letters.
 BODY_FONTS = ("Calibri", "Carlito", "Segoe UI", "Arial", "Liberation Sans", "DejaVu Sans", "Noto Sans", "Verdana")
@@ -562,7 +563,7 @@ class PdfWriter:
                 return f'<a name="{ref}"/><super>{mark}</super>'
             return mark
         if WEB_LINK.match(href):
-            return f'<a href="{escape(href)}">{text}</a>'
+            return f'<a href="{escape(href, QUOTES)}">{text}</a>'
         return f"<super>{text}</super>" if is_note else text
 
     def note_flows(self, sec, number):
@@ -704,7 +705,11 @@ class PdfWriter:
             if rowspan > 1 or colspan > 1:
                 commands.append(("SPAN", (c, r), (c + colspan - 1, r + rowspan - 1)))
         self.in_cell -= 1
-        table = Table(grid, colWidths=[self.text_w / cols] * cols, style=TableStyle(commands), hAlign="CENTER",
+        col_w = self.text_w / cols
+        if col_w < 24:  # very many columns: the usual 6 pt padding would leave no room for the text
+            pad = max(0.5, col_w / 10)
+            commands += [(side, (0, 0), (-1, -1), pad) for side in ("LEFTPADDING", "RIGHTPADDING")]
+        table = Table(grid, colWidths=[col_w] * cols, style=TableStyle(commands), hAlign="CENTER",
                       splitInRow=1)
         table.spaceAfter = self.size * 10 / 11
         return table
@@ -878,7 +883,7 @@ class PdfWriter:
                     self.doc.multiBuild(story)
                 else:
                     self.doc.build(story)
-            except LayoutError as exc:
+            except (LayoutError, ValueError) as exc:  # ValueError: something narrower than its padding
                 raise ConversionError(TOO_LARGE) from exc
         finally:
             if self.tmp:

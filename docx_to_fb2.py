@@ -26,7 +26,8 @@ RT_FOOTNOTES = "http://schemas.openxmlformats.org/officeDocument/2006/relationsh
 RT_ENDNOTES = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/endnotes"
 RT_NUMBERING = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering"
 HREF = "{%s}href" % XLINK
-MAX_DOCX_SIZE = 512 * 1024 * 1024
+MAX_DOCX_SIZE = 512 * 1024 * 1024  # for the file itself and for all its parts together, unpacked
+WEB_LINK = re.compile(r"^(https?|ftp|mailto|tel):", re.I)  # the only links carried into the FB2 book
 KEPT_PICTURES = {"image/jpeg": "jpg", "image/png": "png"}
 CONVERTIBLE_PICTURES = ("image/gif", "image/bmp", "image/tiff", "image/webp", "image/x-ms-bmp")
 NOTES_TITLES = {"ru": "Примечания", "uk": "Примітки", "be": "Заўвагі"}
@@ -85,6 +86,16 @@ def safe_parser():
     return etree.XMLParser(resolve_entities=False, no_network=True)
 
 
+def unpacked_size(src):
+    """The size of all parts of the Word file src together, unpacked: a small file can hold gigabytes
+    of packed zeros (a "zip bomb"). 0 if src is not a zip archive, which the Word reader then reports."""
+    try:
+        with zipfile.ZipFile(src) as zf:
+            return sum(info.file_size for info in zf.infolist())
+    except (OSError, zipfile.BadZipFile):
+        return 0
+
+
 def is_strict(src):
     """True for a .docx file saved in Word's "Strict Open XML" variant."""
     try:
@@ -108,7 +119,7 @@ class Book:
         if src.suffix.lower() == ".doc":
             raise DocxError("Old Word .doc files cannot be read. Open the file in Word and save it as .docx first.")
         try:
-            if src.stat().st_size > MAX_DOCX_SIZE:
+            if src.stat().st_size > MAX_DOCX_SIZE or unpacked_size(src) > MAX_DOCX_SIZE:
                 raise DocxError(f"{src} is too large to convert")
             self.doc = Document(str(src))
         except (PackageNotFoundError, zipfile.BadZipFile, KeyError, ValueError, etree.XMLSyntaxError) as exc:
@@ -251,13 +262,17 @@ class Book:
                                      f'(such as EMF or WMF), so it was left out.')
                 return None
             try:
-                from PIL import Image
-                with Image.open(io.BytesIO(data)) as img:
+                from fb2_to_docx import open_image
+                with open_image(data) as img:  # refuses decompression bombs, as for FB2 books
                     img.seek(0)
                     out = io.BytesIO()
                     img.convert("RGBA" if img.mode in ("P", "RGBA", "LA") else "RGB").save(out, "PNG")
                 ctype, data = "image/png", out.getvalue()
-            except Exception:  # Pillow missing, or the picture is damaged
+            except Exception as exc:  # Pillow missing, or the picture is damaged or far too large
+                if type(exc).__name__ == "DecompressionBombError":
+                    self.warnings.append(f'Picture "{shown}" is far too large (more than 80 million pixels), '
+                                         f'so it was left out for safety.')
+                    return None
                 self.warnings.append(f'Picture "{shown}" is damaged or in an unknown format, so it was left out.')
                 return None
         bid = f"img{len(self.binaries) + 1}.{KEPT_PICTURES[ctype]}"
@@ -862,6 +877,8 @@ class Inline:
     def open_link(self, href):
         if self.field_skip or self.in_toc_field:
             return
+        if not href.startswith("#") and not WEB_LINK.match(href.strip()):
+            return  # links to files on the computer or network, or to programs, are not carried over
         self.link = etree.SubElement(self.current, fb("a"), {HREF: href})
         self.leaf = None
 

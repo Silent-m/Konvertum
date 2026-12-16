@@ -392,15 +392,19 @@ class Epub:
             return None
         else:
             try:
-                from PIL import Image
-                with Image.open(io.BytesIO(data)) as img:
+                from fb2_to_docx import open_image
+                with open_image(data) as img:  # refuses decompression bombs, as for FB2 books
                     if (img.format or "").lower() not in CONVERTIBLE_PICTURES:
                         raise ValueError(img.format)
                     img.seek(0)
                     out = io.BytesIO()
                     img.convert("RGBA" if img.mode in ("P", "RGBA", "LA") else "RGB").save(out, "PNG")
                 ctype, data = "image/png", out.getvalue()
-            except Exception:  # Pillow missing, or the picture is damaged
+            except Exception as exc:  # Pillow missing, or the picture is damaged or far too large
+                if type(exc).__name__ == "DecompressionBombError":
+                    self.warnings.append(f'Picture "{shown}" is far too large (more than 80 million pixels), '
+                                         f'so it was left out for safety.')
+                    return None
                 self.warnings.append(f'Picture "{shown}" is damaged or in an unknown format, so it was left out.')
                 return None
         bid = f"img{len(self.binaries) + 1}.{KEPT_PICTURES[ctype]}"

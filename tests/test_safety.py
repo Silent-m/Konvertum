@@ -42,3 +42,131 @@ def test_damaged_zip_is_reported(tmp_path):
 def test_multi_byte_encoding_is_read():
     raw = '<?xml version="1.0" encoding="shift_jis"?><a>本</a>'.encode("shift_jis")
     assert m.parse_fb2(raw).text == "本"
+
+
+FB2 = ('<FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0" '
+       'xmlns:l="http://www.w3.org/1999/xlink"><description><title-info><book-title>T</book-title>'
+       '<lang>en</lang></title-info></description><body><section>{}</section></body></FictionBook>')
+
+
+def word_file(path, link=None, extra=None):
+    from docx import Document
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+    doc = Document()
+    par = doc.add_paragraph("text ")
+    if link:
+        rid = doc.part.relate_to(link, "http://schemas.openxmlformats.org/officeDocument/2006/"
+                                       "relationships/hyperlink", is_external=True)
+        el = OxmlElement("w:hyperlink")
+        el.set(qn("r:id"), rid)
+        el.append(par.add_run("link")._r)
+        par._p.append(el)
+    doc.save(path)
+    if extra:
+        with zipfile.ZipFile(path, "a", zipfile.ZIP_DEFLATED) as zf:
+            with zf.open("word/media/zeros.bin", "w", force_zip64=True) as f:
+                for _ in range(extra):
+                    f.write(b"\0" * (1 << 20))
+
+
+def test_word_zip_bomb_is_refused(tmp_path, monkeypatch):
+    monkeypatch.setattr(docx_to_fb2, "MAX_DOCX_SIZE", 8 * 1024 * 1024)
+    src = tmp_path / "bomb.docx"
+    word_file(src, extra=16)  # 16 MB of zeros packed into a few kilobytes
+    assert src.stat().st_size < 1024 * 1024
+    with pytest.raises(m.ConversionError, match="too large"):
+        m.convert_file(src, tmp_path / "bomb.fb2")
+
+
+@pytest.mark.parametrize("link,kept", [("file:///C:/Windows/win.ini", False), (r"\\server\share\x", False),
+                                       ("javascript:alert(1)", False), ("https://example.com/", True)])
+def test_word_links_to_files_are_not_carried_over(tmp_path, link, kept):
+    src = tmp_path / "links.docx"
+    word_file(src, link=link)
+    out = m.convert_file(src, tmp_path / "links.fb2")
+    text = out.read_text(encoding="utf-8")
+    assert (link in text) == kept
+    assert "link" in text  # the words stay, only the link goes
+
+
+def test_failed_conversion_keeps_existing_file(tmp_path):
+    src = tmp_path / "broken.fb2"
+    src.write_text("<FictionBook><body>not closed", encoding="utf-8")
+    out = tmp_path / "broken.docx"
+    out.write_bytes(b"an older result")
+    with pytest.raises(m.ConversionError):
+        m.convert_file(src, out)
+    assert out.read_bytes() == b"an older result"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["broken.docx", "broken.fb2"]
+
+
+def test_failure_while_writing_keeps_existing_file(tmp_path, monkeypatch):
+    import fb2_text
+
+    def half_written(root, out, options):
+        Path(out).write_text("half", encoding="utf-8")
+        raise m.ConversionError("the disk is full")
+
+    monkeypatch.setattr(fb2_text, "write_text", half_written)
+    src = tmp_path / "book.fb2"
+    src.write_text(FB2.format("<p>Hello</p>"), encoding="utf-8")
+    out = tmp_path / "book.txt"
+    out.write_text("an older result", encoding="utf-8")
+    with pytest.raises(m.ConversionError):
+        m.convert_file(src, out)
+    assert out.read_text(encoding="utf-8") == "an older result"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["book.fb2", "book.txt"]
+
+
+def test_successful_conversion_leaves_no_temporary_file(tmp_path):
+    src = tmp_path / "book.fb2"
+    src.write_text(FB2.format("<p>Hello</p>"), encoding="utf-8")
+    for fmt in ("docx", "rtf", "epub", "txt"):
+        m.convert_file(src, tmp_path / f"book.{fmt}")
+    assert not [p for p in tmp_path.iterdir() if ".part" in p.name]
+
+
+def test_many_books_never_write_over_a_book(tmp_path):
+    book = tmp_path / "a.fb2"
+    book.write_text(FB2.format("<p>Hello</p>"), encoding="utf-8")
+    epub = m.convert_file(book, tmp_path / "made.epub")
+    with zipfile.ZipFile(tmp_path / "a.zip", "w") as zf:  # an EPUB book in a zip becomes a.fb2 ...
+        zf.write(epub, "a.epub")
+    plan = m.plan_batch([book, tmp_path / "a.zip"], None, "fb2")  # ... next to the FB2 book a.fb2
+    outs = {src.name: out for src, out, error in plan}
+    assert outs["a.zip"].name == "a (2).fb2"
+    assert outs["a.fb2"].name == "a.docx"
+
+
+def test_pdf_with_very_many_columns(tmp_path):
+    pytest.importorskip("reportlab")
+    cells = '<td colspan="99999">x</td>'
+    src = tmp_path / "wide.fb2"
+    src.write_text(FB2.format(f"<table><tr>{cells}</tr><tr>" + "<td>y</td>" * 70 + "</tr></table>"),
+                   encoding="utf-8")
+    assert m.convert_file(src, tmp_path / "wide.pdf").stat().st_size > 0
+
+
+def test_libreoffice_is_not_taken_from_the_current_folder(tmp_path, monkeypatch):
+    fake = tmp_path / ("soffice.exe" if m.os.name == "nt" else "soffice")
+    fake.write_text("")
+    fake.chmod(0o755)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PATH", ".")
+    found = m.find_soffice()
+    assert found is None or Path(found).resolve() != fake.resolve()
+
+
+def test_result_is_copied_in_when_it_cannot_be_renamed(tmp_path, monkeypatch):
+    def refused(a, b):
+        raise PermissionError("held open by another program")
+
+    monkeypatch.setattr(m.os, "replace", refused)
+    src = tmp_path / "book.fb2"
+    src.write_text(FB2.format("<p>Hello</p>"), encoding="utf-8")
+    out = tmp_path / "book.txt"
+    out.write_text("an older result", encoding="utf-8")
+    m.convert_file(src, out)
+    assert "Hello" in out.read_text(encoding="utf-8")
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["book.fb2", "book.txt"]
