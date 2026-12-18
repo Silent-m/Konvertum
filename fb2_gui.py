@@ -17,9 +17,9 @@ import fb2_i18n
 from fb2_i18n import LANGUAGES, message, tr
 import fb2_dialogs as messagebox  # own windows: the system's boxes ignore the chosen language
 from fb2_to_docx import (
-    ALL_LEVELS, DEFAULT_FONT_SIZE, EPUB_FORMATS, FORMATS, IN_PROGRESS, LIBREOFFICE_URL, Cancelled, Options,
+    ALL_LEVELS, DEFAULT_FONT_SIZE, FORMATS, KINDLE_FORMATS, IN_PROGRESS, LIBREOFFICE_URL, Cancelled, Options,
     __version__, convert_file, convert_many, default_output, find_books, find_soffice, formats_for, holds_books,
-    is_epub, is_other, is_word, plan_batch, remove_part)
+    is_epub, is_kindle, is_other, is_word, plan_batch, remove_part)
 
 TITLE = "FB2 Converter"
 TOC_CHOICES = {"1": 1, "2": 2, "3": 3, "All": ALL_LEVELS}
@@ -185,7 +185,7 @@ class App:
         formats = ttk.Frame(frame)
         formats.grid(row=1, column=1, sticky="w", padx=5)
         self.format_buttons = []
-        for fmt in FORMATS + ("fb2",):  # FB2 can be chosen only for Word files and EPUB books
+        for fmt in FORMATS + ("fb2",):  # FB2 can be chosen only for Word files, EPUB and Kindle books
             button = ttk.Radiobutton(formats, text=fmt.upper(), value=fmt, variable=self.fmt,
                                      command=self.format_changed)
             button.pack(side="left", padx=(0, 10))
@@ -366,7 +366,7 @@ class App:
         return len(sources) > 1 or any(p.is_dir() or holds_books(p) for p in sources)
 
     def others_only(self):
-        """True when every chosen file is a Word file or an EPUB book, so FB2 can be chosen."""
+        """True when every chosen file is a Word file, an EPUB book or a Kindle book, so FB2 can be chosen."""
         sources = self.chosen()
         return bool(sources) and all(is_other(p) and not p.is_dir() for p in sources)
 
@@ -376,7 +376,7 @@ class App:
         Word file or EPUB book that cannot become the chosen format becomes FB2."""
         if not self.others_only():
             return FORMATS
-        allowed = EPUB_FORMATS
+        allowed = KINDLE_FORMATS
         for src in self.chosen():
             allowed = tuple(f for f in allowed if f in formats_for(src))
         return allowed
@@ -400,7 +400,7 @@ class App:
         self.src.set(self.sources_text)
         self.confirmed = None
         if self.others_only():
-            self.fmt.set("fb2")  # the usual result for Word files and EPUB books
+            self.fmt.set("fb2")  # the usual result for Word files, EPUB and Kindle books
         self.update_mode()
         if self.is_batch():
             first = sources[0]
@@ -412,6 +412,8 @@ class App:
                 self.status.set(tr("Ready. A Word file becomes an FB2 book."))
             elif is_epub(sources[0]):
                 self.status.set(tr("Ready. An EPUB book can become an FB2 book or a DOCX, RTF, PDF, TXT, HTML or Markdown file."))
+            elif is_kindle(sources[0]):
+                self.status.set(tr("Ready. A Kindle book can become an FB2 or EPUB book or a DOCX, RTF, PDF, TXT, HTML or Markdown file."))
             else:
                 self.status.set(tr("Ready."))
         self.update_mode()
@@ -419,10 +421,12 @@ class App:
     def pick_input(self):
         paths = filedialog.askopenfilenames(
             title=tr("Choose one or more FB2 files"), parent=self.root, initialdir=self.start_dir(self.input_dir),
-            filetypes=[(tr("Books, Word files and EPUB"), "*.fb2 *.zip *.docx *.epub"),
+            filetypes=[(tr("Books, Word files, EPUB and Kindle"),
+                        "*.fb2 *.zip *.docx *.epub *.mobi *.prc *.azw *.azw3"),
                        (tr("FictionBook files"), "*.fb2 *.zip"),
                        (tr("Word files (become FB2 books)"), "*.docx"),
-                       (tr("EPUB books"), "*.epub"), (tr("All files"), "*.*")],
+                       (tr("EPUB books"), "*.epub"),
+                       (tr("Kindle books"), "*.mobi *.prc *.azw *.azw3"), (tr("All files"), "*.*")],
         )
         if paths:
             self.set_sources([Path(p) for p in paths])

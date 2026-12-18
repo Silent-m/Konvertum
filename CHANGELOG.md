@@ -4,6 +4,16 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses [Semantic Versioning](https://semver.org/).
 
+## [0.15.0]
+
+### Added
+- Kindle books: a `.mobi`, `.prc`, `.azw` or `.azw3` e-book can be chosen like an EPUB book and becomes an FB2 book, or an EPUB book, or a DOCX, RTF, PDF, TXT, HTML or Markdown file, with all the settings. No other program is needed.
+- Both kinds of Kindle book are read: the older Mobipocket kind (most `.mobi` and `.prc` files, and plain-text Palm books) and the newer KF8 kind (`.azw3`, and the newer half of most `.mobi` files made since 2012). Chapters, the table of contents, notes, pictures, links inside the book, bold and italic text, the cover and the book's details come along.
+- In older Mobipocket books, which have no heading marks, chapter titles set in big letters become real chapter headings.
+- Kindle books inside a zip archive are read too, alone or several together.
+- A copy-protected (DRM) Kindle book gives a plain message that it cannot be read, in English or Russian.
+- Russian versions of the new window texts («Книги Kindle» and the others).
+
 ## [0.14.0]
 
 ### Added

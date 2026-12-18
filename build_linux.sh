@@ -15,7 +15,7 @@ cat > dist/fb2converter.desktop <<EOF
 [Desktop Entry]
 Type=Application
 Name=FB2 Converter
-Comment=Convert FB2 and EPUB books to DOCX, RTF, PDF, EPUB, TXT, HTML or Markdown, and Word files to FB2
+Comment=Convert FB2, EPUB and Kindle books to DOCX, RTF, PDF, EPUB, TXT, HTML or Markdown, and Word files to FB2
 Exec="$PWD/dist/fb2converter"
 Icon=$PWD/dist/fb2converter.png
 Terminal=false

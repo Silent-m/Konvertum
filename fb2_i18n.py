@@ -106,8 +106,12 @@ RU = {
     "About {title}": "О программе {title}",
     "Choose one or more FB2 files": "Выберите один или несколько файлов FB2",
     "FictionBook files": "Книги FictionBook",
-    "Books, Word files and EPUB": "Книги, файлы Word и EPUB",
+    "Books, Word files, EPUB and Kindle": "Книги, файлы Word, EPUB и Kindle",
     "EPUB books": "Книги EPUB",
+    "Kindle books": "Книги Kindle",
+    "Ready. A Kindle book can become an FB2 or EPUB book or a DOCX, RTF, PDF, TXT, HTML or Markdown file.":
+        "Готово к работе. Книгу Kindle можно конвертировать в книгу FB2 или EPUB или в файл DOCX, RTF, PDF, "
+        "TXT, HTML или Markdown.",
     "Ready. An EPUB book can become an FB2 book or a DOCX, RTF, PDF, TXT, HTML or Markdown file.":
         "Готово к работе. Книгу EPUB можно конвертировать в книгу FB2 или в файл DOCX, RTF, PDF, TXT, HTML "
         "или Markdown.",
@@ -261,6 +265,29 @@ ERRORS = [
      r"Only EPUB books without copy protection can be converted\.",
      r"Книга \1 защищена от копирования (DRM), поэтому её нельзя прочитать. "
      r"Конвертировать можно только книги EPUB без защиты от копирования."),
+    (r"A Kindle book can be converted to FB2, DOCX, RTF, PDF, EPUB, TXT, HTML or Markdown; the result's name "
+     r"must end in \.fb2, \.docx, \.rtf, \.pdf, \.epub, \.txt, \.html or \.md\.",
+     "Книгу Kindle можно конвертировать в FB2, DOCX, RTF, PDF, EPUB, TXT, HTML или Markdown; имя результата "
+     "должно оканчиваться на .fb2, .docx, .rtf, .pdf, .epub, .txt, .html или .md."),
+    (r"(.+) is not a Kindle book \(\.mobi, \.prc, \.azw or \.azw3\)\.",
+     r"\1 — это не книга Kindle (.mobi, .prc, .azw или .azw3)."),
+    (r"(.+) is an old Topaz Kindle book, which cannot be read\.",
+     r"\1 — старая книга Kindle в формате Topaz, её прочитать нельзя."),
+    (r"(.+) is not a valid Kindle book: it is damaged \((.*)\)\.",
+     r"\1 — неправильная книга Kindle: она повреждена (\2)."),
+    (r"(.+) is not a valid Kindle book: it is damaged\.", r"\1 — неправильная книга Kindle: она повреждена."),
+    (r"(.+) is not a valid Kindle book: parts of it are missing\.",
+     r"\1 — неправильная книга Kindle: в ней не хватает частей."),
+    (r"(.+) is not a valid Kindle book: its text is packed in an unknown way\.",
+     r"\1 — неправильная книга Kindle: её текст сжат неизвестным способом."),
+    (r"(.+) is not a valid Kindle book: its packed text cannot be read\.",
+     r"\1 — неправильная книга Kindle: её сжатый текст не читается."),
+    (r"(.+) is not a valid Kindle book: it has no pages", r"\1 — неправильная книга Kindle: в ней нет страниц"),
+    (r"(.+) is not a valid Kindle book: (.*)", r"\1 — неправильная книга Kindle: \2"),
+    (r"(.+) is copy-protected \(DRM\), so it cannot be read\. "
+     r"Only Kindle books without copy protection can be converted\.",
+     r"Книга \1 защищена от копирования (DRM), поэтому её нельзя прочитать. "
+     r"Конвертировать можно только книги Kindle без защиты от копирования."),
     (r'Page "(.*)" has errors; it was read as far as possible\.',
      r"На странице «\1» есть ошибки; она прочитана, насколько это возможно."),
     (r'Page "(.*)" could not be read \((.*)\), so it was left out\.',
