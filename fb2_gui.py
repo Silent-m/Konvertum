@@ -4,6 +4,8 @@
 Usage:
     python fb2_gui.py
 """
+import ctypes
+import gc
 import sys
 import threading
 import tkinter as tk
@@ -15,9 +17,9 @@ import fb2_i18n
 from fb2_i18n import LANGUAGES, message, tr
 import fb2_dialogs as messagebox  # own windows: the system's boxes ignore the chosen language
 from fb2_to_docx import (
-    ALL_LEVELS, DEFAULT_FONT_SIZE, EPUB_FORMATS, FORMATS, LIBREOFFICE_URL, Options, __version__, convert_file,
-    convert_many, default_output, find_books, find_soffice, formats_for, holds_books, is_epub, is_other, is_word,
-    plan_batch)
+    ALL_LEVELS, DEFAULT_FONT_SIZE, EPUB_FORMATS, FORMATS, IN_PROGRESS, LIBREOFFICE_URL, Cancelled, Options,
+    __version__, convert_file, convert_many, default_output, find_books, find_soffice, formats_for, holds_books,
+    is_epub, is_other, is_word, plan_batch, remove_part)
 
 TITLE = "FB2 Converter"
 TOC_CHOICES = {"1": 1, "2": 2, "3": 3, "All": ALL_LEVELS}
@@ -144,6 +146,7 @@ class App:
         self.sources = []  # files or folders chosen with the buttons
         self.sources_text = ""  # what the input box showed for them
         self.worker = None
+        self.cancelling = False  # Cancel was pressed and the conversion is stopping
         self.confirmed = None  # output path whose replacement the Save as dialog already confirmed
         self.result = None
         self.progress = None  # (done, total) while converting many books
@@ -195,11 +198,19 @@ class App:
         self.out_button.grid(row=3, column=2, sticky="ew")
 
         ttk.Label(frame, textvariable=self.status).grid(row=4, column=0, columnspan=2, sticky="w", pady=(10, 0))
-        self.button = ttk.Button(frame, text=tr("Convert"), command=self.start)
+        self.button = ttk.Button(frame)
         self.button.grid(row=4, column=2, sticky="ew", pady=(10, 0))
-        if self.worker is not None and self.worker.is_alive():
-            self.button.state(["disabled"])
+        self.show_button(self.worker is not None and self.worker.is_alive())
         self.update_mode()
+
+    def show_button(self, working):
+        """The Convert button; while a conversion runs it becomes the Cancel button."""
+        if working:
+            self.button.config(text=tr("Cancel"), command=self.cancel)
+            self.button.state(["disabled"] if self.cancelling else ["!disabled"])
+        else:
+            self.button.config(text=tr("Convert"), command=self.start)
+            self.button.state(["!disabled"])
 
     def show_report(self, report):
         messagebox.showwarning(TITLE, report_text(report), parent=self.root)
@@ -400,7 +411,7 @@ class App:
             if is_word(sources[0]):
                 self.status.set(tr("Ready. A Word file becomes an FB2 book."))
             elif is_epub(sources[0]):
-                self.status.set(tr("Ready. An EPUB book can become an FB2 book or a DOCX, RTF, PDF or TXT file."))
+                self.status.set(tr("Ready. An EPUB book can become an FB2 book or a DOCX, RTF, PDF, TXT, HTML or Markdown file."))
             else:
                 self.status.set(tr("Ready."))
         self.update_mode()
@@ -462,8 +473,8 @@ class App:
         fmt = self.fmt.get()
         current = Path(self.out.get().strip()) if self.out.get().strip() else None
         others = [f for f in self.allowed_formats() if f != fmt]
-        types = [(tr("FB2 book") if f == "fb2" else tr("{format} document", format=f.upper()), "*." + f)
-                 for f in [fmt] + others]
+        types = [(tr("FB2 book") if f == "fb2" else tr("Markdown text") if f == "md"
+                  else tr("{format} document", format=f.upper()), "*." + f) for f in [fmt] + others]
         path = filedialog.asksaveasfilename(
             title=tr("Save as"), parent=self.root,
             defaultextension="." + fmt,
@@ -481,11 +492,27 @@ class App:
             self.confirmed = path
 
     def busy(self, target, *args):
-        self.button.state(["disabled"])
         self.result = None
+        self.cancelling = False
         self.worker = threading.Thread(target=target, args=args, daemon=True)
         self.worker.start()
+        self.show_button(True)
         self.root.after(100, self.poll)
+
+    def cancel(self):
+        """Stop the running conversion. Python cannot stop a thread from outside, so the Cancelled
+        exception is raised inside it; it takes effect at once, or, if the thread is busy inside a
+        library routine (such as unpacking a large picture), as soon as that routine returns."""
+        worker = self.worker
+        if worker is None or not worker.is_alive() or self.cancelling or self.result is not None:
+            return
+        self.cancelling = True
+        self.button.state(["disabled"])
+        self.status.set(tr("Cancelling…"))
+        if not raise_in_thread(worker, Cancelled):
+            # Should the system not allow it, a run of many books still stops before its next book
+            # (see run_many), and a single book ends normally.
+            pass
 
     def start(self):
         self.update_mode()
@@ -517,6 +544,8 @@ class App:
         report = []
         try:
             self.result = ("ok", convert_file(src, out, report=report, options=options), report)
+        except Cancelled:
+            self.result = ("cancelled", None, None)
         except Exception as exc:  # report every failure in the window
             self.result = ("error", str(exc), report)
 
@@ -526,27 +555,41 @@ class App:
             if not books:
                 raise ValueError(tr("No .fb2 or .zip files were found there."))
             self.result = ("plan", plan_batch(books, out_dir, fmt, pattern), options)
+        except Cancelled:
+            self.result = ("cancelled", None, None)
         except Exception as exc:
             self.result = ("error", str(exc), [])
 
     def run_many(self, plan, options, replace):
         def progress(i, total, src):
+            if self.cancelling:  # the next book is not started after Cancel
+                raise Cancelled
             self.progress = (i, total)
+        outcome = ([], [], [])  # filled book by book, so it is known what was done before Cancel
         try:
-            self.result = ("many", convert_many(plan, options, replace, progress), None)
+            self.result = ("many", convert_many(plan, options, replace, progress, outcome), None)
+        except Cancelled:
+            self.result = ("cancelled", outcome, len(plan))
         except Exception as exc:
             self.result = ("error", str(exc), [])
-        self.progress = None
+        finally:
+            self.progress = None
 
     def poll(self):
         if self.worker.is_alive():
-            if self.progress:
+            if self.progress and not self.cancelling:
                 i, total = self.progress
                 self.status.set(tr("Converting book {number} of {total}…", number=i + 1, total=total))
             self.root.after(100, self.poll)
             return
-        self.button.state(["!disabled"])
+        self.cancelling = False
+        self.show_button(False)
+        if self.result is None:  # Cancel came after the work was done, while the thread was ending
+            self.result = ("cancelled", None, None)
         kind, value, extra = self.result
+        if kind == "cancelled":
+            self.cancelled(value, extra)
+            return
         if kind in ("ok", "many"):
             self.remember(value if kind == "ok" else (value[0][0][1] if value[0] else None))
         if kind == "ok":
@@ -596,11 +639,30 @@ class App:
         self.status.set(tr("Converting {total} books…", total=len(plan)))
         self.busy(self.run_many, plan, options, replace)
 
-    def show_summary(self, done, skipped, failed):
+    def cancelled(self, outcome, total):
+        """After Cancel: clear away the half-written result and say what was done."""
+        gc.collect()  # lets go of files the stopped conversion still held open, so they can be removed
+        for part in list(IN_PROGRESS):
+            if remove_part(part):
+                IN_PROGRESS.discard(part)
+        if outcome is None:
+            self.status.set(tr("Cancelled. Nothing was saved."))
+            return
+        done, skipped, failed = outcome
+        if done:
+            self.remember(done[0][1])
+        self.show_summary(done, skipped, failed, left=total - len(done) - len(skipped) - len(failed))
+
+    def show_summary(self, done, skipped, failed, left=None):
         self.status.set(tr("{done} converted, {kept} kept, {failed} failed.",
                            done=len(done), kept=len(skipped), failed=len(failed)))
-        lines = [tr("1 book was converted.") if len(done) == 1
-                 else tr("{count} books were converted.", count=len(done))]
+        lines = []
+        if left is not None:  # cancelled half way
+            self.status.set(tr("Cancelled: {done} converted, {kept} kept, {failed} failed, {left} not converted.",
+                               done=len(done), kept=len(skipped), failed=len(failed), left=left))
+            lines.append(tr("The conversion was cancelled. Books not converted: {count}.", count=left))
+        lines.append(tr("1 book was converted.") if len(done) == 1
+                     else tr("{count} books were converted.", count=len(done)))
         if done:
             lines.append(tr("The first one: {path}", path=done[0][1]))
         if skipped:
@@ -613,6 +675,18 @@ class App:
 
 
 MAX_REPORT_LINES = 15
+
+
+def raise_in_thread(thread, exc_type):
+    """Raise exc_type inside another thread, as if its next line of Python code had raised it."""
+    try:
+        count = ctypes.pythonapi.PyThreadState_SetAsyncExc(ctypes.c_ulong(thread.ident), ctypes.py_object(exc_type))
+    except (AttributeError, OSError):
+        return False
+    if count > 1:  # cannot happen for a thread's own id; undo rather than disturb other threads
+        ctypes.pythonapi.PyThreadState_SetAsyncExc(ctypes.c_ulong(thread.ident), None)
+        return False
+    return count == 1
 
 
 def report_text(report):

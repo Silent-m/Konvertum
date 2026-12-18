@@ -1,0 +1,339 @@
+"""Markdown (.md) output for fb2_to_docx.
+
+The book becomes a Markdown text: headings with #, bold and italic text, quotes, verse, lists of
+contents with links to the chapters, tables, and the notes as Markdown footnotes ([^1]), which
+GitHub, Obsidian, Typora, VS Code and Pandoc show as real footnotes. Pictures are written as
+files into a folder next to the .md file, named like it with "_files" added, and the text links
+to them.
+"""
+import re
+from pathlib import Path
+
+from fb2_epub import EpubWriter, span_attr
+from fb2_to_docx import INFO_LABELS, TOC_LABELS, book_info, clean, find, full_name, local, plain_text
+
+NOTE_HEADINGS = {"ru": "Примечания", "uk": "Примітки", "be": "Заўвагі"}
+INLINE = {"strong": "**", "emphasis": "*", "strikethrough": "~~"}
+WEB_LINK = re.compile(r"^(https?://|ftp://|mailto:)", re.I)
+SPECIAL = re.compile(r"([\\`*_\[\]<>|~])")
+LINE_START = re.compile(r"^(\s*)([#>+=-]|\d+[.)])(?=\s|$)")
+
+
+def escape(text):
+    """Text with Markdown's marks made literal, so the book's text is shown as it is."""
+    return SPECIAL.sub(r"\\\1", text)
+
+
+def escape_start(line):
+    """A line that does not start a heading, quote or list by accident."""
+    return LINE_START.sub(lambda m: m.group(1) + (m.group(2)[:-1] + "\\" + m.group(2)[-1]
+                                                   if m.group(2)[0].isdigit() else "\\" + m.group(2)), line, count=1)
+
+
+def slug(text, used):
+    """The anchor GitHub, VS Code and Pandoc give a heading: lower case, punctuation dropped,
+    spaces as hyphens, and -1, -2 for a repeated heading."""
+    base = re.sub(r"[^\w\- ]", "", text.strip().lower()).replace(" ", "-")
+    name, n = base, 0
+    while name in used:
+        n += 1
+        name = f"{base}-{n}"
+    used.add(name)
+    return name
+
+
+class MarkdownWriter:
+    def __init__(self, root, options, picture_folder):
+        self.root = root
+        self.options = options
+        self.folder = picture_folder  # the folder name the text links to, next to the .md file
+        self.pictures = EpubWriter(root, options)  # reads and checks the pictures, as for EPUB
+        self.lines = []
+        self.lang = ""
+        self.notes = {}  # FB2 id of a note: its footnote label
+        self.toc = []  # (level, text, anchor)
+        self.slugs = set()
+
+    # ---------- helpers ----------
+    def blank(self):
+        if self.lines and self.lines[-1] != "":
+            self.lines.append("")
+
+    def add(self, lines, prefix=""):
+        """Add a block of lines, then an empty line."""
+        self.blank()
+        for line in lines:
+            self.lines.append((prefix + line).rstrip() if line else prefix.rstrip())
+        self.lines.append("")
+
+    def picture(self, el):
+        name = self.pictures.picture(el)
+        if not name:
+            return ""
+        alt = next((v for k, v in el.attrib.items() if local(k) == "alt"), "")
+        return f"![{escape(clean(alt))}](<{self.folder}/{name.split('/')[-1]}>)"
+
+    def inline(self, el):
+        parts = [escape(clean(el.text or ""))]
+        for child in el:
+            tag = local(child.tag)
+            if tag == "image":
+                parts.append(self.picture(child))
+            elif tag == "a":
+                parts.append(self.link(child))
+            elif tag in INLINE:
+                inner = self.inline(child)
+                core = inner.strip()
+                if core:  # Markdown marks must touch the text they mark
+                    lead = inner[:len(inner) - len(inner.lstrip())]
+                    trail = inner[len(inner.rstrip()):]
+                    parts.append(f"{lead}{INLINE[tag]}{core}{INLINE[tag]}{trail}")
+                else:
+                    parts.append(inner)
+            elif tag == "code":
+                parts.append(f"<code>{self.inline(child)}</code>")
+            elif tag in ("sup", "sub"):
+                parts.append(f"<{tag}>{self.inline(child)}</{tag}>")
+            else:
+                parts.append(self.inline(child))
+            parts.append(escape(clean(child.tail or "")))
+        return "".join(parts)
+
+    def link(self, el):
+        href = next((v for k, v in el.attrib.items() if local(k) == "href"), "") or ""
+        if href.startswith("#") and href[1:] in self.notes:
+            return f"[^{self.notes[href[1:]]}]"
+        text = self.inline(el)
+        if WEB_LINK.match(href) and not re.search(r"[\s<>]", href):
+            return f"[{text}](<{href}>)"
+        return text
+
+    def para(self, el, prefix="", before="", after=""):
+        text = self.inline(el).strip()
+        if text:
+            self.add([before + escape_start(text) + after], prefix)
+
+    def heading(self, title_el, level, prefix=""):
+        texts = [plain_text(p) for p in title_el if local(p.tag) == "p"]
+        text = " ".join(t for t in texts if t)
+        if not text:
+            return
+        anchor = slug(text, self.slugs)
+        if 1 <= level <= self.options.toc_levels:
+            self.toc.append((level, text, anchor))
+        # A heading is one line in Markdown; a title of several lines keeps its breaks as <br>.
+        inner = "<br>".join(t for t in (self.inline(p).strip() for p in title_el if local(p.tag) == "p") if t)
+        self.add(["#" * max(1, min(level, 6)) + " " + inner.strip()], prefix)
+
+    # ---------- blocks ----------
+    def block(self, el, depth, prefix="", notes=False):
+        parent = local(el.tag)
+        for child in el:
+            tag = local(child.tag)
+            if tag == "section":
+                if notes and child.get("id") in self.notes:
+                    self.note(child)
+                else:
+                    self.block(child, depth + 1, prefix, notes)
+            elif tag == "title":
+                if parent == "body" and depth == 0 and not self.options.title_page:
+                    continue
+                if parent == "section" and not notes or parent == "body":
+                    self.heading(child, depth, prefix)
+                else:
+                    for p in child:
+                        if local(p.tag) == "p":
+                            self.para(p, prefix, "**", "**")
+            elif tag == "p":
+                self.para(child, prefix)
+            elif tag in ("subtitle",):
+                self.para(child, prefix, "**", "**")
+            elif tag in ("text-author", "date"):
+                self.para(child, prefix, "*", "*")
+            elif tag == "image":
+                text = self.picture(child)
+                if text:
+                    self.add([text], prefix)
+            elif tag in ("epigraph", "cite"):
+                self.blank()
+                start = len(self.lines)
+                self.block(child, depth, "", notes)
+                quoted = self.lines[start:]
+                while quoted and not quoted[-1]:
+                    quoted.pop()
+                self.lines[start:] = [prefix + ("> " + line if line else ">") for line in quoted]
+                self.lines.append("")
+            elif tag == "poem":
+                self.block(child, depth, prefix, notes)
+            elif tag == "stanza":
+                verses = []
+                for v in child:
+                    if local(v.tag) == "v":
+                        text = self.inline(v).strip()
+                        if text:
+                            verses.append(escape_start(text))
+                    elif local(v.tag) == "title":
+                        verses.extend("**" + self.inline(p).strip() + "**" for p in v if local(p.tag) == "p")
+                if verses:  # a backslash at the end of a line keeps the next verse on its own line
+                    self.add([v + "\\" for v in verses[:-1]] + verses[-1:], prefix)
+            elif tag == "annotation":
+                self.block(child, depth, prefix, notes)
+            elif tag == "table":
+                self.table(child, prefix)
+
+    def table(self, el, prefix):
+        rows = [[c for c in row if local(c.tag) in ("td", "th")] for row in el if local(row.tag) == "tr"]
+        rows = [r for r in rows if r]
+        if not rows:
+            return
+        if any(span_attr(c, "colspan") or span_attr(c, "rowspan") for r in rows for c in r):
+            # Markdown tables cannot join cells; an HTML table can, and Markdown allows it.
+            html = ["<table>"]
+            for r in rows:
+                cells = "".join(f"<{local(c.tag)}{span_attr(c, 'colspan')}{span_attr(c, 'rowspan')}>"
+                                f"{self.inline(c).strip()}</{local(c.tag)}>" for c in r)
+                html.append(f"<tr>{cells}</tr>")
+            html.append("</table>")
+            self.add(html, prefix)
+            return
+        width = max(len(r) for r in rows)
+        lines = []
+        for i, r in enumerate(rows):
+            cells = [self.inline(c).strip().replace("\n", " ") for c in r] + [""] * (width - len(r))
+            lines.append("| " + " | ".join(cells) + " |")
+            if i == 0:
+                lines.append("|" + "|".join(["---"] * width) + "|")
+        self.add(lines, prefix)
+
+    def note(self, section):
+        """A note as a Markdown footnote: [^1]: text, further paragraphs indented."""
+        start = len(self.lines)
+        self.block(_Without(section, "title"), 2, notes=True)
+        body = self.lines[start:]
+        del self.lines[start:]
+        while body and not body[0]:
+            body.pop(0)
+        while body and not body[-1]:
+            body.pop()
+        if not body:
+            body = [""]
+        first = f"[^{self.notes[section.get('id')]}]: {body[0]}".rstrip()
+        self.add([first] + [("    " + line) if line else "" for line in body[1:]])
+
+    # ---------- the book ----------
+    def find_notes(self, bodies):
+        labels = set()
+        for body in bodies[1:]:
+            for section in body.iter():
+                if local(section.tag) != "section" or not section.get("id"):
+                    continue
+                title = find(section, "title")
+                label = " ".join(plain_text(p) for p in title if local(p.tag) == "p") if title is not None else ""
+                label = re.sub(r"[^\w\-]", "", label.strip("[]{}() ")) or str(len(self.notes) + 1)
+                if len(label) > 12 or label in labels:
+                    label = str(len(self.notes) + 1)
+                    while label in labels:
+                        label += "a"
+                labels.add(label)
+                self.notes[section.get("id")] = label
+
+    def info_lines(self, details):
+        labels = INFO_LABELS.get(self.lang, INFO_LABELS["en"])
+        lines = []
+        for seq in details["sequences"]:
+            number = ", " + labels["book"] + " " + seq["number"] if seq["number"] else ""
+            lines.append(f"**{escape(labels['series'])}:** {escape(seq['name'] + number)}")
+        if details["translators"]:
+            lines.append(f"**{escape(labels['translator'])}:** " + escape(", ".join(details["translators"])))
+        publish = details["publish"]
+        place = ", ".join(v for v in (publish["publisher"], publish["city"], publish["year"]) if v)
+        if place:
+            lines.append(f"**{escape(labels['publisher'])}:** {escape(place)}")
+        if publish["isbn"]:
+            lines.append(f"**ISBN:** {escape(publish['isbn'])}")
+        if lines:
+            self.add([line + "\\" for line in lines[:-1]] + lines[-1:])
+        if details["annotation"] is not None:
+            self.block(details["annotation"], 0)
+
+    def text(self):
+        details = book_info(self.root)
+        lang_el = find(self.root, "description", "title-info", "lang")
+        self.lang = (lang_el.text or "").strip().lower()[:2] if lang_el is not None else ""
+        bodies = [b for b in self.root if local(b.tag) == "body"]
+        self.find_notes(bodies)
+        info = find(self.root, "description", "title-info")
+        cover = find(info, "coverpage")
+        if cover is not None and self.options.title_page:
+            img = next((c for c in cover if local(c.tag) == "image"), None)
+            if img is not None:
+                text = self.picture(img)
+                if text:
+                    self.add([text])
+        if bodies and find(bodies[0], "title") is None and self.options.title_page and details["title"]:
+            self.add(["# " + escape(details["title"])])
+            authors = ", ".join(n for n in map(full_name, details["authors"]) if n)
+            if authors:
+                self.add(["**" + escape(authors) + "**"])
+        if self.options.info_page:
+            self.info_lines(details)
+        contents_at = None
+        for i, body in enumerate(bodies):
+            if i == 0:
+                for child in body:
+                    if local(child.tag) == "section" and contents_at is None:
+                        self.blank()
+                        contents_at = len(self.lines)
+                    self.block(_Only(body, child), 0)
+            else:
+                if find(body, "title") is None and body.get("name") == "notes":
+                    self.add(["# " + NOTE_HEADINGS.get(self.lang, "Notes")])
+                self.block(body, 0, notes=True)
+        if self.options.toc and self.toc:
+            label = TOC_LABELS.get(self.lang, "Contents")
+            top = min(level for level, _, _ in self.toc)
+            lines = ["# " + label, ""] + [
+                "    " * (level - top) + f"- [{escape(text)}](#{anchor})" for level, text, anchor in self.toc]
+            slug(label, self.slugs)
+            at = contents_at if contents_at is not None else len(self.lines)
+            self.lines[at:at] = lines + [""]
+        while self.lines and not self.lines[-1]:
+            self.lines.pop()
+        return "\n".join(self.lines) + "\n"
+
+
+class _Only(list):
+    """One child of an element, walked as if it were the element."""
+    def __init__(self, el, child):
+        super().__init__([child])
+        self.tag = el.tag
+
+
+class _Without(list):
+    """An element without its children of one kind."""
+    def __init__(self, el, tag):
+        super().__init__([c for c in el if local(c.tag) != tag])
+        self.tag = el.tag
+
+
+def picture_folder(out):
+    """The folder next to the .md file that holds its pictures."""
+    out = Path(out)
+    return out.with_name(out.stem + "_files")
+
+
+def write_markdown(root, out, options, final=None):
+    """Write the book as Markdown to out, its pictures into the folder picture_folder(out); the
+    text links to picture_folder(final), the name the file will have in the end. Returns warnings."""
+    out = Path(out)
+    folder = picture_folder(final or out)
+    writer = MarkdownWriter(root, options, folder.name)
+    text = writer.text()
+    with open(out, "w", encoding="utf-8", newline="\r\n") as f:
+        f.write(text)
+    if writer.pictures.image_files:
+        target = picture_folder(out)
+        target.mkdir(exist_ok=True)
+        for name, _, data in writer.pictures.image_files:
+            (target / name.split("/")[-1]).write_bytes(data)
+    return writer.pictures.warnings

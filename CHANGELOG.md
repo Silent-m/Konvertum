@@ -4,6 +4,15 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses [Semantic Versioning](https://semver.org/).
 
+## [0.14.0]
+
+### Added
+- HTML: choose **HTML** in the window (on the command line, an output name ending in `.html`, or `-f html`), and the book becomes one web page that any browser opens: cover, title, clickable table of contents, chapters, pictures, tables with joined cells, verse, quotes, and numbered notes at the end with links there and back. The pictures are stored inside the page, so the one file is all that is needed.
+- Markdown: choose **MD** (on the command line `.md` or `-f md`), and the book becomes a Markdown text with headings, bold and italic text, quotes, verse, tables, a table of contents with links to the chapters, and the notes as Markdown footnotes. The pictures go into a folder next to the file, named like it with `_files` added.
+- EPUB books can become HTML and Markdown files too.
+- A Cancel button: while a conversion runs, **Convert** becomes **Cancel**. It stops a book that takes very long, and also a run of many books; books finished before it keep their results, and a half-converted book leaves no file behind.
+- Russian versions of the new window texts («Отмена», «Отменено. Ничего не сохранено.» and the others).
+
 ## [0.13.1]
 
 ### Security

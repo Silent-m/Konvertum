@@ -1,0 +1,221 @@
+"""Tests for HTML and Markdown output and for cancelling a conversion. Run with: python -m pytest"""
+import base64
+import re
+import sys
+import threading
+import time
+from html.parser import HTMLParser
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import fb2_to_docx as m  # noqa: E402
+from test_fb2_to_docx import fb2, png  # noqa: E402
+
+BODY = ('<title><p>Иван Петров</p><p>Сказка</p></title>'
+        '<epigraph><p>Эпиграф.</p><text-author>Автор</text-author></epigraph>'
+        '<section><title><p>Глава 1</p></title>'
+        '<p>Первый абзац<a l:href="#n1" type="note">[1]</a> с <strong>жирным</strong> и <emphasis>курсивом</emphasis>.</p>'
+        '<p>- 1. # * _ [ссылка] &lt;тег&gt; | ~</p>'
+        '<p><a l:href="https://example.org/a b">сайт</a> и <a l:href="https://example.org/">ещё</a>.</p>'
+        '<image l:href="#pic.png"/>'
+        '<poem><stanza><v>Строка один</v><v>Строка два</v></stanza></poem>'
+        '<section><title><p>Раздел 1.1</p></title><p>Текст.</p></section></section>'
+        '<section><title><p>Глава 2</p></title>'
+        '<table><tr><th>А</th><th>Б</th></tr><tr><td>1</td><td>2</td></tr></table>'
+        '<table><tr><td colspan="2">общая</td></tr><tr><td>x</td><td>y</td></tr></table>'
+        '</section>')
+NOTES = '<section id="n1"><title><p>1</p></title><p>Текст сноски.</p><p>Второй абзац.</p></section>'
+PICTURE = f'<binary id="pic.png" content-type="image/png">{base64.b64encode(png(4, 3)).decode()}</binary>'
+
+
+def book(tmp_path, fmt, **options):
+    src = tmp_path / "Сказка.fb2"
+    src.write_text(fb2(BODY, NOTES, extra=PICTURE), encoding="utf-8")
+    report = []
+    out = m.convert_file(src, tmp_path / f"Сказка.{fmt}", report=report, options=m.Options(**options))
+    return out, report
+
+
+class Checker(HTMLParser):
+    """Collects ids, links and open/close balance of an HTML page."""
+    VOID = {"meta", "img", "br", "link"}
+
+    def __init__(self):
+        super().__init__()
+        self.ids, self.links, self.stack, self.images = set(), [], [], []
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if "id" in attrs:
+            assert attrs["id"] not in self.ids
+            self.ids.add(attrs["id"])
+        if tag == "a" and "href" in attrs:
+            self.links.append(attrs["href"])
+        if tag == "img":
+            self.images.append(attrs["src"])
+        if tag not in self.VOID:
+            self.stack.append(tag)
+
+    def handle_endtag(self, tag):
+        if tag in self.VOID:
+            return
+        assert self.stack and self.stack.pop() == tag
+
+
+def test_formats_offered():
+    assert "html" in m.FORMATS and "md" in m.FORMATS
+    assert "html" in m.EPUB_FORMATS and "md" in m.EPUB_FORMATS
+    assert m.default_output("книга.fb2.zip", "md").name == "книга.md"
+
+
+def test_html(tmp_path):
+    out, report = book(tmp_path, "html")
+    assert report == []
+    text = out.read_text(encoding="utf-8")
+    assert text.startswith("<!DOCTYPE html>") and '<html lang="ru">' in text
+    page = Checker()
+    page.feed(text)
+    assert page.stack == []
+    for link in page.links:  # every link inside the page leads somewhere
+        assert link.startswith("https://") or link[1:] in page.ids, link
+    assert any(link.startswith("https://example.org/a") for link in page.links)
+    assert len(page.images) == 1 and page.images[0].startswith("data:image/png;base64,")
+    assert "epub:" not in text and ".xhtml" not in text
+    assert text.index("Содержание") < text.index("Глава 1</h1>")
+    assert text.index("Сказка</h1>") < text.index("Содержание")  # contents after the title
+    assert "Текст сноски." in text and "Примечания" in text
+    assert 'colspan="2"' in text
+    assert list(tmp_path.glob("~*")) == []
+
+
+def test_html_settings(tmp_path):
+    out, _ = book(tmp_path, "html", toc=False, pictures=False, title_page=False, font="Georgia",
+                  font_size=14, page_breaks=1, blue_links=True)
+    text = out.read_text(encoding="utf-8")
+    assert "Содержание" not in text and "<img" not in text and "Иван Петров" not in text
+    assert 'font-family: "Georgia"' in text and "font-size: 14pt" in text
+    assert "break-before: page" in text
+
+
+def test_markdown(tmp_path):
+    out, report = book(tmp_path, "md")
+    assert report == []
+    text = out.read_text(encoding="utf-8")
+    assert out.read_bytes().count(b"\r\n") == text.count("\n")  # Windows line ends
+    lines = text.splitlines()
+    assert "# Иван Петров<br>Сказка" in lines
+    assert "> Эпиграф." in lines and "> *Автор*" in lines
+    assert "# Глава 1" in lines and "## Раздел 1.1" in lines
+    assert "- [Глава 1](#глава-1)" in lines and "    - [Раздел 1.1](#раздел-11)" in lines
+    assert text.index("# Содержание") > text.index("Сказка")
+    assert "Первый абзац[^1] с **жирным** и *курсивом*." in lines
+    assert "[^1]: Текст сноски." in lines and "    Второй абзац." in lines
+    assert r"\- 1. # \* \_ \[ссылка\] \<тег\> \| \~" in lines
+    assert "[ещё](<https://example.org/>)" in text
+    assert "сайт и" in text  # a link with a space cannot be written; its text stays
+    assert "Строка один\\" in lines and "Строка два" in lines
+    assert "| А | Б |" in lines and "|---|---|" in lines
+    assert '<tr><td colspan="2">общая</td></tr>' in lines
+    assert "![](<Сказка_files/img1.png>)" in lines
+    assert (tmp_path / "Сказка_files" / "img1.png").read_bytes().startswith(b"\x89PNG")
+    assert list(tmp_path.glob("~*")) == []
+
+
+def test_markdown_replaces_only_its_own_pictures(tmp_path):
+    folder = tmp_path / "Сказка_files"
+    folder.mkdir()
+    (folder / "img1.png").write_bytes(b"old")
+    (folder / "mine.txt").write_text("keep me")
+    book(tmp_path, "md")
+    assert (folder / "img1.png").read_bytes().startswith(b"\x89PNG")
+    assert (folder / "mine.txt").read_text() == "keep me"
+
+
+def test_markdown_without_pictures_makes_no_folder(tmp_path):
+    book(tmp_path, "md", pictures=False)
+    assert not (tmp_path / "Сказка_files").exists()
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["Сказка.fb2", "Сказка.md"]
+
+
+def test_epub_to_html_and_markdown(tmp_path):
+    from test_fb2_to_docx import HAND_PAGES, make_epub
+    src = make_epub(tmp_path / "tale.epub", HAND_PAGES)
+    assert "Глава первая" in m.convert_file(src, tmp_path / "tale.html").read_text(encoding="utf-8")
+    assert "# Глава первая" in m.convert_file(src, tmp_path / "tale.md").read_text(encoding="utf-8")
+
+
+def test_cancel_stops_conversion_and_leaves_nothing(tmp_path, monkeypatch):
+    gui = pytest.importorskip("fb2_gui")
+    src = tmp_path / "book.fb2"
+    src.write_text(fb2(BODY, NOTES, extra=PICTURE), encoding="utf-8")
+    out = tmp_path / "book.md"
+    started = threading.Event()
+    real = m.write_result
+
+    def slow(src, part, *args, **kwargs):
+        real(src, part, *args, **kwargs)  # the temporary result is written ...
+        started.set()
+        while True:  # ... and the conversion "takes very long"
+            time.sleep(0.01)
+    monkeypatch.setattr(m, "write_result", slow)
+    result = []
+
+    def work():
+        try:
+            m.convert_file(src, out)
+        except m.Cancelled:
+            result.append("cancelled")
+    worker = threading.Thread(target=work, daemon=True)
+    worker.start()
+    assert started.wait(10)
+    assert any(p.name.startswith("~") for p in tmp_path.iterdir())
+    assert gui.raise_in_thread(worker, m.Cancelled)
+    worker.join(10)
+    assert result == ["cancelled"] and not out.exists()
+    assert [p.name for p in tmp_path.iterdir()] == ["book.fb2"]  # temporary file and pictures removed
+    assert not m.IN_PROGRESS
+
+
+def test_cancel_many_keeps_books_done(tmp_path, monkeypatch):
+    gui = pytest.importorskip("fb2_gui")
+    for n in range(3):
+        (tmp_path / f"b{n}.fb2").write_text(fb2(BODY), encoding="utf-8")
+    plan = m.plan_batch(m.find_books([tmp_path]), tmp_path / "out", "txt")
+    second = threading.Event()
+    real = m.convert_file
+
+    def convert(src, out, **kwargs):
+        if src.name == "b1.fb2":
+            second.set()
+            while True:
+                time.sleep(0.01)
+        return real(src, out, **kwargs)
+    monkeypatch.setattr(m, "convert_file", convert)
+    outcome = ([], [], [])
+    caught = []
+
+    def work():
+        try:
+            m.convert_many(plan, outcome=outcome)
+        except m.Cancelled:
+            caught.append(True)
+    worker = threading.Thread(target=work, daemon=True)
+    worker.start()
+    assert second.wait(10)
+    gui.raise_in_thread(worker, m.Cancelled)
+    worker.join(10)
+    assert caught == [True]
+    assert [src.name for src, _ in outcome[0]] == ["b0.fb2"] and outcome[2] == []
+    assert sorted(p.name for p in (tmp_path / "out").iterdir()) == ["b0.txt"]
+
+
+def test_window_texts_in_russian():
+    import fb2_i18n
+    source = (Path(m.__file__).parent / "fb2_gui.py").read_text(encoding="utf-8")
+    for key in ("Cancel", "Cancelling…", "Cancelled. Nothing was saved.", "Markdown text",
+                "Cancelled: {done} converted, {kept} kept, {failed} failed, {left} not converted.",
+                "The conversion was cancelled. Books not converted: {count}."):
+        assert key in fb2_i18n.RU and f'"{key}"' in source, key
+    assert re.search(r"HTML or Markdown file", source)

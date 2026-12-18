@@ -1026,7 +1026,7 @@ def test_epub_formats(tmp_path):
     assert m.default_output(src) == tmp_path / "tale.fb2"
     assert m.default_output(src, "docx") == tmp_path / "tale.docx"
     assert m.default_output(src, "epub") == tmp_path / "tale.fb2"  # an EPUB book is not made again
-    with pytest.raises(m.ConversionError, match="can be converted to FB2, DOCX, RTF, PDF or TXT"):
+    with pytest.raises(m.ConversionError, match="can be converted to FB2, DOCX, RTF, PDF, TXT, HTML or Markdown"):
         m.convert_file(src, tmp_path / "again.epub")
     plan = m.plan_batch(m.find_books([src]), tmp_path / "out", "pdf")
     assert [out.name for _, out, _ in plan] == ["tale.pdf"]
@@ -1064,9 +1064,9 @@ def test_epub_on_the_command_line(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("english, russian", [
-    ("An EPUB book can be converted to FB2, DOCX, RTF, PDF or TXT; the result's name must end in .fb2, .docx, "
-     ".rtf, .pdf or .txt.", "Книгу EPUB можно конвертировать в FB2, DOCX, RTF, PDF или TXT; имя результата "
-     "должно оканчиваться на .fb2, .docx, .rtf, .pdf или .txt."),
+    ("An EPUB book can be converted to FB2, DOCX, RTF, PDF, TXT, HTML or Markdown; the result's name must end "
+     "in .fb2, .docx, .rtf, .pdf, .txt, .html or .md.", "Книгу EPUB можно конвертировать в FB2, DOCX, RTF, PDF, "
+     "TXT, HTML или Markdown; имя результата должно оканчиваться на .fb2, .docx, .rtf, .pdf, .txt, .html или .md."),
     ("x.epub is copy-protected (DRM), so it cannot be read. Only EPUB books without copy protection can be "
      "converted.", "Книга x.epub защищена от копирования (DRM), поэтому её нельзя прочитать. Конвертировать "
      "можно только книги EPUB без защиты от копирования."),

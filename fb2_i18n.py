@@ -108,8 +108,9 @@ RU = {
     "FictionBook files": "Книги FictionBook",
     "Books, Word files and EPUB": "Книги, файлы Word и EPUB",
     "EPUB books": "Книги EPUB",
-    "Ready. An EPUB book can become an FB2 book or a DOCX, RTF, PDF or TXT file.":
-        "Готово к работе. Книгу EPUB можно конвертировать в книгу FB2 или в файл DOCX, RTF, PDF или TXT.",
+    "Ready. An EPUB book can become an FB2 book or a DOCX, RTF, PDF, TXT, HTML or Markdown file.":
+        "Готово к работе. Книгу EPUB можно конвертировать в книгу FB2 или в файл DOCX, RTF, PDF, TXT, HTML "
+        "или Markdown.",
     "Word files (become FB2 books)": "Файлы Word (станут книгами FB2)",
     "Ready. A Word file becomes an FB2 book.": "Готово к работе. Файл Word станет книгой FB2.",
     "FB2 book": "Книга FB2",
@@ -120,6 +121,7 @@ RU = {
     "Save as": "Сохранить как",
     "{count} files: ": "Файлов {count}: ",
     "{format} document": "Документ {format}",
+    "Markdown text": "Текст Markdown",
     # status line
     "Ready.": "Готово к работе.",
     "Ready. The names of the results can be chosen in Settings.":
@@ -132,6 +134,12 @@ RU = {
     "Saved {path} (see the notes)": "Сохранено: {path} (см. замечания)",
     "Conversion failed.": "Конвертирование не удалось.",
     "Nothing was converted.": "Ничего не конвертировано.",
+    "Cancelling…": "Отмена…",
+    "Cancelled. Nothing was saved.": "Отменено. Ничего не сохранено.",
+    "Cancelled: {done} converted, {kept} kept, {failed} failed, {left} not converted.":
+        "Отменено. Конвертировано: {done}, оставлено: {kept}, не удалось: {failed}, не конвертировано: {left}.",
+    "The conversion was cancelled. Books not converted: {count}.":
+        "Конвертирование отменено. Не конвертировано книг: {count}.",
     "{done} converted, {kept} kept, {failed} failed.":
         "Конвертировано: {done}, оставлено: {kept}, не удалось: {failed}.",
     # messages
@@ -218,8 +226,8 @@ ERRORS = [
      r"\1: слишком большой файл, конвертировать нельзя — не хватило памяти компьютера."),
     (r"(.+) is too large to convert", r"\1: слишком большой файл, конвертировать нельзя"),
     (r"(.+) could not be converted \((.*)\)\.", r"\1 не удалось конвертировать (\2)."),
-    (r"Unsupported output format (.+); use \.docx, \.rtf, \.pdf, \.epub or \.txt",
-     r"Неподдерживаемый формат результата \1; используйте .docx, .rtf, .pdf, .epub или .txt"),
+    (r"Unsupported output format (.+); use \.docx, \.rtf, \.pdf, \.epub, \.txt, \.html or \.md",
+     r"Неподдерживаемый формат результата \1; используйте .docx, .rtf, .pdf, .epub, .txt, .html или .md"),
     (r"Some characters cannot be written in (\S+) \((\d+) different ones\) and became \"\?\"\. "
      r"Choose UTF-8 to keep every character\.",
      r"Некоторые символы нельзя записать в кодировке \1 (разных: \2), они заменены на «?». "
@@ -241,10 +249,10 @@ ERRORS = [
     (r"A chart or shape drawn in Word cannot be converted, so it was left out\.",
      "Диаграмму или фигуру, нарисованную в Word, конвертировать нельзя, поэтому она пропущена."),
     (r"LibreOffice could not create the (\S+) file\. ?(.*)", r"LibreOffice не смог создать файл \1. \2"),
-    (r"An EPUB book can be converted to FB2, DOCX, RTF, PDF or TXT; the result's name must end in "
-     r"\.fb2, \.docx, \.rtf, \.pdf or \.txt\.",
-     "Книгу EPUB можно конвертировать в FB2, DOCX, RTF, PDF или TXT; имя результата должно оканчиваться "
-     "на .fb2, .docx, .rtf, .pdf или .txt."),
+    (r"An EPUB book can be converted to FB2, DOCX, RTF, PDF, TXT, HTML or Markdown; the result's name must "
+     r"end in \.fb2, \.docx, \.rtf, \.pdf, \.txt, \.html or \.md\.",
+     "Книгу EPUB можно конвертировать в FB2, DOCX, RTF, PDF, TXT, HTML или Markdown; имя результата должно "
+     "оканчиваться на .fb2, .docx, .rtf, .pdf, .txt, .html или .md."),
     (r"(.+) is not a valid EPUB book: it has no pages", r"\1 — неправильная книга EPUB: в ней нет страниц"),
     (r"(.+) is not a valid EPUB book: 'no package file'",
      r"\1 — неправильная книга EPUB: в ней нет описания книги"),

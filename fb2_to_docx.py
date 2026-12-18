@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Convert FB2 (FictionBook 2) books to DOCX, RTF, PDF, EPUB or TXT, Word files to FB2, and EPUB books
-to FB2, DOCX, RTF, PDF or TXT.
+"""Convert FB2 (FictionBook 2) books to DOCX, RTF, PDF, EPUB, TXT, HTML or Markdown, Word files to FB2,
+and EPUB books to FB2, DOCX, RTF, PDF, TXT, HTML or Markdown.
 
 RTF, PDF and EPUB files are made by this program itself; LibreOffice can be chosen to make them instead.
 
 Usage:
-    python fb2_to_docx.py book.fb2 [output.docx|output.rtf|output.pdf|output.epub|output.txt]
+    python fb2_to_docx.py book.fb2 [output.docx|output.rtf|output.pdf|output.epub|output.txt|output.html|output.md]
     python fb2_to_docx.py -f pdf book.fb2
     python fb2_to_docx.py book.docx [output.fb2]
-    python fb2_to_docx.py book.epub [output.fb2|output.docx|output.rtf|output.pdf|output.txt]
+    python fb2_to_docx.py book.epub [output.fb2|output.docx|output.rtf|output.pdf|output.txt|output.html|output.md]
     python fb2_to_docx.py books/ -o converted --names "{last} {first}\\{title}"
 """
 import argparse
@@ -38,10 +38,10 @@ from docx.oxml.ns import nsdecls, qn
 from docx.shared import Cm, Inches, RGBColor
 from docx.text.paragraph import Paragraph
 
-__version__ = "0.13.1"
-FORMATS = ("docx", "rtf", "pdf", "epub", "txt")
+__version__ = "0.14.0"
+FORMATS = ("docx", "rtf", "pdf", "epub", "txt", "html", "md")
 # What an EPUB book can become: an FB2 book (the first choice) or the formats an FB2 book can become.
-EPUB_FORMATS = ("fb2", "docx", "rtf", "pdf", "txt")
+EPUB_FORMATS = ("fb2", "docx", "rtf", "pdf", "txt", "html", "md")
 TEXT_ENCODINGS = ("utf-8", "utf-8-bom", "windows-1251", "koi8-r", "utf-16")  # for .txt output
 EPUB_MAKERS = ("libreoffice", "builtin")
 EPUB_SPACINGS = ("standard", "1.5", "double", "reader")  # line spacing of the program's own EPUB
@@ -903,6 +903,11 @@ def table_layout(rows):
     return places, cols
 
 
+class Cancelled(BaseException):
+    """Raised in the thread of a conversion when the user presses Cancel in the window. It is not an
+    Exception, so no "except Exception" on the way takes it for a failed book."""
+
+
 class ConversionError(Exception):
     """A conversion problem that can be reported to the user."""
 
@@ -1181,7 +1186,8 @@ def fb2_source(src):
 def convert_file(src, out, footnotes=True, toc=True, report=None, options=None, root=None):
     """Convert src (.fb2 or .fb2.zip) to out; the format follows out's extension.
     A Word file (.docx) is converted to an FB2 file, and options do not apply to it. An EPUB book is
-    converted to an FB2 file in the same way, or through FB2 to DOCX, RTF, PDF or TXT with the options.
+    converted to an FB2 file in the same way, or through FB2 to the other formats with the options.
+    A Markdown file (.md) gets its pictures in a folder next to it, named like it with "_files" added.
 
     If report is a list, plain-language warnings (such as pictures left out) are added to it.
 
@@ -1199,33 +1205,56 @@ def convert_file(src, out, footnotes=True, toc=True, report=None, options=None, 
     # that is being replaced stays as it was until the new one is complete.
     out.parent.mkdir(parents=True, exist_ok=True)
     part = out.with_name(f"~{secrets.token_hex(4)}.part{out.suffix}")
+    part_files = part.with_name(part.stem + "_files")  # the pictures of a Markdown file
+    IN_PROGRESS.add(part)
     try:
-        write_result(src, part, options, report, root)
+        write_result(src, part, options, report, root, final=out)
         try:
             os.replace(part, out)
         except PermissionError:
             # Windows cannot replace a file that another program holds open (it can still be
             # written into, as earlier versions did); the new result is complete, so copy it in.
             shutil.copyfile(part, out)
+        if part_files.is_dir():
+            # Pictures of the same name in an earlier result's folder are replaced; other files stay.
+            target = out.with_name(out.stem + "_files")
+            target.mkdir(exist_ok=True)
+            for picture in part_files.iterdir():
+                os.replace(picture, target / picture.name)
     except MemoryError as exc:
         raise ConversionError(f"{src} is too large to convert: the computer ran out of memory.") from exc
     finally:
-        if part.exists():
-            try:
-                part.unlink()
-            except OSError:
-                pass
+        if remove_part(part):
+            IN_PROGRESS.discard(part)
     return out
 
 
-def write_result(src, out, options, report, root):
+IN_PROGRESS = set()  # temporary names of results being written, for clearing up after Cancel
+
+
+def remove_part(part):
+    """Remove a temporary result and its picture folder; True if nothing is left of them."""
+    part = Path(part)
+    part_files = part.with_name(part.stem + "_files")
+    try:
+        if part.exists():
+            part.unlink()
+        if part_files.is_dir():
+            shutil.rmtree(part_files)
+    except OSError:
+        return False
+    return True
+
+
+def write_result(src, out, options, report, root, final=None):
     """The work of convert_file; the result is written to out."""
     fmt = out.suffix.lower().lstrip(".")
     if is_other(src):
         if fmt not in formats_for(src):
             if is_epub(src):
-                raise ConversionError("An EPUB book can be converted to FB2, DOCX, RTF, PDF or TXT; "
-                                      "the result's name must end in .fb2, .docx, .rtf, .pdf or .txt.")
+                raise ConversionError("An EPUB book can be converted to FB2, DOCX, RTF, PDF, TXT, HTML or "
+                                      "Markdown; the result's name must end in .fb2, .docx, .rtf, .pdf, .txt, "
+                                      ".html or .md.")
             raise ConversionError("A Word file can only be converted to FB2; the result's name must end in .fb2.")
         root, warnings = fb2_source(src)
         for message in warnings:
@@ -1238,13 +1267,21 @@ def write_result(src, out, options, report, root):
             write_fb2(root, out)
             return out
     if fmt not in FORMATS:
-        raise ConversionError(f"Unsupported output format {out.suffix!r}; use .docx, .rtf, .pdf, .epub or .txt")
+        raise ConversionError(f"Unsupported output format {out.suffix!r}; use .docx, .rtf, .pdf, .epub, .txt, "
+                              ".html or .md")
     if root is None:
         root = load_book(src, report)
-    if (fmt == "txt" or (fmt == "epub" and options.epub_maker == "builtin")
+    if (fmt in ("txt", "html", "md") or (fmt == "epub" and options.epub_maker == "builtin")
             or (fmt == "pdf" and options.pdf_maker == "builtin")):
         if fmt == "txt":
             from fb2_text import write_text as write
+        elif fmt == "html":
+            from fb2_html import write_html as write
+        elif fmt == "md":
+            from fb2_markdown import write_markdown
+
+            def write(root, out, options):
+                return write_markdown(root, out, options, final=final)
         elif fmt == "pdf":
             try:
                 from fb2_pdf import write_pdf as write
@@ -1421,10 +1458,12 @@ def plan_batch(books, out_dir, fmt, pattern="{file}"):
     return plan
 
 
-def convert_many(plan, options=None, replace=True, progress=None):
+def convert_many(plan, options=None, replace=True, progress=None, outcome=None):
     """Convert the books of plan_batch. Returns (done, skipped, failed): lists of
-    (src, out) and (src, message). progress(i, total, src) is called before each book."""
-    done, skipped, failed = [], [], []
+    (src, out) and (src, message). progress(i, total, src) is called before each book.
+    outcome, if given, is the three lists to fill, so they hold the books done so far even
+    when the conversion is cancelled half way."""
+    done, skipped, failed = outcome if outcome is not None else ([], [], [])
     for i, (src, out, error) in enumerate(plan):
         if progress:
             progress(i, len(plan), src)
@@ -1454,14 +1493,14 @@ def levels(text):
 
 def main():
     ap = argparse.ArgumentParser(
-        description="Convert FB2 books to DOCX, RTF, PDF, EPUB or TXT, Word (.docx) files to FB2, and EPUB "
-                    "books to FB2, DOCX, RTF, PDF or TXT",
+        description="Convert FB2 books to DOCX, RTF, PDF, EPUB, TXT, HTML or Markdown, Word (.docx) files to "
+                    "FB2, and EPUB books to FB2, DOCX, RTF, PDF, TXT, HTML or Markdown",
         epilog="One book: fb2_to_docx.py book.fb2 [output.docx]. Many books: give several files "
                "or folders, and optionally -o FOLDER and --names PATTERN.")
     ap.add_argument("input", nargs="+",
                     help="input .fb2 or .fb2.zip file(s) or folder(s), .docx file(s) or .epub book(s); "
                          "for one book, an output file may follow, whose extension (.docx, .rtf, .pdf, .epub, "
-                         ".txt or .fb2) sets the format")
+                         ".txt, .html, .md or .fb2) sets the format")
     ap.add_argument("-f", "--format", choices=FORMATS + ("fb2",), default=None,
                     help="output format when no output file is given (default: docx; for EPUB books fb2; "
                          "fb2 is for EPUB books only, and Word files always become fb2)")
