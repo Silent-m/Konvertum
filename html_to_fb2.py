@@ -1,0 +1,722 @@
+"""HTML and Markdown to FictionBook 2 (.fb2), and the common ground of the text readers.
+
+A web page (.html, .htm, also a page saved from a browser with its "_files" folder) or a Markdown
+text (.md) is read into one page of a small EPUB book that is built in memory, and that book is read
+by epub_to_fb2, as EPUB books are. So headings become chapters, footnotes become FB2 notes, and
+pictures, tables, links, quotes, lists, bold and italic text are kept. Menus, scripts, forms and
+other parts of a web page that are not text are left out.
+
+The program's own HTML and Markdown files are read back with their title, authors and cover;
+their table of contents is left out, because the converted book makes its own.
+
+txt_to_fb2 and rtf_to_fb2 build their page in the same way and use page_book() from here.
+"""
+import base64
+import binascii
+import io
+import posixpath
+import re
+from pathlib import Path
+from urllib.parse import unquote, urlsplit
+
+from lxml import etree
+from lxml import html as lxml_html
+
+XHTML = "http://www.w3.org/1999/xhtml"
+EPUB_NS = "http://www.idpf.org/2007/ops"
+MAX_DOCUMENT_SIZE = 256 * 1024 * 1024  # an HTML, Markdown, text or RTF file
+MAX_PICTURE_SIZE = 64 * 1024 * 1024  # one picture next to a web page or inside it
+MAX_PICTURES_TOTAL = 512 * 1024 * 1024
+NAME = re.compile(r"^[a-z][a-z0-9]*$")
+KEPT_ATTRIBUTES = {"id", "href", "src", "alt", "title", "class", "style", "colspan", "rowspan", "align", "role",
+                   "lang"}
+DROPPED = {"script", "style", "noscript", "template", "iframe", "frame", "frameset", "form", "button", "input",
+           "select", "textarea", "option", "svg", "canvas", "object", "embed", "video", "audio", "map", "head",
+           "link", "meta", "title", "dialog", "menu", "source", "track", "math"}
+HEADINGS = ("h1", "h2", "h3", "h4", "h5", "h6")
+TOC_TITLES = {"contents", "table of contents", "содержание", "оглавление", "зміст", "змест", "inhalt",
+              "inhaltsverzeichnis", "table des matières", "sommaire", "índice", "indice", "spis treści", "obsah"}
+NOTE_TITLES = {"notes", "footnotes", "endnotes", "примечания", "сноски", "комментарии", "примітки", "заўвагі",
+               "anmerkungen", "fußnoten", "remarques"}
+PERSON = re.compile(r"^[A-ZА-ЯЁІЇЄЎ][\w'’.-]*(?:\s+[A-ZА-ЯЁІЇЄЎ][\w'’.-]*){0,3}$")
+
+
+class DocumentError(Exception):
+    """The file cannot be read as a book."""
+
+
+def tag(el):
+    if not isinstance(el.tag, str):
+        return ""
+    return el.tag.rsplit("}", 1)[-1].lower()
+
+
+def text_of(el):
+    return " ".join("".join(el.itertext()).split())
+
+
+def words(value):
+    return set((value or "").lower().split())
+
+
+def looks_like_names(line):
+    """True for a line of one or more person names, such as "Лев Толстой" or "Ivan Ivanov, Pyotr Petrov"."""
+    parts = [p.strip() for p in re.split(r",|;| и | and ", line) if p.strip()]
+    return bool(parts) and len(line) <= 120 and all(PERSON.match(p) and len(p.split()) >= 2 for p in parts)
+
+
+def split_names(line):
+    return [p.strip() for p in re.split(r",|;", line) if p.strip()]
+
+
+# ---------- reading text in the right encoding ----------
+RUSSIAN_COMMON = set("оеаинтсрвлкмдпуяыьгзбч")
+
+
+def guess_encoding(raw):
+    """The encoding of text bytes without a mark: UTF-8 if they are valid UTF-8, otherwise the Russian
+    or Western single-byte encoding whose letters look most like real words."""
+    if raw.startswith(b"\xef\xbb\xbf"):
+        return "utf-8-sig"
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return "utf-16"
+    sample = raw[:200000]
+    if sample.count(b"\x00") > len(sample) // 4:
+        even = sample[0::2].count(b"\x00")
+        odd = sample[1::2].count(b"\x00")
+        return "utf-16-be" if even > odd else "utf-16-le"
+    try:
+        sample.decode("utf-8")
+        return "utf-8"
+    except UnicodeDecodeError as exc:
+        if exc.start >= len(sample) - 4 and len(sample) < len(raw):
+            return "utf-8"  # the sample merely ends inside a letter
+    high = sum(1 for b in sample if b >= 0x80) or 1
+    best, score, text = "cp1252", 0, ""
+    for codec in ("cp1251", "koi8_r", "cp866"):
+        decoded = sample.decode(codec, errors="replace")
+        common = sum(1 for ch in decoded if ch in RUSSIAN_COMMON)
+        if common > score:
+            best, score, text = codec, common, decoded
+    if score < 0.4 * high:
+        return "cp1252"
+    # Western text read as Russian gives words of mixed letters, such as "Cafй".
+    words = re.findall(r"[^\W\d_]+", text)
+    mixed = sum(1 for w in words if re.search(r"[a-zA-Z]", w) and re.search(r"[а-яА-ЯёЁ]", w))
+    russian = sum(1 for w in words if re.fullmatch(r"[а-яА-ЯёЁ]+", w))
+    return "cp1252" if mixed > russian else best
+
+
+def decode_text(raw):
+    """(text, encoding) of a text file."""
+    codec = guess_encoding(raw)
+    return raw.decode(codec, errors="replace").lstrip("\ufeff"), codec
+
+
+# ---------- pictures ----------
+def media_type(data):
+    if data.startswith(b"\x89PNG"):
+        return "image/png", "png"
+    if data.startswith(b"\xff\xd8"):
+        return "image/jpeg", "jpg"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif", "gif"
+    if data.startswith(b"BM"):
+        return "image/bmp", "bmp"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp", "webp"
+    if data.startswith((b"II*\x00", b"MM\x00*")):
+        return "image/tiff", "tif"
+    return None, None
+
+
+class Pictures:
+    """The pictures of the page: kept as files of the EPUB book built in memory."""
+
+    def __init__(self, base=None):
+        self.base = Path(base).resolve() if base else None  # the folder of the HTML or Markdown file
+        self.files = {}  # name in the book -> (bytes, media type)
+        self.by_source = {}
+        self.total = 0
+        self.web = 0  # pictures on the internet, which are not fetched
+        self.missing = []
+        self.other = 0
+
+    def add(self, data, label=""):
+        """The name of the picture data in the book, or None if it is no picture the reader knows."""
+        mtype, ext = media_type(data)
+        if mtype is None:
+            self.other += 1
+            return None
+        if len(data) > MAX_PICTURE_SIZE or self.total + len(data) > MAX_PICTURES_TOTAL:
+            self.missing.append(label or "?")
+            return None
+        name = f"images/{len(self.files) + 1:04d}.{ext}"
+        self.files[name] = (data, mtype)
+        self.total += len(data)
+        return name
+
+    def load(self, src):
+        """The name in the book for an <img> source: a data: address or a file next to the page."""
+        if src in self.by_source:
+            return self.by_source[src]
+        if src in self.files:  # already a picture of the book (an RTF file's)
+            return src
+        name = None
+        if src.startswith("data:"):
+            head, _, payload = src.partition(",")
+            try:
+                data = base64.b64decode(payload, validate=False) if ";base64" in head.lower() \
+                    else unquote(payload).encode("latin-1", "replace")
+            except (binascii.Error, ValueError):
+                data = b""
+            name = self.add(data, "picture inside the page")
+        elif re.match(r"^[a-z][a-z0-9+.-]*:", src, re.I) and not re.match(r"^file:", src, re.I) \
+                and not re.match(r"^[a-z]:[\\/]", src, re.I):
+            self.web += 1
+        else:
+            path = self.local(src)
+            if path is None:
+                self.missing.append(posixpath.basename(unquote(urlsplit(src).path)) or src)
+            else:
+                try:
+                    if path.stat().st_size > MAX_PICTURE_SIZE:
+                        raise OSError("too large")
+                    name = self.add(path.read_bytes(), path.name)
+                except OSError:
+                    self.missing.append(path.name)
+        self.by_source[src] = name
+        return name
+
+    def local(self, src):
+        """The picture file for a relative address: only files in the page's own folder or below it."""
+        if self.base is None:
+            return None
+        path = unquote(urlsplit(src).path).replace("\\", "/")
+        if not path or path.startswith("/") or re.match(r"^[a-z]:", path, re.I):
+            return None
+        try:
+            full = (self.base / path).resolve()
+            full.relative_to(self.base)
+        except (ValueError, OSError):
+            return None
+        return full if full.is_file() else None
+
+    def warnings(self):
+        out = []
+        if self.web:
+            out.append(f"{self.web} picture(s) are on the internet, not on this computer, so they were left out.")
+        if self.missing:
+            shown = ", ".join(f'"{m}"' for m in self.missing[:5]) + (" …" if len(self.missing) > 5 else "")
+            out.append(f"{len(self.missing)} picture(s) were not found next to the file, so they were left out: "
+                       f"{shown}.")
+        if self.other:
+            out.append(f"{self.other} picture(s) are in a format that cannot be converted (such as SVG), "
+                       f"so they were left out.")
+        return out
+
+
+# ---------- the page and the book ----------
+def xhtml_copy(el, parent=None):
+    """A clean XHTML copy of the HTML element el: only known tags and attributes, so the page is always
+    well-formed. Unknown tags are left out, their text kept."""
+    def clean(value):
+        return re.sub("[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]", "", value or "") or None
+
+    def copy(src, dst):
+        if src.text:
+            add_text(dst, clean(src.text))
+        for child in src:
+            name = tag(child)
+            if name and NAME.match(name):
+                new = etree.SubElement(dst, f"{{{XHTML}}}{name}")
+                for key, value in child.attrib.items():
+                    local = key.rsplit("}", 1)[-1].lower()
+                    if key.endswith("}type") or key.lower() == "epub:type":
+                        new.set(f"{{{EPUB_NS}}}type", clean(value) or "")
+                    elif local in KEPT_ATTRIBUTES and "}" not in key and ":" not in key:
+                        new.set(local, clean(value) or "")
+                copy(child, new)
+                if child.tail:
+                    new.tail = clean(child.tail)
+            elif name:  # an odd tag: keep what it holds
+                copy(child, dst)
+                if child.tail:
+                    add_tail(dst, clean(child.tail))
+            elif child.tail:  # a comment
+                add_tail(dst, clean(child.tail))
+
+    def add_text(dst, value):
+        if value:
+            if len(dst):
+                dst[-1].tail = (dst[-1].tail or "") + value
+            else:
+                dst.text = (dst.text or "") + value
+
+    add_tail = add_text
+    body = etree.Element(f"{{{XHTML}}}body", nsmap={None: XHTML, "epub": EPUB_NS})
+    copy(el, body)
+    return body
+
+
+def page_book(src, body, info, pictures, version="", labels=None, kind="file"):
+    """(FB2 root, warnings) for a book whose text is the HTML element body: it is written as one page of
+    an EPUB book in memory, and that book is read by epub_to_fb2. info holds the title, authors,
+    language and other details; pictures is a Pictures with the files the page shows."""
+    from epub_to_fb2 import EpubError, epub_book
+    from mobi_to_fb2 import Package
+
+    page = xhtml_copy(body)
+    html = etree.Element(f"{{{XHTML}}}html", nsmap={None: XHTML, "epub": EPUB_NS})
+    head = etree.SubElement(html, f"{{{XHTML}}}head")
+    etree.SubElement(head, f"{{{XHTML}}}title").text = info.get("title") or ""
+    html.append(page)
+    package = Package()
+    package.pages.append(("text.xhtml", etree.tostring(html, xml_declaration=True, encoding="utf-8")))
+    package.files.update(pictures.files)
+    details = {"title": "", "authors": [], "language": "", "publisher": "", "description": "", "date": "",
+               "isbn": "", "subjects": []}
+    details.update({k: v for k, v in info.items() if v})
+    if not details["title"]:
+        details["title"] = Path(src).stem
+    try:
+        root, warnings = epub_book(src, version, labels, data=io.BytesIO(package.epub(details, info.get("cover"))))
+    except EpubError as exc:
+        raise DocumentError(str(exc).replace("valid EPUB book", f"valid {kind}").replace("EPUB book", kind)) from exc
+    return root, pictures.warnings() + warnings
+
+
+def read_document(src, data=None):
+    """The bytes of src, from data (a file object, for a file inside a zip archive) if given."""
+    if data is not None:
+        raw = data.read(MAX_DOCUMENT_SIZE + 1)
+    else:
+        if Path(src).stat().st_size > MAX_DOCUMENT_SIZE:
+            raise DocumentError(f"{src} is too large to convert")
+        raw = Path(src).read_bytes()
+    if len(raw) > MAX_DOCUMENT_SIZE:
+        raise DocumentError(f"{src} is too large to convert")
+    return raw
+
+
+# ---------- HTML ----------
+def decode_html(raw):
+    """The text of an HTML file: by its byte order mark, its <meta charset>, or a guess."""
+    if raw.startswith((b"\xef\xbb\xbf", b"\xff\xfe", b"\xfe\xff")):
+        return decode_text(raw)[0]
+    m = re.search(rb"""<meta[^>]+charset\s*=\s*["']?\s*([\w-]+)""", raw[:8192], re.I)
+    if m:
+        codec = m.group(1).decode("ascii").lower()
+        if codec in ("windows-1252", "iso-8859-1", "latin1", "us-ascii", "ascii"):
+            codec = "cp1252"  # what browsers do
+        try:
+            return raw.decode(codec)
+        except (LookupError, UnicodeDecodeError):
+            pass
+    return decode_text(raw)[0]
+
+
+def parse_html(text):
+    text = re.sub(r"^\s*<\?xml[^>]*\?>", "", text)  # lxml refuses a declaration in a str
+    try:
+        root = lxml_html.document_fromstring(text or "<p></p>")
+    except (etree.ParserError, ValueError):
+        root = lxml_html.document_fromstring("<p></p>")
+    return root
+
+
+def meta(root, *names):
+    for el in root.iter("meta"):
+        if (el.get("name") or el.get("property") or "").lower() in names and (el.get("content") or "").strip():
+            return " ".join(el.get("content").split())
+    return ""
+
+
+def hidden(el):
+    style = (el.get("style") or "").replace(" ", "").lower()
+    return el.get("hidden") is not None or "display:none" in style or "visibility:hidden" in style or \
+        el.get("aria-hidden") == "true" and not text_of(el)
+
+
+def remove(el):
+    """Take el out of the tree, keeping its tail text."""
+    parent = el.getparent()
+    if parent is None:
+        return
+    if el.tail:
+        prev = el.getprevious()
+        if prev is not None:
+            prev.tail = (prev.tail or "") + el.tail
+        else:
+            parent.text = (parent.text or "") + el.tail
+    parent.remove(el)
+
+
+def main_part(body):
+    """The article of a web page, when the page marks it as such and it holds most of the text."""
+    total = len(text_of(body)) or 1
+    for name in ("article", "main"):
+        found = [el for el in body.iter(name) if not any(tag(a) == name for a in el.iterancestors())]
+        if len(found) == 1 and len(text_of(found[0])) >= 0.3 * total:
+            return found[0]
+    role = [el for el in body.iter() if isinstance(el.tag, str) and el.get("role") == "main"]
+    if len(role) == 1 and len(text_of(role[0])) >= 0.3 * total:
+        return role[0]
+    return None
+
+
+def is_toc_list(el):
+    """True for a list whose entries are only links within the book: a table of contents."""
+    if tag(el) not in ("ul", "ol"):
+        return False
+    links = [a for a in el.iter("a") if (a.get("href") or "").startswith("#")]
+    if len(links) < 2:
+        return False
+    linked = sum(len(text_of(a)) for a in links)
+    return linked >= 0.9 * len(text_of(el))
+
+
+def is_name_line(el):
+    """A paragraph in bold only (the authors under the title in the program's own Markdown files)."""
+    if tag(el) != "p" or len(el) != 1 or tag(el[0]) not in ("strong", "b"):
+        return False
+    return not (el.text or "").strip() and not (el[0].tail or "").strip() and 0 < len(text_of(el)) <= 200
+
+
+def heading_lines(el):
+    """The lines of a heading, split at its line breaks."""
+    lines, current = [], [el.text or ""]
+    for child in el:
+        if tag(child) == "br":
+            lines.append("".join(current))
+            current = [child.tail or ""]
+        else:
+            current.append("".join(child.itertext()) + (child.tail or ""))
+    lines.append("".join(current))
+    return [" ".join(line.split()) for line in lines if line.strip()]
+
+
+def leading_picture(body):
+    """The first element of the body if it is nothing but a picture (a cover)."""
+    for el in body:
+        if not isinstance(el.tag, str):
+            continue
+        if text_of(el):
+            return None
+        imgs = [i for i in el.iter("img")] if tag(el) != "img" else [el]
+        return el if len(imgs) == 1 else None
+    return None
+
+
+def tidy(body, info, pictures, stem=""):
+    """Prepare the body of a web page or Markdown text: leave out what is not text, find the title,
+    authors and cover, and fetch the pictures."""
+    for el in list(body.iter()):
+        if not isinstance(el.tag, str):
+            if el.getparent() is not None:
+                remove(el)
+            continue
+        if el.getparent() is None:
+            continue
+        if tag(el) in DROPPED or hidden(el):
+            remove(el)
+    for el in list(body.iter("nav")):
+        remove(el)
+    part = main_part(body)
+    if part is not None:
+        for el in list(body):
+            if el is not part:
+                remove(el)
+        if part.getparent() is not body:
+            body.append(part)
+        part.tail = None
+        body.text = part.text  # the article's content takes the place of the page's
+        for child in list(part):
+            part.addprevious(child)
+        body.remove(part)
+
+    # The program's own pages: <div class="cover">, <h1 class="book-title">, <p class="authors">.
+    for div in list(body.iter("div")):
+        if "cover" in words(div.get("class")) and div.find(".//img") is not None and not text_of(div):
+            info["cover_src"] = div.find(".//img").get("src")
+            remove(div)
+            break
+    for h in body.iter(*HEADINGS):  # headings are bold anyway
+        etree.strip_tags(h, "strong", "b")
+    top = [el for el in body if isinstance(el.tag, str)]
+    if top and tag(top[0]) == "header" and top[0].find(".//h1") is not None:
+        # A title block, as Pandoc writes it: <h1 class="title">, <p class="author">, an abstract.
+        block = top[0]
+        info["title"] = text_of(block.find(".//h1"))
+        names = [text_of(p) for p in block.iter() if "author" in words(p.get("class"))]
+        if names:
+            info["authors"] = [n for line in names for n in split_names(line)]
+        abstract = next((d for d in block.iter() if "abstract" in words(d.get("class"))), None)
+        if abstract is not None and not info.get("description"):
+            for t in [d for d in abstract.iter() if "abstract-title" in words(d.get("class"))]:
+                remove(t)
+            info["description"] = text_of(abstract)
+        remove(block)
+        top = top[1:]
+    cover = leading_picture(body)
+    start = 1 if cover is not None else 0
+    first = top[start] if len(top) > start else None
+    second = top[start + 1] if len(top) > start + 1 else None
+    if first is not None and tag(first) == "h1":
+        lines = heading_lines(first)
+        known = {k.lower() for k in (info.get("title"), stem) if k}
+        if len(lines) == 1:  # "Author Name Title" in one line, as word processors join a title page
+            for k in known:
+                low = lines[0].lower()
+                if low != k and (low.endswith(" " + k) or low.startswith(k + " ")):
+                    rest = lines[0][:len(low) - len(k)] if low.endswith(" " + k) else lines[0][len(k):]
+                    if looks_like_names(rest.strip()):
+                        title = lines[0][len(rest):] if low.endswith(" " + k) else lines[0][:len(k)]
+                        lines = [rest.strip(), title.strip()] if low.endswith(" " + k) else [title.strip(), rest.strip()]
+                        break
+        named = second is not None and is_name_line(second)
+        h1s = list(body.iter("h1"))
+        empty = second is not None and (tag(second) == "h1" or is_toc_list(second))
+        if (empty or "book-title" in words(first.get("class")) or named or len(h1s) == 1 and next(body.iter("h2", "h3"), None) is not None
+                or len(lines) > 1 and any(line.lower() in known for line in lines)
+                or len(lines) > 1 and looks_like_names(lines[0]) and not looks_like_names(lines[-1])
+                and not any(tag(el) == "h1" for el in top[start + 1:start + 2])):
+            # A title heading of its own: the program's own title, an h1 with the authors under it or
+            # with nothing under it, the only h1 above h2 chapters, or a heading of the authors' names
+            # and the title.
+            title = next((line for line in lines if line.lower() in known), None)
+            if title is None:
+                title = " ".join(line for line in lines if not looks_like_names(line)) or " ".join(lines)
+            authors = [n for line in lines if line != title and looks_like_names(line) for n in split_names(line)]
+            if named:
+                authors += split_names(text_of(second))
+                remove(second)
+            elif second is not None and "authors" in words(second.get("class")):
+                authors += split_names(text_of(second))
+                remove(second)
+            info["title"] = title
+            if authors and not info.get("authors"):
+                info["authors"] = authors
+            remove(first)
+            if cover is not None:
+                img = cover if tag(cover) == "img" else cover.find(".//img")
+                info["cover_src"] = img.get("src")
+                remove(cover)
+
+    # Links back from a note to its place in the text: arrows only.
+    for a in list(body.iter("a")):
+        if (a.get("href") or "").startswith("#") and text_of(a) in ("↩", "↩︎", "↑", "^", "⤴", "[↑]", "⮌"):
+            remove(a)
+
+    # Tables of contents (lists of links within the page), with their heading.
+    for el in list(body.iter("ul", "ol")):
+        if el.getparent() is None or not is_toc_list(el):
+            continue
+        prev = el.getprevious()
+        if prev is not None and tag(prev) in HEADINGS and text_of(prev).lower().strip(":") in TOC_TITLES:
+            remove(prev)
+        if not any(tag(a) in ("ul", "ol") and is_toc_list(a) for a in el.iterancestors()):
+            remove(el)
+
+    # A "Notes" heading over nothing but the notes: the notes are found by their links.
+    for h in list(body.iter(*HEADINGS)):
+        if text_of(h).lower() in NOTE_TITLES:
+            rest = []
+            sib = h.getnext()
+            while sib is not None and tag(sib) not in HEADINGS:
+                rest.append(sib)
+                sib = sib.getnext()
+            if rest and all(tag(r) in ("aside", "div", "ol", "hr", "section") and
+                            (r.get("id") or r.find(".//*[@id]") is not None or tag(r) == "hr") for r in rest):
+                remove(h)
+
+    # Pictures.
+    for img in list(body.iter("img")):
+        src = (img.get("src") or "").strip()
+        name = pictures.load(src) if src else None
+        if name is None:
+            remove(img)
+        else:
+            img.set("src", name)
+    if info.get("cover_src"):
+        info["cover"] = pictures.load(info.pop("cover_src").strip())
+    return body
+
+
+def html_details(root, src):
+    lang = (root.get("lang") or root.get("xml:lang") or "").strip()
+    title_el = root.find(".//title")
+    title = text_of(title_el) if title_el is not None else ""
+    authors = []
+    for el in root.iter("meta"):
+        if (el.get("name") or el.get("property") or "").lower() in ("author", "dc.creator", "book:author") and \
+                (el.get("content") or "").strip():
+            authors += [a for a in split_names(" ".join(el.get("content").split())) if a not in authors]
+    return {
+        "title": title,
+        "authors": authors,
+        "language": lang or meta(root, "language", "dc.language", "content-language"),
+        "description": meta(root, "description", "dc.description", "og:description"),
+        "subjects": [k.strip() for k in meta(root, "keywords").split(",") if k.strip()][:20],
+        "publisher": meta(root, "publisher", "dc.publisher"),
+        "date": meta(root, "date", "dc.date", "article:published_time")[:10],
+    }
+
+
+def html_book(src, version="", labels=None, data=None):
+    """(FB2 root, warnings) for the web page src (.html, .htm, .xhtml)."""
+    raw = read_document(src, data)
+    root = parse_html(decode_html(raw))
+    info = html_details(root, src)
+    body = root.find("body")
+    if body is None:
+        body = root
+    pictures = Pictures(None if data is not None else Path(src).parent)
+    tidy(body, info, pictures, Path(src).stem)
+    if not text_of(body) and not pictures.files:
+        raise DocumentError(f"{src} has no text to convert.")
+    return page_book(src, body, info, pictures, version, labels, "web page")
+
+
+# ---------- Markdown ----------
+FRONT_MATTER = re.compile(r"^---[ \t]*\r?\n(.*?)\r?\n(?:---|\.\.\.)[ \t]*(?:\r?\n|$)", re.S)
+
+
+def front_matter(text):
+    """(details, rest of the text) from a YAML block at the start, as Pandoc and many editors write it."""
+    m = FRONT_MATTER.match(text)
+    if not m:
+        return {}, text
+    info = {}
+    key = None
+    for line in m.group(1).splitlines():
+        item = re.match(r"^\s*-\s+(.*)$", line)
+        if item and key == "author":
+            info.setdefault("authors", []).append(item.group(1).strip().strip("'\""))
+            continue
+        pair = re.match(r"^([A-Za-z_-]+)\s*:\s*(.*)$", line)
+        if not pair:
+            continue
+        key, value = pair.group(1).lower(), pair.group(2).strip().strip("'\"")
+        if key in ("author", "authors", "creator"):
+            key = "author"
+            if value.startswith("["):
+                info["authors"] = [v.strip().strip("'\"") for v in value.strip("[]").split(",") if v.strip()]
+            elif value:
+                info["authors"] = split_names(value)
+        elif key in ("title", "lang", "language", "description", "date", "publisher") and value:
+            info[{"lang": "language"}.get(key, key)] = value
+    return info, text[m.end():]
+
+
+def heading_anchor(text, separator="-"):
+    """The anchor of a heading, as GitHub, VS Code, Pandoc and this program's own Markdown files make it."""
+    return re.sub(r"[^\w\- ]", "", text.strip().lower()).replace(" ", separator)
+
+
+def markdown_html(text):
+    """The HTML of a Markdown text: CommonMark-style, with footnotes ([^1]), tables, fenced code and
+    ~~struck-out~~ text."""
+    import markdown
+    from markdown.extensions.fenced_code import FencedCodeExtension
+    from markdown.extensions.footnotes import FootnoteExtension
+    from markdown.extensions.tables import TableExtension
+    from markdown.extensions.toc import TocExtension
+    from markdown.extensions.smarty import SmartyExtension
+    from markdown.inlinepatterns import SimpleTagInlineProcessor
+
+    dashes = SmartyExtension(smart_dashes=True, smart_quotes=False, smart_angled_quotes=False,
+                             smart_ellipses=False)  # --- and -- as dashes; quotes stay as written
+
+    # A backslash at the end of a line is a line break in CommonMark (and in this program's own files);
+    # Python-Markdown knows only two spaces there.
+    text = re.sub(r"(?<!\\)((?:\\\\)*)\\(\r?\n)(?=[^\r\n])", r"\1  \2", text)
+    text = re.sub(r"(?m)^:::+.*$", "", text)  # Pandoc's fenced divs: their content stays
+    md = markdown.Markdown(extensions=[FootnoteExtension(BACKLINK_TEXT=""), TableExtension(), dashes,
+                                       FencedCodeExtension(), TocExtension(slugify=heading_anchor, separator="-")],
+                            output_format="html")
+    md.ESCAPED_CHARS.extend(c for c in "<>|~" if c not in md.ESCAPED_CHARS)
+    md.inlinePatterns.register(SimpleTagInlineProcessor(r"()~~(.+?)~~", "del"), "strike", 40)
+    # Pandoc's H~2~O and x^2^
+    md.inlinePatterns.register(SimpleTagInlineProcessor(r"()(?<![~\\])~(?!~)([^\s~]+)~", "sub"), "sub", 39)
+    md.inlinePatterns.register(SimpleTagInlineProcessor(r"()(?<!\\)\^([^\s^]+)\^", "sup"), "sup", 38)
+    return md.convert(text)
+
+
+def markdown_book(src, version="", labels=None, data=None):
+    """(FB2 root, warnings) for the Markdown text src (.md, .markdown)."""
+    text = decode_text(read_document(src, data))[0].replace("\r\n", "\n")
+    info, text = front_matter(text)
+    root = parse_html(f"<html><body>{markdown_html(text)}</body></html>")
+    body = root.find("body")
+    pictures = Pictures(None if data is not None else Path(src).parent)
+    found = {}
+    tidy(body, found, pictures, Path(src).stem)
+    for key, value in found.items():
+        if value and not info.get(key):
+            info[key] = value
+    if not text_of(body) and not pictures.files:
+        raise DocumentError(f"{src} has no text to convert.")
+    return page_book(src, body, info, pictures, version, labels, "Markdown file")
+
+
+# ---------- comic books ----------
+def natural_key(name):
+    """Sort key that puts page2.jpg before page10.jpg."""
+    return [int(part) if part.isdigit() else part.lower() for part in re.split(r"(\d+)", name)]
+
+
+def comic_details(xml):
+    """Title, authors, series and summary from a ComicInfo.xml file, as comic programs write it."""
+    try:
+        root = etree.fromstring(xml, etree.XMLParser(resolve_entities=False, no_network=True))
+    except etree.XMLSyntaxError:
+        return {}
+
+    def get(name):
+        el = next((e for e in root.iter() if isinstance(e.tag, str) and tag(e) == name.lower()), None)
+        return " ".join((el.text or "").split()) if el is not None else ""
+    title = get("Title")
+    series, number = get("Series"), get("Number")
+    if series and not title:
+        title = f"{series} {number}".strip()
+    elif series and series.lower() not in title.lower():
+        title = f"{series} {number}. {title}".replace(" .", ".").strip()
+    authors = [a for key in ("Writer", "Penciller", "Artist") for a in split_names(get(key))]
+    return {"title": title, "authors": list(dict.fromkeys(authors)), "description": get("Summary"),
+            "language": get("LanguageISO"), "publisher": get("Publisher"), "date": get("Year")}
+
+
+def cbz_book(src, version="", labels=None, data=None):
+    """(FB2 root, warnings) for the comic book src (.cbz): its pictures in name order, one after the other;
+    the first is also the cover."""
+    import zipfile
+    try:
+        zf = zipfile.ZipFile(src if data is None else data)
+    except (OSError, zipfile.BadZipFile) as exc:
+        raise DocumentError(f"{src} is not a valid comic book: {exc}") from exc
+    with zf:
+        infos = [i for i in zf.infolist() if not i.is_dir() and not i.filename.startswith("__MACOSX/")]
+        info = {}
+        pictures = Pictures()
+        body = lxml_html.Element("body")
+        for item in infos:
+            if posixpath.basename(item.filename).lower() == "comicinfo.xml" and item.file_size < 1024 * 1024:
+                info = comic_details(zf.read(item))
+        pages = sorted((i for i in infos if re.search(r"\.(jpe?g|png|gif|webp|bmp|tiff?)$", i.filename, re.I)),
+                       key=lambda i: natural_key(i.filename))
+        for item in pages:
+            if item.file_size > MAX_PICTURE_SIZE or pictures.total + item.file_size > MAX_PICTURES_TOTAL:
+                pictures.missing.append(posixpath.basename(item.filename))
+                continue
+            name = pictures.add(zf.read(item), posixpath.basename(item.filename))
+            if name:
+                div = lxml_html.Element("div")
+                div.append(lxml_html.Element("img", src=name, alt=""))
+                body.append(div)
+    if not len(body):
+        raise DocumentError(f"{src} has no pictures to convert.")
+    info["cover"] = body[0][0].get("src")
+    if len(body) > 1:
+        body.remove(body[0])  # the first page is shown as the cover
+    return page_book(src, body, info, pictures, version, labels, "comic book")

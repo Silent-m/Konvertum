@@ -460,8 +460,9 @@ def test_russian_window_texts(monkeypatch):
      "Для формата PDF нужна программа LibreOffice, а она не найдена. Она бесплатная: "
      "https://www.libreoffice.org/download/"),
     ("x.fb2 is not a valid FB2 file: bad tag, line 3", "x.fb2 — повреждённый файл FB2: bad tag, line 3"),
-    ("A Word file can only be converted to FB2; the result's name must end in .fb2.",
-     "Файл Word можно конвертировать только в FB2; имя результата должно оканчиваться на .fb2."),
+    ("A text file can be converted to FB2, DOCX or Markdown; the result's name must end in .fb2, .docx or .md.",
+     "Текстовый файл можно конвертировать в FB2, DOCX или Markdown; имя результата должно оканчиваться на "
+     ".fb2, .docx или .md."),
     ('Picture "a.emf" is a drawing in a format that FB2 cannot hold (such as EMF or WMF), so it was left out.',
      "Рисунок «a.emf» — это рисунок в формате, который FB2 не поддерживает (например, EMF или WMF), "
      "поэтому он пропущен."),
@@ -866,19 +867,24 @@ def test_unreadable_word_files(tmp_path, name, data, message):
         m.convert_file(src, tmp_path / "out.fb2")
 
 
-def test_word_file_only_becomes_fb2(tmp_path):
+def test_word_file_becomes_fb2_or_another_format(tmp_path):
     src = tmp_path / "doc.docx"
     Document().save(src)
-    assert m.default_output(src, "pdf") == tmp_path / "doc.fb2"
-    with pytest.raises(m.ConversionError, match="only be converted to FB2"):
-        m.convert_file(src, tmp_path / "doc.txt")
+    assert m.default_output(src) == tmp_path / "doc.fb2"
+    assert m.default_output(src, "pdf") == tmp_path / "doc.pdf"
+    assert m.default_output(src, "docx") == tmp_path / "doc.fb2"  # not its own format
+    with pytest.raises(m.ConversionError, match="A Word file can be converted to FB2, RTF, PDF, EPUB, TXT, HTML or "
+                                                "Markdown"):
+        m.convert_file(src, tmp_path / "copy.docx")
 
 
 def test_many_books_with_word_files(tmp_path):
     (tmp_path / "a.fb2").write_text(fb2("<section><p>x</p></section>"), encoding="utf-8")
     Document().save(tmp_path / "b.docx")
     plan = m.plan_batch(m.find_books([tmp_path / "a.fb2", tmp_path / "b.docx"]), tmp_path / "out", "txt")
-    assert [out.name for _, out, _ in plan] == ["a.txt", "b.fb2"]
+    assert [out.name for _, out, _ in plan] == ["a.txt", "b.txt"]
+    plan = m.plan_batch(m.find_books([tmp_path / "a.fb2", tmp_path / "b.docx"]), tmp_path / "out", "docx")
+    assert [out.name for _, out, _ in plan] == ["a.docx", "b.fb2"]  # a Word file never becomes Word
     # A folder is searched for FB2 books only, so earlier Word results are not converted back.
     assert m.find_books([tmp_path]) == [tmp_path / "a.fb2"]
 

@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
-"""Convert FB2 (FictionBook 2) books to DOCX, RTF, PDF, EPUB, TXT, HTML or Markdown, Word files to FB2,
-EPUB books to FB2, DOCX, RTF, PDF, TXT, HTML or Markdown, and Kindle books (.mobi, .prc, .azw, .azw3)
-to all of these and EPUB.
+"""Convert FB2 (FictionBook 2) books to DOCX, RTF, PDF, EPUB, TXT, HTML or Markdown, and the other way
+round: Word files, EPUB books, Kindle books (.mobi, .prc, .azw, .azw3), web pages (.html), Markdown
+(.md), plain text (.txt), RTF and comic book (.cbz) files to FB2, or through FB2 to any of the other
+formats.
 
 RTF, PDF and EPUB files are made by this program itself; LibreOffice can be chosen to make them instead.
 
 Usage:
     python fb2_to_docx.py book.fb2 [output.docx|output.rtf|output.pdf|output.epub|output.txt|output.html|output.md]
     python fb2_to_docx.py -f pdf book.fb2
-    python fb2_to_docx.py book.docx [output.fb2]
+    python fb2_to_docx.py book.docx [output.fb2|output.pdf|output.epub|...]
+    python fb2_to_docx.py book.txt [output.fb2|output.docx|output.epub|...]
     python fb2_to_docx.py book.epub [output.fb2|output.docx|output.rtf|output.pdf|output.txt|output.html|output.md]
     python fb2_to_docx.py book.mobi [output.fb2|output.epub|output.docx|output.rtf|output.pdf|output.txt|...]
     python fb2_to_docx.py books/ -o converted --names "{last} {first}\\{title}"
@@ -40,12 +42,18 @@ from docx.oxml.ns import nsdecls, qn
 from docx.shared import Cm, Inches, RGBColor
 from docx.text.paragraph import Paragraph
 
-__version__ = "0.15.0"
+__version__ = "0.16.0"
 FORMATS = ("docx", "rtf", "pdf", "epub", "txt", "html", "md")
 # What an EPUB book can become: an FB2 book (the first choice) or the formats an FB2 book can become.
 EPUB_FORMATS = ("fb2", "docx", "rtf", "pdf", "txt", "html", "md")
 KINDLE_FORMATS = ("fb2", "docx", "rtf", "pdf", "epub", "txt", "html", "md")
 KINDLE_SUFFIXES = (".mobi", ".prc", ".azw", ".azw3")
+ALL_FORMATS = KINDLE_FORMATS  # every format the program writes
+# Other files that are read into an FB2 book: web pages, Markdown, plain text and RTF.
+DOCUMENT_KINDS = {".html": "html", ".htm": "html", ".xhtml": "html", ".md": "md", ".markdown": "md",
+                  ".txt": "txt", ".rtf": "rtf", ".cbz": "cbz"}
+DOCUMENT_NAMES = {"cbz": "comic book", "html": "web page", "md": "Markdown file", "txt": "text file",
+                  "rtf": "RTF file", "word": "Word file", "epub": "EPUB book", "kindle": "Kindle book"}
 TEXT_ENCODINGS = ("utf-8", "utf-8-bom", "windows-1251", "koi8-r", "utf-16")  # for .txt output
 EPUB_MAKERS = ("libreoffice", "builtin")
 EPUB_SPACINGS = ("standard", "1.5", "double", "reader")  # line spacing of the program's own EPUB
@@ -1061,7 +1069,7 @@ def parse_fb2(raw, report=None):
 
 
 def is_word(src):
-    """True for a Word file, which is converted to FB2."""
+    """True for a Word file, which is read into an FB2 book."""
     return Path(src).suffix.lower() in (".docx", ".doc")
 
 
@@ -1090,23 +1098,71 @@ def is_ebook(src):
     return is_epub(src) or is_kindle(src)
 
 
+def zip_document(path):
+    """The name of the one web page, Markdown, text or RTF file inside the zip archive path, if it holds
+    no books and just that one such file; otherwise None."""
+    path = Path(path)
+    if path.suffix.lower() != ".zip" or not path.is_file() or zip_books(path):
+        return None
+    try:
+        with zipfile.ZipFile(path) as zf:
+            names = [n for n in zf.namelist() if Path(n).suffix.lower() in DOCUMENT_KINDS
+                     and not n.startswith(("/", "__MACOSX/")) and ".." not in n.split("/")
+                     and ":" not in n and "\\" not in n]
+    except (OSError, zipfile.BadZipFile):
+        return None
+    return names[0] if len(names) == 1 else None
+
+
+def document_kind(src):
+    """"html", "md", "txt" or "rtf" for a web page, Markdown, plain text or RTF file (also alone in a zip
+    archive), otherwise None."""
+    src = Path(src)
+    if src.suffix.lower() == ".zip":
+        inner = zip_document(src)
+        return DOCUMENT_KINDS[Path(inner).suffix.lower()] if inner else None
+    return DOCUMENT_KINDS.get(src.suffix.lower())
+
+
+def is_document(src):
+    """True for a web page, a Markdown, plain text or RTF file: it is read into an FB2 book, and becomes
+    that book or, through it, any other format."""
+    return document_kind(src) is not None
+
+
+def kind_of(src):
+    """The kind of a file that is first read into an FB2 book: "word", "epub", "kindle", "html", "md",
+    "txt" or "rtf"; None for an FB2 book."""
+    if is_word(src):
+        return "word"
+    if is_epub(src):
+        return "epub"
+    if is_kindle(src):
+        return "kindle"
+    return document_kind(src)
+
+
 def is_other(src):
-    """True for a Word file, an EPUB book or a Kindle book: a file that is first read into an FB2 book."""
-    return is_word(src) or is_ebook(src)
+    """True for a Word file, an EPUB or Kindle book, a web page, a Markdown, text or RTF file: a file that
+    is first read into an FB2 book."""
+    return is_word(src) or is_ebook(src) or is_document(src)
 
 
 def formats_for(src):
-    """The formats src can become; the first is the usual one."""
-    if is_word(src):
-        return ("fb2",)
-    if is_kindle(src):
+    """The formats src can become; the first is the usual one. A file that is read into an FB2 book can
+    become that book or any other format except its own."""
+    kind = kind_of(src)
+    if kind is None:
+        return FORMATS
+    if kind == "kindle":
         return KINDLE_FORMATS
-    return EPUB_FORMATS if is_epub(src) else FORMATS
+    own = {"word": "docx", "epub": "epub"}.get(kind, kind)
+    return tuple(f for f in ALL_FORMATS if f != own)
 
 
 def output_format(src, fmt):
     """The format of the result for src: fmt if src can become it, otherwise src's usual format
-    (FB2 for a Word file, an EPUB book or a Kindle book, DOCX for an FB2 book)."""
+    (FB2 for any file that is read into an FB2 book, DOCX for an FB2 book)."""
     allowed = formats_for(src)
     return fmt if fmt in allowed else allowed[0]
 
@@ -1115,7 +1171,8 @@ def default_output(src, fmt=None):
     """Output path next to src, without the .fb2/.zip (or .docx, .epub, .mobi...) extensions."""
     src = Path(src)
     fmt = output_format(src, fmt)
-    return src.with_name(re.sub(r"(\.fb2|\.epub|\.mobi|\.prc|\.azw3?)?(\.zip)?$|\.docx?$", "", src.name,
+    return src.with_name(re.sub(r"(\.fb2|\.epub|\.mobi|\.prc|\.azw3?|\.html?|\.xhtml|\.md|\.markdown|\.txt|\.rtf|\.cbz)?"
+                                r"(\.zip)?$|\.docx?$", "", src.name,
                                 count=1, flags=re.I)
                          + "." + fmt)
 
@@ -1215,19 +1272,66 @@ def ebook(src, read, error, kind):
         raise ConversionError(f"{src} is not a valid {kind}: {type(exc).__name__}: {exc}") from exc
 
 
+def document_data(src):
+    """The bytes of a web page, Markdown, text or RTF file inside a zip archive, as a file object; None for
+    a file of its own."""
+    inner = zip_document(src)
+    if inner is None:
+        return None
+    with zipfile.ZipFile(src) as zf:
+        if zf.getinfo(inner).file_size > MAX_FB2_SIZE:
+            raise ConversionError(f"{inner} inside {src} is too large to convert")
+        return io.BytesIO(zf.read(inner))
+
+
+def document_book(src):
+    """(FB2 tree, warnings) made from a web page, a Markdown, plain text or RTF file."""
+    from html_to_fb2 import DocumentError, cbz_book, html_book, markdown_book
+    kind = document_kind(src)
+    if kind == "cbz":
+        read = cbz_book
+    elif kind == "txt":
+        from txt_to_fb2 import txt_book as read
+    elif kind == "rtf":
+        from rtf_to_fb2 import rtf_book as read
+    else:
+        read = markdown_book if kind == "md" else html_book
+    try:
+        return read(src, __version__, INFO_LABELS, data=document_data(src))
+    except DocumentError as exc:
+        raise ConversionError(str(exc)) from exc
+    except ConversionError:
+        raise
+    except ImportError as exc:  # run from the source code without the Markdown package
+        raise ConversionError("Reading Markdown files needs the Markdown package, which is not installed "
+                              "(pip install markdown).") from exc
+    except MemoryError as exc:
+        raise ConversionError(f"{src} is too large to convert: the computer ran out of memory.") from exc
+    except RecursionError as exc:
+        raise ConversionError(f"{src} is nested too deeply to convert.") from exc
+    except (OSError, zipfile.BadZipFile, zlib.error, RuntimeError) as exc:
+        raise ConversionError(f"Cannot read {src}: {exc}") from exc
+    except Exception as exc:  # a damaged file can upset the reader in many unforeseen ways
+        raise ConversionError(f"{src} is not a valid {DOCUMENT_NAMES[kind]}: {type(exc).__name__}: {exc}") from exc
+
+
 def fb2_source(src):
-    """(FB2 tree, warnings) read from a Word file, an EPUB book or a Kindle book."""
+    """(FB2 tree, warnings) read from a Word file, an EPUB or Kindle book, a web page, or a Markdown,
+    plain text or RTF file."""
     if is_epub(src):
         return epub_book(src)
     if is_kindle(src):
         return kindle_book(src)
+    if is_document(src):
+        return document_book(src)
     return word_book(src)
 
 
 def convert_file(src, out, footnotes=True, toc=True, report=None, options=None, root=None):
     """Convert src (.fb2 or .fb2.zip) to out; the format follows out's extension.
-    A Word file (.docx) is converted to an FB2 file, and options do not apply to it. An EPUB book is
-    converted to an FB2 file in the same way, or through FB2 to the other formats with the options.
+    A Word file, an EPUB or Kindle book, a web page, a Markdown, text or RTF file is read into an FB2
+    book; it is saved as that book (options do not apply), or converted from it to the other formats
+    with the options.
     A Markdown file (.md) gets its pictures in a folder next to it, named like it with "_files" added.
 
     If report is a list, plain-language warnings (such as pictures left out) are added to it.
@@ -1292,15 +1396,13 @@ def write_result(src, out, options, report, root, final=None):
     fmt = out.suffix.lower().lstrip(".")
     if is_other(src):
         if fmt not in formats_for(src):
-            if is_kindle(src):
-                raise ConversionError("A Kindle book can be converted to FB2, DOCX, RTF, PDF, EPUB, TXT, HTML "
-                                      "or Markdown; the result's name must end in .fb2, .docx, .rtf, .pdf, "
-                                      ".epub, .txt, .html or .md.")
-            if is_epub(src):
-                raise ConversionError("An EPUB book can be converted to FB2, DOCX, RTF, PDF, TXT, HTML or "
-                                      "Markdown; the result's name must end in .fb2, .docx, .rtf, .pdf, .txt, "
-                                      ".html or .md.")
-            raise ConversionError("A Word file can only be converted to FB2; the result's name must end in .fb2.")
+            allowed = formats_for(src)
+            names = [{"md": "Markdown"}.get(f, f.upper()) for f in allowed]
+            ends = ["." + f for f in allowed]
+            name = DOCUMENT_NAMES[kind_of(src)]
+            article = "An" if name[0] in "AEIOUR" else "A"
+            raise ConversionError(f"{article} {name} can be converted to {', '.join(names[:-1])} or {names[-1]}; "
+                                  f"the result's name must end in {', '.join(ends[:-1])} or {ends[-1]}.")
         root, warnings = fb2_source(src)
         for message in warnings:
             print(f"Warning: {message}", file=sys.stderr)
@@ -1538,19 +1640,20 @@ def levels(text):
 
 def main():
     ap = argparse.ArgumentParser(
-        description="Convert FB2 books to DOCX, RTF, PDF, EPUB, TXT, HTML or Markdown, Word (.docx) files to "
-                    "FB2, and EPUB and Kindle (.mobi, .prc, .azw, .azw3) books to FB2, DOCX, RTF, PDF, TXT, "
-                    "HTML or Markdown",
+        description="Convert FB2 books to DOCX, RTF, PDF, EPUB, TXT, HTML or Markdown, and Word (.docx) files, "
+                    "EPUB and Kindle (.mobi, .prc, .azw, .azw3) books, web pages (.html), Markdown (.md), "
+                    "plain text (.txt) and RTF files to FB2 or, through FB2, to the other formats",
         epilog="One book: fb2_to_docx.py book.fb2 [output.docx]. Many books: give several files "
                "or folders, and optionally -o FOLDER and --names PATTERN.")
     ap.add_argument("input", nargs="+",
-                    help="input .fb2 or .fb2.zip file(s) or folder(s), .docx file(s), .epub book(s) or Kindle "
-                         "book(s) (.mobi, .prc, .azw, .azw3); "
+                    help="input .fb2 or .fb2.zip file(s) or folder(s), .docx file(s), .epub book(s), Kindle "
+                         "book(s) (.mobi, .prc, .azw, .azw3), web pages (.html, .htm), Markdown (.md), plain "
+                         "text (.txt), RTF (.rtf) or comic book (.cbz) files; "
                          "for one book, an output file may follow, whose extension (.docx, .rtf, .pdf, .epub, "
                          ".txt, .html, .md or .fb2) sets the format")
     ap.add_argument("-f", "--format", choices=FORMATS + ("fb2",), default=None,
-                    help="output format when no output file is given (default: docx; for EPUB and Kindle books "
-                         "fb2; fb2 is for EPUB and Kindle books only, and Word files always become fb2)")
+                    help="output format when no output file is given (default: docx for FB2 books, fb2 for all "
+                         "other files; fb2 is not for FB2 books)")
     ap.add_argument("-o", "--out-dir", help="folder for the results when converting many books "
                                             "(default: next to each book)")
     ap.add_argument("--names", default="{file}",

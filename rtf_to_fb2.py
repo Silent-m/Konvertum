@@ -1,0 +1,712 @@
+"""RTF (.rtf) to FictionBook 2 (.fb2).
+
+Reads Rich Text Format as Word, LibreOffice, WordPad and this program write it: headings (by their
+outline level or their style, such as "Heading 1" or "Заголовок 1") become chapters, footnotes and
+endnotes become FB2 notes, and bold, italic, underlined, struck-out, raised and lowered text,
+links, tables and PNG and JPEG pictures are kept. The title and authors come from the document's
+properties. A table of contents made by the word processor is left out, because the converted
+book makes its own. Text in any of the usual code pages (Russian, Western, Greek and others) and in
+Unicode is read.
+"""
+import binascii
+import re
+from pathlib import Path
+
+from lxml import etree
+from lxml import html as lxml_html
+
+from html_to_fb2 import (
+    EPUB_NS, DocumentError, Pictures, looks_like_names, page_book, read_document, split_names, tidy)
+
+CHARSETS = {0: "cp1252", 77: "mac_roman", 128: "cp932", 129: "cp949", 130: "johab", 134: "gb2312", 136: "big5",
+            161: "cp1253", 162: "cp1254", 163: "cp1258", 177: "cp1255", 178: "cp1256", 186: "cp1257",
+            204: "cp1251", 222: "cp874", 238: "cp1250", 255: "cp437"}
+SYMBOLS = {"emdash": "—", "endash": "–", "lquote": "‘", "rquote": "’", "ldblquote": "“", "rdblquote": "”",
+           "bullet": "•", "emspace": " ", "enspace": " ", "qmspace": " ", "tab": " ", "zwj": "", "zwnj": "",
+           "ltrmark": "", "rtlmark": "", "zwbo": "", "zwnbo": ""}
+SKIPPED = {"colortbl", "header", "footer", "headerl", "headerr", "headerf", "footerl", "footerr", "footerf",
+           "ftnsep", "ftnsepc", "ftncn", "aftnsep", "aftnsepc", "aftncn", "xe", "tc", "rxe", "txe", "nonshppict",
+           "pn", "pntxta", "pntxtb", "shpinst", "objdata", "objclass", "themedata", "colorschememapping",
+           "latentstyles", "datastore", "listtable", "listoverridetable", "rsidtbl", "generator", "mmathPr",
+           "xmlnstbl", "pgdsctbl", "revtbl", "filetbl", "userprops", "docvar", "annotation", "atnid",
+           "atnauthor", "atrfstart", "atrfend", "bkmkend", "fldtype", "operator", "company", "category",
+           "manager", "hlinkbase", "comment", "printim", "buptim", "revtim", "creatim", "version", "vern",
+           "edmin", "nofpages", "nofwords", "nofchars", "nofcharsws", "id", "passwordhash", "pgptbl",
+           "protusertbl", "wgrffmtfilter", "fchars", "lchars", "template", "nesttableprops", "listpicture",
+           "panose", "falt", "fname", "fontemb", "fontfile", "background", "shp", "do", "mhtmltag", "htmltag",
+           "oldcprops", "oldpprops", "oldsprops", "oldtprops", "ud"}
+INFO_FIELDS = {"title", "author", "subject", "keywords", "doccomm"}
+LANGUAGES = {1049: "ru", 1058: "uk", 1059: "be", 1033: "en", 2057: "en", 1031: "de", 1036: "fr", 3082: "es",
+             1034: "es", 1040: "it", 1045: "pl", 1026: "bg", 1029: "cs", 1087: "kk", 2070: "pt", 1046: "pt",
+             1043: "nl", 1035: "fi", 1053: "sv", 1062: "lv", 1063: "lt", 1061: "et", 1037: "he", 1041: "ja",
+             2052: "zh", 1032: "el", 1055: "tr", 1038: "hu", 1048: "ro", 1050: "hr", 1051: "sk", 1060: "sl"}
+TOKEN = re.compile(r"\\([a-zA-Z]{1,32})(-?\d{1,10})? ?|\\'([0-9a-fA-F]{2})|\\([^a-zA-Z'])|([{}])|[\r\n]+|"
+                   r"([^\\{}\r\n]+)", re.S)
+HEADING_STYLE = re.compile(r"^(?:heading|заголовок|überschrift|titre|título|titolo|nagłówek)\s*(\d)$", re.I)
+TITLE_STYLE = re.compile(r"^(?:title|название|заголовок|titel|titre|título|titolo|tytuł)$", re.I)
+TOC_STYLE = re.compile(r"^(?:toc\s*\d*|toc heading|оглавление\s*\d*|заголовок оглавления|"
+                       r"inhaltsverzeichnis\s*\d*|table des matières\s*\d*|contents\s*\d*)$", re.I)
+QUOTE_STYLE = re.compile(r"quote|epigraph|цитата|эпиграф|zitat|citation", re.I)
+SUBTITLE_STYLE = re.compile(r"^(?:subtitle|подзаголовок|untertitel|sous-titre)$", re.I)
+MAX_GROUP_DEPTH = 300
+
+
+class Field:
+    def __init__(self):
+        self.inst = []
+        self.link = None
+        self.toc = False
+
+
+class Reader:
+    def __init__(self, data, pictures):
+        self.data = data  # the file as a str with one character per byte
+        self.pictures = pictures
+        self.codepage = "cp1252"
+        self.fonts = {}  # font number -> Python codec
+        self.default_font = None
+        self.styles = {}  # paragraph style number -> (name, outline level)
+        self.info = {k: [] for k in INFO_FIELDS}
+        self.notes = []  # (number, [paragraph elements])
+        self.blocks = []  # (kind, element): kind is "p", "h", "title", "quote", "table"
+        self.state = self.new_state()
+        self.stack = []
+        self.para = self.new_para()
+        self.segments = []  # the paragraph being read
+        self.target = self.blocks  # where finished paragraphs go: the text or a note
+        self.table = None  # rows of cells of paragraphs
+        self.row = None
+        self.cell = None
+        self.cells_def = []  # merge flags of the cells of the current row: (horizontal, vertical)
+        self.bytes = bytearray()  # \'hh bytes waiting to be decoded together
+        self.skip_chars = 0
+        self.other_pictures = 0
+        self.style_now = None
+        self.font_now = None
+        self.pending_flags = None
+        self.lang_counts = {}
+
+    @staticmethod
+    def new_state():
+        return {"dest": "text", "skip": False, "b": False, "i": False, "u": False, "s": False, "sup": False,
+                "sub": False, "font": None, "uc": 1, "field": None, "discard": False, "link": None,
+                "star": False, "pict": None}
+
+    @staticmethod
+    def new_para():
+        return {"style": 0, "align": "", "intbl": False, "outline": None, "li": 0, "fi": 0}
+
+    # ---------- reading ----------
+    def run(self):
+        data = self.data
+        pos, end = 0, len(data)
+        while pos < end:
+            m = TOKEN.match(data, pos)
+            if m is None:
+                pos += 1
+                continue
+            pos = m.end()
+            word, arg, hexa, symbol, brace, text = m.groups()
+            if word is not None:
+                if word == "bin" and arg:
+                    count = max(0, int(arg))
+                    if self.state["pict"] is not None and not self.state["skip"]:
+                        self.state["pict"]["bin"] = data[pos:pos + count].encode("latin-1")
+                    pos += count
+                    continue
+                self.flush_bytes()
+                self.control(word, int(arg) if arg is not None else None)
+            elif hexa is not None:
+                if self.skip_chars:
+                    self.skip_chars -= 1
+                    continue
+                if not self.state["skip"]:
+                    self.bytes.append(int(hexa, 16))
+            elif symbol is not None:
+                self.flush_bytes()
+                self.symbol(symbol)
+            elif brace == "{":
+                self.flush_bytes()
+                self.skip_chars = 0
+                if len(self.stack) > MAX_GROUP_DEPTH:
+                    raise DocumentError("nested too deeply")
+                self.stack.append(self.state)
+                self.state = dict(self.state, star=False)
+            elif brace == "}":
+                self.flush_bytes()
+                self.skip_chars = 0
+                self.close_group()
+            elif text is not None:
+                self.flush_bytes()
+                if self.skip_chars:
+                    cut = min(self.skip_chars, len(text))
+                    self.skip_chars -= cut
+                    text = text[cut:]
+                if text:
+                    self.raw_text(text)
+        self.flush_bytes()
+        self.end_paragraph()
+        self.end_table()
+
+    def raw_text(self, text):
+        if self.state["skip"]:
+            return
+        if any(ord(c) > 127 for c in text):  # bytes written as they are, not as \'hh
+            text = text.encode("latin-1").decode(self.font_codec(), errors="replace")
+        self.add_text(text)
+
+    def font_codec(self):
+        return self.fonts.get(self.state["font"], self.codepage) if self.state["font"] is not None else \
+            self.fonts.get(self.default_font, self.codepage)
+
+    def flush_bytes(self):
+        if self.bytes:
+            raw, self.bytes = bytes(self.bytes), bytearray()
+            self.add_text(raw.decode(self.font_codec(), errors="replace"))
+
+    def close_group(self):
+        closing = self.state
+        if not self.stack:
+            return
+        self.state = self.stack.pop()
+        dest = closing["dest"]
+        if closing["skip"] and not self.state["skip"]:
+            return
+        if dest == "footnote" and self.state["dest"] != "footnote":
+            self.end_paragraph()
+            self.target = self.saved_target
+            self.segments, self.para = self.saved_segments, self.saved_para
+        elif dest == "pict" and self.state["dest"] != "pict":
+            self.picture(closing["pict"])
+        elif dest == "fldinst" and self.state["dest"] != "fldinst":
+            self.field_instruction(closing["field"])
+        elif dest == "stylesheet-entry" and self.state["dest"] == "stylesheet":
+            style = self.style_now
+            if style and style["kind"] == "s":
+                name = "".join(style["name"]).strip().rstrip(";").strip()
+                self.styles[style["num"]] = (name, style["outline"])
+        elif dest == "bookmark" and self.state["dest"] != "bookmark":
+            name = "".join(closing["bookmark"]).strip()
+            if name and not self.state["discard"]:
+                self.segments.append(("anchor", name))
+
+    # ---------- control words ----------
+    def control(self, word, arg):
+        state = self.state
+        if word in ("u",) and arg is not None:
+            self.flush_bytes()
+            if not state["skip"]:
+                code = arg + 65536 if arg < 0 else arg
+                if state["dest"] in ("text", "footnote", "info", "stylesheet-entry", "fldinst"):
+                    self.add_text(chr(code) if code < 0x110000 and not 0xD800 <= code < 0xE000 else "\ufffd")
+            self.skip_chars = state["uc"]
+            return
+        if self.skip_chars:  # a control word standing in for a Unicode letter already read
+            self.skip_chars -= 1
+            return
+        if state["skip"]:
+            return
+        dest = state["dest"]
+        star = state["star"]
+        state["star"] = False
+        if word in SKIPPED or star and word not in ("shppict", "bkmkstart", "fldinst", "footnote"):
+            state["skip"] = True
+            return
+        if dest == "fonttbl" or dest == "fonttbl-entry":
+            if word == "f" and arg is not None:
+                self.font_now = arg
+                state["dest"] = "fonttbl-entry"
+            elif word == "fcharset" and arg is not None and self.font_now is not None:
+                codec = CHARSETS.get(arg)
+                if codec:
+                    self.fonts[self.font_now] = codec
+            elif word == "cpg" and arg and self.font_now is not None:
+                self.fonts[self.font_now] = f"cp{arg}"
+            return
+        if dest == "stylesheet":
+            self.style_now = {"num": 0, "kind": "s", "name": [], "outline": None}
+            state["dest"] = dest = "stylesheet-entry"
+        if dest == "stylesheet-entry":
+            if word == "s" and arg is not None:
+                self.style_now.update(num=arg, kind="s")
+            elif word in ("cs", "ds", "ts"):
+                self.style_now["kind"] = word
+            elif word == "outlinelevel" and arg is not None:
+                self.style_now["outline"] = arg
+            return
+        handler = DESTINATIONS.get(word)
+        if handler:
+            handler(self, arg)
+            return
+        if word == "bkmkstart":
+            state["dest"] = "bookmark"
+            state["bookmark"] = []
+            return
+        if dest in ("info", "fldinst", "bookmark"):
+            return
+        if dest == "pict":
+            pict = state["pict"]
+            if word in ("pngblip", "jpegblip", "emfblip", "wmetafile", "macpict", "dibitmap", "wbitmap",
+                        "pmmetafile"):
+                pict["kind"] = word
+            return
+        self.format(word, arg)
+
+    def format(self, word, arg):
+        state, para = self.state, self.para
+        on = arg is None or arg != 0
+        if word == "par":
+            self.end_paragraph()
+        elif word == "pard":
+            self.para = self.new_para()
+        elif word == "plain":
+            state.update(b=False, i=False, u=False, s=False, sup=False, sub=False)
+        elif word == "b":
+            state["b"] = on
+        elif word == "i":
+            state["i"] = on
+        elif word in ("ul", "uld", "uldb", "ulw", "ulth", "uldash", "ulwave"):
+            state["u"] = on
+        elif word == "ulnone":
+            state["u"] = False
+        elif word in ("strike", "striked"):
+            state["s"] = on
+        elif word == "super":
+            state.update(sup=on, sub=False)
+        elif word == "sub":
+            state.update(sub=on, sup=False)
+        elif word == "nosupersub":
+            state.update(sup=False, sub=False)
+        elif word == "f" and arg is not None:
+            state["font"] = arg
+        elif word == "uc" and arg is not None:
+            state["uc"] = max(0, arg)
+        elif word == "s" and arg is not None:
+            para["style"] = arg
+        elif word == "outlinelevel" and arg is not None:
+            para["outline"] = arg
+        elif word in ("qc", "qr", "qj", "ql"):
+            para["align"] = {"qc": "center", "qr": "right", "qj": "", "ql": ""}[word]
+        elif word == "li" and arg is not None:
+            para["li"] = arg
+        elif word == "fi" and arg is not None:
+            para["fi"] = arg
+        elif word == "intbl":
+            para["intbl"] = True
+        elif word == "itap" and arg is not None:
+            para["intbl"] = arg > 0
+        elif word in ("cell", "nestcell"):
+            self.end_cell()
+        elif word == "row":
+            self.end_row()
+        elif word == "trowd":
+            self.cells_def = []
+        elif word == "clmrg":
+            self.cell_flags()[0] = True
+        elif word == "clvmrg":
+            self.cell_flags()[1] = True
+        elif word == "cellx":
+            self.cells_def.append(self.cell_flags() + [arg or 0])
+            self.pending_flags = None
+        elif word == "line":
+            self.segments.append(("br",))
+        elif word in SYMBOLS:
+            self.add_text(SYMBOLS[word])
+        elif word == "ansicpg" and arg:
+            self.codepage = "cp1252" if arg == 1252 else f"cp{arg}"
+        elif word == "deff" and arg is not None:
+            self.default_font = arg
+        elif word == "lang" and arg in LANGUAGES:
+            self.lang_counts[LANGUAGES[arg]] = self.lang_counts.get(LANGUAGES[arg], 0) + 1
+        elif word == "mac":
+            self.codepage = "mac_roman"
+        elif word == "pc":
+            self.codepage = "cp437"
+        elif word == "pca":
+            self.codepage = "cp850"
+
+    def cell_flags(self):
+        if self.pending_flags is None:
+            self.pending_flags = [False, False]
+        return self.pending_flags
+
+    def symbol(self, ch):
+        if self.state["skip"]:
+            return
+        if ch in "\\{}":
+            self.add_text(ch)
+        elif ch == "~":
+            self.add_text("\u00a0")
+        elif ch == "_":
+            self.add_text("\u2011")
+        elif ch == "-":
+            pass  # a place where a word may be broken
+        elif ch == "*":
+            self.state["star"] = True
+        elif ch in "\r\n":
+            self.format("par", None)
+        elif ch == "\t":
+            self.add_text(" ")
+
+    # ---------- destinations ----------
+    def dest_fonttbl(self, arg):
+        self.state["dest"] = "fonttbl"
+
+    def dest_stylesheet(self, arg):
+        self.state["dest"] = "stylesheet"
+
+    def dest_info(self, arg):
+        self.state["dest"] = "info"
+
+    def dest_footnote(self, arg):
+        self.state["dest"] = "footnote"
+        self.state.update(b=False, i=False, u=False, s=False, sup=False, sub=False)
+        number = len(self.notes) + 1
+        self.notes.append((number, []))
+        # A mark typed by hand before the note (such as "*") is left out: the note gets a number.
+        if self.segments and self.segments[-1][0] == "text" and "sup" in self.segments[-1][2] and \
+                len(self.segments[-1][1].strip()) <= 3 and not self.segments[-1][1].strip().isdigit():
+            self.segments.pop()
+        self.segments.append(("note", number))
+        self.saved_target, self.saved_segments, self.saved_para = self.target, self.segments, self.para
+        self.target = self.notes[-1][1]
+        self.segments, self.para = [], self.new_para()
+
+    def dest_pict(self, arg):
+        self.state["dest"] = "pict"
+        self.state["pict"] = {"kind": None, "hex": [], "bin": None}
+
+    def dest_field(self, arg):
+        self.state["field"] = Field()
+
+    def dest_fldinst(self, arg):
+        self.state["dest"] = "fldinst"
+        if self.state["field"] is None:
+            self.state["field"] = Field()
+
+    def dest_fldrslt(self, arg):
+        field = self.state["field"]
+        if field is None:
+            return
+        if field.toc:
+            self.state["discard"] = True
+        elif field.link:
+            self.state["link"] = field.link
+
+    @staticmethod
+    def dest_info_field(word):
+        def handler(self, arg):
+            if self.state["dest"] == "info" or self.stack and self.stack[-1]["dest"] == "info":
+                self.state["dest"] = "info"
+                self.state["info"] = word
+            else:
+                self.state["skip"] = True
+        return handler
+
+    def field_instruction(self, field):
+        inst = " ".join("".join(field.inst).split())
+        m = re.match(r'^HYPERLINK\s+(?:\\l\s+)?"?([^"\s]+)"?(.*)$', inst, re.I)
+        if m:
+            target = m.group(1)
+            if re.search(r'\\l\s+"?' + re.escape(target), inst) or not re.match(r"^[a-z][a-z0-9+.-]*:", target, re.I):
+                if not re.match(r"^[a-z][a-z0-9+.-]*:", target, re.I):
+                    target = "#" + target.lstrip("#")
+            sub = re.search(r'\\l\s+"([^"]+)"', m.group(2))
+            if sub and not target.startswith("#"):
+                target += "#" + sub.group(1)
+            field.link = target
+        elif re.match(r"^TOC\b", inst, re.I):
+            field.toc = True
+
+    def picture(self, pict):
+        if pict is None or self.state["skip"] or self.state["discard"]:
+            return
+        if pict["kind"] not in ("pngblip", "jpegblip"):
+            self.other_pictures += 1
+            return
+        data = pict["bin"]
+        if data is None:
+            hexa = re.sub(r"[^0-9a-fA-F]", "", "".join(pict["hex"]))
+            try:
+                data = binascii.unhexlify(hexa[:len(hexa) // 2 * 2])
+            except (binascii.Error, ValueError):
+                return
+        name = self.pictures.add(data, "picture")
+        if name:
+            self.segments.append(("img", name))
+
+    # ---------- text ----------
+    def add_text(self, text):
+        state = self.state
+        dest = state["dest"]
+        if state["skip"]:
+            return
+        if dest == "fldinst":
+            state["field"].inst.append(text)
+        elif dest == "pict":
+            state["pict"]["hex"].append(text)
+        elif dest == "info":
+            if state.get("info"):
+                self.info[state["info"]].append(text)
+        elif dest == "bookmark":
+            state["bookmark"].append(text)
+        elif dest == "stylesheet-entry":
+            if self.style_now is not None:
+                self.style_now["name"].append(text)
+        elif dest in ("text", "footnote"):
+            if state["discard"]:
+                return
+            fmt = frozenset(k for k in ("b", "i", "u", "s", "sup", "sub") if state[k])
+            self.segments.append(("text", text, fmt, state["link"]))
+
+    # ---------- paragraphs, tables ----------
+    def style_of(self):
+        return self.styles.get(self.para["style"], ("", None))
+
+    def end_paragraph(self):
+        segments, para = self.segments, self.para
+        self.segments = []
+        if self.state["discard"]:
+            return
+        name, outline = self.style_of()
+        if TOC_STYLE.match(name or ""):
+            return
+        el = self.paragraph_element(segments)
+        if el is None:
+            return
+        if para["intbl"] and self.target is self.blocks:
+            if self.table is None:
+                self.table, self.row, self.cell = [], [], []
+            self.cell.append(el)
+            return
+        if self.target is self.blocks:
+            self.end_table()
+        level = para["outline"] if para["outline"] is not None else outline
+        heading = HEADING_STYLE.match(name or "")
+        if self.target is self.blocks and (level is not None and 0 <= level < 9 or heading):
+            el.tag = "h%d" % min(6, (level + 1) if level is not None and 0 <= level < 9 else int(heading.group(1)))
+            etree.strip_tags(el, "strong")  # headings are bold by their style
+            self.target.append(("h", el))
+        elif self.target is self.blocks and TITLE_STYLE.match(name or ""):
+            etree.strip_tags(el, "strong")
+            self.target.append(("title", el))
+        elif QUOTE_STYLE.search(name or "") or self.target is self.blocks and para["li"] >= 500 and \
+                para["fi"] >= 0 and not re.match(r"^\s*([•·\-–—*▪◦]|\d{1,3}[.)])\s", el.text_content()):
+            # A quote by its style, or a paragraph set in from the left that is no list entry.
+            self.target.append(("quote", el))
+        else:
+            if SUBTITLE_STYLE.match(name or ""):
+                el.set("class", "subtitle")
+            if para["align"]:
+                el.set("style", f"text-align: {para['align']}")
+            self.target.append(("p", el) if self.target is self.blocks else el)
+
+    def paragraph_element(self, segments):
+        p = lxml_html.Element("p")
+        has = False
+        anchors = []
+        node_stack = [(p, frozenset(), None)]  # (element, formats, link)
+        tags = {"b": "strong", "i": "em", "u": "u", "s": "s", "sup": "sup", "sub": "sub"}
+
+        def append_text(text):
+            el = node_stack[-1][0]
+            if len(el):
+                el[-1].tail = (el[-1].tail or "") + text
+            else:
+                el.text = (el.text or "") + text
+
+        def open_for(fmt, link):
+            # Close what no longer applies, then open what is new.
+            while len(node_stack) > 1 and (not node_stack[-1][1] <= fmt or node_stack[-1][2] != link):
+                node_stack.pop()
+            el, have, have_link = node_stack[-1]
+            if link and have_link != link:
+                a = lxml_html.Element("a", href=link)
+                el.append(a)
+                node_stack.append((a, have, link))
+                el, have_link = a, link
+            for key in ("b", "i", "u", "s", "sup", "sub"):
+                if key in fmt and key not in have:
+                    child = lxml_html.Element(tags[key])
+                    el.append(child)
+                    have = have | {key}
+                    node_stack.append((child, have, have_link))
+                    el = child
+
+        for seg in segments:
+            kind = seg[0]
+            if kind == "text":
+                if not seg[1]:
+                    continue
+                open_for(seg[2], seg[3])
+                append_text(seg[1])
+                has = has or bool(seg[1].strip())
+            elif kind == "br":
+                open_for(frozenset(), None)
+                node_stack[-1][0].append(lxml_html.Element("br"))
+            elif kind == "img":
+                open_for(frozenset(), None)
+                node_stack[-1][0].append(lxml_html.Element("img", src=seg[1], alt=""))
+                has = True
+            elif kind == "note":
+                open_for(frozenset(), None)
+                a = lxml_html.Element("a", href=f"#rtfnote{seg[1]}")
+                a.set(f"{{{EPUB_NS}}}type", "noteref")
+                a.text = str(seg[1])
+                node_stack[-1][0].append(a)
+                has = True
+            elif kind == "anchor":
+                anchors.append(seg[1])
+        if not has:
+            return None
+        if anchors:
+            p.set("id", anchors[0])
+            for extra in anchors[1:]:
+                p.insert(0, lxml_html.Element("a", id=extra))
+        return p
+
+    def end_cell(self):
+        if self.target is not self.blocks:  # a table inside a note: its cells become paragraphs
+            self.end_paragraph()
+            return
+        had = self.para["intbl"]
+        self.para["intbl"] = True
+        self.end_paragraph()
+        self.para["intbl"] = had
+        if self.table is None:
+            self.table, self.row, self.cell = [], [], []
+        self.row.append(self.cell)
+        self.cell = []
+
+    def end_row(self):
+        if self.table is None:
+            return
+        if self.cell:
+            self.row.append(self.cell)
+        self.table.append((self.row, list(self.cells_def)))
+        self.row, self.cell = [], []
+
+    def end_table(self):
+        if not self.table:
+            self.table = None
+            return
+        if self.row:
+            self.table.append((self.row, list(self.cells_def)))
+        table = lxml_html.Element("table")
+        # The columns of the whole table: every right edge of a cell in any row. A cell that reaches
+        # over several of them is a joined cell.
+        edges = sorted({f[2] for _, flags in self.table for f in flags})
+        above = {}  # column -> the cell that a vertically joined cell below belongs to
+        for cells, flags in self.table:
+            tr = lxml_html.Element("tr")
+            last = None
+            column = 0
+            for n, paragraphs in enumerate(cells):
+                horizontal, vertical, right = flags[n] if n < len(flags) else (False, False, None)
+                span = 1
+                if right is not None and edges:
+                    span = max(1, sum(1 for e in edges if e <= right) - column)
+                if horizontal and last is not None:
+                    last.set("colspan", str(int(last.get("colspan", "1")) + span))
+                    column += span
+                    continue
+                if vertical and column in above:
+                    top = above[column]
+                    top.set("rowspan", str(int(top.get("rowspan", "1")) + 1))
+                    column += span
+                    continue
+                td = lxml_html.Element("td")
+                if span > 1:
+                    td.set("colspan", str(span))
+                for p in paragraphs:
+                    td.append(p)
+                tr.append(td)
+                above[column] = td
+                last = td
+                column += span
+            if len(tr):
+                table.append(tr)
+        self.table, self.row, self.cell = None, None, None
+        if len(table):
+            self.blocks.append(("table", table))
+
+    # ---------- the result ----------
+    def body(self):
+        body = lxml_html.Element("body")
+        quote = None
+        for kind, el in self.blocks:
+            if kind == "quote":
+                if quote is None:
+                    quote = lxml_html.Element("blockquote")
+                    body.append(quote)
+                quote.append(el)
+                continue
+            quote = None
+            if kind == "title":
+                el.tag = "h1"
+                el.set("class", "book-title")
+            body.append(el)
+        for number, paragraphs in self.notes:
+            aside = lxml_html.Element("aside", id=f"rtfnote{number}")
+            aside.set(f"{{{EPUB_NS}}}type", "footnote")
+            for p in paragraphs:
+                aside.append(p)
+            if not len(aside):
+                aside.append(lxml_html.Element("p"))
+                aside[0].text = " "
+            body.append(aside)
+        return body
+
+    def details(self):
+        def text(key):
+            return " ".join("".join(self.info[key]).split())
+        authors = [a.strip() for a in re.split(r"[;,]", text("author")) if a.strip()]
+        lang = max(self.lang_counts, key=self.lang_counts.get) if self.lang_counts else ""
+        return {"title": text("title"), "authors": authors, "language": lang,
+                "description": text("doccomm"),
+                "subjects": [k.strip() for k in re.split(r"[;,]", text("keywords")) if k.strip()][:20]}
+
+
+DESTINATIONS = {
+    "fonttbl": Reader.dest_fonttbl,
+    "stylesheet": Reader.dest_stylesheet,
+    "info": Reader.dest_info,
+    "footnote": Reader.dest_footnote,
+    "pict": Reader.dest_pict,
+    "field": Reader.dest_field,
+    "fldinst": Reader.dest_fldinst,
+    "fldrslt": Reader.dest_fldrslt,
+}
+for _word in INFO_FIELDS:
+    DESTINATIONS[_word] = Reader.dest_info_field(_word)
+
+
+def rtf_book(src, version="", labels=None, data=None):
+    """(FB2 root, warnings) for the RTF file src."""
+    raw = read_document(src, data)
+    if not raw.lstrip()[:5] == b"{\\rtf":
+        raise DocumentError(f"{src} is not an RTF file.")
+    pictures = Pictures()
+    reader = Reader(raw.decode("latin-1"), pictures)
+    reader.run()
+    body = reader.body()
+    info = reader.details()
+    first = next((el for el in body if isinstance(el.tag, str)), None)
+    if not info["title"] and first is not None and first.tag == "p" and "center" in (first.get("style") or "") \
+            and len(first) == 1 and first[0].tag == "strong" and not (first.text or "").strip() \
+            and not (first[0].tail or "").strip() and len(first.text_content()) <= 150:
+        # A title in bold in the middle of the line, with the authors' names under it (as Pandoc writes).
+        info["title"] = " ".join(first.text_content().split())
+        body.remove(first)
+        while len(body) and body[0].tag == "p" and "center" in (body[0].get("style") or "") and \
+                looks_like_names(" ".join(body[0].text_content().split())):
+            info["authors"] = info["authors"] + split_names(" ".join(body[0].text_content().split()))
+            body.remove(body[0])
+    tidy(body, info, pictures, Path(src).stem)
+    for el in body.iter("h1"):
+        el.attrib.pop("class", None)
+    if not body.text_content().strip() and not pictures.files:
+        raise DocumentError(f"{src} has no text to convert.")
+    if reader.other_pictures:
+        pictures.other += reader.other_pictures
+    return page_book(src, body, info, pictures, version, labels, "RTF file")

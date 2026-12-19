@@ -4,6 +4,19 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses [Semantic Versioning](https://semver.org/).
 
+## [0.16.0]
+
+### Added
+- Web pages: an `.html` or `.htm` file (also a page saved from a browser, with its `_files` folder) becomes an FB2 book, or, through FB2, a DOCX, RTF, PDF, EPUB, TXT or Markdown file, with all the settings. Headings become chapters, footnotes become notes, and pictures, tables, links, quotes, bold and italic text are kept. Menus, scripts, forms, page headers and footers are left out, and when the page marks its main article, only the article is read.
+- Markdown: an `.md` file becomes an FB2 book or any other format. Headings become chapters and `[^1]` footnotes become notes; tables, quotes, lists, code, pictures and the title block at the start (`title:`, `author:`) are read.
+- Plain text: a `.txt` file becomes an FB2 book or any other format. The encoding (UTF-8, UTF-16, Windows-1251, KOI8-R, DOS 866 or Windows-1252) is found by itself, and so are paragraphs (one line each, separated by empty lines, or broken at a fixed width with an indent), chapters ("Глава 1", "Часть первая", "Chapter 1", "Prologue", Roman numbers), the title and author on the first lines, and `[1]` notes listed at the end.
+- RTF: an `.rtf` file becomes an FB2 book or any other format, without LibreOffice. Headings, footnotes and endnotes, bold, italic, underlined, struck-out, raised and lowered text, links, tables with joined cells, PNG and JPEG pictures, the title and the authors come along; the word processor's table of contents is left out.
+- Comic books: a `.cbz` file (a zip archive of pictures) becomes a book of its pictures, in page-number order, with the first picture as the cover and the title, series and authors from its `ComicInfo.xml`; it can become an FB2, EPUB, PDF, DOCX or any other file.
+- A web page, Markdown, text or RTF file that is alone in a zip archive is read too.
+- Word files can now become RTF, PDF, EPUB, TXT, HTML and Markdown files as well as FB2 books, with all the settings.
+- The program reads its own HTML, Markdown, TXT and RTF files back with the same chapters, notes, title and authors. Its HTML files now also name the authors in the page's details.
+- In the window, **Files…** offers the new kinds of file (also «Комиксы» / comic books), the line under the buttons says what the chosen file can become, and every file except an FB2 book can become FB2 or any other format but its own. Russian versions of the new window texts and messages.
+
 ## [0.15.0]
 
 ### Added

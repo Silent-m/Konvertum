@@ -10,7 +10,7 @@ import re
 from xml.sax.saxutils import escape
 
 from fb2_epub import EpubWriter, attr, nested
-from fb2_to_docx import DEFAULT_FONT_SIZE, TOC_LABELS
+from fb2_to_docx import DEFAULT_FONT_SIZE, TOC_LABELS, full_name
 
 STYLE = """\
 body { max-width: 42em; margin: 2em auto; padding: 0 1em; line-height: 1.45; %FONT% }
@@ -108,9 +108,11 @@ class HtmlWriter(EpubWriter):
         style = (STYLE.replace("%FONT%", font).replace("%BREAKS%", breaks)
                  .replace("%LINKS%", BLUE_LINKS if self.options.blue_links else PLAIN_LINKS))
         lang = "" if self.lang == "und" else f" lang={attr(self.lang)}"
+        names = [n for n in map(full_name, self.details["authors"]) if n]
+        authors = f'<meta name="author" content={attr(", ".join(names))}>\n' if names else ""
         return (f"<!DOCTYPE html>\n<html{lang}>\n<head>\n<meta charset=\"utf-8\">\n"
                 '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
-                f"<title>{escape(self.details['title'] or 'Book')}</title>\n"
+                f"<title>{escape(self.details['title'] or 'Book')}</title>\n{authors}"
                 f"<style>\n{style}</style>\n</head>\n<body>\n{body}\n</body>\n</html>\n")
 
 

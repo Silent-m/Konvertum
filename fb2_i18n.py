@@ -104,9 +104,17 @@ RU = {
     "{title} – Readme": "{title} – Описание",
     "Cannot open the Readme: {error}": "Не удаётся открыть описание: {error}",
     "About {title}": "О программе {title}",
-    "Choose one or more FB2 files": "Выберите один или несколько файлов FB2",
+    "Choose one or more books or documents": "Выберите одну или несколько книг или документов",
     "FictionBook files": "Книги FictionBook",
-    "Books, Word files, EPUB and Kindle": "Книги, файлы Word, EPUB и Kindle",
+    "All books and documents": "Все книги и документы",
+    "Web pages": "Веб-страницы",
+    "Markdown files": "Файлы Markdown",
+    "Text files": "Текстовые файлы",
+    "RTF files": "Файлы RTF",
+    "Comic books": "Комиксы",
+    "Ready. A comic book can become an FB2 or EPUB book or a DOCX, RTF, PDF, TXT, HTML or Markdown file.":
+        "Готово к работе. Комикс можно конвертировать в книгу FB2 или EPUB или в файл DOCX, RTF, PDF, TXT, HTML "
+        "или Markdown.",
     "EPUB books": "Книги EPUB",
     "Kindle books": "Книги Kindle",
     "Ready. A Kindle book can become an FB2 or EPUB book or a DOCX, RTF, PDF, TXT, HTML or Markdown file.":
@@ -115,8 +123,22 @@ RU = {
     "Ready. An EPUB book can become an FB2 book or a DOCX, RTF, PDF, TXT, HTML or Markdown file.":
         "Готово к работе. Книгу EPUB можно конвертировать в книгу FB2 или в файл DOCX, RTF, PDF, TXT, HTML "
         "или Markdown.",
-    "Word files (become FB2 books)": "Файлы Word (станут книгами FB2)",
-    "Ready. A Word file becomes an FB2 book.": "Готово к работе. Файл Word станет книгой FB2.",
+    "Word files": "Файлы Word",
+    "Ready. A Word file can become an FB2 or EPUB book or an RTF, PDF, TXT, HTML or Markdown file.":
+        "Готово к работе. Файл Word можно конвертировать в книгу FB2 или EPUB или в файл RTF, PDF, TXT, HTML "
+        "или Markdown.",
+    "Ready. A web page can become an FB2 or EPUB book or a DOCX, RTF, PDF, TXT or Markdown file.":
+        "Готово к работе. Веб-страницу можно конвертировать в книгу FB2 или EPUB или в файл DOCX, RTF, PDF, "
+        "TXT или Markdown.",
+    "Ready. A Markdown file can become an FB2 or EPUB book or a DOCX, RTF, PDF, TXT or HTML file.":
+        "Готово к работе. Файл Markdown можно конвертировать в книгу FB2 или EPUB или в файл DOCX, RTF, PDF, "
+        "TXT или HTML.",
+    "Ready. A text file can become an FB2 or EPUB book or a DOCX, RTF, PDF, HTML or Markdown file.":
+        "Готово к работе. Текстовый файл можно конвертировать в книгу FB2 или EPUB или в файл DOCX, RTF, PDF, "
+        "HTML или Markdown.",
+    "Ready. An RTF file can become an FB2 or EPUB book or a DOCX, PDF, TXT, HTML or Markdown file.":
+        "Готово к работе. Файл RTF можно конвертировать в книгу FB2 или EPUB или в файл DOCX, PDF, TXT, HTML "
+        "или Markdown.",
     "FB2 book": "Книга FB2",
     "All files": "Все файлы",
     "Choose a folder with FB2 books (subfolders are included)":
@@ -241,8 +263,25 @@ ERRORS = [
      r"Or choose LibreOffice: --pdf-maker libreoffice \(in the window: Settings\)\.",
      "Для создания PDF нужен пакет ReportLab, а он не установлен (pip install reportlab). "
      "Или выберите LibreOffice: --pdf-maker libreoffice (в окне: «Настройки»)."),
-    (r"A Word file can only be converted to FB2; the result's name must end in \.fb2\.",
-     "Файл Word можно конвертировать только в FB2; имя результата должно оканчиваться на .fb2."),
+    (r"An? (Word file|web page|Markdown file|text file|RTF file|comic book) can be converted to (.+); the result's name "
+     r"must end in (.+)\.",
+     lambda m: f"{KINDS[m.group(1)][0].upper()}{KINDS[m.group(1)][1:]} можно конвертировать в {m.group(2).replace(' or ', ' или ')}; "
+               f"имя результата должно оканчиваться на {m.group(3).replace(' or ', ' или ')}."),
+    (r"(.+) is not a valid comic book: (.*)", r"\1 — повреждённый комикс: \2"),
+    (r"(.+) has no pictures to convert\.", r"\1 — в комиксе нет рисунков для конвертирования."),
+    (r"(.+) is not a valid (web page|Markdown file|text file|RTF file): (.*)",
+     lambda m: f"{m.group(1)} — повреждённый {KINDS[m.group(2)].replace('веб-страницу', 'файл веб-страницы')}: "
+               f"{m.group(3)}"),
+    (r"(.+) has no text to convert\.", r"\1 — в файле нет текста для конвертирования."),
+    (r"(.+) is not an RTF file\.", r"\1 — это не файл RTF."),
+    (r"(\d+) picture\(s\) are on the internet, not on this computer, so they were left out\.",
+     r"Рисунков в интернете, а не на этом компьютере: \1; они пропущены."),
+    (r"(\d+) picture\(s\) were not found next to the file, so they were left out: (.*)\.",
+     r"Рисунков не найдено рядом с файлом: \1; они пропущены: \2."),
+    (r"(\d+) picture\(s\) are in a format that cannot be converted \(such as SVG\), so they were left out\.",
+     r"Рисунков в формате, который нельзя конвертировать (например, SVG): \1; они пропущены."),
+    (r"Reading Markdown files needs the Markdown package, which is not installed \(pip install markdown\)\.",
+     "Для чтения файлов Markdown нужен пакет Markdown, а он не установлен (pip install markdown)."),
     (r"(.+) is not a valid Word file: (.*)", r"\1 — повреждённый файл Word: \2"),
     (r"(.+) is saved as \"Strict Open XML\", which cannot be read\. Open it in Word and save it as an "
      r"ordinary Word document \(\.docx\) first\.",
@@ -305,6 +344,9 @@ ERRORS = [
      "Часть книги (например, очень большая таблица) не помещается на страницу, поэтому PDF не создан. "
      "Выберите LibreOffice в «Настройках», чтобы создать PDF этой книги."),
 ]
+
+KINDS = {"Word file": "файл Word", "web page": "веб-страницу", "Markdown file": "файл Markdown",
+         "text file": "текстовый файл", "RTF file": "файл RTF", "comic book": "комикс"}
 
 language = "en"
 
