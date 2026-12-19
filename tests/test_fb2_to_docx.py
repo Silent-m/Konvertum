@@ -452,21 +452,21 @@ def test_russian_window_texts(monkeypatch):
             elif isinstance(arg, ast.Constant):
                 texts.add(arg.value)
     texts |= {"All", "Never", "Each chapter", "Chapters and level-2 headings", "Headings of levels 1 to 3",
-              "Same name as the book file", "Author folder, then the title", "Author - Title",
+              "Same base name as the input file", "Author folder, then the title", "Author - Title",
               "Series folder, then number and title", "war_and_peace.fb2 becomes war_and_peace.docx",
               "Font:", "Font size:", "Margins:", "Paper size:", "Standard (Calibri, headings Cambria)",
               "Narrow (1.5 cm)", "Normal (2 cm)", "Wide (2.5 cm)", "Very wide (3 cm)", "A4 (21 × 29.7 cm)",
               "A5 (14.8 × 21 cm)", "B5 (17.6 × 25 cm)", "US Letter (21.6 × 27.9 cm)",
               "Make EPUB files with:", "TXT file encoding:", "LibreOffice",
-              "EPUB line spacing:", "Standard", "1.5", "Double", "Left to the e-book reader",
-              "This program itself (no LibreOffice needed)", "UTF-8 (recommended)",
-              "UTF-8 with a signature, for old Windows programs", "Windows-1251 (Cyrillic, for old e-readers)",
-              "KOI8-R (old Russian)"}
+              "EPUB line spacing:", "Standard", "1.5", "Double", "Let the e-book reader decide",
+              "Konvertum", "UTF-8 (recommended)",
+              "UTF-8 with BOM (for older Windows programs)", "Windows-1251 (Cyrillic, for older e-book readers)",
+              "KOI8-R (legacy Russian encoding)"}
     missing = sorted(t for t in texts if t not in fb2_i18n.RU and t not in {"1", "2", "3"})
     assert not missing
     assert fb2_i18n.tr("Convert") == "Convert"  # English unless Russian is chosen
     monkeypatch.setattr(fb2_i18n, "language", "ru")
-    assert fb2_i18n.tr("Converting book {number} of {total}…", number=2, total=5) == "Конвертирование книги 2 из 5…"
+    assert fb2_i18n.tr("Converting file {number} of {total}…", number=2, total=5) == "Конвертирование файла 2 из 5…"
 
 
 @pytest.mark.parametrize("english, russian", [
@@ -1112,7 +1112,7 @@ def test_epub_on_the_command_line(tmp_path, monkeypatch):
     ("x.epub is copy-protected (DRM), so it cannot be read. Only EPUB books without copy protection can be "
      "converted.", "Книга x.epub защищена от копирования (DRM), поэтому её нельзя прочитать. Конвертировать "
      "можно только книги EPUB без защиты от копирования."),
-    ("x.epub is not a valid EPUB book: no list of contents", "x.epub — неправильная книга EPUB: no list of contents"),
+    ("x.epub is not a valid EPUB book: no list of contents", "x.epub — некорректная книга EPUB: no list of contents"),
     ('Page "a.xhtml" has errors; it was read as far as possible.',
      "На странице «a.xhtml» есть ошибки; она прочитана, насколько это возможно."),
 ])
@@ -1213,7 +1213,7 @@ def test_russian_pdf_messages(monkeypatch):
         "Шрифт «X» не найден на этом компьютере, поэтому использован Arial.")
     assert fb2_i18n.message("3 different characters are not in the font Arial, so they show as empty boxes "
                             "(for example: ぁあぃ).") == (
-        "Символов, которых нет в шрифте Arial, поэтому на их месте пустые квадратики: 3 (например: ぁあぃ).")
+        "В шрифте Arial отсутствуют некоторые символы (3), поэтому вместо них отображаются пустые квадратики. Например: ぁあぃ.")
 
 
 def test_builtin_pdf_huge_paragraph(tmp_path):

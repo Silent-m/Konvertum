@@ -150,7 +150,10 @@ def open_zip(source, name=None):
     """The zip archive source (a path or a file object), opened for reading after check_zip; each file
     inside is checked by check_ratio before it is unpacked. name labels the archive in messages."""
     check_zip(source, name)
-    return SafeZipFile(source, name)
+    try:
+        return SafeZipFile(source, name)
+    except UnicodeDecodeError:
+        raise zipfile.BadZipFile("the names of the files inside are damaged") from None
 
 
 def check_elements(data, label, counted=0, per_element=2):

@@ -10,6 +10,7 @@ import re
 from html import escape as html_escape
 from pathlib import Path
 
+import fb2_cancel
 from fb2_epub import EpubWriter, span_attr
 from fb2_to_docx import INFO_LABELS, TOC_LABELS, WEB_LINK, book_info, clean, find, full_name, local, plain_text
 
@@ -44,6 +45,11 @@ def slug(text, used):
     return name
 
 
+# Parts of a book that the Markdown file can give an anchor, so that links inside the book lead there.
+TARGET_BLOCKS = {"section", "title", "p", "subtitle", "text-author", "date", "image", "epigraph", "cite", "poem",
+                 "stanza", "annotation", "table"}
+
+
 class MarkdownWriter:
     def __init__(self, root, options, picture_folder):
         self.root = root
@@ -55,6 +61,8 @@ class MarkdownWriter:
         self.notes = {}  # FB2 id of a note: its footnote label
         self.toc = []  # (level, text, anchor)
         self.slugs = set()
+        self.targets = {}  # FB2 id that a link inside the book leads to: its anchor in the Markdown file
+        self.placed = set()
 
     # ---------- helpers ----------
     def blank(self):
@@ -116,6 +124,8 @@ class MarkdownWriter:
                 href = next((v for k, v in child.attrib.items() if local(k) == "href"), "") or ""
                 if href.startswith("#") and href[1:] in self.notes:
                     parts.append(f"<sup>{self.notes[href[1:]]}</sup>")
+                elif href.startswith("#") and href[1:] in self.targets:
+                    parts.append(f'<a href="#{self.targets[href[1:]]}">{self.html_inline(child)}</a>')
                 elif WEB_LINK.match(href) and not re.search(r"[\s<>]", href):
                     parts.append(f'<a href="{html_escape(href)}">{self.html_inline(child)}</a>')
                 else:
@@ -132,6 +142,8 @@ class MarkdownWriter:
         if href.startswith("#") and href[1:] in self.notes:
             return f"[^{self.notes[href[1:]]}]"
         text = self.inline(el)
+        if href.startswith("#") and href[1:] in self.targets and text.strip():
+            return f"[{text}](#{self.targets[href[1:]]})"
         if WEB_LINK.match(href) and not re.search(r"[\s<>]", href):
             return f"[{text}](<{href}>)"
         return text
@@ -157,7 +169,12 @@ class MarkdownWriter:
     def block(self, el, depth, prefix="", notes=False):
         parent = local(el.tag)
         for child in el:
+            fb2_cancel.check()
             tag = local(child.tag)
+            target = child.get("id")
+            if target in self.targets and target not in self.placed:
+                self.placed.add(target)  # a link inside the book leads here
+                self.add([f'<a id="{self.targets[target]}"></a>'], prefix)
             if tag == "section":
                 if notes and child.get("id") in self.notes:
                     self.note(child)
@@ -253,6 +270,28 @@ class MarkdownWriter:
         self.add([first] + [("    " + line) if line else "" for line in body[1:]])
 
     # ---------- the book ----------
+    def find_targets(self, bodies):
+        """The places that links inside the book lead to, other than notes, each with an anchor name
+        made only of letters, digits and hyphens, which every Markdown viewer accepts."""
+        wanted = {}
+        for body in bodies:
+            for a in body.iter():
+                if local(a.tag) != "a":
+                    continue
+                href = next((v for k, v in a.attrib.items() if local(k) == "href"), "") or ""
+                if href.startswith("#") and href[1:] and href[1:] not in self.notes:
+                    wanted.setdefault(href[1:], None)
+        used = set()
+        for body in bodies:
+            for el in body.iter():
+                target = el.get("id")
+                if target in wanted and target not in self.targets and local(el.tag) in TARGET_BLOCKS:
+                    name = "fb2-" + (re.sub(r"[^\w-]", "-", target, flags=re.A).strip("-") or "link")
+                    while name in used:
+                        name += "-x"
+                    used.add(name)
+                    self.targets[target] = name
+
     def find_notes(self, bodies):
         labels = set()
         for body in bodies[1:]:
@@ -294,6 +333,7 @@ class MarkdownWriter:
         self.lang = (lang_el.text or "").strip().lower()[:2] if lang_el is not None else ""
         bodies = [b for b in self.root if local(b.tag) == "body"]
         self.find_notes(bodies)
+        self.find_targets(bodies)
         info = find(self.root, "description", "title-info")
         cover = find(info, "coverpage")
         if cover is not None and self.options.title_page:
@@ -331,7 +371,12 @@ class MarkdownWriter:
             self.lines[at:at] = lines + [""]
         while self.lines and not self.lines[-1]:
             self.lines.pop()
-        return "\n".join(self.lines) + "\n"
+        text = "\n".join(self.lines) + "\n"
+        for target, name in self.targets.items():
+            if target not in self.placed:  # a place the Markdown file has no anchor for: plain text, no link
+                text = re.sub(r"\[((?:\\.|[^\]\\])*)\]\(#" + re.escape(name) + r"\)", r"\1", text)
+                text = re.sub(r'<a href="#' + re.escape(name) + r'">(.*?)</a>', r"\1", text, flags=re.S)
+        return text
 
 
 class _Only(list):

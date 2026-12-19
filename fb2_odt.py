@@ -11,6 +11,7 @@ import re
 import zipfile
 from xml.sax.saxutils import escape, quoteattr
 
+import fb2_cancel
 from fb2_rtf import EMU_PER_TWIP, R, W, A, WP, RtfWriter, on, only_page_break, png_size
 
 TWIPS_PER_CM = 567
@@ -566,6 +567,7 @@ class OdtWriter(RtfWriter):
         toc = None  # the paragraphs of the table of contents while they are written
         last_style = None
         for el in self.doc.element.body:
+            fb2_cancel.check()
             if el.tag == W + "p":
                 if toc is None and is_toc_start(el):
                     # Word's TOC field becomes an ODF table of contents, with its heading as the title.

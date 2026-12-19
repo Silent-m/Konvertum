@@ -27,6 +27,7 @@ import string
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
 import zlib
 import xml.etree.ElementTree as ET
@@ -42,9 +43,12 @@ from docx.oxml.ns import nsdecls, qn
 from docx.shared import Cm, Inches, RGBColor
 from docx.text.paragraph import Paragraph
 
+import fb2_cancel
+from fb2_cancel import Cancelled  # noqa: F401 (the window takes it from here)
+from fb2_lang import XML_LANG, passages
 from zip_limits import TooManyElements, check_elements, check_tree, open_zip
 
-__version__ = "0.19.1"
+__version__ = "0.19.2"
 __date__ = "2026-12-19"  # the release date of this version, shown in the About window and by --version
 MONTHS = ("January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
           "November", "December")
@@ -178,6 +182,13 @@ def find(el, *path):
             return None
         el = next((c for c in el if local(c.tag) == name), None)
     return el
+
+
+def own_lang(el):
+    """The language that the book marks on el (xml:lang), as a bare code such as "fr", or None."""
+    code = el.get(XML_LANG) if hasattr(el, "get") else None
+    code = (code or "").strip().split("-")[0].split("_")[0].lower()
+    return code if re.fullmatch(r"[a-z]{2,3}", code) else None
 
 
 def word_lang(code):
@@ -406,6 +417,9 @@ class Converter:
                     if local(sec.tag) == "section" and sec.get("id"):
                         self.notes.setdefault(sec.get("id"), sec)
         self.used_notes = set()
+        self.notes_at_end = not footnotes  # then note links lead to the notes, kept at the end of the book
+        self.end_notes = set() if footnotes else {sec.get("id") for body in self.bodies[1:] for sec in body.iter()
+                                                  if local(sec.tag) == "section" and sec.get("id")}
         # Places in the book that its own links lead to (not notes, which become footnotes): each gets a
         # bookmark, and the link leads to it, as links between chapters do in EPUB books and web pages.
         here = {el.get("id") for body in self.bodies[:1 if footnotes else None] for el in body.iter()
@@ -414,7 +428,7 @@ class Converter:
         for body in self.bodies:
             for a in body.iter():
                 href = get_href(a) if local(a.tag) == "a" else None
-                if href and a.get("type") != "note" and href in here and href not in targets \
+                if href and (a.get("type") != "note" or not footnotes) and href in here and href not in targets \
                         and (get_href_raw(a) or "").startswith("#"):
                     targets.append(href)
         self.anchors = {target: f"_Fb2Link_{n}" for n, target in enumerate(targets, 1)}
@@ -426,6 +440,7 @@ class Converter:
         self.in_main_body = False
         self.toc_anchors = []  # bookmark names for the chapter headings still to come
         self.lang = None
+        self.lang_marks = []  # languages that the book marks on the parts being written (xml:lang)
         width, height = PAPER_SIZES[options.paper]
         self.page_width, self.page_height, self.margin = Cm(width), Cm(height), Cm(options.margins)
         self.max_image_width = self.page_width - 2 * self.margin
@@ -679,9 +694,26 @@ class Converter:
 
     # ---------- inline content ----------
     def put(self, par, text, fmt):
+        """Add text to par as runs formatted as fmt says. A passage in another language than the
+        book's, as the book marks it or as fb2_lang finds it, is marked with its own language."""
         text = clean(text)
         if not text:
             return
+        book = (self.lang or "").split("-")[0].lower()
+        marked = self.lang_marks[-1] if self.lang_marks else None
+        if marked:
+            self.put_run(par, text, fmt, None if marked == book else marked)
+            return
+        at = 0
+        for start, end, code in passages(text, self.lang):
+            if start > at:
+                self.put_run(par, text[at:start], fmt)
+            self.put_run(par, text[start:end], fmt, code)
+            at = end
+        if at < len(text):
+            self.put_run(par, text[at:], fmt)
+
+    def put_run(self, par, text, fmt, lang=None):
         run = par.add_run()
         if "\xad" in text:  # soft hyphens become Word's own optional hyphens
             for n, piece in enumerate(text.split("\xad")):
@@ -713,8 +745,22 @@ class Converter:
         if "link" in fmt:  # a web link looks as Word shows one: blue and underlined
             run.font.color.rgb = LINK_COLOR
             run.font.underline = True
+        if lang:
+            mark = OxmlElement("w:lang")
+            mark.set(qn("w:val"), word_lang(lang))
+            run._r.get_or_add_rPr().append(mark)
 
     def add_runs(self, par, el, fmt=frozenset()):
+        own = own_lang(el)
+        if own:
+            self.lang_marks.append(own)
+        try:
+            self.add_runs_of(par, el, fmt)
+        finally:
+            if own:
+                self.lang_marks.pop()
+
+    def add_runs_of(self, par, el, fmt):
         if el.text:
             self.put(par, el.text, fmt)
         for child in el:
@@ -727,8 +773,11 @@ class Converter:
                 pass  # the link text, such as [1], is replaced by Word's footnote number
             elif tag == "a" and not self.is_note(child) and not self.in_link and web_address(get_href(child)):
                 self.web_link(par, child, fmt)
-            elif tag == "a" and not self.is_note(child) and not self.in_link and get_href(child) in self.links:
-                self.web_link(par, child, fmt, anchor=self.links[get_href(child)])
+            elif tag == "a" and (not self.is_note(child) or self.notes_at_end) and not self.in_link \
+                    and get_href(child) in self.links:  # a note link leads to the note at the end, raised as before
+                note = self.is_note(child) or get_href(child) in self.end_notes
+                self.web_link(par, child, fmt | {"superscript"} if note else fmt,
+                              anchor=self.links[get_href(child)])
             else:
                 new_fmt = fmt
                 if tag in INLINE_TAGS:
@@ -831,7 +880,18 @@ class Converter:
 
     def block(self, el, depth, style=None, headings=True):
         """Add the children of el. Section titles become headings only if headings is True."""
+        own = own_lang(el)
+        if own:
+            self.lang_marks.append(own)
+        try:
+            self.block_of(el, depth, style, headings)
+        finally:
+            if own:
+                self.lang_marks.pop()
+
+    def block_of(self, el, depth, style, headings):
         for child in el:
+            fb2_cancel.check()
             tag = local(child.tag)
             if child.get("id") in self.anchors and self.target is None:  # once, should the id be given twice
                 self.waiting_anchors.append(self.anchors.pop(child.get("id")))
@@ -1065,11 +1125,6 @@ def table_layout(rows):
     cols = max((c + 1 for _, _, c, _, _ in places), default=1)
     places = [(cell_el, r, c, rowspan, min(colspan, cols - c)) for cell_el, r, c, rowspan, colspan in places]
     return places, cols
-
-
-class Cancelled(BaseException):
-    """Raised in the thread of a conversion when the user presses Cancel in the window. It is not an
-    Exception, so no "except Exception" on the way takes it for a failed book."""
 
 
 class ConversionError(Exception):
@@ -1522,10 +1577,66 @@ def default_output(src, fmt=None):
                          + "." + fmt)
 
 
+REGISTRY_PLACES = (  # (key, value) where Windows records LibreOffice's install; "" is the key's own value
+    (r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\soffice.exe", ""),
+    (r"SOFTWARE\LibreOffice\UNO\InstallPath", ""),
+    (r"SOFTWARE\WOW6432Node\LibreOffice\UNO\InstallPath", ""),
+)
+
+
+def registry_soffice():
+    """LibreOffice's program as recorded in the Windows registry (for the whole computer or only for
+    this user), for installs outside the usual folders; None elsewhere or if nothing is recorded."""
+    try:
+        import winreg
+    except ImportError:
+        return None
+    for root in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+        for key, value in REGISTRY_PLACES:
+            try:
+                with winreg.OpenKey(root, key) as handle:
+                    recorded = winreg.QueryValueEx(handle, value)[0]
+            except OSError:
+                continue
+            if not isinstance(recorded, str) or not recorded.strip():
+                continue
+            path = Path(os.path.expandvars(recorded.strip().strip('"')))
+            if path.is_dir():
+                path = path / "soffice.exe"
+            if path.name.lower() == "soffice.exe" and path.is_absolute() and path.is_file():
+                return str(path)
+    return None
+
+
+def run_stoppable(cmd, env, timeout):
+    """Run another program (LibreOffice) and return its finished process, with its output as text.
+    Cancel stops it at once: the program is ended and Cancelled is raised."""
+    process = subprocess.Popen(
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace", env=env,
+        stdin=subprocess.DEVNULL,  # a windowed .exe has no stdin
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    deadline = time.monotonic() + timeout
+    try:
+        while True:
+            try:
+                out, err = process.communicate(timeout=0.25)
+                return subprocess.CompletedProcess(cmd, process.returncode, out, err)
+            except subprocess.TimeoutExpired:
+                fb2_cancel.check()
+                if time.monotonic() > deadline:
+                    raise subprocess.TimeoutExpired(cmd, timeout) from None
+    except BaseException:
+        process.kill()
+        process.communicate()
+        raise
+
+
 def find_soffice():
-    """LibreOffice's program: first in the usual install folders, then in the folders of the PATH.
-    The current folder is never searched (Windows would otherwise look there first), so a program
-    named soffice that happens to lie next to the books is never started."""
+    """LibreOffice's program: first in the usual install folders, then where Windows records its
+    install, then in the folders of the PATH. The current folder is never searched (Windows would
+    otherwise look there first), so a program named soffice that happens to lie next to the books is
+    never started."""
     for path in (
         r"C:\Program Files\LibreOffice\program\soffice.exe",
         r"C:\Program Files (x86)\LibreOffice\program\soffice.exe",
@@ -1533,6 +1644,9 @@ def find_soffice():
     ):
         if Path(path).is_file():
             return path
+    recorded = registry_soffice()
+    if recorded:
+        return recorded
     folders = [d for d in os.environ.get("PATH", "").split(os.pathsep) if d and os.path.isabs(d)]
     names = ("soffice.exe", "soffice.com") if os.name == "nt" else ("soffice", "libreoffice")
     for name in names:
@@ -1732,11 +1846,39 @@ def convert_file(src, out, footnotes=True, toc=True, report=None, options=None, 
     finally:
         if remove_part(part):
             IN_PROGRESS.discard(part)
+    if report is not None:
+        report.extend(leftover_notes(out.parent))
     return out
 
 
 IN_PROGRESS = set()  # temporary names of results being written, for clearing up after Cancel
 WORK_PREFIX = "~konvertum-"  # the folders of unfinished results
+LEFTOVER_AGE = 600  # seconds: a work folder untouched for this long belongs to no running conversion
+NOTED_LEFTOVERS = set()  # leftover work folders already named, so a batch names each only once
+
+
+def leftover_notes(folder):
+    """Notes about work folders that an unfinished conversion (a power cut, a crash) left in folder.
+    Such a folder may hold an earlier version of a result, so it is named, never removed."""
+    notes = []
+    try:
+        found = sorted(p for p in Path(folder).iterdir() if p.name.startswith(WORK_PREFIX))
+    except OSError:
+        return notes
+    for work in found:
+        try:
+            if not work.is_dir() or work.is_symlink() or time.time() - work.stat().st_mtime < LEFTOVER_AGE:
+                continue
+        except OSError:
+            continue
+        key = str(work.resolve())
+        if key in NOTED_LEFTOVERS:
+            continue
+        NOTED_LEFTOVERS.add(key)
+        notes.append(f'An unfinished conversion (for example during a power cut) left the folder "{work.name}" '
+                     f'in {work.parent}. It may hold an earlier version of a result: look inside, keep what you '
+                     f'need, then delete the folder.')
+    return notes
 
 
 def is_junction(path):
@@ -1929,11 +2071,7 @@ def write_result(src, out, options, report, root, final=None):
             else:
                 del env["LD_LIBRARY_PATH"]
         try:
-            result = subprocess.run(
-                cmd, capture_output=True, text=True, errors="replace", timeout=300, env=env,
-                stdin=subprocess.DEVNULL,  # a windowed .exe has no stdin
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
+            result = run_stoppable(cmd, env, timeout=300)
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise ConversionError(f"LibreOffice failed: {exc}") from exc
         produced = Path(tmp) / f"book.{fmt}"
@@ -2089,6 +2227,7 @@ def convert_many(plan, options=None, replace=True, progress=None, outcome=None):
     when the conversion is cancelled half way."""
     done, skipped, failed = outcome if outcome is not None else ([], [], [])
     for i, (src, out, error) in enumerate(plan):
+        fb2_cancel.check()
         if progress:
             progress(i, len(plan), src)
         if out is None:
@@ -2105,6 +2244,14 @@ def convert_many(plan, options=None, replace=True, progress=None, outcome=None):
         except Exception as exc:  # an unforeseen fault in one book must not stop the others
             failed.append((src, f"{src_name(src)} could not be converted ({type(exc).__name__}: {exc})."))
     return done, skipped, failed
+
+
+def batch_notes(done):
+    """Notes about leftover work folders in the folders of the results done by convert_many."""
+    notes = []
+    for folder in sorted({Path(out).parent for _, out in done}):
+        notes += leftover_notes(folder)
+    return notes
 
 
 def src_name(src):
@@ -2224,6 +2371,8 @@ def main():
         print(f"Kept existing {out}")
     for src, message in failed:
         print(f"Failed {src}: {message}", file=sys.stderr)
+    for note in batch_notes(done):
+        print(f"Warning: {note}", file=sys.stderr)
     print(f"{len(done)} converted, {len(skipped)} kept, {len(failed)} failed.", file=sys.stderr)
     if failed:
         sys.exit(1)

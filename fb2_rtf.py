@@ -11,6 +11,7 @@ import struct
 
 from docx.opc.constants import RELATIONSHIP_TYPE as RT
 
+import fb2_cancel
 from fb2_to_docx import web_address
 
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
@@ -575,6 +576,7 @@ class RtfWriter:
         out = []
         held = None  # a paragraph that holds only a page break
         for el in self.doc.element.body:
+            fb2_cancel.check()
             if el.tag == W + "p":
                 if held is not None:  # the next page starts with this paragraph, without an empty line
                     self.paragraph(el, out, new_page=True)

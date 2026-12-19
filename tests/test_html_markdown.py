@@ -215,7 +215,7 @@ def test_window_texts_in_russian():
     import fb2_i18n
     source = (Path(m.__file__).parent / "fb2_gui.py").read_text(encoding="utf-8")
     for key in ("Cancel", "Cancelling…", "Cancelled. Nothing was saved.", "Markdown text",
-                "Cancelled: {done} converted, {kept} kept, {failed} failed, {left} not converted.",
-                "The conversion was cancelled. Books not converted: {count}."):
+                "Cancelled: {done} converted, {kept} kept, {failed} failed, {left} left unprocessed.",
+                "The conversion was cancelled. Files left unprocessed: {count}."):
         assert key in fb2_i18n.RU and f'"{key}"' in source, key
     assert re.search(r"HTML or Markdown file", source)

@@ -18,6 +18,7 @@ from urllib.parse import unquote, urlsplit
 
 from lxml import etree
 
+import fb2_cancel
 from zip_limits import ZipTooLarge, check_elements, open_zip
 from docx_to_fb2 import (
     FB, HREF, KEPT_PICTURES, NOTES_TITLES, XLINK, Book, Inline, fb, fix_section, local, strip_unused_ids)
@@ -87,6 +88,30 @@ def tag(el):
 
 def words(value):
     return set((value or "").lower().split())
+
+
+# What a class name says a part of a page is, as publishing tools name them: "poem", "poem1",
+# "stih", "verse-line", "epigraph2", "citation", "subtitle1", "text-author"... (\b and digits allowed).
+ROLES = (
+    ("poem", re.compile(r"^(poem|poema|poetry|verses?|stihi?|stikhi?|stix|stihotvorenie)([-_]?\d+)?$")),
+    ("stanza", re.compile(r"^(stanza|strofa|strophe)([-_]?\d+)?$")),
+    ("v", re.compile(r"^(v|verse[-_]?line|poem[-_]?line|line[-_]?of[-_]?verse|stih[-_]?line|stroka)([-_]?\d+)?$")),
+    ("epigraph", re.compile(r"^(epigraph|epigraf|epigraphe)([-_]?\w+)?$")),
+    ("cite", re.compile(r"^(cite|citation|citata|quote|quotation|blockquote|zitat)([-_]?\d+)?$")),
+    ("subtitle", re.compile(r"^(subtitle|sub[-_]?title|subhead(ing)?|podzagolovok)([-_]?\d+)?$")),
+    ("text-author", re.compile(r"^(text[-_]?author|signature|epigraph[-_]?author|poem[-_]?author|cite[-_]?author)"
+                               r"([-_]?\d+)?$")),
+)
+
+
+def roles(value):
+    """The parts that the class names in value stand for (see ROLES)."""
+    found = set()
+    for name in words(value):
+        for role, pattern in ROLES:
+            if pattern.match(name):
+                found.add(role)
+    return found
 
 
 def style_value(el, prop):
@@ -708,10 +733,17 @@ class Epub:
         if (el.text or "").strip():
             run = self.new_inline()
             run.text(self.clean(el.text))
+        verses = self.verse_runs(el) if not ctx.get("cite") else {}
         for child in el:
             name = tag(child)
             if child in self.consumed:
                 pass
+            elif child in verses:  # the first of lines of verse that are not inside a poem
+                flush()
+                poem = self.poem(verses[child], page)
+                if poem is not None:
+                    items.append(("poem", poem))
+                self.consumed.update(verses[child])
             elif name in BLOCKS or name in ("img", "svg") and self.standalone(child):
                 flush()
                 items += self.block(child, page, ctx)
@@ -725,6 +757,28 @@ class Epub:
                 run.text(self.clean(child.tail))
         flush()
         return items
+
+    def verse_runs(self, el):
+        """Lines of verse that a page gives one by one, each a paragraph marked as a line of verse
+        (class "v" and the like), not inside a block marked as a poem: {first line: [lines]}. Lines
+        come together as one poem; an empty paragraph or one marked as a stanza between them starts a
+        new stanza."""
+        runs, current = {}, None
+        for child in el:
+            if not isinstance(child.tag, str):
+                continue
+            if tag(child) in ("p", "div") and "v" in roles(child.get("class")):
+                if current is None:
+                    current = [child]
+                    runs[child] = current
+                else:
+                    current.append(child)
+            elif tag(child) in ("p", "div", "br") and current is not None and not "".join(child.itertext()).strip():
+                current.append(child)  # an empty line between stanzas
+            else:
+                current = None
+        return {first: lines for first, lines in runs.items() if sum(1 for line in lines if
+                                                                    "v" in roles(line.get("class"))) >= 2}
 
     def standalone(self, el):
         parent = el.getparent()
@@ -745,7 +799,7 @@ class Epub:
 
     def alignment(self, el):
         align = (el.get("align") or self.style(el, "text-align")).lower()
-        cls = words(el.get("class"))
+        cls = words(el.get("class")) | roles(el.get("class"))
         if align in ("right", "end") or cls & {"right", "text-author", "author", "signature", "align-right", "sign"}:
             return "right"
         return align
@@ -754,7 +808,7 @@ class Epub:
         name = tag(el)
         if el.get("id") and (page, el.get("id")) in self.targets:
             self.pending_anchors.append(self.fb2_id((page, el.get("id"))))
-        cls = words(el.get("class")) | words(attr(el, "type"))
+        cls = words(el.get("class")) | words(attr(el, "type")) | roles(el.get("class"))
         if name in ("nav",) and ({"toc", "landmarks", "page-list"} & words(attr(el, "type"))):
             return []
         if name in HEADINGS:
@@ -822,7 +876,7 @@ class Epub:
 
         for child in el:
             name = tag(child)
-            cls = words(child.get("class"))
+            cls = words(child.get("class")) | roles(child.get("class"))
             if not name or name in SKIPPED:
                 continue
             if name in HEADINGS or cls & {"poem-title", "title"} or any("title" in c for c in cls):
@@ -1007,6 +1061,7 @@ class Epub:
         cover_name = next((n for n, m, p in self.manifest.values() if "cover-image" in p), cover_name)
         pages = self.pages = {}
         for name in self.spine:
+            fb2_cancel.check()
             if name == self.nav_name and len(self.spine) > 1:
                 continue
             try:

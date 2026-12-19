@@ -1,5 +1,6 @@
 """Checks for damaged or hostile book files."""
 import sys
+import types
 import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
@@ -285,3 +286,69 @@ def test_settings_file_is_never_left_half_written(tmp_path, monkeypatch):
     monkeypatch.setenv("APPDATA", str(tmp_path))
     assert fb2_i18n.save_settings(font="Times New Roman")
     assert fb2_i18n.load_settings()["font"] == "Times New Roman"
+
+
+def test_libreoffice_is_found_where_windows_records_its_install(tmp_path, monkeypatch):
+    folder = tmp_path / "Office" / "program"
+    folder.mkdir(parents=True)
+    (folder / "soffice.exe").write_text("")
+    records = {("HKCU", r"SOFTWARE\LibreOffice\UNO\InstallPath"): str(folder)}
+
+    class Key:
+        def __init__(self, root, key):
+            if (root, key) not in records:
+                raise OSError("no such key")
+            self.value = records[(root, key)]
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    fake = types.SimpleNamespace(HKEY_LOCAL_MACHINE="HKLM", HKEY_CURRENT_USER="HKCU", OpenKey=Key,
+                                 QueryValueEx=lambda key, name: (key.value, 1))
+    monkeypatch.setitem(sys.modules, "winreg", fake)
+    assert m.registry_soffice() == str(folder / "soffice.exe")
+    records[("HKCU", r"SOFTWARE\LibreOffice\UNO\InstallPath")] = str(tmp_path / "gone")
+    assert m.registry_soffice() is None  # a recorded install that was removed is not used
+
+
+def test_a_leftover_work_folder_is_named_once(tmp_path, monkeypatch):
+    import fb2_i18n
+    monkeypatch.setattr(m, "NOTED_LEFTOVERS", set())
+    src = tmp_path / "a.fb2"
+    src.write_text(FB2.format("<p>Text</p>"), encoding="utf-8")
+    left = tmp_path / "~konvertum-abc123"
+    left.mkdir()
+    (left / "earlier.docx").write_text("x")
+    old = m.time.time() - 3600
+    m.os.utime(left, (old, old))
+    fresh = tmp_path / "~konvertum-now456"  # may belong to a conversion that is running
+    fresh.mkdir()
+    report = []
+    m.convert_file(src, tmp_path / "a.txt", report=report)
+    assert len(report) == 1 and '"~konvertum-abc123"' in report[0] and "now456" not in report[0]
+    assert left.exists() and fresh.exists()  # named, never removed
+    report = []
+    m.convert_file(src, tmp_path / "b.txt", report=report)
+    assert report == []
+    monkeypatch.setattr(fb2_i18n, "language", "ru")
+    assert fb2_i18n.message(f'An unfinished conversion (for example during a power cut) left the folder '
+                            f'"~konvertum-abc" in {tmp_path}. It may hold an earlier version of a result: look '
+                            f'inside, keep what you need, then delete the folder.').startswith(
+        "Незавершённое конвертирование (например, при отключении питания) оставило папку «~konvertum-abc»")
+
+
+def test_a_leftover_work_folder_is_named_after_many_books(tmp_path, monkeypatch):
+    monkeypatch.setattr(m, "NOTED_LEFTOVERS", set())
+    for name in ("a", "b"):
+        (tmp_path / f"{name}.fb2").write_text(FB2.format("<p>Text</p>"), encoding="utf-8")
+    out = tmp_path / "out"
+    left = out / "~konvertum-xyz"
+    left.mkdir(parents=True)
+    old = m.time.time() - 3600
+    m.os.utime(left, (old, old))
+    done, _, _ = m.convert_many(m.plan_batch(m.find_books([tmp_path]), out, "txt"))
+    notes = m.batch_notes(done)
+    assert len(done) == 2 and len(notes) == 1 and "~konvertum-xyz" in notes[0]

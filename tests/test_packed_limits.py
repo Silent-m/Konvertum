@@ -190,18 +190,18 @@ def test_text_file_is_counted_after_it_is_read(tmp_path, small_limit):
 @pytest.mark.parametrize("english,russian", [
     ("Cannot read a.zip: b.fb2 inside a.zip unpacks to far more than its size, so it was refused for safety.",
      "Не удаётся прочитать a.zip: b.fb2 внутри a.zip при распаковке во много раз больше своего размера, "
-     "поэтому ради безопасности он не открыт."),
+     "поэтому он отклонён из соображений безопасности."),
     ("x.fb2 has too many elements (paragraphs, italics, notes and the like: more than 1,000,000), "
      "so it was refused for safety.",
      "x.fb2 содержит слишком много элементов (абзацев, выделений, сносок и т. п.: больше 1\u202f000\u202f000), "
-     "поэтому ради безопасности он не конвертирован."),
+     "поэтому он отклонён из соображений безопасности."),
     ("x.epub lists too many files inside (200,000; at most 100,000 can be read), so it was not opened, for safety",
      "x.epub содержит слишком много файлов (200\u202f000; прочитать можно не больше 100\u202f000), "
-     "поэтому ради безопасности он не открыт"),
+     "поэтому он отклонён из соображений безопасности"),
     ('Page "p.xhtml" unpacks to far more than its size, so it was left out for safety.',
-     "Страница «p.xhtml» при распаковке во много раз больше своего размера, поэтому пропущена ради безопасности."),
+     "Страница «p.xhtml» при распаковке во много раз больше своего размера, поэтому пропущена из соображений безопасности."),
     ('Picture "a.png" unpacks to far more than its size, so it was left out for safety.',
-     "Рисунок «a.png» при распаковке во много раз больше своего размера, поэтому пропущен ради безопасности."),
+     "Рисунок «a.png» при распаковке во много раз больше своего размера, поэтому пропущен из соображений безопасности."),
 ])
 def test_messages_in_russian(monkeypatch, english, russian):
     monkeypatch.setattr(fb2_i18n, "language", "ru")

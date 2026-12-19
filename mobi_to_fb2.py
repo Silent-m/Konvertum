@@ -18,6 +18,7 @@ from pathlib import Path
 
 from lxml import etree, html as lxml_html
 
+import fb2_cancel
 from epub_to_fb2 import EpubError, epub_book
 from zip_limits import check_elements
 
@@ -403,6 +404,7 @@ class Mobi:
                 return data
         parts, total, damaged = [], 0, 0
         for i in range(1, h["text_records"] + 1):
+            fb2_cancel.check()
             rec = self.record(i)
             rec = rec[:len(rec) - trailing_size(rec, h["extra"])] if h["extra"] else rec
             try:

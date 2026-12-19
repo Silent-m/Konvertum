@@ -4,6 +4,23 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses [Semantic Versioning](https://semver.org/).
 
+## [0.19.2] - 2026-12-19
+
+### Added
+- Passages in another language than the book's, such as the French in *War and Peace*, are marked with their own language in DOCX, ODT, RTF, EPUB and HTML files, so Word, LibreOffice and e-book readers hyphenate them and check their spelling in that language. The language is taken from the book's own marks (`xml:lang`), or else found from the words when it is clear; names and single words are left as they are.
+- Markdown files: links inside the book (such as "see chapter 2") lead to the place they name.
+- DOCX, ODT and RTF files with notes kept at the end (no footnotes): note links are clickable and lead to the note.
+- LibreOffice is also found where Windows records its installation, so an installation outside the usual folders is found without changing the PATH.
+- If a temporary "~konvertum-…" folder was left behind in a result folder (for example after a power cut), the next conversion into that folder says so. It may hold an earlier version of a result, so it is never removed by the program.
+- EPUB books: poems, stanzas, lines of verse, epigraphs, quotes, subtitles and signatures are also recognised by other names that publishing tools give their styles, such as `poem1`, `stihi`, `epigraph2`, `citation` or `subtitle1`, and lines of verse given one by one become one poem.
+
+### Changed
+- Cancel asks the conversion to stop, and it stops at its next page, paragraph or picture. Only a conversion that has not stopped after two seconds, because it is inside one long step, is stopped from outside as before. LibreOffice is stopped at once.
+- Window wording, in English and in Russian: "Input files", "Output file", "Konvertum" as the maker of RTF, PDF and EPUB files, "Let the e-book reader decide", "What to look for in a folder", "UTF-8 with BOM", "Same base name as the input file", "Make table-of-contents links blue and underlined", file thumbnails in Windows Explorer, and messages that count files rather than books. In Russian also «Размер бумаги», «Руководство» for the Readme, «отклонён из соображений безопасности», «некорректная книга» and a clearer message about characters missing from a PDF font.
+
+### Fixed
+- A zip archive whose file names say they are UTF-8 but are not is refused with a clear message instead of stopping the program with an error.
+
 ## [0.19.1] - 2026-12-19
 
 ### Fixed

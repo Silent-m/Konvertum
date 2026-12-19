@@ -16,20 +16,20 @@ RU = {
     # main window and menus
     "Settings": "Настройки",
     "Help": "Справка",
-    "Readme": "Описание",
+    "Readme": "Руководство",
     "About": "О программе",
-    "Input:": "Книга:",
+    "Input files:": "Входные файлы:",
     "Files…": "Файлы…",
     "Folder…": "Папка…",
     "Format:": "Формат:",
-    "Output:": "Результат:",
-    "Output folder:": "Папка результатов:",
+    "Output file:": "Выходной файл:",
+    "Output folder:": "Выходная папка:",
     "Save as…": "Сохранить как…",
     "Choose…": "Выбрать…",
     "Convert": "Конвертировать",
     # settings window
     "{title} – Settings": "{title} – Настройки",
-    "The converted book": "Конвертированная книга",
+    "Output file": "Выходной файл",
     "Levels in the table of contents:": "Уровней в оглавлении:",
     "Start on a new page:": "Начинать с новой страницы:",
     "All": "Все",
@@ -39,16 +39,16 @@ RU = {
     "Headings of levels 1 to 3": "Заголовки уровней 1–3",
     "Leave out pictures": "Не включать рисунки",
     "Leave out the cover and the title page": "Не включать обложку и титульную страницу",
-    "Table of contents links in blue, underlined": "Ссылки в оглавлении синие и подчёркнутые",
+    "Make table-of-contents links blue and underlined": "Выделять ссылки в оглавлении синим цветом и подчёркиванием",
     "Add a page about the book: annotation, series, translator, publisher":
         "Добавить страницу о книге: аннотация, серия, переводчик, издательство",
-    "Show the cover as the file's picture in Windows Explorer (DOCX only)":
-        "Показывать обложку как эскиз файла в Проводнике Windows (только DOCX)",
+    "Show the cover as the file thumbnail in Windows Explorer (DOCX only)":
+        "Показывать обложку в виде миниатюры файла в Проводнике Windows (только DOCX)",
     "Page and text": "Страница и текст",
     "Font:": "Шрифт:",
     "Font size:": "Размер шрифта:",
     "Margins:": "Поля:",
-    "Paper size:": "Формат:",
+    "Paper size:": "Размер бумаги:",
     "Standard (Calibri, headings Cambria)": "Стандартный (Calibri, заголовки Cambria)",
     "Narrow (1.5 cm)": "Узкие (1,5 см)",
     "Normal (2 cm)": "Обычные (2 см)",
@@ -67,35 +67,35 @@ RU = {
     "Standard": "Стандартный",
     "1.5": "1,5",
     "Double": "Двойной",
-    "Left to the e-book reader": "На выбор читалки",
+    "Let the e-book reader decide": "По выбору программы для чтения",
     "LibreOffice": "LibreOffice",
-    "This program itself (no LibreOffice needed)": "Этой программой (LibreOffice не нужен)",
+    "Konvertum": "Konvertum",
     "UTF-8 (recommended)": "UTF-8 (рекомендуется)",
-    "UTF-8 with a signature, for old Windows programs": "UTF-8 с BOM, для старых программ Windows",
-    "Windows-1251 (Cyrillic, for old e-readers)": "Windows-1251 (кириллица, для старых читалок)",
-    "KOI8-R (old Russian)": "KOI8-R (старая русская)",
+    "UTF-8 with BOM (for older Windows programs)": "UTF-8 с BOM (для старых программ Windows)",
+    "Windows-1251 (Cyrillic, for older e-book readers)": "Windows-1251 (кириллица, для старых программ для чтения электронных книг)",
+    "KOI8-R (legacy Russian encoding)": "KOI8-R (устаревшая русская кодировка)",
     "UTF-16": "UTF-16",
     "Making EPUB files with LibreOffice is chosen in Settings, but LibreOffice is not "
     "installed on this computer.\n\nUse this program's own EPUB maker instead? "
     "It needs no LibreOffice.":
-        "В Настройках выбрано создавать EPUB с помощью LibreOffice, но LibreOffice на этом "
+        "В настройках выбрано создавать EPUB с помощью LibreOffice, но LibreOffice на этом "
         "компьютере не установлен.\n\nСоздавать EPUB самой программой? LibreOffice для этого не нужен.",
     "Making PDF files with LibreOffice is chosen in Settings, but LibreOffice is not "
     "installed on this computer.\n\nUse this program's own PDF maker instead? "
     "It needs no LibreOffice.":
-        "В Настройках выбрано создавать PDF с помощью LibreOffice, но LibreOffice на этом "
+        "В настройках выбрано создавать PDF с помощью LibreOffice, но LibreOffice на этом "
         "компьютере не установлен.\n\nСоздавать PDF самой программой? LibreOffice для этого не нужен.",
     "Making RTF files with LibreOffice is chosen in Settings, but LibreOffice is not "
     "installed on this computer.\n\nUse this program's own RTF maker instead? "
     "It needs no LibreOffice.":
-        "В Настройках выбрано создавать RTF с помощью LibreOffice, но LibreOffice на этом "
+        "В настройках выбрано создавать RTF с помощью LibreOffice, но LibreOffice на этом "
         "компьютере не установлен.\n\nСоздавать RTF самой программой? LibreOffice для этого не нужен.",
-    "When converting many books at once": "При конвертировании сразу нескольких книг",
-    "Folder… looks for:": "«Папка…» ищет:",
+    "When converting many files at once": "При конвертировании сразу нескольких файлов",
+    "What to look for in a folder:": "Какие файлы искать в папке:",
     "FB2 books only": "Только книги FB2",
     "Every kind of file this program reads": "Все файлы, которые читает программа",
     "File names:": "Названия файлов:",
-    "Same name as the book file": "Как файл книги",
+    "Same base name as the input file": "Такое же имя, как у входного файла",
     "Author folder, then the title": "Папка автора, внутри название книги",
     "Author - Title": "Автор - Название",
     "Series folder, then number and title": "Папка серии, внутри номер и название книги",
@@ -103,13 +103,13 @@ RU = {
     "For example: {example}": "Например: {example}",
     "Language:": "Язык:",
     "These settings apply to the next conversion and are remembered.":
-        "Настройки применяются со следующего конвертирования и сохраняются.",
+        "Настройки применяются при следующем конвертировании и сохраняются.",
     "Close": "Закрыть",
     "Back to the usual settings": "Вернуть обычные настройки",
     "Version {version}, {date}": "Версия {version} от {date} г.",
     # other windows and dialogs
-    "{title} – Readme": "{title} – Описание",
-    "Cannot open the Readme: {error}": "Не удаётся открыть описание: {error}",
+    "{title} – Readme": "{title} – Руководство",
+    "Cannot open the Readme: {error}": "Не удаётся открыть руководство: {error}",
     "About {title}": "О программе {title}",
     "Choose one or more books or documents": "Выберите одну или несколько книг или документов",
     "FictionBook files": "Книги FictionBook",
@@ -156,29 +156,29 @@ RU = {
         "Выберите папку с книгами FB2 (вложенные папки тоже учитываются)",
     "Choose a folder with books or documents (subfolders are included)":
         "Выберите папку с книгами или документами (вложенные папки тоже учитываются)",
-    "Choose the folder for the results": "Выберите папку для результатов",
+    "Choose the folder for the output files": "Выберите папку для выходных файлов",
     "Save as": "Сохранить как",
     "{count} files: ": "Файлов {count}: ",
     "{format} document": "Документ {format}",
     "Markdown text": "Текст Markdown",
     # status line
     "Ready.": "Готово к работе.",
-    "Ready. The names of the results can be chosen in Settings.":
-        "Готово к работе. Названия файлов выбираются в Настройках.",
-    "Reading the books…": "Чтение книг…",
+    "Ready. The names of the output files can be chosen in Settings.":
+        "Готово к работе. Имена выходных файлов выбираются в настройках.",
+    "Reading input files…": "Чтение входных файлов…",
     "Converting…": "Конвертирование…",
-    "Converting book {number} of {total}…": "Конвертирование книги {number} из {total}…",
-    "Converting {total} books…": "Конвертирование книг: {total}…",
+    "Converting file {number} of {total}…": "Конвертирование файла {number} из {total}…",
+    "Converting {total} files…": "Конвертирование файлов: {total}…",
     "Saved {path}": "Сохранено: {path}",
     "Saved {path} (see the notes)": "Сохранено: {path} (см. замечания)",
     "Conversion failed.": "Конвертирование не удалось.",
     "Nothing was converted.": "Ничего не конвертировано.",
     "Cancelling…": "Отмена…",
     "Cancelled. Nothing was saved.": "Отменено. Ничего не сохранено.",
-    "Cancelled: {done} converted, {kept} kept, {failed} failed, {left} not converted.":
-        "Отменено. Конвертировано: {done}, оставлено: {kept}, не удалось: {failed}, не конвертировано: {left}.",
-    "The conversion was cancelled. Books not converted: {count}.":
-        "Конвертирование отменено. Не конвертировано книг: {count}.",
+    "Cancelled: {done} converted, {kept} kept, {failed} failed, {left} left unprocessed.":
+        "Отменено. Конвертировано: {done}, оставлено: {kept}, не удалось: {failed}, осталось необработанных: {left}.",
+    "The conversion was cancelled. Files left unprocessed: {count}.":
+        "Конвертирование отменено. Осталось необработанных файлов: {count}.",
     "{done} converted, {kept} kept, {failed} failed.":
         "Конвертировано: {done}, оставлено: {kept}, не удалось: {failed}.",
     # messages
@@ -186,23 +186,23 @@ RU = {
     "Open the LibreOffice download page?":
         "Для формата {format} нужна бесплатная программа LibreOffice, а на этом компьютере "
         "она не установлена.\n\nОткрыть страницу загрузки LibreOffice?",
-    "Choose an input file or folder first.": "Сначала выберите книгу или папку.",
+    "Choose an input file or folder first.": "Сначала выберите входной файл или папку.",
     "{path}\n\nThis file already exists. Replace it?": "{path}\n\nТакой файл уже есть. Заменить его?",
     "No .fb2 or .zip files were found there.": "Там нет файлов .fb2 или .zip.",
     "No files that this program reads were found there.": "Там нет файлов, которые читает программа.",
-    "{existing} of the {total} results already exist, for example:\n{path}\n\n"
+    "{existing} of the {total} output files already exist, for example:\n{path}\n\n"
     "Yes: replace them.\nNo: keep them and convert only the others.\nCancel: convert nothing.":
-        "{existing} из {total} результатов уже есть, например:\n{path}\n\n"
+        "{existing} из {total} выходных файлов уже есть, например:\n{path}\n\n"
         "Да: заменить их.\nНет: оставить их и конвертировать только остальные.\n"
         "Отмена: ничего не конвертировать.",
-    "1 book was converted.": "Конвертирована 1 книга.",
-    "{count} books were converted.": "Конвертировано книг: {count}.",
-    "The first one: {path}": "Первая: {path}",
-    "{count} of the results already existed and were kept.":
-        "Уже были и оставлены без изменений: {count}.",
-    "1 book could not be converted:": "Не удалось конвертировать 1 книгу:",
-    "{count} books could not be converted:": "Не удалось конвертировать книги ({count}):",
-    "The book was converted, with these notes:": "Книга конвертирована. Замечания:",
+    "1 file was converted.": "Конвертирован 1 файл.",
+    "{count} files were converted.": "Конвертировано файлов: {count}.",
+    "The first one: {path}": "Первый: {path}",
+    "{count} existing output files were left unchanged.":
+        "Уже существующих выходных файлов, оставленных без изменений: {count}.",
+    "1 file could not be converted:": "Не удалось конвертировать 1 файл:",
+    "{count} files could not be converted:": "Не удалось конвертировать файлы ({count}):",
+    "The file was converted, with these notes:": "Файл конвертирован. Замечания:",
     "…and {count} more.": "…и ещё {count}.",
     "Yes": "Да",
     "No": "Нет",
@@ -231,9 +231,9 @@ PICTURE_PROBLEMS = {
     "is cut off in the book file; the part that is there is shown.":
         "обрезан в файле книги; показана сохранившаяся часть.",
     "is far too large (more than 80 million pixels), so it was left out for safety.":
-        "слишком велик (больше 80 миллионов пикселей), поэтому пропущен ради безопасности.",
+        "слишком велик (больше 80 миллионов пикселей), поэтому пропущен из соображений безопасности.",
     "unpacks to far more than its size, so it was left out for safety.":
-        "при распаковке во много раз больше своего размера, поэтому пропущен ради безопасности.",
+        "при распаковке во много раз больше своего размера, поэтому пропущен из соображений безопасности.",
 }
 REPAIRS = [
     (r"the text was read as ([^\s;]+), not as ([^\s;]+) as the file claims",
@@ -254,20 +254,25 @@ ERRORS = [
      r"программа сама создаст файл \1: \3 (в окне: «Настройки»)."),
     (r"(.+) output needs LibreOffice, which was not found\. It is free: (\S+)",
      r"Для формата \1 нужна программа LibreOffice, а она не найдена. Она бесплатная: \2"),
+    (r"the names of the files inside are damaged", "имена файлов внутри повреждены"),
+    (r'An unfinished conversion \(for example during a power cut\) left the folder "(.+)" in (.+)\. It may hold an '
+     r'earlier version of a result: look inside, keep what you need, then delete the folder\.',
+     r"Незавершённое конвертирование (например, при отключении питания) оставило папку «\1» в \2. В ней может "
+     r"быть прежняя версия выходного файла: посмотрите, сохраните нужное, затем удалите папку."),
     (r"Cannot read (.+?): (.*)", lambda m: f"Не удаётся прочитать {m.group(1)}: {message(m.group(2))}"),
     (r"(.+) lists too many files inside \(([\d,]+); at most ([\d,]+) can be read\), so it was not opened, "
      r"for safety",
      lambda m: f"{m.group(1)} содержит слишком много файлов ({ru_number(m.group(2))}; прочитать можно не больше "
-               f"{ru_number(m.group(3))}), поэтому ради безопасности он не открыт"),
+               f"{ru_number(m.group(3))}), поэтому он отклонён из соображений безопасности"),
     (r"(.+) has too many elements \(paragraphs, italics, notes and the like: more than ([\d,]+)\), "
      r"so it was refused for safety\.",
      lambda m: f"{m.group(1)} содержит слишком много элементов (абзацев, выделений, сносок и т. п.: больше "
-               f"{ru_number(m.group(2))}), поэтому ради безопасности он не конвертирован."),
+               f"{ru_number(m.group(2))}), поэтому он отклонён из соображений безопасности."),
     (r"(.+) inside (.+) unpacks to far more than its size, so it was refused for safety\.",
-     r"\1 внутри \2 при распаковке во много раз больше своего размера, поэтому ради безопасности он не открыт."),
+     r"\1 внутри \2 при распаковке во много раз больше своего размера, поэтому он отклонён из соображений безопасности."),
     (r"(.+) is not a valid FB2 file: the file declares XML entities, which FB2 books never use; "
      r"refused for safety",
-     r"\1 не прочитан ради безопасности: в файле объявлены сущности XML, которых в книгах FB2 не бывает"),
+     r"\1 отклонён из соображений безопасности: в файле объявлены сущности XML, которых в книгах FB2 не бывает"),
     (r"(.+) is not a valid FB2 file: (.*)", r"\1 — повреждённый файл FB2: \2"),
     (r"(.+) is nested too deeply to convert\.", r"\1: слишком глубокая вложенность, конвертировать нельзя."),
     (r"The output file must not be the input file\.", "Результат не может быть тем же файлом, что и книга."),
@@ -303,9 +308,9 @@ ERRORS = [
     (r"(.+) is not a text document but an OpenDocument (\S+) file, which cannot be converted\.",
      r"\1 — это не текстовый документ, а файл OpenDocument (\2); его нельзя конвертировать."),
     (r"(.+) unpacks to far more than its size, so it was refused for safety\.",
-     r"\1 при распаковке во много раз больше своего размера, поэтому ради безопасности он не открыт."),
+     r"\1 при распаковке во много раз больше своего размера, поэтому он отклонён из соображений безопасности."),
     (r"(.+) declares XML entities, which ODT files never use; refused for safety\.",
-     r"\1 объявляет сущности XML, которых в файлах ODT не бывает; ради безопасности файл не открыт."),
+     r"\1 объявляет сущности XML, которых в файлах ODT не бывает; файл отклонён из соображений безопасности."),
     (r"(.+) is not a valid (web page|Markdown file|text file|RTF file|ODT file): (.*)",
      lambda m: f"{m.group(1)} — повреждённый {KINDS[m.group(2)].replace('веб-страницу', 'файл веб-страницы')}: "
                f"{m.group(3)}"),
@@ -331,10 +336,10 @@ ERRORS = [
     (r"A chart or shape drawn in Word cannot be converted, so it was left out\.",
      "Диаграмму или фигуру, нарисованную в Word, конвертировать нельзя, поэтому она пропущена."),
     (r"LibreOffice could not create the (\S+) file\. ?(.*)", r"LibreOffice не смог создать файл \1. \2"),
-    (r"(.+) is not a valid EPUB book: it has no pages", r"\1 — неправильная книга EPUB: в ней нет страниц"),
+    (r"(.+) is not a valid EPUB book: it has no pages", r"\1 — некорректная книга EPUB: в ней нет страниц"),
     (r"(.+) is not a valid EPUB book: 'no package file'",
-     r"\1 — неправильная книга EPUB: в ней нет описания книги"),
-    (r"(.+) is not a valid EPUB book: (.*)", r"\1 — неправильная книга EPUB: \2"),
+     r"\1 — некорректная книга EPUB: в ней нет описания книги"),
+    (r"(.+) is not a valid EPUB book: (.*)", r"\1 — некорректная книга EPUB: \2"),
     (r"(.+) is copy-protected \(DRM\), so it cannot be read\. "
      r"Only EPUB books without copy protection can be converted\.",
      r"Книга \1 защищена от копирования (DRM), поэтому её нельзя прочитать. "
@@ -344,16 +349,16 @@ ERRORS = [
     (r"(.+) is an old Topaz Kindle book, which cannot be read\.",
      r"\1 — старая книга Kindle в формате Topaz, её прочитать нельзя."),
     (r"(.+) is not a valid Kindle book: it is damaged \((.*)\)\.",
-     r"\1 — неправильная книга Kindle: она повреждена (\2)."),
-    (r"(.+) is not a valid Kindle book: it is damaged\.", r"\1 — неправильная книга Kindle: она повреждена."),
+     r"\1 — некорректная книга Kindle: она повреждена (\2)."),
+    (r"(.+) is not a valid Kindle book: it is damaged\.", r"\1 — некорректная книга Kindle: она повреждена."),
     (r"(.+) is not a valid Kindle book: parts of it are missing\.",
-     r"\1 — неправильная книга Kindle: в ней не хватает частей."),
+     r"\1 — некорректная книга Kindle: в ней не хватает частей."),
     (r"(.+) is not a valid Kindle book: its text is packed in an unknown way\.",
-     r"\1 — неправильная книга Kindle: её текст сжат неизвестным способом."),
+     r"\1 — некорректная книга Kindle: её текст сжат неизвестным способом."),
     (r"(.+) is not a valid Kindle book: its packed text cannot be read\.",
-     r"\1 — неправильная книга Kindle: её сжатый текст не читается."),
-    (r"(.+) is not a valid Kindle book: it has no pages", r"\1 — неправильная книга Kindle: в ней нет страниц"),
-    (r"(.+) is not a valid Kindle book: (.*)", r"\1 — неправильная книга Kindle: \2"),
+     r"\1 — некорректная книга Kindle: её сжатый текст не читается."),
+    (r"(.+) is not a valid Kindle book: it has no pages", r"\1 — некорректная книга Kindle: в ней нет страниц"),
+    (r"(.+) is not a valid Kindle book: (.*)", r"\1 — некорректная книга Kindle: \2"),
     (r"(.+) is copy-protected \(DRM\), so it cannot be read\. "
      r"Only Kindle books without copy protection can be converted\.",
      r"Книга \1 защищена от копирования (DRM), поэтому её нельзя прочитать. "
@@ -367,13 +372,13 @@ ERRORS = [
     (r"(\d+) part\(s\) of the book's text are damaged, so some text is missing\.",
      r"Повреждённых частей текста книги: \1; часть текста пропала."),
     (r'Page "(.*)" unpacks to far more than its size, so it was left out for safety\.',
-     r"Страница «\1» при распаковке во много раз больше своего размера, поэтому пропущена ради безопасности."),
+     r"Страница «\1» при распаковке во много раз больше своего размера, поэтому пропущена из соображений безопасности."),
     (r'Page "(.*)" could not be read \((.*)\), so it was left out\.',
      r"Страницу «\1» не удалось прочитать (\2), поэтому она пропущена."),
     (r'The font "(.*)" was not found on this computer, so (.+) was used\.',
      r"Шрифт «\1» не найден на этом компьютере, поэтому использован \2."),
     (r"(\d+) different characters are not in the font (.+?), so they show as empty boxes \(for example: (.*)\)\.",
-     r"Символов, которых нет в шрифте \2, поэтому на их месте пустые квадратики: \1 (например: \3)."),
+     r"В шрифте \2 отсутствуют некоторые символы (\1), поэтому вместо них отображаются пустые квадратики. Например: \3."),
     (r"No font for the PDF was found on this computer\. Install a TrueType font such as DejaVu Sans or "
      r"Liberation Sans, or choose LibreOffice in Settings\.",
      "На этом компьютере не найден шрифт для PDF. Установите шрифт TrueType, например DejaVu Sans или "

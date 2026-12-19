@@ -70,7 +70,8 @@ def test_rtf_footnotes_and_contents(tmp_path):
     assert r'TOC \\o "1-3"' in data
     assert r"\outlinelevel0" in data and "heading 1;" in data
     data, _ = rtf(tmp_path, fb2(CHAPTERS, NOTE), footnotes=False, toc=False)
-    assert r"{\footnote" not in data and "HYPERLINK" not in data
+    # notes kept at the end: the note link leads to the note, and there is no table of contents
+    assert r"{\footnote" not in data and r'HYPERLINK \\l "_Fb2Link_1"' in data and "_TocFb2" not in data
 
 
 def test_rtf_pictures(tmp_path):

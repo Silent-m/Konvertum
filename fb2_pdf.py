@@ -30,6 +30,7 @@ from reportlab.platypus.doctemplate import LayoutError
 from reportlab.platypus.flowables import PageBreakIfNotEmpty
 from reportlab.platypus.tableofcontents import TableOfContents
 
+import fb2_cancel
 from fb2_to_docx import (
     ConversionError, INFO_LABELS, PAPER_SIZES, TOC_LABELS, book_info, clean, find, full_name, get_href, local,
     TOO_MANY_PIXELS, WEB_LINK, loads_fully, plain_text, table_layout, to_png, too_many_pixels)
@@ -326,6 +327,7 @@ class BookDoc(BaseDocTemplate):
             canvas.restoreState()
 
     def afterFlowable(self, flowable):
+        fb2_cancel.check()  # each paragraph, table or picture laid out on a page
         if self.notes_shift:
             self.frame._y += self.notes_shift
             self.frame._y1p += self.notes_shift

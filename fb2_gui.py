@@ -13,12 +13,13 @@ import webbrowser
 from pathlib import Path
 from tkinter import filedialog, scrolledtext, ttk
 
+import fb2_cancel
 import fb2_i18n
 from fb2_i18n import LANGUAGES, message, tr
 import fb2_dialogs as messagebox  # own windows: the system's boxes ignore the chosen language
 from fb2_to_docx import (
     ALL_LEVELS, DEFAULT_FONT_SIZE, FORMATS, KINDLE_FORMATS, IN_PROGRESS, LIBREOFFICE_URL, Cancelled, Options,
-    MONTHS, __version__, convert_file, release_date, convert_many, default_output, find_books, find_soffice, formats_for, holds_books,
+    MONTHS, __version__, convert_file, release_date, batch_notes, convert_many, default_output, find_books, find_soffice, formats_for, holds_books,
     is_other, kind_of, plan_batch, remove_part)
 
 TITLE = "Konvertum"
@@ -68,33 +69,33 @@ PAPER_CHOICES = {
 }
 ENCODING_CHOICES = {
     "UTF-8 (recommended)": "utf-8",
-    "UTF-8 with a signature, for old Windows programs": "utf-8-bom",
-    "Windows-1251 (Cyrillic, for old e-readers)": "windows-1251",
-    "KOI8-R (old Russian)": "koi8-r",
+    "UTF-8 with BOM (for older Windows programs)": "utf-8-bom",
+    "Windows-1251 (Cyrillic, for older e-book readers)": "windows-1251",
+    "KOI8-R (legacy Russian encoding)": "koi8-r",
     "UTF-16": "utf-16",
 }
 EPUB_CHOICES = {
-    "This program itself (no LibreOffice needed)": "builtin",  # the first one is chosen at the start
+    "Konvertum": "builtin",  # the first one is chosen at the start
     "LibreOffice": "libreoffice",
 }
 SPACING_CHOICES = {  # line spacing of EPUB files made by this program itself
     "Standard": "standard",
     "1.5": "1.5",
     "Double": "double",
-    "Left to the e-book reader": "reader",
+    "Let the e-book reader decide": "reader",
 }
 FOLDER_CHOICES = {  # what Folder… looks for; the first one is chosen at the start, as before
     "FB2 books only": False,
     "Every kind of file this program reads": True,
 }
 NAME_CHOICES = {  # how the results are named when many books are converted at once
-    "Same name as the book file": "{file}",
+    "Same base name as the input file": "{file}",
     "Author folder, then the title": r"{last} {first}\{title}",
     "Author - Title": "{last} {first} - {title}",
     "Series folder, then number and title": r"{series}\{number} {title}",
 }
 NAME_EXAMPLES = {
-    "Same name as the book file": "war_and_peace.fb2 becomes war_and_peace.docx",
+    "Same base name as the input file": "war_and_peace.fb2 becomes war_and_peace.docx",
     "Author folder, then the title": "Толстой Лев\\Война и мир.docx",
     "Author - Title": "Толстой Лев - Война и мир.docx",
     "Series folder, then number and title": "Эпопея\\1 Война и мир.docx",
@@ -240,7 +241,7 @@ class App:
         root.columnconfigure(0, weight=1)
         frame.columnconfigure(1, weight=1)
 
-        ttk.Label(frame, text=tr("Input:")).grid(row=0, column=0, sticky="w")
+        ttk.Label(frame, text=tr("Input files:")).grid(row=0, column=0, sticky="w")
         ttk.Entry(frame, textvariable=self.src, width=50).grid(row=0, column=1, sticky="ew", padx=5)
         buttons = ttk.Frame(frame)
         buttons.grid(row=0, column=2, sticky="ew")
@@ -257,7 +258,7 @@ class App:
             button.pack(side="left", padx=(0, 10))
             self.format_buttons.append((fmt, button))
 
-        self.out_label = ttk.Label(frame, text=tr("Output:"))
+        self.out_label = ttk.Label(frame, text=tr("Output file:"))
         self.out_label.grid(row=3, column=0, sticky="w")
         ttk.Entry(frame, textvariable=self.out, width=50).grid(row=3, column=1, sticky="ew", padx=5)
         self.out_button = ttk.Button(frame, text=tr("Save as…"), command=self.pick_output)
@@ -327,7 +328,7 @@ class App:
         frame = ttk.Frame(win, padding=15)
         frame.pack(fill="both", expand=True)
 
-        book = ttk.LabelFrame(frame, text=tr("The converted book"), padding=(10, 5))
+        book = ttk.LabelFrame(frame, text=tr("Output file"), padding=(10, 5))
         book.grid(row=0, column=0, sticky="ew")
         ttk.Label(book, text=tr("Levels in the table of contents:")).grid(row=0, column=0, sticky="w")
         choice_box(book, self.toc_levels, list(TOC_CHOICES), 6).grid(row=0, column=1, sticky="w", padx=5, pady=3)
@@ -337,11 +338,11 @@ class App:
             row=2, column=0, columnspan=2, sticky="w", pady=(5, 0))
         ttk.Checkbutton(book, text=tr("Leave out the cover and the title page"), variable=self.no_title_page).grid(
             row=3, column=0, columnspan=2, sticky="w")
-        ttk.Checkbutton(book, text=tr("Table of contents links in blue, underlined"), variable=self.blue_links).grid(
+        ttk.Checkbutton(book, text=tr("Make table-of-contents links blue and underlined"), variable=self.blue_links).grid(
             row=4, column=0, columnspan=2, sticky="w")
         ttk.Checkbutton(book, text=tr("Add a page about the book: annotation, series, translator, publisher"),
                         variable=self.info_page).grid(row=5, column=0, columnspan=2, sticky="w")
-        ttk.Checkbutton(book, text=tr("Show the cover as the file's picture in Windows Explorer (DOCX only)"),
+        ttk.Checkbutton(book, text=tr("Show the cover as the file thumbnail in Windows Explorer (DOCX only)"),
                         variable=self.cover_thumbnail).grid(row=6, column=0, columnspan=2, sticky="w")
 
         page = ttk.LabelFrame(frame, text=tr("Page and text"), padding=(10, 5))
@@ -365,9 +366,9 @@ class App:
             ttk.Label(files, text=tr(label)).grid(row=row, column=0, sticky="w")
             choice_box(files, var, keys, 40).grid(row=row, column=1, sticky="w", padx=5, pady=3)
 
-        many = ttk.LabelFrame(frame, text=tr("When converting many books at once"), padding=(10, 5))
+        many = ttk.LabelFrame(frame, text=tr("When converting many files at once"), padding=(10, 5))
         many.grid(row=3, column=0, sticky="ew", pady=(10, 0))
-        ttk.Label(many, text=tr("Folder… looks for:")).grid(row=0, column=0, sticky="w")
+        ttk.Label(many, text=tr("What to look for in a folder:")).grid(row=0, column=0, sticky="w")
         choice_box(many, self.folder_kinds, list(FOLDER_CHOICES), 36).grid(row=0, column=1, sticky="w", padx=5,
                                                                            pady=3)
         ttk.Label(many, text=tr("File names:")).grid(row=1, column=0, sticky="w")
@@ -459,7 +460,7 @@ class App:
 
     def update_mode(self):
         batch = self.is_batch()
-        self.out_label.config(text=tr("Output folder:") if batch else tr("Output:"))
+        self.out_label.config(text=tr("Output folder:") if batch else tr("Output file:"))
         self.out_button.config(text=tr("Choose…") if batch else tr("Save as…"))
         allowed = self.allowed_formats()
         if self.fmt.get() not in allowed:
@@ -481,7 +482,7 @@ class App:
         if self.is_batch():
             first = sources[0]
             self.out.set(str(first if first.is_dir() else first.parent))
-            self.status.set(tr("Ready. The names of the results can be chosen in Settings."))
+            self.status.set(tr("Ready. The names of the output files can be chosen in Settings."))
         else:
             self.out.set(str(default_output(sources[0], self.fmt.get())))
             self.status.set(tr(READY.get(kind_of(sources[0]), "Ready.")))
@@ -546,7 +547,7 @@ class App:
 
     def pick_output(self):
         if self.is_batch():
-            path = filedialog.askdirectory(title=tr("Choose the folder for the results"), parent=self.root,
+            path = filedialog.askdirectory(title=tr("Choose the folder for the output files"), parent=self.root,
                                            initialdir=self.out.get().strip() or self.start_dir(self.output_dir))
             if path:
                 self.out.set(path)
@@ -575,25 +576,31 @@ class App:
     def busy(self, target, *args):
         self.result = None
         self.cancelling = False
+        fb2_cancel.REQUEST.clear()
         self.worker = threading.Thread(target=target, args=args, daemon=True)
         self.worker.start()
         self.show_button(True)
         self.root.after(100, self.poll)
 
     def cancel(self):
-        """Stop the running conversion. Python cannot stop a thread from outside, so the Cancelled
-        exception is raised inside it; it takes effect at once, or, if the thread is busy inside a
-        library routine (such as unpacking a large picture), as soon as that routine returns."""
+        """Stop the running conversion. The conversion is asked to stop, and does so at its next
+        check (each page, paragraph or picture; see fb2_cancel), where stopping is safe. Only if it
+        has not stopped after STOP_WAIT milliseconds, because it is inside one long step of a library,
+        is the Cancelled exception raised inside its thread from outside, as before."""
         worker = self.worker
         if worker is None or not worker.is_alive() or self.cancelling or self.result is not None:
             return
         self.cancelling = True
         self.button.state(["disabled"])
         self.status.set(tr("Cancelling…"))
-        if not raise_in_thread(worker, Cancelled):
+        fb2_cancel.REQUEST.set()
+        self.root.after(STOP_WAIT, self.stop_from_outside, worker)
+
+    def stop_from_outside(self, worker):
+        if worker is self.worker and worker.is_alive() and self.result is None:
             # Should the system not allow it, a run of many books still stops before its next book
             # (see run_many), and a single book ends normally.
-            pass
+            raise_in_thread(worker, Cancelled)
 
     def start(self):
         self.update_mode()
@@ -608,7 +615,7 @@ class App:
                 first = sources[0]
                 out_dir = str(first if first.is_dir() else first.parent)
                 self.out.set(out_dir)
-            self.status.set(tr("Reading the books…"))
+            self.status.set(tr("Reading input files…"))
             self.busy(self.run_plan, sources, out_dir, self.fmt.get(), NAME_CHOICES[self.names.get()], options,
                       self.every_kind())
             return
@@ -666,7 +673,7 @@ class App:
         if self.worker.is_alive():
             if self.progress and not self.cancelling:
                 i, total = self.progress
-                self.status.set(tr("Converting book {number} of {total}…", number=i + 1, total=total))
+                self.status.set(tr("Converting file {number} of {total}…", number=i + 1, total=total))
             self.root.after(100, self.poll)
             return
         self.cancelling = False
@@ -716,14 +723,14 @@ class App:
         replace = True
         if existing:
             answer = messagebox.askyesnocancel(TITLE, tr(
-                "{existing} of the {total} results already exist, for example:\n{path}\n\n"
+                "{existing} of the {total} output files already exist, for example:\n{path}\n\n"
                 "Yes: replace them.\nNo: keep them and convert only the others.\nCancel: convert nothing.",
                 existing=len(existing), total=len(outputs), path=existing[0]), parent=self.root)
             if answer is None:
                 self.status.set(tr("Nothing was converted."))
                 return
             replace = answer
-        self.status.set(tr("Converting {total} books…", total=len(plan)))
+        self.status.set(tr("Converting {total} files…", total=len(plan)))
         self.busy(self.run_many, plan, options, replace)
 
     def cancelled(self, outcome, total):
@@ -745,23 +752,25 @@ class App:
                            done=len(done), kept=len(skipped), failed=len(failed)))
         lines = []
         if left is not None:  # cancelled half way
-            self.status.set(tr("Cancelled: {done} converted, {kept} kept, {failed} failed, {left} not converted.",
+            self.status.set(tr("Cancelled: {done} converted, {kept} kept, {failed} failed, {left} left unprocessed.",
                                done=len(done), kept=len(skipped), failed=len(failed), left=left))
-            lines.append(tr("The conversion was cancelled. Books not converted: {count}.", count=left))
-        lines.append(tr("1 book was converted.") if len(done) == 1
-                     else tr("{count} books were converted.", count=len(done)))
+            lines.append(tr("The conversion was cancelled. Files left unprocessed: {count}.", count=left))
+        lines.append(tr("1 file was converted.") if len(done) == 1
+                     else tr("{count} files were converted.", count=len(done)))
         if done:
             lines.append(tr("The first one: {path}", path=done[0][1]))
         if skipped:
-            lines.append(tr("{count} of the results already existed and were kept.", count=len(skipped)))
+            lines.append(tr("{count} existing output files were left unchanged.", count=len(skipped)))
         if failed:
-            lines.append(tr("1 book could not be converted:") if len(failed) == 1
-                         else tr("{count} books could not be converted:", count=len(failed)))
+            lines.append(tr("1 file could not be converted:") if len(failed) == 1
+                         else tr("{count} files could not be converted:", count=len(failed)))
             lines += report_text([f"{src.name}: {message(problem)}" for src, problem in failed]).split("\n")[2:]
+        lines += [message(note) for note in batch_notes(done)]
         (messagebox.showwarning if failed else messagebox.showinfo)(TITLE, "\n".join(lines), parent=self.root)
 
 
 MAX_REPORT_LINES = 15
+STOP_WAIT = 2000  # milliseconds that a conversion has to stop by itself after Cancel
 
 
 def raise_in_thread(thread, exc_type):
@@ -781,7 +790,7 @@ def report_text(report):
     lines = [message(line) for line in report[:MAX_REPORT_LINES]]
     if len(report) > MAX_REPORT_LINES:
         lines.append(tr("…and {count} more.", count=len(report) - MAX_REPORT_LINES))
-    return tr("The book was converted, with these notes:") + "\n\n" + "\n".join(
+    return tr("The file was converted, with these notes:") + "\n\n" + "\n".join(
         "• " + line for line in lines)
 
 

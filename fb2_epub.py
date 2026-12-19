@@ -12,9 +12,11 @@ import uuid
 import zipfile
 from xml.sax.saxutils import escape, quoteattr
 
+import fb2_cancel
 from fb2_to_docx import (
     INFO_LABELS, TOC_LABELS, TOO_MANY_PIXELS, WEB_LINK, book_info, clean, find, full_name, get_href, local, loads_fully,
-    plain_text, to_png, too_many_pixels)
+    own_lang, plain_text, to_png, too_many_pixels)
+from fb2_lang import passages
 
 NOTE_HEADINGS = {"ru": "Примечания", "uk": "Примітки", "be": "Заўвагі"}
 IMAGE_TYPES = ((b"\xff\xd8", "image/jpeg", "jpg"), (b"\x89PNG", "image/png", "png"), (b"GIF8", "image/gif", "gif"))
@@ -73,6 +75,7 @@ class EpubWriter:
         lang = (lang_el.text or "").strip() if lang_el is not None else ""
         self.lang = lang.lower() if LANG_CODE.match(lang.lower()) else "und"
         self.short_lang = self.lang.split("-")[0]
+        self.lang_marks = []  # languages that the book marks on the parts being written (xml:lang)
         self.binaries = {b.get("id"): b for b in root if local(b.tag) == "binary" and b.get("id")}
         self.images = {}  # FB2 picture name: (file name, media type), or None if it cannot be used
         self.image_files = []  # (file name, media type, bytes)
@@ -168,8 +171,36 @@ class EpubWriter:
         return pages
 
     # ---------- inline content ----------
+    def words(self, text):
+        """Text as XHTML; a passage in another language than the book's is marked with its own."""
+        text = clean(text)
+        if self.lang_marks:
+            return escape(text)
+        out, at = [], 0
+        for start, end, code in passages(text, self.short_lang):
+            out.append(escape(text[at:start]))
+            out.append(f'<span lang="{code}" xml:lang="{code}">{escape(text[start:end])}</span>')
+            at = end
+        out.append(escape(text[at:]))
+        return "".join(out)
+
+    def marked(self):
+        """The language marked on the part being written, if it is not the book's."""
+        mark = self.lang_marks[-1] if self.lang_marks else None
+        return mark if mark and mark != self.short_lang else None
+
     def inline(self, el):
-        out = [escape(clean(el.text or ""))]
+        own = own_lang(el)
+        if own and own != (self.lang_marks[-1] if self.lang_marks else self.short_lang):
+            self.lang_marks.append(own)
+            try:
+                return f'<span lang="{own}" xml:lang="{own}">{self.inline_of(el)}</span>'
+            finally:
+                self.lang_marks.pop()
+        return self.inline_of(el)
+
+    def inline_of(self, el):
+        out = [self.words(el.text or "")]
         for child in el:
             tag = local(child.tag)
             if tag == "image":
@@ -182,7 +213,7 @@ class EpubWriter:
                 out.append(f"<{INLINE[tag]}>{self.inline(child)}</{INLINE[tag]}>")
             else:
                 out.append(self.inline(child))
-            out.append(escape(clean(child.tail or "")))
+            out.append(self.words(child.tail or ""))
         return "".join(out)
 
     def link(self, el):
@@ -203,7 +234,9 @@ class EpubWriter:
     def para(self, el, cls=None, tag="p"):
         id_attr = self.anchor(el)
         cls_attr = f' class="{cls}"' if cls else ""
-        return f"<{tag}{id_attr}{cls_attr}>{self.inline(el)}</{tag}>"
+        mark = self.marked() if own_lang(el) is None else None  # a part the book marks as another language
+        lang_attr = f' lang="{mark}" xml:lang="{mark}"' if mark else ""
+        return f"<{tag}{id_attr}{cls_attr}{lang_attr}>{self.inline(el)}</{tag}>"
 
     def anchor(self, el):
         if el.get("id") in self.ids and self.id_owners.get(el.get("id")) is el:
@@ -224,8 +257,19 @@ class EpubWriter:
         return f'<h{min(level, 6)} id="{hid}">{lines}</h{min(level, 6)}>'
 
     def block(self, el, depth, notes=False):
+        own = own_lang(el)
+        if own:
+            self.lang_marks.append(own)
+        try:
+            return self.block_of(el, depth, notes)
+        finally:
+            if own:
+                self.lang_marks.pop()
+
+    def block_of(self, el, depth, notes=False):
         out = []
         for child in el:
+            fb2_cancel.check()
             tag = local(child.tag)
             if tag == "section":
                 if notes and child.get("id") in self.note_ids:

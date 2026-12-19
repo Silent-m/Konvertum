@@ -21,6 +21,7 @@ from urllib.parse import unquote, urlsplit
 from lxml import etree
 from lxml import html as lxml_html
 
+import fb2_cancel
 from zip_limits import ZipTooLarge, check_elements, open_zip
 
 XHTML = "http://www.w3.org/1999/xhtml"
@@ -239,6 +240,7 @@ def xhtml_copy(el, parent=None):
         if src.text:
             add_text(dst, clean(src.text))
         for child in src:
+            fb2_cancel.check()
             name = tag(child)
             if name and NAME.match(name):
                 new = etree.SubElement(dst, f"{{{XHTML}}}{name}")

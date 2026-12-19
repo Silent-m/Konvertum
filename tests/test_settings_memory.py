@@ -36,7 +36,7 @@ def start(tmp_path, monkeypatch):
 def test_first_start_keeps_the_usual_settings(start, tmp_path):
     app = start()
     assert app.options() == Options()  # the same settings as every earlier version
-    assert (app.folder_kinds.get(), app.names.get()) == ("FB2 books only", "Same name as the book file")
+    assert (app.folder_kinds.get(), app.names.get()) == ("FB2 books only", "Same base name as the input file")
     assert not (tmp_path / "Konvertum" / "settings.json").exists()  # nothing is written just by starting
 
 
@@ -50,7 +50,7 @@ def test_choices_are_remembered(start, tmp_path):
     app.font_size.set("14")
     app.margins.set("Wide (2.5 cm)")
     app.paper.set("A5 (14.8 × 21 cm)")
-    app.encoding.set("Windows-1251 (Cyrillic, for old e-readers)")
+    app.encoding.set("Windows-1251 (Cyrillic, for older e-book readers)")
     app.pdf_maker.set("LibreOffice")
     app.epub_spacing.set("Double")
     app.folder_kinds.set("Every kind of file this program reads")

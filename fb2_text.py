@@ -3,6 +3,7 @@
 The book is written as plain lines: the title and authors first, then each chapter with its
 heading, one line per paragraph, and the notes at the end. Lines end in Windows style (CR LF).
 """
+import fb2_cancel
 from fb2_to_docx import INFO_LABELS, book_info, clean, find, full_name, local, plain_text
 
 TEXT_ENCODINGS = {  # name in Settings and on the command line: Python codec, byte order mark
@@ -71,6 +72,7 @@ class TextWriter:
     def block(self, el, prefix="", notes=False):
         tag_of_el = local(el.tag) if hasattr(el, "tag") else "section"
         for child in el:
+            fb2_cancel.check()
             tag = local(child.tag)
             if tag == "section":
                 title = find(child, "title")

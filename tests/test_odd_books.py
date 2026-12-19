@@ -111,6 +111,19 @@ def test_russian_names_in_a_windows_zip_archive(tmp_path):
     assert len(done) == 2 and not failed
 
 
+def test_archive_with_damaged_names_is_refused_with_a_message(tmp_path):
+    original = zipfile.ZipInfo._encodeFilenameFlags
+    zipfile.ZipInfo._encodeFilenameFlags = lambda self: (self.filename.encode("cp866"), self.flag_bits | 0x800)
+    try:
+        with zipfile.ZipFile(tmp_path / "bad.zip", "w") as zf:
+            zf.writestr("Война.fb2", fb2("<p>Текст</p>"))
+    finally:
+        zipfile.ZipInfo._encodeFilenameFlags = original
+    plan = m.plan_batch(m.find_books([tmp_path / "bad.zip"]), tmp_path / "out", "txt")
+    done, _, failed = m.convert_many(plan)
+    assert not done and "names of the files inside are damaged" in str(failed)
+
+
 @pytest.mark.parametrize("name", ["Война и мир.fb2", "Ёлка.fb2", "тип сила.fb2", "café.fb2", "naïve.fb2",
                                   "Part — 1.fb2", "plain.fb2"])
 def test_file_names_in_archives(name):
@@ -190,6 +203,45 @@ def test_links_inside_the_book_are_clickable(tmp_path, fmt):
     else:
         data = out.read_text(encoding="ascii", errors="replace")
         assert 'HYPERLINK \\\\l "_Fb2Link_1"' in data and "bkmkstart _Fb2Link_1" in data
+
+
+@pytest.mark.parametrize("fmt", ["docx", "odt", "rtf"])
+def test_note_links_lead_to_the_notes_kept_at_the_end(tmp_path, fmt):
+    src = tmp_path / "a.fb2"
+    src.write_text(fb2('<p>Текст<a l:href="#n1" type="note">[1]</a> и<a l:href="#n2">[2]</a>.</p>', NOTES),
+                   encoding="utf-8")
+    out = m.convert_file(src, tmp_path / f"a.{fmt}", options=m.Options(footnotes=False))
+    if fmt == "docx":
+        xml = word_xml(out)
+        assert "w:footnoteReference" not in xml
+        assert xml.count('w:anchor="_Fb2Link_') == 2 and xml.count('w:bookmarkStart w:id="10000') == 2
+        assert xml.count('<w:vertAlign w:val="superscript"/>') >= 2
+    elif fmt == "odt":
+        xml = zipfile.ZipFile(out).read("content.xml").decode("utf-8")
+        assert "<text:note " not in xml and xml.count('xlink:href="#_Fb2Link_') == 2
+    else:
+        data = out.read_text(encoding="ascii", errors="replace")
+        assert "\\footnote" not in data and data.count('HYPERLINK \\\\l "_Fb2Link_') == 2
+
+
+def test_markdown_links_inside_the_book(tmp_path):
+    src = tmp_path / "a.fb2"
+    src.write_text(fb2('<p>См. <a l:href="#ch2">вторую главу</a> и <a l:href="#nowhere">пустую</a>.</p></section>'
+                       '<section id="ch2"><title><p>Глава 2</p></title><p id="p2">Текст.</p>'
+                       '<table><tr><td><a l:href="#p2">абзац</a></td><td>x</td></tr></table>'), encoding="utf-8")
+    text = m.convert_file(src, tmp_path / "a.md").read_text(encoding="utf-8")
+    assert "[вторую главу](#fb2-ch2)" in text and '<a id="fb2-ch2"></a>' in text
+    assert text.index('<a id="fb2-ch2"></a>') < text.index("# Глава 2")
+    assert '<a href="#fb2-p2">абзац</a>' in text and '<a id="fb2-p2"></a>' in text
+    assert " пустую." in text and "nowhere" not in text  # a link to a place the book does not have
+
+
+def test_markdown_link_to_a_place_without_an_anchor_stays_plain_text(tmp_path):
+    src = tmp_path / "a.fb2"
+    src.write_text(fb2('<title><p id="t">Заголовок</p></title><p>См. <a l:href="#t">заголовок</a>.</p>'),
+                   encoding="utf-8")
+    text = m.convert_file(src, tmp_path / "a.md").read_text(encoding="utf-8")
+    assert "См. заголовок." in text and "fb2-t" not in text
 
 
 def test_link_to_an_id_given_twice_has_one_bookmark(tmp_path):
