@@ -17,6 +17,7 @@ No other program is needed: this program makes DOCX, RTF, PDF, EPUB, TXT, HTML a
 - [python-docx](https://python-docx.readthedocs.io/) 1.1 or newer
 - [Pillow](https://python-pillow.org/) 10.3 or newer, for pictures in formats Word cannot show directly (such as WebP) and for pictures that are cut off. Without it, such pictures are left out.
 - [ReportLab](https://www.reportlab.com/opensource/) 4.0 or newer (below 5), for PDF files made by this program itself (the default)
+- [rl_accel](https://pypi.org/project/rl-accel/) 0.9 or newer, ReportLab's own speed-up (optional: without it PDF files are exactly the same, only slower to make)
 - [Markdown](https://python-markdown.github.io/) 3.4 or newer, for reading Markdown (`.md`) files
 - [LibreOffice](https://www.libreoffice.org/), only if `--rtf-maker libreoffice`, `--pdf-maker libreoffice` or `--epub-maker libreoffice` is chosen
 - tkinter, only for the window interface. It is included with Python on Windows and macOS. On Linux you may need to install it separately, for example `sudo apt install python3-tk`.
@@ -178,7 +179,7 @@ To build a single-file `FB2Converter.exe` that runs without Python, run this on 
 build_exe.bat
 ```
 
-It installs PyInstaller and Pillow, draws the icon and the logo, and writes `dist\FB2Converter.exe`. The executable is not code-signed, so Windows SmartScreen may warn on first start. RTF, PDF and EPUB files made by LibreOffice, if chosen in Settings, still need LibreOffice on the computer that runs it.
+It installs PyInstaller and Pillow, draws the icon and the logo, and writes `dist\FB2Converter.exe`. Parts of Python and of the libraries that the program never uses (test and debugging tools, code colouring, OpenSSL and a few others; the list is in the script) are left out, so the file is smaller and starts sooner. The executable is not code-signed, so Windows SmartScreen may warn on first start. RTF, PDF and EPUB files made by LibreOffice, if chosen in Settings, still need LibreOffice on the computer that runs it.
 
 ### Linux executable
 

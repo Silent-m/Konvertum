@@ -151,7 +151,7 @@ class Reader:
     def raw_text(self, text):
         if self.state["skip"]:
             return
-        if any(ord(c) > 127 for c in text):  # bytes written as they are, not as \'hh
+        if not text.isascii():  # bytes written as they are, not as \'hh
             text = text.encode("latin-1").decode(self.font_codec(), errors="replace")
         self.add_text(text)
 

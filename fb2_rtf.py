@@ -36,34 +36,51 @@ BORDER_KINDS = {"single": r"\brdrs", "double": r"\brdrdb", "dotted": r"\brdrdot"
                 "thick": r"\brdrth"}
 
 
+def rtf_char(ch):
+    """One character as RTF text."""
+    parts = []
+    code = ord(ch)
+    if ch in "\\{}":
+        parts.append("\\" + ch)
+    elif ch == "\t":
+        parts.append(r"\tab ")
+    elif ch == "\n":
+        parts.append(r"\line ")
+    elif ch == " ":
+        parts.append(r"\~")
+    elif ch == "­":
+        parts.append(r"\-")
+    elif ch == "‑":
+        parts.append(r"\_")
+    elif 32 <= code < 128:
+        parts.append(ch)
+    elif code < 32:
+        pass  # other control characters have no place in text
+    elif code < 0x10000:
+        parts.append(f"\\u{code if code < 32768 else code - 65536}?")
+    else:  # beyond the 16-bit range: a pair of UTF-16 halves, as Word writes it
+        code -= 0x10000
+        for half in (0xD800 + (code >> 10), 0xDC00 + (code & 0x3FF)):
+            parts.append(f"\\u{half - 65536}?")
+    return "".join(parts)
+
+
+class _Chars(dict):
+    """RTF text of each character met so far, made once (the 16-bit range only, so it stays small)."""
+
+    def __missing__(self, ch):
+        value = rtf_char(ch)
+        if ord(ch) < 0x10000:
+            self[ch] = value
+        return value
+
+
+CHARS = _Chars()
+
+
 def text(value):
     """value as RTF text: the special characters escaped, everything beyond ASCII as \\uN."""
-    out = []
-    for ch in value:
-        code = ord(ch)
-        if ch in "\\{}":
-            out.append("\\" + ch)
-        elif ch == "\t":
-            out.append(r"\tab ")
-        elif ch == "\n":
-            out.append(r"\line ")
-        elif ch == " ":
-            out.append(r"\~")
-        elif ch == "­":
-            out.append(r"\-")
-        elif ch == "‑":
-            out.append(r"\_")
-        elif 32 <= code < 128:
-            out.append(ch)
-        elif code < 32:
-            continue  # other control characters have no place in text
-        elif code < 0x10000:
-            out.append(f"\\u{code if code < 32768 else code - 65536}?")
-        else:  # beyond the 16-bit range: a pair of UTF-16 halves, as Word writes it
-            code -= 0x10000
-            for half in (0xD800 + (code >> 10), 0xDC00 + (code & 0x3FF)):
-                out.append(f"\\u{half - 65536}?")
-    return "".join(out)
+    return "".join(map(CHARS.__getitem__, value))
 
 
 def on(el):

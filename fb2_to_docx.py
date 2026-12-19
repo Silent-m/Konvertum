@@ -42,7 +42,7 @@ from docx.oxml.ns import nsdecls, qn
 from docx.shared import Cm, Inches, RGBColor
 from docx.text.paragraph import Paragraph
 
-__version__ = "0.16.0"
+__version__ = "0.16.1"
 FORMATS = ("docx", "rtf", "pdf", "epub", "txt", "html", "md")
 # What an EPUB book can become: an FB2 book (the first choice) or the formats an FB2 book can become.
 EPUB_FORMATS = ("fb2", "docx", "rtf", "pdf", "txt", "html", "md")
@@ -598,7 +598,11 @@ class Converter:
         text = clean(text)
         if not text:
             return
-        run = par.add_run(text)
+        run = par.add_run()
+        if "\t" in text or "\n" in text or "\r" in text:
+            run.text = text  # tabs and line breaks become Word's own elements
+        else:
+            run._r.add_t(text)  # what run.text does for plain text, without its letter-by-letter loop
         if "bold" in fmt:
             run.bold = True
         if "italic" in fmt:

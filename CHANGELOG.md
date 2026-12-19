@@ -4,6 +4,14 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses [Semantic Versioning](https://semver.org/).
 
+## [0.16.1]
+
+### Changed
+- The Windows program is about 7 MB smaller (about 17 MB instead of 23.7 MB) and starts sooner; the Linux program is smaller too. Parts that the program never uses are no longer packed into it: the code-colouring library Pygments with its font engine (it came in with Markdown on computers where it is installed), OpenSSL (Python's own MD5 and SHA are used instead), test and debugging tools, and unused parts of Python and lxml.
+- PDF files are made up to a third faster with ReportLab's own speed-up, rl_accel, now included.
+- DOCX and RTF files are made up to a third faster, RTF files are read about a quarter faster, and Kindle books with many links inside are read several times faster (a test book: 1.1 seconds before, 0.3 now).
+- Every result is exactly the same as in 0.16.0, byte for byte (FB2 books name the new version number), and all safety limits are as before.
+
 ## [0.16.0]
 
 ### Added

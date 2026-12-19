@@ -17,6 +17,7 @@
 - [python-docx](https://python-docx.readthedocs.io/) 1.1 или более поздняя версия
 - [Pillow](https://python-pillow.org/) 10.3 или более поздняя версия — для рисунков в форматах, которые Word не показывает (например, WebP), и для обрезанных рисунков. Без него такие рисунки пропускаются.
 - [ReportLab](https://www.reportlab.com/opensource/) 4.0 или более поздняя версия (ниже 5) — для PDF, создаваемых самой программой (по умолчанию)
+- [rl_accel](https://pypi.org/project/rl-accel/) 0.9 или более поздняя версия — ускоритель ReportLab (необязательно: без него PDF получаются точно такими же, только медленнее)
 - [Markdown](https://python-markdown.github.io/) 3.4 или более поздняя версия — для чтения файлов Markdown (`.md`)
 - [LibreOffice](https://www.libreoffice.org/) — только если выбран `--rtf-maker libreoffice`, `--pdf-maker libreoffice` или `--epub-maker libreoffice`
 - tkinter — только для окна программы. В Windows и macOS он входит в Python. В Linux его иногда нужно установить отдельно, например `sudo apt install python3-tk`.
@@ -178,7 +179,7 @@ python fb2_gui.py
 build_exe.bat
 ```
 
-Он устанавливает PyInstaller и Pillow, рисует значок и логотип и создаёт `dist\FB2Converter.exe`. Программа не подписана, поэтому при первом запуске Windows SmartScreen может предупредить. Для RTF, PDF и EPUB, создаваемых через LibreOffice (если он выбран в Настройках), на компьютере всё равно нужен LibreOffice.
+Он устанавливает PyInstaller и Pillow, рисует значок и логотип и создаёт `dist\FB2Converter.exe`. Части Python и библиотек, которые программа не использует (средства тестирования и отладки, раскраска кода, OpenSSL и некоторые другие; список — в самом скрипте), в файл не включаются, поэтому он меньше и быстрее запускается. Программа не подписана, поэтому при первом запуске Windows SmartScreen может предупредить. Для RTF, PDF и EPUB, создаваемых через LibreOffice (если он выбран в Настройках), на компьютере всё равно нужен LibreOffice.
 
 ### Программа для Linux
 

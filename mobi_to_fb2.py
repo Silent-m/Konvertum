@@ -472,6 +472,7 @@ class Mobi:
 # ---------- making pages ----------
 ANCHOR = '<a id="k%d"></a>'
 ANCHOR_RE = re.compile(r'<a id="k(\d+)"></a>')
+SKIPPABLE = re.compile(r"<[^>]*>|\s|&nbsp;|&#160;")  # what may stand before an anchor that opens a page
 
 
 def insert_anchors(text, positions, offset=0):
@@ -730,9 +731,17 @@ ANCHOR_BEFORE_ID = re.compile(r'<a id="k(\d+)"></a>(?=(?:\s|<a id="k\d+"></a>)*<
 def anchors_of(name, piece, anchors):
     """Note in anchors which page holds each anchor: {number: (page, fragment, whether it opens the
     page)}. An anchor just before an element that has an id of its own is replaced by that id."""
+    # An anchor opens the page when only tags, spaces and no-break spaces stand before it. Those
+    # make one unbroken run of SKIPPABLE matches from the start of the piece, read once here.
+    at_start = {0}
+    pos = 0
+    m = SKIPPABLE.match(piece, pos)
+    while m:
+        pos = m.end()
+        at_start.add(pos)
+        m = SKIPPABLE.match(piece, pos)
     for m in ANCHOR_RE.finditer(piece):
-        before = re.sub(r"<[^>]*>|\s|&nbsp;|&#160;", "", piece[:m.start()])
-        anchors[int(m.group(1))] = (name, "k" + m.group(1), not before)
+        anchors[int(m.group(1))] = (name, "k" + m.group(1), m.start() in at_start)
     for m in ANCHOR_BEFORE_ID.finditer(piece):
         number = int(m.group(1))
         anchors[number] = (name, m.group(2), anchors[number][2])
