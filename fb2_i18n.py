@@ -101,8 +101,11 @@ RU = {
     "war_and_peace.fb2 becomes war_and_peace.docx": "voyna_i_mir.fb2 станет voyna_i_mir.docx",
     "For example: {example}": "Например: {example}",
     "Language:": "Язык:",
-    "These settings apply to the next conversion.": "Настройки применяются со следующего конвертирования.",
+    "These settings apply to the next conversion and are remembered.":
+        "Настройки применяются со следующего конвертирования и сохраняются.",
     "Close": "Закрыть",
+    "Back to the usual settings": "Вернуть обычные настройки",
+    "Version {version}, {date}": "Версия {version} от {date} г.",
     # other windows and dialogs
     "{title} – Readme": "{title} – Описание",
     "Cannot open the Readme: {error}": "Не удаётся открыть описание: {error}",
@@ -363,6 +366,11 @@ KINDS = {"Word file": "файл Word", "web page": "веб-страницу", "M
          "EPUB book": "книгу EPUB", "Kindle book": "книгу Kindle"}
 
 language = "en"
+
+
+# Month names as they follow a day number ("19 декабря 2026"), for the release date in the About window.
+MONTHS_RU = ("января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября",
+             "ноября", "декабря")
 
 
 def tr(text, **fields):

@@ -4,7 +4,28 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses [Semantic Versioning](https://semver.org/).
 
-## [0.18.0]
+## [0.19.0] - 2026-12-19
+
+### Added
+- Web links in a book are clickable in DOCX, ODT and RTF files too, as they already were in PDF, EPUB, HTML and Markdown files, also inside footnotes. They are blue and underlined, as Word shows links. Every format makes the same kinds of link clickable: web pages (`http:`, `https:`), file servers (`ftp:`), e-mail addresses (`mailto:`) and phone numbers (`tel:`); other kinds stay plain text, as before.
+- Every choice in Settings is remembered for the next start (table of contents levels, page breaks, leaving out pictures or the cover and title page, blue contents links, the information page, the cover thumbnail, font, font size, margins, paper size, who makes RTF, PDF and EPUB files, EPUB line spacing, TXT encoding, what Folder… looks for and how results are named), in the same settings file as the language and the last format. The first start, with nothing saved, is exactly as before. A new button **Back to the usual settings** at the bottom of the Settings window puts every setting back to how it is the first time.
+- The About window shows the release date next to the version, for example "Version 0.19.0, 19 December 2026" (in Russian "Версия 0.19.0 от 19 декабря 2026 г."). On the command line, `fb2_to_docx.py --version` prints the version and the date. Every version in this changelog has its release date.
+
+### Fixed
+- A zip-packed file (DOCX, ODT, EPUB, CBZ or a `.zip` archive) that lists more than 100,000 files inside is refused at once with a clear message, before its list of files is read. Before, such a file could take gigabytes of memory and a long time before it was turned down.
+- A JPEG picture whose header states more than 80 million pixels is left out with a note, in every format and when Word files and EPUB, Kindle, ODT, web page, Markdown and RTF files are read, as other pictures that large already were. Only the picture's header is read for this.
+- ODT files: a picture larger than 64 MB, and a picture written into a web page or Markdown file as text that is too long, are turned down before they are unpacked; a file that is not an ODT file is no longer read whole just to look at its first bytes; nested sections, tables inside table cells and notes all count towards the same depth limit as nested lists, and the XML reader keeps its own limits; a part that declares a document type (DTD) is refused wherever the declaration stands, not only near the start.
+- HTML files with many pictures are made with far less memory and faster: the pictures are written straight into the file instead of being held as text first (a 140 MB book with 100 pictures: 0.43 GB instead of 1.08 GB, 1.4 instead of 5.9 seconds). The file is exactly the same as before.
+- Should Cancel ever stop a conversion at the very moment a cut-off picture is being rescued, the next pictures are still checked as usual.
+- A Kindle book takes less memory while it is converted: its bytes are let go as soon as its parts are read, and the EPUB book made from it in memory is not copied once more.
+- A UTF-16 FB2 book is no longer copied whole in memory for the safety check before it is read.
+- **Folder…** (and folders on the command line) skips links to files outside the chosen folder, so converting a folder never reads files elsewhere on the computer. A file chosen by name is converted as before.
+- A result is written into a new temporary folder of its own inside the result's folder (on Linux and macOS only you can open it), so nothing else can put a link there that would make the program write elsewhere. A Markdown file's pictures folder that is a link to another place is not used. If putting a Markdown file's pictures in place fails half way, the earlier pictures are put back, so the earlier Markdown file and its pictures stay together.
+
+### Changed
+- Every result is exactly the same as with 0.18.0, except for the clickable links in DOCX, ODT and RTF files (FB2 and ODT files name the new version number).
+
+## [0.18.0] - 2026-12-19
 
 ### Added
 - ODT output: books and every other file can become an OpenDocument text file (`.odt`), the own format of LibreOffice Writer, which Word and Google Docs open too. The program writes it itself, without LibreOffice, with the same page size, margins, fonts, headings, page breaks, cover, pictures, tables with joined cells, footnotes and clickable table of contents as the DOCX file, and with all the settings. A new **ODT** button in the window.
@@ -28,14 +49,14 @@ and this project uses [Semantic Versioning](https://semver.org/).
 - The Readme links point to the project's new address, https://github.com/Silent-m/Konvertum.
 - Every result in the formats of 0.17.0 is exactly the same as before, byte for byte (FB2 books name the new version number).
 
-## [0.17.0]
+## [0.17.0] - 2026-12-19
 
 ### Changed
 - The program is now called Konvertum. The window title, the About window, the Readme and the Russian window texts use the new name, and the ready-made programs are `Konvertum.exe` (Windows) and `konvertum` (Linux).
 - Settings are kept in a `Konvertum` folder (`%APPDATA%\Konvertum` on Windows, `~/.config/Konvertum` on Linux). Choices saved under the old name, in the `FB2Converter` folder, are taken over by themselves at the first start; the old folder is left as it is.
 - FB2 books made from Word, EPUB and the other formats name Konvertum as the program that made them, and PDF files name it as their creator. Every other result is exactly the same as in 0.16.1, byte for byte.
 
-## [0.16.1]
+## [0.16.1] - 2026-12-19
 
 ### Changed
 - The Windows program is about 7 MB smaller (about 17 MB instead of 23.7 MB) and starts sooner; the Linux program is smaller too. Parts that the program never uses are no longer packed into it: the code-colouring library Pygments with its font engine (it came in with Markdown on computers where it is installed), OpenSSL (Python's own MD5 and SHA are used instead), test and debugging tools, and unused parts of Python and lxml.
@@ -43,7 +64,7 @@ and this project uses [Semantic Versioning](https://semver.org/).
 - DOCX and RTF files are made up to a third faster, RTF files are read about a quarter faster, and Kindle books with many links inside are read several times faster (a test book: 1.1 seconds before, 0.3 now).
 - Every result is exactly the same as in 0.16.0, byte for byte (FB2 books name the new version number), and all safety limits are as before.
 
-## [0.16.0]
+## [0.16.0] - 2026-12-19
 
 ### Added
 - Web pages: an `.html` or `.htm` file (also a page saved from a browser, with its `_files` folder) becomes an FB2 book, or, through FB2, a DOCX, RTF, PDF, EPUB, TXT or Markdown file, with all the settings. Headings become chapters, footnotes become notes, and pictures, tables, links, quotes, bold and italic text are kept. Menus, scripts, forms, page headers and footers are left out, and when the page marks its main article, only the article is read.
@@ -56,7 +77,7 @@ and this project uses [Semantic Versioning](https://semver.org/).
 - The program reads its own HTML, Markdown, TXT and RTF files back with the same chapters, notes, title and authors. Its HTML files now also name the authors in the page's details.
 - In the window, **Files…** offers the new kinds of file (also «Комиксы» / comic books), the line under the buttons says what the chosen file can become, and every file except an FB2 book can become FB2 or any other format but its own. Russian versions of the new window texts and messages.
 
-## [0.15.0]
+## [0.15.0] - 2026-12-18
 
 ### Added
 - Kindle books: a `.mobi`, `.prc`, `.azw` or `.azw3` e-book can be chosen like an EPUB book and becomes an FB2 book, or an EPUB book, or a DOCX, RTF, PDF, TXT, HTML or Markdown file, with all the settings. No other program is needed.
@@ -66,7 +87,7 @@ and this project uses [Semantic Versioning](https://semver.org/).
 - A copy-protected (DRM) Kindle book gives a plain message that it cannot be read, in English or Russian.
 - Russian versions of the new window texts («Книги Kindle» and the others).
 
-## [0.14.0]
+## [0.14.0] - 2026-12-18
 
 ### Added
 - HTML: choose **HTML** in the window (on the command line, an output name ending in `.html`, or `-f html`), and the book becomes one web page that any browser opens: cover, title, clickable table of contents, chapters, pictures, tables with joined cells, verse, quotes, and numbered notes at the end with links there and back. The pictures are stored inside the page, so the one file is all that is needed.
@@ -75,7 +96,7 @@ and this project uses [Semantic Versioning](https://semver.org/).
 - A Cancel button: while a conversion runs, **Convert** becomes **Cancel**. It stops a book that takes very long, and also a run of many books; books finished before it keep their results, and a half-converted book leaves no file behind.
 - Russian versions of the new window texts («Отмена», «Отменено. Ничего не сохранено.» and the others).
 
-## [0.13.1]
+## [0.13.1] - 2026-12-16
 
 ### Security
 - A Word file that unpacks to more than 512 MB (a "zip bomb": a small file holding gigabytes of packed data) is refused with a plain message, as FB2 and EPUB books already were, instead of filling the computer's memory.
@@ -90,7 +111,7 @@ and this project uses [Semantic Versioning](https://semver.org/).
 - PDF files made by this program itself: a table with very many columns no longer stops the conversion.
 - A damaged Word file or EPUB book that upsets the reader in an unforeseen way gives a plain "not a valid Word file" or "not a valid EPUB book" message; running out of memory gives a "too large to convert" message; on the command line an unforeseen fault gives one short line, and one failing book does not stop a many-book run.
 
-## [0.13.0]
+## [0.13.0] - 2026-12-15
 
 ### Added
 - RTF files without LibreOffice: this program makes them itself, by default. The RTF file holds the same document as the DOCX file: paper size, margins, fonts, font size, headings, page breaks, cover, pictures, tables with joined cells, footnotes, the clickable table of contents and the book's language for spelling and hyphenation. Word, LibreOffice and WordPad open it.
@@ -99,7 +120,7 @@ and this project uses [Semantic Versioning](https://semver.org/).
 ### Changed
 - No format needs LibreOffice any more unless it is chosen in Settings. If LibreOffice is chosen for RTF, PDF or EPUB files and is not installed, the window offers this program's own maker instead.
 
-## [0.12.0]
+## [0.12.0] - 2026-12-15
 
 ### Added
 - Zip archives: a zip holding an EPUB book is read like the book itself, and a zip holding several FB2 or EPUB books is converted like a folder, each book to its own result.
@@ -113,7 +134,7 @@ and this project uses [Semantic Versioning](https://semver.org/).
 - In Russian, the buttons of the question and message windows are Russian too («Да», «Нет», «Отмена», «ОК»): the program now draws these windows itself, because the system's follow the Windows language.
 - Safer reading of damaged or hostile files: XML entities are refused in UTF-16 books too, Word footnotes and numbering are parsed with safe settings, and a damaged zip archive or an unusual text encoding gives a plain message instead of stopping a many-book run.
 
-## [0.11.0]
+## [0.11.0] - 2026-12-15
 
 ### Added
 - PDF without LibreOffice: in Settings, under **PDF, EPUB and TXT files**, choose to make PDF files with this program itself (on the command line `--pdf-maker builtin`). The pages look like the Word document, with the same paper, margins, fonts and headings. Notes become footnotes at the bottom of their page, the table of contents has page numbers and clickable entries, chapters appear in the PDF reader's bookmarks, and web links are clickable. The fonts are embedded, and Russian and other Cyrillic books show correctly. LibreOffice stays the default.
@@ -124,7 +145,7 @@ and this project uses [Semantic Versioning](https://semver.org/).
 - The Windows program is much smaller (about 20 MB instead of 35 MB): the build leaves out parts it never used, such as a maths library and an AVIF picture reader.
 - Russian window texts: «Имена результатов» is now «Названия файлов», and «LibreOffice, как раньше» is now «LibreOffice».
 
-## [0.10.0]
+## [0.10.0] - 2026-12-14
 
 ### Added
 - EPUB to FB2: choose an EPUB e-book (`.epub`), and it becomes an FB2 book with the same name (on the command line: `fb2_to_docx.py novel.epub`). Chapters come from the book's headings or its table of contents; footnotes and endnotes become notes; pictures, tables (with joined cells), verse, quotes, links, lists and bold or italic text are kept. The title, authors, translators, annotation, series, publisher, ISBN and cover come from the book's details. The book's own cover, title, contents and notes pages are not repeated in the text. The FB2 books it writes pass the official FB2 schema check.
@@ -133,7 +154,7 @@ and this project uses [Semantic Versioning](https://semver.org/).
 - A copy-protected (DRM) EPUB gives a plain message saying it cannot be read.
 - Russian versions of all the new window texts and messages.
 
-## [0.9.0]
+## [0.9.0] - 2026-12-14
 
 ### Added
 - Word to FB2: choose a Word file (`.docx`), and it becomes an FB2 book with the same name (on the command line: `fb2_to_docx.py story.docx`). Headings become chapters and sections, footnotes and endnotes become notes, and pictures, tables (with joined cells), quotes, links, lists and bold or italic text are kept. The title, authors, language and annotation come from the Word file's details. The FB2 books it writes pass the official FB2 schema check. A Word file made by this program from an FB2 book comes back without its table of contents, title page and book information page.
@@ -144,7 +165,7 @@ and this project uses [Semantic Versioning](https://semver.org/).
 ### Changed
 - Russian texts say «конвертировать» instead of «преобразовать» throughout.
 
-## [0.8.0]
+## [0.8.0] - 2026-12-14
 
 ### Added
 - Plain-text output: choose TXT in the window, or give a `.txt` output name. The text keeps the headings, verse, quotes (indented) and tables (cells separated by ` | `), and the notes come at the end as `[1] text`. The encoding is chosen in Settings (on the command line `--encoding`): UTF-8 (the default), UTF-8 with a signature for old Windows programs, Windows-1251, KOI8-R or UTF-16. Characters the chosen encoding cannot hold become `?`, and the program says how many different ones were replaced.
@@ -152,7 +173,7 @@ and this project uses [Semantic Versioning](https://semver.org/).
 - If you choose EPUB in the window and LibreOffice is not installed, the window offers to make the EPUB with this program itself instead.
 - Russian versions of all the new window texts.
 
-## [0.7.0]
+## [0.7.0] - 2026-12-14
 
 ### Added
 - Page and text choices in Settings (on the command line `--font`, `--font-size`, `--margins`, `--paper`): one font for all text, the size of the body text (headings grow in proportion), the page margins and the paper size (A4, A5, B5 or US Letter). They start at today's values: Word's standard fonts, 11 points, 2 cm and A4.
@@ -163,7 +184,7 @@ and this project uses [Semantic Versioning](https://semver.org/).
 ### Fixed
 - Joined table cells (`colspan` and `rowspan`) come out joined, so such tables keep their shape. Tables without joined cells are unchanged.
 
-## [0.6.0]
+## [0.6.0] - 2026-12-13
 
 ### Added
 - Many books at once: choose several files or a whole folder (with its subfolders). The results can be named from the book's own details, for example with a folder for each author and the titles inside (in Settings; on the command line with `--names`). Books that cannot be converted are listed at the end; the others are converted anyway. If some results already exist, you choose whether to replace or keep them.
@@ -179,7 +200,7 @@ and this project uses [Semantic Versioning](https://semver.org/).
 ### Changed
 - The Settings, Readme and About windows, and the program's messages, open over the middle of the main window instead of the top left corner of the screen.
 
-## [0.5.0]
+## [0.5.0] - 2026-12-13
 
 ### Added
 - Pictures in formats Word cannot show, such as WebP, are converted to PNG. Pictures that are cut off in the book file are shown as far as they go.
@@ -199,12 +220,12 @@ and this project uses [Semantic Versioning](https://semver.org/).
 - Plain `.fb2` files larger than 512 MB are refused, like zipped ones already were.
 - The output file can no longer be the input file. In the window, the program asks before replacing an existing file, unless you already confirmed it in the Save as dialog.
 
-## [0.4.0]
+## [0.4.0] - 2026-12-13
 
 ### Added
 - Table of contents before the first chapter, for books with at least two chapters. The chapter names are clickable links. Word adds the page numbers when you update the table: it may offer to do this when you open the file, or right-click the table and choose Update Field. `--no-toc` leaves it out.
 
-## [0.3.0]
+## [0.3.0] - 2026-12-13
 
 ### Added
 - Notes become real Word footnotes. `--no-footnotes` keeps the old layout with notes at the end.
@@ -222,7 +243,7 @@ and this project uses [Semantic Versioning](https://semver.org/).
 - Paragraphs no longer begin with a stray space when the FB2 file is laid out with indentation.
 - A small picture inside a line of text that cannot be shown is now reported with a warning. Before, it was dropped without any notice.
 
-## [0.2.0]
+## [0.2.0] - 2026-12-09
 
 ### Added
 - Window interface (`fb2_gui.py`) for choosing the input file, the output format and the output path.
@@ -243,7 +264,7 @@ and this project uses [Semantic Versioning](https://semver.org/).
 - Superscript text (`sup`, note references) is now kept. Before, it was lost in the output.
 - A cover page without a usable image no longer leaves a blank first page.
 
-## [0.1.0]
+## [0.1.0] - 2026-12-06
 
 ### Added
 - Initial FB2 to DOCX converter (`fb2_to_docx.py`).

@@ -11,13 +11,12 @@ from html import escape as html_escape
 from pathlib import Path
 
 from fb2_epub import EpubWriter, span_attr
-from fb2_to_docx import INFO_LABELS, TOC_LABELS, book_info, clean, find, full_name, local, plain_text
+from fb2_to_docx import INFO_LABELS, TOC_LABELS, WEB_LINK, book_info, clean, find, full_name, local, plain_text
 
 NOTE_HEADINGS = {"ru": "Примечания", "uk": "Примітки", "be": "Заўвагі"}
 INLINE = {"strong": "**", "emphasis": "*", "strikethrough": "~~"}
 HTML_INLINE = {"strong": "strong", "emphasis": "em", "strikethrough": "del", "code": "code", "sup": "sup",
                "sub": "sub"}
-WEB_LINK = re.compile(r"^(https?://|ftp://|mailto:)", re.I)
 SPECIAL = re.compile(r"([\\`*_\[\]<>|~])")
 LINE_START = re.compile(r"^(\s*)([#>+=-]|\d+[.)])(?=\s|$)")
 

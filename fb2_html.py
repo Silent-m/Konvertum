@@ -72,10 +72,10 @@ class HtmlWriter(EpubWriter):
         name = super().picture(el)
         if not name:
             return None
-        if name not in self.data_uris:
-            media_type, data = next((t, d) for n, t, d in self.image_files if n == name)
-            self.data_uris[name] = f"data:{media_type};base64," + base64.b64encode(data).decode("ascii")
-        return self.data_uris[name]
+        # A mark stands for the picture in the page text; write_html puts the picture's data there while
+        # writing the file, so the page is never held in memory with all its pictures written out.
+        # (Zero characters cannot occur in a book's text: XML does not allow them.)
+        return f"\0{name}\0"
 
     def contents(self):
         entries = [e for e in self.toc if e[3]]  # the notes heading has no place to link to
@@ -86,7 +86,6 @@ class HtmlWriter(EpubWriter):
                 + nested(entries, lambda name, hid: "#" + hid) + "</nav>")
 
     def page(self):
-        self.data_uris = {}
         self.build_pages()
         parts, contents_done = [], False
         for name, _, html in self.pages:
@@ -116,10 +115,23 @@ class HtmlWriter(EpubWriter):
                 f"<style>\n{style}</style>\n</head>\n<body>\n{body}\n</body>\n</html>\n")
 
 
+PICTURE_MARK = re.compile("\0([^\0]*)\0")
+CHUNK = 3 * 1024 * 1024  # bytes of a picture turned into base64 text at a time
+
+
 def write_html(root, out, options):
     """Write the book as one web page to out; return warnings in plain words."""
     writer = HtmlWriter(root, options)
     text = writer.page()
+    pictures = {name: (media_type, data) for name, media_type, data in writer.image_files}
     with open(out, "w", encoding="utf-8", newline="\r\n") as f:
-        f.write(text)
+        pos = 0
+        for mark in PICTURE_MARK.finditer(text):
+            f.write(text[pos:mark.start()])
+            media_type, data = pictures[mark.group(1)]
+            f.write(f"data:{media_type};base64,")
+            for start in range(0, len(data), CHUNK):
+                f.write(base64.b64encode(data[start:start + CHUNK]).decode("ascii"))
+            pos = mark.end()
+        f.write(text[pos:])
     return writer.warnings

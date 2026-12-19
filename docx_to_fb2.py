@@ -14,6 +14,8 @@ from pathlib import Path
 
 from lxml import etree
 
+from zip_limits import ZipTooLarge, check_zip, open_zip
+
 FB = "http://www.gribuser.ru/xml/fictionbook/2.0"
 XLINK = "http://www.w3.org/1999/xlink"
 W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
@@ -90,7 +92,7 @@ def unpacked_size(src):
     """The size of all parts of the Word file src together, unpacked: a small file can hold gigabytes
     of packed zeros (a "zip bomb"). 0 if src is not a zip archive, which the Word reader then reports."""
     try:
-        with zipfile.ZipFile(src) as zf:
+        with open_zip(src) as zf:
             return sum(info.file_size for info in zf.infolist())
     except (OSError, zipfile.BadZipFile):
         return 0
@@ -99,7 +101,7 @@ def unpacked_size(src):
 def is_strict(src):
     """True for a .docx file saved in Word's "Strict Open XML" variant."""
     try:
-        with zipfile.ZipFile(src) as zf:
+        with open_zip(src) as zf:
             return b"purl.oclc.org/ooxml" in zf.read("_rels/.rels")
     except (OSError, KeyError, zipfile.BadZipFile):
         return False
@@ -118,6 +120,12 @@ class Book:
         src = Path(src)
         if src.suffix.lower() == ".doc":
             raise DocxError("Old Word .doc files cannot be read. Open the file in Word and save it as .docx first.")
+        try:
+            check_zip(src)
+        except ZipTooLarge as exc:
+            raise DocxError(str(exc)) from exc
+        except OSError:
+            pass  # reported below by the Word reader
         try:
             if src.stat().st_size > MAX_DOCX_SIZE or unpacked_size(src) > MAX_DOCX_SIZE:
                 raise DocxError(f"{src} is too large to convert")
@@ -256,6 +264,11 @@ class Book:
             return self.binaries[key][0]
         ctype, data = part.content_type, part.blob
         shown = Path(key).name
+        from fb2_to_docx import too_many_pixels
+        if ctype in KEPT_PICTURES and too_many_pixels(data):  # the header only: nothing is unpacked
+            self.warnings.append(f'Picture "{shown}" is far too large (more than 80 million pixels), '
+                                 f'so it was left out for safety.')
+            return None
         if ctype not in KEPT_PICTURES:
             if ctype not in CONVERTIBLE_PICTURES:
                 self.warnings.append(f'Picture "{shown}" is a drawing in a format that FB2 cannot hold '

@@ -22,7 +22,6 @@ import html
 import io
 import os
 import re
-import secrets
 import shutil
 import subprocess
 import sys
@@ -42,7 +41,18 @@ from docx.oxml.ns import nsdecls, qn
 from docx.shared import Cm, Inches, RGBColor
 from docx.text.paragraph import Paragraph
 
-__version__ = "0.18.0"
+from zip_limits import open_zip
+
+__version__ = "0.19.0"
+__date__ = "2026-12-19"  # the release date of this version, shown in the About window and by --version
+MONTHS = ("January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
+          "November", "December")
+
+
+def release_date(months=MONTHS):
+    """The release date in words, such as "19 December 2026"."""
+    year, month, day = (int(part) for part in __date__.split("-"))
+    return f"{day} {months[month - 1]} {year}"
 FORMATS = ("docx", "odt", "rtf", "pdf", "epub", "txt", "html", "md")
 # What an EPUB book can become: an FB2 book (the first choice) or the formats an FB2 book can become.
 EPUB_FORMATS = ("fb2", "docx", "odt", "rtf", "pdf", "txt", "html", "md")
@@ -115,6 +125,10 @@ INFO_LABELS = {  # the book information page, in the book's own language
 TOC_LEVELS = 3  # heading levels listed in the table of contents by default
 ALL_LEVELS = 9  # "all": Word headings go down to level 9
 LINK_COLOR = RGBColor(0x05, 0x63, 0xC1)  # Word's usual hyperlink blue
+# The only kinds of link that are made clickable in every format: web pages, file servers, e-mail
+# and phone numbers. Others (javascript:, file:, data: and so on) stay plain text.
+WEB_LINK = re.compile(r"^(https?://|ftp://|mailto:|tel:)", re.I)
+URL_UNSAFE = re.compile(r'[\x00-\x20"<>\\^`{|}\x7f]')
 LIBREOFFICE_URL = "https://www.libreoffice.org/download/"
 WHITESPACE = re.compile(r"[ \t\r\n]+")  # not \s, which would also swallow non-breaking spaces
 
@@ -129,6 +143,15 @@ def get_href(el):
         if local(key) == "href":
             return value.lstrip("#")
     return None
+
+
+def web_address(href):
+    """The address of a web link that may be made clickable, or None. Spaces, quotes and the like
+    are written as %XX, so the address cannot break out of the file's markup."""
+    href = (href or "").strip()
+    if not WEB_LINK.match(href) or len(href) > 2048:
+        return None
+    return URL_UNSAFE.sub(lambda m: "%%%02X" % ord(m.group()), href)
 
 
 def clean(text):
@@ -193,6 +216,26 @@ def loads_fully(data):
     return True
 
 
+def too_many_pixels(data):
+    """True if the picture's own header states more than twice MAX_IMAGE_PIXELS (80 million) pixels.
+    Only the header is read, nothing is unpacked: this is for JPEG pictures, which are passed on to the
+    result as they are (also when cut off), so that a result never carries a picture too large to show."""
+    try:
+        from PIL import Image
+    except ImportError:
+        return False
+    try:
+        with open_image(data):
+            return False
+    except Image.DecompressionBombError:
+        return True
+    except Exception:
+        return False
+
+
+TOO_MANY_PIXELS = "is far too large (more than 80 million pixels), so it was left out for safety."
+
+
 def to_png(data):
     """Re-encode a picture that Word cannot take as PNG.
 
@@ -207,6 +250,9 @@ def to_png(data):
     except ImportError:
         return None, "is in a format that Word cannot show, so it was left out."
     note = None
+    # Pillow's switch for cut-off pictures is shared by the whole program. It is switched on below only
+    # for a moment; should Cancel ever have stopped a conversion inside that moment, it is set right here.
+    ImageFile.LOAD_TRUNCATED_IMAGES = False
     try:
         image = open_image(data)
         try:
@@ -227,7 +273,7 @@ def to_png(data):
         image.save(out, "PNG")
         return out.getvalue(), note
     except Image.DecompressionBombError:
-        return None, "is far too large (more than 80 million pixels), so it was left out for safety."
+        return None, TOO_MANY_PIXELS
     except Exception:
         return None, "is damaged or in an unknown format, so it was left out."
 
@@ -333,6 +379,8 @@ class Converter:
         self.styles = {}
         self.target = None  # the <w:footnote> being written, or None for the document body
         self.footnotes = None  # <w:footnotes> element, created on first use
+        self.footnotes_part = None
+        self.in_link = False  # inside a clickable web link (links cannot be nested)
         self.next_footnote_id = 1
         # Kept as base64 text and decoded on use, so unused or corrupt images cost nothing.
         self.binaries = {
@@ -389,6 +437,9 @@ class Converter:
             data = base64.b64decode(text)
         except ValueError:
             data = b""
+        if data.startswith(b"\xff\xd8") and too_many_pixels(data):
+            self.warn(href, TOO_MANY_PIXELS)
+            return None
         if data.startswith(b"\xff\xd8") or loads_fully(data):  # Word shows a cut-off JPEG as far as it goes
             try:
                 return run.add_picture(io.BytesIO(data), **size)
@@ -550,6 +601,7 @@ class Converter:
             if compat is not None:  # the schema puts footnotePr right before compat
                 compat.addprevious(pr)
             self.footnotes = part.element
+            self.footnotes_part = part
         return self.footnotes
 
     def footnote(self, par, link):
@@ -615,6 +667,9 @@ class Converter:
             run.font.subscript = True
         if "code" in fmt:
             run.font.name = "Courier New"
+        if "link" in fmt:  # a web link looks as Word shows one: blue and underlined
+            run.font.color.rgb = LINK_COLOR
+            run.font.underline = True
 
     def add_runs(self, par, el, fmt=frozenset()):
         if el.text:
@@ -627,6 +682,8 @@ class Converter:
                     run._r.getparent().remove(run._r)
             elif tag == "a" and child.get("type") == "note" and self.footnote(par, child):
                 pass  # the link text, such as [1], is replaced by Word's footnote number
+            elif tag == "a" and child.get("type") != "note" and not self.in_link and web_address(get_href(child)):
+                self.web_link(par, child, fmt)
             else:
                 new_fmt = fmt
                 if tag in INLINE_TAGS:
@@ -636,6 +693,28 @@ class Converter:
                 self.add_runs(par, child, new_fmt)
             if child.tail:
                 self.put(par, child.tail, fmt)
+
+    def web_link(self, par, el, fmt):
+        """A clickable link to a web page, e-mail address or phone number."""
+        start = len(par._p)
+        self.in_link = True
+        try:
+            self.add_runs(par, el, fmt | {"link"})
+        finally:
+            self.in_link = False
+        added = list(par._p)[start:]
+        if not added:
+            return
+        part = self.footnotes_part if self.target is not None else self.doc.part
+        rid = part.relate_to(web_address(get_href(el)), RT.HYPERLINK, is_external=True)
+        # The footnotes part does not name the "r:" prefix at its top, so a link there names it itself.
+        prefixes = {"w": qn("w:p")[1:].split("}")[0], "r": qn("r:id")[1:].split("}")[0]}
+        link = OxmlElement("w:hyperlink", nsdecls=prefixes if self.target is not None else None)
+        link.set(qn("r:id"), rid)
+        link.set(qn("w:history"), "1")
+        for child in added:
+            link.append(child)
+        par._p.append(link)
 
     def para(self, el, style=None, align=None, fmt=frozenset()):
         par = self.new_par(style)
@@ -946,7 +1025,7 @@ def zip_books(path):
     if path.suffix.lower() != ".zip" or not path.is_file():
         return []
     try:
-        with zipfile.ZipFile(path) as zf:
+        with open_zip(path) as zf:
             names = zf.namelist()
     except (OSError, zipfile.BadZipFile):
         return []
@@ -976,12 +1055,12 @@ def read_fb2(path):
     inside = zip_member(path)
     if inside is not None:
         archive, name = inside
-        with zipfile.ZipFile(archive) as zf:
+        with open_zip(archive) as zf:
             if zf.getinfo(name).file_size > MAX_FB2_SIZE:
                 raise ConversionError(f"{name} inside {archive} is too large to convert")
             return zf.read(name)
     if zipfile.is_zipfile(path):
-        with zipfile.ZipFile(path) as zf:
+        with open_zip(path) as zf:
             name = next((n for n in zf.namelist() if n.lower().endswith(".fb2")), None)
             if name is None:
                 raise ConversionError(f"No .fb2 file found inside {path}")
@@ -1055,7 +1134,9 @@ def repair_xml(raw):
     return text, fixes
 
 
-ENTITY_DECLARATION = re.compile(rb"<!ENTITY", re.I)
+# "<!ENTITY" with any zero bytes between its letters, so that a UTF-16 book (with or without a byte-order
+# mark) is checked too, without making a copy of the whole file with its zero bytes taken out.
+ENTITY_DECLARATION = re.compile(b"\\x00*".join(re.escape(bytes([c])) for c in b"<!ENTITY"), re.I)
 ENTITIES_REFUSED = "the file declares XML entities, which FB2 books never use; refused for safety"
 
 
@@ -1063,8 +1144,7 @@ def parse_fb2(raw, report=None):
     """Parse FB2 bytes; if they are not valid XML, try repair_xml before giving up."""
     # FB2 books never declare entities. Refusing them blocks "billion laughs" memory bombs
     # on Python builds whose XML parser has no protection of its own.
-    # Zero bytes are dropped first, so a UTF-16 book is checked with or without a byte-order mark.
-    if ENTITY_DECLARATION.search(raw.replace(b"\x00", b"")):
+    if ENTITY_DECLARATION.search(raw):
         raise ET.ParseError(ENTITIES_REFUSED)
     try:
         return ET.fromstring(raw)  # honours the file's declared encoding
@@ -1167,7 +1247,7 @@ def zip_document(path):
     if path.suffix.lower() != ".zip" or not path.is_file() or zip_books(path):
         return None
     try:
-        with zipfile.ZipFile(path) as zf:
+        with open_zip(path) as zf:
             names = [n for n in zf.namelist() if Path(n).suffix.lower() in DOCUMENT_KINDS
                      and not n.startswith(("/", "__MACOSX/")) and ".." not in n.split("/")
                      and ":" not in n and "\\" not in n]
@@ -1300,7 +1380,7 @@ def ebook_data(src):
     if inside is None:
         return None
     archive, name = inside
-    with zipfile.ZipFile(archive) as zf:
+    with open_zip(archive) as zf:
         if zf.getinfo(name).file_size > MAX_FB2_SIZE:
             raise ConversionError(f"{name} inside {archive} is too large to convert")
         return io.BytesIO(zf.read(name))
@@ -1342,7 +1422,7 @@ def document_data(src):
     inner = zip_document(src)
     if inner is None:
         return None
-    with zipfile.ZipFile(src) as zf:
+    with open_zip(src) as zf:
         if zf.getinfo(inner).file_size > MAX_FB2_SIZE:
             raise ConversionError(f"{inner} inside {src} is too large to convert")
         return io.BytesIO(zf.read(inner))
@@ -1411,11 +1491,15 @@ def convert_file(src, out, footnotes=True, toc=True, report=None, options=None, 
     src, out = Path(src), Path(out)
     if out.exists() and out.resolve() == src.resolve():
         raise ConversionError("The output file must not be the input file.")
-    # The result is first written under a temporary name in the same folder and only then given its
-    # real name. So a failed conversion never leaves a half-written file, and a file of the same name
-    # that is being replaced stays as it was until the new one is complete.
+    # The result is first written under a temporary name and only then given its real name. So a failed
+    # conversion never leaves a half-written file, and a file of the same name that is being replaced
+    # stays as it was until the new one is complete. The temporary file is in a new folder of its own
+    # inside the result's folder (so it is on the same disk), which only this program creates and, on
+    # Linux and macOS, only its user can enter: nobody can put a link there that would make the program
+    # write somewhere else.
     out.parent.mkdir(parents=True, exist_ok=True)
-    part = out.with_name(f"~{secrets.token_hex(4)}.part{out.suffix}")
+    work = Path(tempfile.mkdtemp(prefix=WORK_PREFIX, dir=out.parent))
+    part = work / f"result.part{out.suffix}"
     part_files = part.with_name(part.stem + "_files")  # the pictures of a Markdown file
     IN_PROGRESS.add(part)
     try:
@@ -1435,31 +1519,64 @@ def convert_file(src, out, footnotes=True, toc=True, report=None, options=None, 
 
 
 IN_PROGRESS = set()  # temporary names of results being written, for clearing up after Cancel
+WORK_PREFIX = "~konvertum-"  # the folders of unfinished results
+
+
+def is_junction(path):
+    """True for a Windows directory junction (a kind of link); Python 3.12 and newer can tell."""
+    check = getattr(os.path, "isjunction", None)
+    return bool(check and check(path))
 
 
 def put_in_place(part, out, part_files):
     """Give the finished result part, and the pictures of a Markdown file in part_files, their real
     names. The pictures come first, so the Markdown file never points to pictures that are not there
-    yet. Every step can be done again, so an interrupted run is finished by running it again."""
-    if part_files.is_dir():
-        # Pictures of the same name in an earlier result's folder are replaced; other files stay.
-        target = out.with_name(out.stem + "_files")
-        target.mkdir(exist_ok=True)
-        for picture in list(part_files.iterdir()):
-            os.replace(picture, target / picture.name)
-    if part.exists():
-        try:
-            os.replace(part, out)
-        except PermissionError:
-            # Windows cannot replace a file that another program holds open (it can still be
-            # written into, as earlier versions did); the new result is complete, so copy it in.
-            copy_over(part, out)
+    yet. Pictures of an earlier result with the same names are set aside first; if any step fails, the
+    new pictures go back and the earlier ones are put back, so the earlier Markdown file and its
+    pictures stay together as they were. Other files in the pictures folder are never touched. The
+    whole step can be done again, so an interrupted run is finished by running it again."""
+    placed, kept = [], []  # new pictures put in place; earlier pictures set aside
+    target = out.with_name(out.stem + "_files")
+    old = part.with_name("earlier_files")
+    try:
+        if part_files.is_dir():
+            if target.is_symlink() or is_junction(target) or (target.exists() and not target.is_dir()):
+                raise ConversionError(f"{target} is not an ordinary folder (it may be a link to another "
+                                      f"place), so the pictures were not put there.")
+            target.mkdir(exist_ok=True)
+            old.mkdir(exist_ok=True)
+            for picture in sorted(part_files.iterdir()):
+                dest = target / picture.name
+                if os.path.lexists(dest):
+                    os.replace(dest, old / picture.name)
+                    kept.append(picture.name)
+                os.replace(picture, dest)
+                placed.append(picture.name)
+        if part.exists():
+            try:
+                os.replace(part, out)
+            except PermissionError:
+                # Windows cannot replace a file that another program holds open (it can still be
+                # written into, as earlier versions did); the new result is complete, so copy it in.
+                copy_over(part, out)
+    except BaseException:
+        for name in reversed(placed):
+            try:
+                os.replace(target / name, part_files / name)
+            except OSError:
+                pass
+        for name in kept:
+            try:
+                os.replace(old / name, target / name)
+            except OSError:
+                pass
+        raise
 
 
 def copy_over(part, out):
     """Copy part into the existing file out. If the copy fails half way, out gets its earlier
     contents back from a copy made first, so it is never left cut off."""
-    backup = out.with_name(f"~{secrets.token_hex(4)}.old{out.suffix}")
+    backup = part.with_name(f"earlier{out.suffix}")  # in the result's own temporary folder
     shutil.copyfile(out, backup)  # should this fail, out is still untouched
     try:
         shutil.copyfile(part, out)
@@ -1475,14 +1592,20 @@ def copy_over(part, out):
 
 
 def remove_part(part):
-    """Remove a temporary result and its picture folder; True if nothing is left of them."""
-    part = Path(part)
-    part_files = part.with_name(part.stem + "_files")
+    """Remove a temporary result with its folder and pictures; True if nothing is left of them."""
+    work = Path(part).parent
     try:
-        if part.exists():
-            part.unlink()
-        if part_files.is_dir():
-            shutil.rmtree(part_files)
+        if work.name.startswith(WORK_PREFIX):
+            shutil.rmtree(work)
+        else:  # a result of an older version, named ~XXXXXXXX.part.docx next to the real one
+            part = Path(part)
+            part_files = part.with_name(part.stem + "_files")
+            if part.exists():
+                part.unlink()
+            if part_files.is_dir():
+                shutil.rmtree(part_files)
+    except FileNotFoundError:
+        return True
     except OSError:
         return False
     return True
@@ -1620,7 +1743,19 @@ MAX_NAME_PART = 100
 
 # Every kind of file the program reads, for searching folders when every kind is asked for.
 READABLE_SUFFIXES = BOOK_SUFFIXES + (".docx", ".epub") + KINDLE_SUFFIXES + tuple(DOCUMENT_KINDS)
-TEMPORARY_NAME = re.compile(r"^~\$|^~[0-9a-f]{8}\.part\.")  # Word's lock files, this program's unfinished results
+TEMPORARY_NAME = re.compile(r"^~\$|^~[0-9a-f]{8}\.part\.")  # Word's lock files, unfinished results of 0.18.0
+
+
+def inside_folder(path, root):
+    """True for a file found in the folder root that really is in it: links to files elsewhere on the
+    computer are skipped, so that converting a folder never reads files outside it."""
+    try:
+        if path.is_symlink() or not path.is_file():
+            return False
+        path.resolve().relative_to(root)  # ValueError if it is outside root
+        return True
+    except (OSError, ValueError):
+        return False
 
 
 def find_books(paths, every_kind=False):
@@ -1630,8 +1765,10 @@ def find_books(paths, every_kind=False):
     books = []
     for path in map(Path, paths):
         if path.is_dir():
+            root = path.resolve()
             found = sorted(p for p in path.rglob("*")
-                           if p.is_file() and p.suffix.lower() in suffixes
+                           if p.suffix.lower() in suffixes and inside_folder(p, root)
+                           and not any(d.startswith(WORK_PREFIX) for d in p.relative_to(path).parts[:-1])
                            and not (every_kind and TEMPORARY_NAME.match(p.name)))
         else:
             found = [path]
@@ -1754,6 +1891,7 @@ def main():
                     "Markdown (.md), plain text (.txt) and RTF files to FB2 or, through FB2, to the other formats",
         epilog="One book: fb2_to_docx.py book.fb2 [output.docx]. Many books: give several files "
                "or folders, and optionally -o FOLDER and --names PATTERN.")
+    ap.add_argument("--version", action="version", version=f"Konvertum {__version__} ({release_date()})")
     ap.add_argument("input", nargs="+",
                     help="input .fb2 or .fb2.zip file(s) or folder(s), Word (.docx) file(s), .epub book(s), "
                          "Kindle book(s) (.mobi, .prc, .azw, .azw3), ODT (.odt) files, web pages (.html, .htm), "

@@ -13,13 +13,12 @@ import zipfile
 from xml.sax.saxutils import escape, quoteattr
 
 from fb2_to_docx import (
-    INFO_LABELS, TOC_LABELS, book_info, clean, find, full_name, get_href, local, loads_fully,
-    plain_text, to_png)
+    INFO_LABELS, TOC_LABELS, TOO_MANY_PIXELS, WEB_LINK, book_info, clean, find, full_name, get_href, local, loads_fully,
+    plain_text, to_png, too_many_pixels)
 
 NOTE_HEADINGS = {"ru": "Примечания", "uk": "Примітки", "be": "Заўвагі"}
 IMAGE_TYPES = ((b"\xff\xd8", "image/jpeg", "jpg"), (b"\x89PNG", "image/png", "png"), (b"GIF8", "image/gif", "gif"))
 INLINE = {"strong": "strong", "emphasis": "em", "strikethrough": "s", "sup": "sup", "sub": "sub", "code": "code"}
-WEB_LINK = re.compile(r"^(https?://|mailto:)", re.I)
 LANG_CODE = re.compile(r"^[a-z]{2,3}(-[A-Za-z0-9]{2,8})*$")
 MAX_SPAN = 63
 LINE_HEIGHTS = {"standard": "1.35", "1.5": "1.5", "double": "2", "reader": ""}  # "" leaves it to the reader
@@ -114,6 +113,10 @@ class EpubWriter:
             data = b""
         if not data:
             self.warn(href, "is missing from the book file, so it was left out.")
+            self.images[href] = None
+            return None
+        if data.startswith(b"\xff\xd8") and too_many_pixels(data):
+            self.warn(href, TOO_MANY_PIXELS)
             self.images[href] = None
             return None
         kind = next(((mt, ext) for magic, mt, ext in IMAGE_TYPES if data.startswith(magic)), None)

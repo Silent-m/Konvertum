@@ -18,6 +18,7 @@ from urllib.parse import unquote, urlsplit
 
 from lxml import etree
 
+from zip_limits import open_zip
 from docx_to_fb2 import (
     FB, HREF, KEPT_PICTURES, NOTES_TITLES, XLINK, Book, Inline, fb, fix_section, local, strip_unused_ids)
 
@@ -95,7 +96,7 @@ class Epub:
         self.labels = labels or {}
         self.warnings = []
         try:
-            self.zip = zipfile.ZipFile(self.src if data is None else data)
+            self.zip = open_zip(self.src if data is None else data, self.src)
             infos = self.zip.infolist()
         except (OSError, zipfile.BadZipFile) as exc:
             raise EpubError(f"{src} is not a valid EPUB book: {exc}") from exc
@@ -390,6 +391,7 @@ class Epub:
     # ---------- pictures ----------
     def picture(self, name):
         """The binary id for the picture file name in the book, or None."""
+        from fb2_to_docx import too_many_pixels
         if name in self.binaries:
             return self.binaries[name][0]
         shown = posixpath.basename(name)
@@ -397,6 +399,10 @@ class Epub:
             self.warnings.append(f'Picture "{shown}" is not stored in the book, so it was left out.')
             return None
         data = self.read(name)
+        if data.startswith((b"\xff\xd8", b"\x89PNG")) and too_many_pixels(data):  # header only, nothing unpacked
+            self.warnings.append(f'Picture "{shown}" is far too large (more than 80 million pixels), '
+                                 f'so it was left out for safety.')
+            return None
         if data.startswith(b"\xff\xd8"):
             ctype = "image/jpeg"
         elif data.startswith(b"\x89PNG"):

@@ -18,7 +18,7 @@ from fb2_i18n import LANGUAGES, message, tr
 import fb2_dialogs as messagebox  # own windows: the system's boxes ignore the chosen language
 from fb2_to_docx import (
     ALL_LEVELS, DEFAULT_FONT_SIZE, FORMATS, KINDLE_FORMATS, IN_PROGRESS, LIBREOFFICE_URL, Cancelled, Options,
-    __version__, convert_file, convert_many, default_output, find_books, find_soffice, formats_for, holds_books,
+    MONTHS, __version__, convert_file, release_date, convert_many, default_output, find_books, find_soffice, formats_for, holds_books,
     is_other, kind_of, plan_batch, remove_part)
 
 TITLE = "Konvertum"
@@ -101,6 +101,29 @@ NAME_EXAMPLES = {
 }
 
 
+# The Settings choices kept between starts: name in the settings file -> the choices of that list, or
+# None for a tick box. The values are saved, not the labels, so that a label worded differently in a
+# later version still finds its choice.
+REMEMBERED = {
+    "toc_levels": TOC_CHOICES, "breaks": BREAK_CHOICES, "no_pictures": None, "no_title_page": None,
+    "blue_links": None, "info_page": None, "cover_thumbnail": None, "font": FONT_CHOICES,
+    "font_size": SIZE_CHOICES, "margins": MARGIN_CHOICES, "paper": PAPER_CHOICES, "encoding": ENCODING_CHOICES,
+    "epub_maker": EPUB_CHOICES, "epub_spacing": SPACING_CHOICES, "pdf_maker": EPUB_CHOICES,
+    "rtf_maker": EPUB_CHOICES, "folder_kinds": FOLDER_CHOICES, "names": NAME_CHOICES,
+}
+
+
+def saved_choice(saved, name, default):
+    """The label (or tick) of a remembered Settings choice, or default when nothing usable is saved."""
+    value, choices = saved.get(name), REMEMBERED[name]
+    if choices is None:
+        return value if isinstance(value, bool) else default
+    for label, choice in choices.items():
+        if type(choice) is type(value) and choice == value:
+            return label
+    return default
+
+
 def resource(name):
     """Path to a bundled file: next to this script, or unpacked by PyInstaller."""
     return Path(getattr(sys, "_MEIPASS", Path(__file__).parent)) / name
@@ -159,6 +182,7 @@ class App:
         self.epub_spacing = tk.StringVar(value=next(iter(SPACING_CHOICES)))
         self.pdf_maker = tk.StringVar(value=next(iter(EPUB_CHOICES)))
         self.rtf_maker = tk.StringVar(value=next(iter(EPUB_CHOICES)))
+        self.restore_settings(saved.get("settings"))
         self.status = tk.StringVar(value="")  # progress and results; empty until something happens
         self.sources = []  # files or folders chosen with the buttons
         self.sources_text = ""  # what the input box showed for them
@@ -170,6 +194,31 @@ class App:
         self.settings_window = None
         self.frame = None
         self.build()
+
+    def restore_settings(self, saved):
+        """Put back the Settings choices of the last start, and remember every later change.
+        Without saved choices (the first start) every setting keeps its usual default."""
+        saved = saved if isinstance(saved, dict) else {}
+        self.usual = {name: getattr(self, name).get() for name in REMEMBERED}
+        for name in REMEMBERED:
+            var = getattr(self, name)
+            var.set(saved_choice(saved, name, var.get()))
+            var.trace_add("write", lambda *_: self.save_choices())
+
+    def usual_settings(self):
+        """Put every Settings choice back to how the program starts the first time."""
+        for name, value in self.usual.items():
+            getattr(self, name).set(value)
+        self.settings_window.destroy()
+        self.show_settings()
+
+    def save_choices(self):
+        """Write the current Settings choices to the settings file."""
+        values = {}
+        for name, choices in REMEMBERED.items():
+            value = getattr(self, name).get()
+            values[name] = bool(value) if choices is None else choices[value]
+        fb2_i18n.save_settings(settings=values)
 
     def build(self):
         """Create the menus and the main window's contents in the chosen language."""
@@ -259,7 +308,10 @@ class App:
             ttk.Label(frame, image=win.logo).pack(pady=(0, 10))
         except tk.TclError:
             pass  # logo not generated yet
-        ttk.Label(frame, text=f"{TITLE} {__version__}").pack()
+        ttk.Label(frame, text=TITLE).pack()
+        months = fb2_i18n.MONTHS_RU if fb2_i18n.language == "ru" else MONTHS
+        ttk.Label(frame, text=tr("Version {version}, {date}", version=__version__,
+                                 date=release_date(months))).pack()
         ttk.Label(frame, text="International Stupid Machines").pack(pady=(2, 12))
         ttk.Button(frame, text=tr("OK"), command=win.destroy).pack()
         center(win, self.root)
@@ -339,9 +391,12 @@ class App:
         language.bind("<<ComboboxSelected>>", lambda event: self.set_language(codes[language.current()]))
         language.pack(side="left", padx=5)
 
-        ttk.Label(frame, text=tr("These settings apply to the next conversion."), foreground="gray").grid(
+        ttk.Label(frame, text=tr("These settings apply to the next conversion and are remembered."), foreground="gray").grid(
             row=5, column=0, sticky="w", pady=(10, 0))
-        ttk.Button(frame, text=tr("Close"), command=win.destroy).grid(row=6, column=0, sticky="e", pady=(10, 0))
+        buttons = ttk.Frame(frame)
+        buttons.grid(row=6, column=0, sticky="ew", pady=(10, 0))
+        ttk.Button(buttons, text=tr("Back to the usual settings"), command=self.usual_settings).pack(side="left")
+        ttk.Button(buttons, text=tr("Close"), command=win.destroy).pack(side="right")
         center(win, self.root)
 
     def set_language(self, code):

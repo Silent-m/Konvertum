@@ -293,8 +293,8 @@ class OdtWriter(RtfWriter):
                 target = None
                 if anchor:
                     target = "#" + anchor
-                elif rid and rid in self.part.rels and self.part.rels[rid].is_external:
-                    target = self.part.rels[rid].target_ref
+                elif self.web_target(rid):
+                    target = self.web_target(rid)
                 inner = []
                 self.inline(child, inner, base, base_odf)
                 if target is None or self.in_instruction():
@@ -389,8 +389,12 @@ class OdtWriter(RtfWriter):
         if fn is not None and not self.in_note:
             self.in_note = True
             fields, self.field = self.field, []
-            for p in (p for p in fn if p.tag == W + "p"):
-                self.paragraph(p, body)
+            saved, self.links_part = self.links_part, self.footnotes_part
+            try:
+                for p in (p for p in fn if p.tag == W + "p"):
+                    self.paragraph(p, body)
+            finally:
+                self.links_part = saved
             self.field = fields
             self.in_note = False
         if not body:

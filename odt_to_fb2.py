@@ -15,7 +15,8 @@ from pathlib import Path
 from lxml import etree
 from lxml import html as lxml_html
 
-from html_to_fb2 import EPUB_NS, DocumentError, Pictures, looks_like_names, page_book, split_names, tidy
+from html_to_fb2 import EPUB_NS, MAX_PICTURE_SIZE, DocumentError, Pictures, looks_like_names, page_book, split_names, tidy
+from zip_limits import ZipTooLarge, open_zip
 
 MAX_PART_SIZE = 256 * 1024 * 1024  # content.xml, styles.xml or one picture, unpacked
 MAX_TOTAL_SIZE = 1024 * 1024 * 1024  # everything in the file, unpacked
@@ -251,7 +252,7 @@ class Reader:
             self.notes.append((number, paragraphs))
             body = child.find(q(TEXT, "note-body"))
             if body is not None:
-                self.blocks(body, paragraphs, in_note=True)
+                self.nested_blocks(body, paragraphs, in_note=True)
         elif tag == q(DRAW, "frame"):
             self.frame(child, dst, formats)
         elif tag == q(DRAW, "a"):
@@ -327,7 +328,9 @@ class Reader:
             info = self.zf.getinfo(href)
         except KeyError:
             info = None
-        if info is not None and info.file_size <= MAX_PART_SIZE:
+        if info is not None and info.file_size > MAX_PICTURE_SIZE:  # refused before it is unpacked
+            self.pictures.missing.append(Path(href).name)
+        elif info is not None:
             name = self.pictures.add(self.zf.read(info), Path(href).name)
         self.picture_names[href] = name
         return name
@@ -387,7 +390,7 @@ class Reader:
                     out.append(table)
             elif tag in (q(TEXT, "section"), q(TEXT, "index-body"), q(OFFICE, "text"), q(TEXT, "list-item"),
                          q(TEXT, "list-header")):
-                self.blocks(el, out, in_note)
+                self.nested_blocks(el, out, in_note)
             elif tag.rsplit("}", 1)[-1] in SKIPPED:
                 continue
             elif tag == q(DRAW, "frame"):  # a picture anchored to the page or the paragraph
@@ -395,6 +398,17 @@ class Reader:
                 self.frame(el, p, set())
                 if text_or_picture(p):
                     out.append(p)
+
+    def nested_blocks(self, container, out, in_note=False):
+        """blocks() for a part inside another (a section, a table cell, a note), under the same depth
+        limit as nested lists and text inside text, so that no way of nesting can go deeper."""
+        self.depth += 1
+        try:
+            if self.depth > MAX_DEPTH:
+                raise RecursionError
+            self.blocks(container, out, in_note)
+        finally:
+            self.depth -= 1
 
     def list(self, el, level, style):
         self.depth += 1
@@ -450,7 +464,7 @@ class Reader:
                         if value and value.isdigit() and int(value) > 1:
                             td.set(attr, str(min(int(value), 63)))
                     content = []
-                    self.blocks(cell, content, in_note=True)
+                    self.nested_blocks(cell, content, in_note=True)
                     if in_note:
                         paragraphs.extend(content)
                         continue
@@ -521,14 +535,20 @@ def safe_zip(zf, src):
 
 
 def xml(zf, name, src):
-    parser = etree.XMLParser(resolve_entities=False, no_network=True, huge_tree=True, load_dtd=False)
+    parser = etree.XMLParser(resolve_entities=False, no_network=True, huge_tree=False, load_dtd=False)
     try:
         data = zf.read(name)
     except KeyError:
         return None
-    if b"<!ENTITY" in data[:4096]:
-        raise DocumentError(f"{src} declares XML entities, which ODT files never use; refused for safety.")
-    return etree.fromstring(data, parser)
+    try:
+        root = etree.fromstring(data, parser)
+    except etree.XMLSyntaxError as exc:
+        if "depth" in str(exc).lower():  # the parser's own limit: more than 256 elements inside each other
+            raise DocumentError(f"{src} is nested too deeply to convert.") from exc
+        raise
+    if root.getroottree().docinfo.doctype:  # anywhere in the part, not only at its start
+        raise DocumentError(f"{src} declares a document type (DTD), which ODT files never have; refused for safety.")
+    return root
 
 
 def details(meta):
@@ -554,13 +574,24 @@ def details(meta):
     return info
 
 
+def starts_with(path, prefix):
+    """True if the file path begins with the bytes prefix; only those first bytes are read."""
+    try:
+        with open(path, "rb") as fp:
+            return fp.read(len(prefix)) == prefix
+    except OSError:
+        return False
+
+
 def odt_book(src, version="", labels=None, data=None):
     """(FB2 root, warnings) for the ODT file src; data, if given, is the file's bytes as a file object
     (for a file inside a zip archive)."""
     try:
-        zf = zipfile.ZipFile(data if data is not None else src)
+        zf = open_zip(data if data is not None else src, src)
+    except ZipTooLarge as exc:
+        raise DocumentError(str(exc)) from exc
     except zipfile.BadZipFile as exc:
-        if data is None and Path(src).read_bytes()[:5] == b"<?xml":
+        if data is None and starts_with(src, b"<?xml"):
             raise DocumentError(f"{src} is a flat OpenDocument file (.fodt); save it as .odt to convert it.") from exc
         raise DocumentError(f"{src} is not a valid ODT file: it is damaged or not an OpenDocument file.") from exc
     with zf:

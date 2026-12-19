@@ -13,7 +13,6 @@ txt_to_fb2 and rtf_to_fb2 build their page in the same way and use page_book() f
 """
 import base64
 import binascii
-import io
 import posixpath
 import re
 from pathlib import Path
@@ -21,6 +20,8 @@ from urllib.parse import unquote, urlsplit
 
 from lxml import etree
 from lxml import html as lxml_html
+
+from zip_limits import open_zip
 
 XHTML = "http://www.w3.org/1999/xhtml"
 EPUB_NS = "http://www.idpf.org/2007/ops"
@@ -165,12 +166,18 @@ class Pictures:
         name = None
         if src.startswith("data:"):
             head, _, payload = src.partition(",")
-            try:
-                data = base64.b64decode(payload, validate=False) if ";base64" in head.lower() \
-                    else unquote(payload).encode("latin-1", "replace")
-            except (binascii.Error, ValueError):
-                data = b""
-            name = self.add(data, "picture inside the page")
+            base64_text = ";base64" in head.lower()
+            # The text of a picture is at least as long as the picture (in base64, 4/3 as long), so a
+            # text longer than that is refused before it is unpacked.
+            if len(payload) > (MAX_PICTURE_SIZE * 4 // 3 + 4 if base64_text else MAX_PICTURE_SIZE * 3):
+                self.missing.append("picture inside the page")
+            else:
+                try:
+                    data = base64.b64decode(payload, validate=False) if base64_text \
+                        else unquote(payload).encode("latin-1", "replace")
+                except (binascii.Error, ValueError):
+                    data = b""
+                name = self.add(data, "picture inside the page")
         elif re.match(r"^[a-z][a-z0-9+.-]*:", src, re.I) and not re.match(r"^file:", src, re.I) \
                 and not re.match(r"^[a-z]:[\\/]", src, re.I):
             self.web += 1
@@ -280,7 +287,7 @@ def page_book(src, body, info, pictures, version="", labels=None, kind="file"):
     if not details["title"]:
         details["title"] = Path(src).stem
     try:
-        root, warnings = epub_book(src, version, labels, data=io.BytesIO(package.epub(details, info.get("cover"))))
+        root, warnings = epub_book(src, version, labels, data=package.epub(details, info.get("cover")))
     except EpubError as exc:
         raise DocumentError(str(exc).replace("valid EPUB book", f"valid {kind}").replace("EPUB book", kind)) from exc
     return root, pictures.warnings() + warnings
@@ -692,7 +699,7 @@ def cbz_book(src, version="", labels=None, data=None):
     the first is also the cover."""
     import zipfile
     try:
-        zf = zipfile.ZipFile(src if data is None else data)
+        zf = open_zip(src if data is None else data, src)
     except (OSError, zipfile.BadZipFile) as exc:
         raise DocumentError(f"{src} is not a valid comic book: {exc}") from exc
     with zf:

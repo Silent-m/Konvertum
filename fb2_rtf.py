@@ -11,6 +11,8 @@ import struct
 
 from docx.opc.constants import RELATIONSHIP_TYPE as RT
 
+from fb2_to_docx import web_address
+
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 R = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
 A = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
@@ -134,6 +136,8 @@ class RtfWriter:
         self.style_numbers[self.default_para] = 0
         footnotes_part = next((p for r, p in self.part.related_parts.items()
                                if self.part.rels[r].reltype == RT.FOOTNOTES), None)
+        self.footnotes_part = footnotes_part
+        self.links_part = self.part  # the part whose links are being read: the body or the footnotes
         if footnotes_part is not None:
             from lxml import etree
             root = getattr(footnotes_part, "element", None)
@@ -375,8 +379,8 @@ class RtfWriter:
                 target = None
                 if anchor:
                     target = r"\\l " + '"' + text(anchor) + '"'
-                elif rid and rid in self.part.rels and self.part.rels[rid].is_external:
-                    target = '"' + text(self.part.rels[rid].target_ref) + '"'
+                elif self.web_target(rid):
+                    target = '"' + text(self.web_target(rid)) + '"'
                 if target is None:
                     self.inline(child, out, base)
                     continue
@@ -448,13 +452,24 @@ class RtfWriter:
             else:
                 out.append("{" + look + " " + "".join(parts) + "}")
 
+    def web_target(self, rid):
+        """The address of a web link (external relationship rid), if it is a safe kind of link."""
+        rels = self.links_part.rels if self.links_part is not None else {}
+        if not rid or rid not in rels or not rels[rid].is_external:
+            return None
+        return web_address(rels[rid].target_ref)
+
     def footnote(self, fid):
         fn = self.footnotes.get(fid)
         out = [r"{\footnote"]
         if fn is not None:
             paras = [p for p in fn if p.tag == W + "p"]
-            for i, p in enumerate(paras):
-                self.paragraph(p, out, end="" if i == len(paras) - 1 else r"\par")
+            saved, self.links_part = self.links_part, self.footnotes_part
+            try:
+                for i, p in enumerate(paras):
+                    self.paragraph(p, out, end="" if i == len(paras) - 1 else r"\par")
+            finally:
+                self.links_part = saved
         out.append("}")
         return "".join(out)
 

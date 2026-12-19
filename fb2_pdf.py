@@ -32,12 +32,11 @@ from reportlab.platypus.tableofcontents import TableOfContents
 
 from fb2_to_docx import (
     ConversionError, INFO_LABELS, PAPER_SIZES, TOC_LABELS, book_info, clean, find, full_name, get_href, local,
-    loads_fully, plain_text, table_layout, to_png)
+    TOO_MANY_PIXELS, WEB_LINK, loads_fully, plain_text, table_layout, to_png, too_many_pixels)
 
 NOTE_HEADINGS = {"ru": "Примечания", "uk": "Примітки", "be": "Заўвагі"}
 INLINE = {"strong": ("<b>", "</b>"), "emphasis": ("<i>", "</i>"), "strikethrough": ("<strike>", "</strike>"),
           "sup": ("<super>", "</super>"), "sub": ("<sub>", "</sub>"), "code": ('<font face="FbMono">', "</font>")}
-WEB_LINK = re.compile(r"^(https?://|mailto:)", re.I)
 QUOTES = {'"': "&quot;", "'": "&#39;"}  # so a link cannot add attributes of its own to the markup
 # Word's standard fonts first, then fonts with the same letter widths (Carlito, Caladea), then
 # common fonts that have Cyrillic letters.
@@ -465,6 +464,8 @@ class PdfWriter:
         result = None
         if not data:
             self.warn(href, "is missing from the book file, so it was left out.")
+        elif data.startswith(b"\xff\xd8") and too_many_pixels(data):
+            self.warn(href, TOO_MANY_PIXELS)
         else:
             if not (data.startswith(b"\xff\xd8") or (data.startswith(b"\x89PNG") and loads_fully(data))):
                 png, problem = to_png(data)

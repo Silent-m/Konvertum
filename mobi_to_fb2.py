@@ -667,7 +667,8 @@ class Package:
                         'xmlns:opf="http://www.idpf.org/2007/opf">' + "".join(meta) + "</metadata><manifest>"
                         + "".join(items) + '</manifest><spine toc="ncx">' + "".join(spine) + "</spine></package>")
             zf.writestr("toc.ncx", self.ncx())
-        return out.getvalue()
+        out.seek(0)
+        return out  # the file object itself: a copy of its bytes would hold the whole book once more
 
     def ncx(self):
         parts = ['<?xml version="1.0" encoding="utf-8"?><ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" '
@@ -899,9 +900,11 @@ def kf8_pages(book, package, pictures):
     place_toc(package, toc, anchors)
 
 
-def mobi_epub(src, data):
-    """(EPUB book as bytes, warnings) made from the Kindle book data (bytes)."""
-    book = Mobi(src, data)
+def mobi_epub(src, data=None):
+    """(EPUB book as a file object, warnings) made from the Kindle book src, or from data (a file object)
+    if given. The file's bytes are read here and let go as soon as the book's parts are copied out of
+    them, so that they are not held in memory while the EPUB book is read."""
+    book = Mobi(src, read_kindle(src, data))
     pictures = book.pictures()
     package = Package()
     for number, (picture, ext, media) in pictures.items():
@@ -929,13 +932,12 @@ def read_kindle(src, data=None):
 def mobi_book(src, version="", labels=None, data=None):
     """(FB2 root, warnings) for the Kindle book src; raises MobiError if it cannot be read.
     data, if given, is a file object with the book (for a book inside a zip archive)."""
-    raw = read_kindle(src, data)
     try:
-        epub, warnings = mobi_epub(src, raw)
+        epub, warnings = mobi_epub(src, data)
     except (struct.error, IndexError, ValueError, KeyError, zipfile.BadZipFile) as exc:
         raise MobiError(f"{src} is not a valid Kindle book: it is damaged ({type(exc).__name__}).") from exc
     try:
-        root, more = epub_book(src, version, labels, data=io.BytesIO(epub))
+        root, more = epub_book(src, version, labels, data=epub)
     except EpubError as exc:
         raise MobiError(str(exc).replace("EPUB book", "Kindle book")) from exc
     return root, warnings + more
