@@ -83,3 +83,40 @@ def test_back_to_the_usual_settings(start):
     assert app.options() == Options()
     app.settings_window.destroy()
     assert start().options() == Options()
+
+
+def test_settings_have_a_main_and_an_advanced_tab(start):
+    app = start()
+    app.show_settings()
+    tabs = app.settings_window.tabs
+    assert [tabs.tab(t, "text") for t in tabs.tabs()] == ["Main", "Advanced"]
+    advanced = app.settings_window.nametowidget(tabs.tabs()[1])
+    texts = [w.cget("text") for w in advanced.winfo_children()[0].winfo_children() + advanced.winfo_children()[1]
+             .winfo_children() if isinstance(w, (tk.ttk.Label, tk.ttk.Checkbutton))]
+    assert "Encoding of text files:" in texts and "Make PDF files with:" in texts
+    tabs.select(1)
+    app.usual_settings()  # the window is made again, on the same tab
+    assert app.settings_window.tabs.index("current") == 1
+
+
+def test_the_input_encoding_is_used_but_not_remembered(start, tmp_path):
+    app = start()
+    assert app.options().input_encoding == ""
+    app.input_encoding.set("KOI8-R (Russian)")
+    app.font_size.set("14")  # the settings file is written
+    assert app.options().input_encoding == "koi8-r"
+    saved = json.loads((tmp_path / "Konvertum" / "settings.json").read_text(encoding="utf-8"))["settings"]
+    assert "input_encoding" not in saved
+    assert start().options().input_encoding == ""
+
+
+def test_fb2_can_be_chosen_for_a_folder_of_every_kind(start, tmp_path):
+    folder = tmp_path / "books"
+    folder.mkdir()
+    (folder / "a.txt").write_text("Текст.", encoding="utf-8")
+    app = start()
+    app.set_sources([folder])
+    assert "fb2" not in app.allowed_formats()  # FB2 books only: FB2 is what they are already
+    app.folder_kinds.set("Every kind of file this program reads")
+    assert "fb2" in app.allowed_formats()
+    assert dict(app.format_buttons)["fb2"].instate(["!disabled"])

@@ -81,12 +81,53 @@ def test_another_program_is_stopped_at_once(tmp_path):
     assert time.monotonic() - started < 5
 
 
+def test_another_program_and_the_programs_it_started_are_stopped(tmp_path):
+    """LibreOffice's soffice starts the real office program as a program of its own."""
+    pid_file = tmp_path / "child.pid"
+    child = "import time; time.sleep(30)"
+    starter = (f"import subprocess, sys, time; p = subprocess.Popen([sys.executable, '-c', {child!r}]); "
+               f"open({str(pid_file)!r}, 'w').write(str(p.pid)); time.sleep(30)")
+    started = time.monotonic()
+
+    def cancel_when_running():
+        while not pid_file.exists() or not pid_file.read_text():
+            time.sleep(0.05)
+        fb2_cancel.REQUEST.set()
+    threading.Thread(target=cancel_when_running, daemon=True).start()
+    with pytest.raises(m.Cancelled):
+        m.run_stoppable([sys.executable, "-c", starter], None, timeout=60)
+    assert time.monotonic() - started < 10
+    pid = int(pid_file.read_text())
+    for _ in range(50):
+        if not running(pid):
+            break
+        time.sleep(0.1)
+    assert not running(pid)
+
+
+def running(pid):
+    if sys.platform == "win32":
+        import subprocess
+        out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True).stdout
+        return str(pid) in out
+    import os
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    try:  # a finished program that nobody has waited for yet
+        with open(f"/proc/{pid}/stat") as f:
+            return f.read().split(") ")[-1][:1] != "Z"
+    except OSError:
+        return True
+
+
 def test_another_program_gives_its_output():
     result = m.run_stoppable([sys.executable, "-c", "print('ready')"], None, timeout=60)
     assert result.returncode == 0 and result.stdout.strip() == "ready"
 
 
-def test_the_window_asks_first_and_stops_from_outside_only_if_needed(tmp_path, monkeypatch):
+def test_the_window_asks_the_conversion_to_stop(tmp_path, monkeypatch):
     tk = pytest.importorskip("tkinter")
     gui = pytest.importorskip("fb2_gui")
     monkeypatch.setenv("APPDATA", str(tmp_path))
@@ -96,8 +137,6 @@ def test_the_window_asks_first_and_stops_from_outside_only_if_needed(tmp_path, m
         pytest.skip("no screen to show windows on")
     try:
         app = gui.App(root)
-        from_outside = []
-        monkeypatch.setattr(gui, "raise_in_thread", lambda worker, exc: from_outside.append(worker) or True)
         src = big_book(tmp_path)
         app.busy(app.run, str(src), str(tmp_path / "big.docx"), m.Options())
         time.sleep(0.2)
@@ -107,17 +146,10 @@ def test_the_window_asks_first_and_stops_from_outside_only_if_needed(tmp_path, m
         for _ in range(30):  # let the window see that the conversion ended
             root.update()
             time.sleep(0.01)
-        assert app.result[0] == "cancelled" and from_outside == []
+        assert app.result[0] == "cancelled"
         assert not (tmp_path / "big.docx").exists()
         app.busy(lambda: None)
         assert not fb2_cancel.REQUEST.is_set()  # the next conversion starts afresh
         app.worker.join(2)
-        # a step that never reaches a check is stopped from outside after the wait
-        stuck = threading.Event()
-        app.busy(lambda: stuck.wait(5))
-        app.cancel()
-        app.stop_from_outside(app.worker)
-        assert from_outside == [app.worker]
-        stuck.set()
     finally:
         root.destroy()

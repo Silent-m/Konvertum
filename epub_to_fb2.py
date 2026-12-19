@@ -213,17 +213,31 @@ class Epub:
         return etree.fromstring(data, self.parser())
 
     def page(self, name):
-        """The XHTML page name, parsed leniently: broken pages are read as far as possible."""
+        """The XHTML page name, parsed leniently: broken pages are read as far as possible. Tags nested
+        more than MAX_DEPTH levels deep are taken away, their text kept."""
+        from html_to_fb2 import flatten_deep
         data = self.read(name)
         self.marks = check_elements(data, self.src, self.marks)  # all pages of the book together
+        root = self.parsed_page(name, data)
+        flatten_deep(root)
+        return root
+
+    def parsed_page(self, name, data):
         if is_plain_html(data):  # an old web page: unclosed tags, its encoding only in a <meta> tag
-            from lxml import html
-            from html_to_fb2 import decode_html
-            return html.document_fromstring(re.sub(r"^\s*<\?xml[^>]*\?>", "", decode_html(data)) or "<p></p>")
+            from html_to_fb2 import decode_html, parse_html
+            notes = []
+            root = parse_html(decode_html(data), notes)
+            self.warnings += [f'Page "{posixpath.basename(name)}": {note}' for note in notes]
+            return root
         try:
             return etree.fromstring(data, self.parser())
-        except etree.XMLSyntaxError:
-            pass
+        except etree.XMLSyntaxError as exc:
+            if "Excessive depth" in str(exc):  # more than 256 levels: the size was checked above
+                try:
+                    return etree.fromstring(data, etree.XMLParser(resolve_entities=False, no_network=True,
+                                                                  huge_tree=True))
+                except etree.XMLSyntaxError:
+                    pass
         named = web_codes(data)  # such as &nbsp; or &mdash;, which only web pages know
         if named is not data:
             try:

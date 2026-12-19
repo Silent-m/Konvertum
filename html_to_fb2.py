@@ -22,6 +22,7 @@ from lxml import etree
 from lxml import html as lxml_html
 
 import fb2_cancel
+import fb2_encoding
 from zip_limits import ZipTooLarge, check_elements, open_zip
 
 XHTML = "http://www.w3.org/1999/xhtml"
@@ -78,41 +79,84 @@ RUSSIAN_COMMON = set("оеаинтсрвлкмдпуяыьгзбч")
 def guess_encoding(raw):
     """The encoding of text bytes without a mark: UTF-8 if they are valid UTF-8, otherwise the Russian
     or Western single-byte encoding whose letters look most like real words."""
+    return guess(raw)[0]
+
+
+def guess(raw):
+    """(encoding, sure) for text bytes; sure is False when two Russian encodings fit almost as well."""
     if raw.startswith(b"\xef\xbb\xbf"):
-        return "utf-8-sig"
+        return "utf-8-sig", True
     if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
-        return "utf-16"
+        return "utf-16", True
     sample = raw[:200000]
     if sample.count(b"\x00") > len(sample) // 4:
         even = sample[0::2].count(b"\x00")
         odd = sample[1::2].count(b"\x00")
-        return "utf-16-be" if even > odd else "utf-16-le"
+        return ("utf-16-be" if even > odd else "utf-16-le"), True
+    wide = utf16_without_mark(sample)
+    if wide:
+        return wide, True
     try:
         sample.decode("utf-8")
-        return "utf-8"
+        return "utf-8", True
     except UnicodeDecodeError as exc:
         if exc.start >= len(sample) - 4 and len(sample) < len(raw):
-            return "utf-8"  # the sample merely ends inside a letter
+            return "utf-8", True  # the sample merely ends inside a letter
     high = sum(1 for b in sample if b >= 0x80) or 1
-    best, score, text = "cp1252", 0, ""
+    scores = []
     for codec in ("cp1251", "koi8_r", "cp866"):
         decoded = sample.decode(codec, errors="replace")
-        common = sum(1 for ch in decoded if ch in RUSSIAN_COMMON)
-        if common > score:
-            best, score, text = codec, common, decoded
+        scores.append((sum(1 for ch in decoded if ch in RUSSIAN_COMMON), codec, decoded))
+    scores.sort(key=lambda s: s[0], reverse=True)
+    score, best, text = scores[0]
     if score < 0.4 * high:
-        return "cp1252"
+        return "cp1252", True
     # Western text read as Russian gives words of mixed letters, such as "Cafй".
     words = re.findall(r"[^\W\d_]+", text)
     mixed = sum(1 for w in words if re.search(r"[a-zA-Z]", w) and re.search(r"[а-яА-ЯёЁ]", w))
     russian = sum(1 for w in words if re.fullmatch(r"[а-яА-ЯёЁ]+", w))
-    return "cp1252" if mixed > russian else best
+    if mixed > russian:
+        return "cp1252", True
+    return best, scores[1][0] < 0.8 * score and high >= 20
 
 
-def decode_text(raw):
-    """(text, encoding) of a text file."""
-    codec = guess_encoding(raw)
-    return raw.decode(codec, errors="replace").lstrip("\ufeff"), codec
+UNUSUAL_CONTROLS = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]")
+
+
+def utf16_without_mark(sample):
+    """"utf-16-le" or "utf-16-be" for UTF-16 text without a byte order mark whose letters come from the
+    first pages of Unicode (Cyrillic, Greek, Latin with accents...), None otherwise. Russian text in UTF-16
+    can be valid UTF-8 too, but then every other byte is 0x04 (the Cyrillic page) or 0x00."""
+    n = len(sample) // 2 * 2
+    if n < 8:
+        return None
+    for codec, high in (("utf-16-le", sample[1:n:2]), ("utf-16-be", sample[0:n:2])):
+        low_pages = sum(high.count(bytes([b])) for b in range(6))  # Latin to Cyrillic
+        if low_pages >= 0.5 * len(high) and low_pages + high.count(b"\x20") >= 0.9 * len(high):
+            try:
+                text = sample[:n].decode(codec)
+            except UnicodeDecodeError:
+                continue
+            if not UNUSUAL_CONTROLS.search(text):
+                return codec
+    return None
+
+
+def decode_text(raw, chosen=""):
+    """(text, encoding, notes) of a text file: read by its byte order mark, in the encoding chosen in the
+    settings, or in the one that is guessed. notes tell of letters that could not be read, and of a guess
+    that may be wrong."""
+    notes = []
+    if chosen and not raw.startswith((b"\xef\xbb\xbf", b"\xff\xfe", b"\xfe\xff")):
+        codec = chosen
+    else:
+        codec, sure = guess(raw)
+        if not sure:
+            notes.append(f"The file was read as {fb2_encoding.name(codec)}, but this is not certain. If the letters "
+                         f"look wrong, choose the file's encoding in Settings, on the Advanced tab.")
+    text, lost = fb2_encoding.decode(raw, codec)
+    notes += fb2_encoding.replaced_note(lost, codec)
+    return text.lstrip("\ufeff"), codec, notes
 
 
 # ---------- pictures ----------
@@ -314,10 +358,15 @@ def read_document(src, data=None):
 
 
 # ---------- HTML ----------
-def decode_html(raw):
-    """The text of an HTML file: by its byte order mark, its <meta charset>, or a guess."""
-    if raw.startswith((b"\xef\xbb\xbf", b"\xff\xfe", b"\xfe\xff")):
-        return decode_text(raw)[0]
+def decode_html(raw, chosen="", notes=None):
+    """The text of an HTML file: by its byte order mark, the encoding chosen in the settings, its
+    <meta charset>, or a guess. Notes about the reading are added to the list notes, if given."""
+    if notes is None:
+        notes = []
+    if chosen or raw.startswith((b"\xef\xbb\xbf", b"\xff\xfe", b"\xfe\xff")):
+        text, _, more = decode_text(raw, chosen)
+        notes += more
+        return text
     m = re.search(rb"""<meta[^>]+charset\s*=\s*["']?\s*([\w-]+)""", raw[:8192], re.I)
     if m:
         codec = m.group(1).decode("ascii").lower()
@@ -327,16 +376,74 @@ def decode_html(raw):
             return raw.decode(codec)
         except (LookupError, UnicodeDecodeError):
             pass
-    return decode_text(raw)[0]
+    text, _, more = decode_text(raw)
+    notes += more
+    return text
 
 
-def parse_html(text):
+# Without huge_tree the parser stops at 256 levels of nested tags and silently drops the rest of the page,
+# which careless pages (a <font> opened on every line and never closed) can reach; with it, at 2,048
+# levels, which is reported. The size of the page is limited before it is parsed (MAX_DOCUMENT_SIZE,
+# check_elements).
+MAX_DEPTH = 100  # levels of tags kept; deeper tags are taken away and their text kept
+TOO_DEEP = ("The page is nested more than 2,048 levels deep, which no reader of web pages can follow, so the "
+            "text after that point is missing.")
+
+
+def parse_html(text, notes=None):
+    """The HTML text, parsed leniently. Problems that lose text are added to the list notes, if given."""
     text = re.sub(r"^\s*<\?xml[^>]*\?>", "", text)  # lxml refuses a declaration in a str
+    parser = lxml_html.HTMLParser(huge_tree=True)
     try:
-        root = lxml_html.document_fromstring(text or "<p></p>")
+        root = lxml_html.document_fromstring(text or "<p></p>", parser=parser)
     except (etree.ParserError, ValueError):
         root = lxml_html.document_fromstring("<p></p>")
+    if notes is not None and any(e.type_name == "ERR_RESOURCE_LIMIT" or "depth" in e.message.lower() for e in parser.error_log):
+        notes.append(TOO_DEEP)
+    flatten_deep(root)
     return root
+
+
+def flatten_deep(root, limit=MAX_DEPTH):
+    """Take away the tags nested more than limit levels deep, keeping their text and pictures in place:
+    the reading and writing of a book go down level by level, and books are never that deep on purpose.
+    Returns the number of tags taken away."""
+    deep = []
+    stack = [(root, 0)]
+    while stack:  # without recursion: the page may be nested thousands of levels deep
+        el, depth = stack.pop()
+        for child in el:
+            if not isinstance(child.tag, str):
+                continue
+            if depth + 1 > limit:
+                deep.append(child)
+            stack.append((child, depth + 1))
+    for el in reversed(deep):  # the deepest first: each one's content moves up to its parent
+        unwrap(el)
+    return len(deep)
+
+
+def unwrap(el):
+    """Replace el by its text, children and tail."""
+    parent = el.getparent()
+    index = parent.index(el)
+    text = el.text or ""
+    if index:
+        before = parent[index - 1]
+        before.tail = (before.tail or "") + text
+    else:
+        parent.text = (parent.text or "") + text
+    children = list(el)
+    tail = el.tail or ""
+    parent.remove(el)
+    for offset, child in enumerate(children):
+        parent.insert(index + offset, child)
+    if children:
+        children[-1].tail = (children[-1].tail or "") + tail
+    elif index:
+        parent[index - 1].tail = (parent[index - 1].tail or "") + tail
+    else:
+        parent.text = (parent.text or "") + tail
 
 
 def meta(root, *names):
@@ -581,7 +688,8 @@ def html_book(src, version="", labels=None, data=None):
     """(FB2 root, warnings) for the web page src (.html, .htm, .xhtml)."""
     raw = read_document(src, data)
     check_elements(raw, src)
-    root = parse_html(decode_html(raw))
+    notes = []
+    root = parse_html(decode_html(raw, fb2_encoding.chosen(), notes), notes)
     info = html_details(root, src)
     body = root.find("body")
     if body is None:
@@ -590,7 +698,8 @@ def html_book(src, version="", labels=None, data=None):
     tidy(body, info, pictures, Path(src).stem)
     if not text_of(body) and not pictures.files:
         raise DocumentError(f"{src} has no text to convert.")
-    return page_book(src, body, info, pictures, version, labels, "web page")
+    root, warnings = page_book(src, body, info, pictures, version, labels, "web page")
+    return root, notes + warnings
 
 
 # ---------- Markdown ----------
@@ -660,9 +769,10 @@ def markdown_html(text):
 
 def markdown_book(src, version="", labels=None, data=None):
     """(FB2 root, warnings) for the Markdown text src (.md, .markdown)."""
-    text = decode_text(read_document(src, data))[0].replace("\r\n", "\n")
+    text, _, notes = decode_text(read_document(src, data), fb2_encoding.chosen())
+    text = text.replace("\r\n", "\n")
     info, text = front_matter(text)
-    root = parse_html(f"<html><body>{markdown_html(text)}</body></html>")
+    root = parse_html(f"<html><body>{markdown_html(text)}</body></html>", notes)
     body = root.find("body")
     pictures = Pictures(None if data is not None else Path(src).parent)
     found = {}
@@ -672,7 +782,8 @@ def markdown_book(src, version="", labels=None, data=None):
             info[key] = value
     if not text_of(body) and not pictures.files:
         raise DocumentError(f"{src} has no text to convert.")
-    return page_book(src, body, info, pictures, version, labels, "Markdown file")
+    root, warnings = page_book(src, body, info, pictures, version, labels, "Markdown file")
+    return root, notes + warnings
 
 
 # ---------- comic books ----------

@@ -34,30 +34,52 @@ class TooManyElements(Exception):
 
 
 def directory_size(fp):
-    """(number of files, bytes of the table of contents) as the archive's end record states them,
-    or None if there is no end record (then zipfile itself reports the archive as damaged)."""
+    """(number of files, bytes of the table of contents) as the archive's end records state them, or
+    None if there is no end record (then zipfile itself reports the archive as damaged). An archive
+    can hold more than one record that looks like an end record (one inside its comment, say), and
+    versions of Python look for them in slightly different ways; so every record that zipfile could
+    take is measured, and the largest numbers count."""
     fp.seek(0, 2)
     size = fp.tell()
     tail_len = min(size, 22 + 65535)  # the end record, followed by a comment of at most 65535 bytes
-    fp.seek(size - tail_len)
+    start = size - tail_len
+    fp.seek(start)
     tail = fp.read(tail_len)
-    pos = tail.rfind(END_RECORD)
-    if pos < 0 or len(tail) - pos < 22:
+    places = set()
+    if tail[-22:-18] == END_RECORD and tail[-2:] == b"\0\0":  # no comment: the record ends the file
+        places.add(len(tail) - 22)
+    last = tail.rfind(END_RECORD, 0, len(tail) - 18)  # the last record that fits, as zipfile searches
+    if last >= 0:
+        places.add(last)
+    if not places:
         return None
-    entries, directory = struct.unpack("<HI", tail[pos + 10:pos + 16])
-    if entries == 0xFFFF or directory == 0xFFFFFFFF:  # a ZIP64 archive keeps the real numbers elsewhere
-        locator_at = size - tail_len + pos - 20
-        if locator_at >= 0:
-            fp.seek(locator_at)
-            locator = fp.read(20)
-            if locator[:4] == ZIP64_LOCATOR:
-                (offset,) = struct.unpack("<Q", locator[8:16])
-                if offset < size:
-                    fp.seek(offset)
-                    record = fp.read(56)
-                    if len(record) == 56 and record[:4] == ZIP64_END_RECORD:
-                        entries, directory = struct.unpack("<QQ", record[32:48])
+    entries = directory = 0
+    for pos in places:
+        sizes = [struct.unpack("<HI", tail[pos + 10:pos + 16])] + large_archive_sizes(fp, start + pos)
+        entries = max([entries] + [n for n, _ in sizes])
+        directory = max([directory] + [d for _, d in sizes])
     return entries, directory
+
+
+def large_archive_sizes(fp, end_at):
+    """The (number of files, bytes of the table of contents) of the records of a large (ZIP64) archive
+    that belong to the end record at end_at: where its locator points, and just before the locator."""
+    locator_at = end_at - 20
+    if locator_at < 0:
+        return []
+    fp.seek(locator_at)
+    locator = fp.read(20)
+    if locator[:4] != ZIP64_LOCATOR:
+        return []
+    (offset,) = struct.unpack("<Q", locator[8:16])
+    sizes = []
+    for at in {offset, locator_at - 56}:
+        if 0 <= at <= locator_at - 56:
+            fp.seek(at)
+            record = fp.read(56)
+            if len(record) == 56 and record[:4] == ZIP64_END_RECORD:
+                sizes.append(struct.unpack("<QQ", record[32:48]))
+    return sizes
 
 
 def check_zip(source, name=None):

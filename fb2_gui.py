@@ -4,7 +4,6 @@
 Usage:
     python fb2_gui.py
 """
-import ctypes
 import gc
 import sys
 import threading
@@ -19,7 +18,7 @@ from fb2_i18n import LANGUAGES, message, tr
 import fb2_dialogs as messagebox  # own windows: the system's boxes ignore the chosen language
 from fb2_to_docx import (
     ALL_LEVELS, DEFAULT_FONT_SIZE, FORMATS, KINDLE_FORMATS, IN_PROGRESS, LIBREOFFICE_URL, Cancelled, Options,
-    MONTHS, __version__, convert_file, release_date, batch_notes, convert_many, default_output, find_books, find_soffice, formats_for, holds_books,
+    MONTHS, __version__, convert_file, release_date, batch_notes, books_for, convert_many, default_output, find_books, find_soffice, formats_for, holds_books,
     is_other, kind_of, plan_batch, remove_part)
 
 TITLE = "Konvertum"
@@ -73,6 +72,20 @@ ENCODING_CHOICES = {
     "Windows-1251 (Cyrillic, for older e-book readers)": "windows-1251",
     "KOI8-R (legacy Russian encoding)": "koi8-r",
     "UTF-16": "utf-16",
+}
+INPUT_ENCODING_CHOICES = {  # encoding of the text files read; the first one (automatic) is chosen at each start
+    "Automatic (recommended)": "",
+    "UTF-8": "utf-8",
+    "UTF-16 LE": "utf-16-le",
+    "UTF-16 BE": "utf-16-be",
+    "Windows-1251 (Cyrillic)": "windows-1251",
+    "KOI8-R (Russian)": "koi8-r",
+    "KOI8-U (Ukrainian)": "koi8-u",
+    "DOS 866 (Cyrillic)": "cp866",
+    "ISO 8859-5 (Cyrillic)": "iso-8859-5",
+    "Mac Cyrillic": "mac-cyrillic",
+    "Windows-1252 (Western European)": "windows-1252",
+    "Windows-1250 (Central European)": "windows-1250",
 }
 EPUB_CHOICES = {
     "Konvertum": "builtin",  # the first one is chosen at the start
@@ -183,6 +196,8 @@ class App:
         self.epub_spacing = tk.StringVar(value=next(iter(SPACING_CHOICES)))
         self.pdf_maker = tk.StringVar(value=next(iter(EPUB_CHOICES)))
         self.rtf_maker = tk.StringVar(value=next(iter(EPUB_CHOICES)))
+        # Not remembered: an encoding chosen for one odd file must not apply to the files of next month.
+        self.input_encoding = tk.StringVar(value=next(iter(INPUT_ENCODING_CHOICES)))
         self.restore_settings(saved.get("settings"))
         self.status = tk.StringVar(value="")  # progress and results; empty until something happens
         self.sources = []  # files or folders chosen with the buttons
@@ -193,8 +208,10 @@ class App:
         self.result = None
         self.progress = None  # (done, total) while converting many books
         self.settings_window = None
+        self.settings_tab = 0  # the Settings tab shown last
         self.frame = None
         self.build()
+        self.folder_kinds.trace_add("write", lambda *_: self.update_mode())  # FB2 for a folder of other files
 
     def restore_settings(self, saved):
         """Put back the Settings choices of the last start, and remember every later change.
@@ -210,6 +227,8 @@ class App:
         """Put every Settings choice back to how the program starts the first time."""
         for name, value in self.usual.items():
             getattr(self, name).set(value)
+        self.input_encoding.set(next(iter(INPUT_ENCODING_CHOICES)))
+        self.settings_tab = self.settings_window.tabs.index("current")
         self.settings_window.destroy()
         self.show_settings()
 
@@ -327,8 +346,17 @@ class App:
         win.transient(self.root)
         frame = ttk.Frame(win, padding=15)
         frame.pack(fill="both", expand=True)
+        tabs = ttk.Notebook(frame)
+        tabs.grid(row=0, column=0, sticky="ew")
+        main = ttk.Frame(tabs, padding=10)
+        advanced = ttk.Frame(tabs, padding=10)
+        tabs.add(main, text=tr("Main"))
+        tabs.add(advanced, text=tr("Advanced"))
+        win.tabs = tabs
+        tabs.select(self.settings_tab)
+        tabs.bind("<<NotebookTabChanged>>", lambda event: setattr(self, "settings_tab", tabs.index("current")))
 
-        book = ttk.LabelFrame(frame, text=tr("Output file"), padding=(10, 5))
+        book = ttk.LabelFrame(main, text=tr("Output file"), padding=(10, 5))
         book.grid(row=0, column=0, sticky="ew")
         ttk.Label(book, text=tr("Levels in the table of contents:")).grid(row=0, column=0, sticky="w")
         choice_box(book, self.toc_levels, list(TOC_CHOICES), 6).grid(row=0, column=1, sticky="w", padx=5, pady=3)
@@ -342,32 +370,20 @@ class App:
             row=4, column=0, columnspan=2, sticky="w")
         ttk.Checkbutton(book, text=tr("Add a page about the book: annotation, series, translator, publisher"),
                         variable=self.info_page).grid(row=5, column=0, columnspan=2, sticky="w")
-        ttk.Checkbutton(book, text=tr("Show the cover as the file thumbnail in Windows Explorer (DOCX only)"),
-                        variable=self.cover_thumbnail).grid(row=6, column=0, columnspan=2, sticky="w")
 
-        page = ttk.LabelFrame(frame, text=tr("Page and text"), padding=(10, 5))
+        page = ttk.LabelFrame(main, text=tr("Page and text"), padding=(10, 5))
         page.grid(row=1, column=0, sticky="ew", pady=(10, 0))
         for row, (label, var, keys, width) in enumerate((
                 ("Font:", self.font, list(FONT_CHOICES), 36),
                 ("Font size:", self.font_size, list(SIZE_CHOICES), 6),
                 ("Margins:", self.margins, list(MARGIN_CHOICES), 24),
-                ("Paper size:", self.paper, list(PAPER_CHOICES), 30))):
+                ("Paper size:", self.paper, list(PAPER_CHOICES), 30),
+                ("EPUB line spacing:", self.epub_spacing, list(SPACING_CHOICES), 36))):
             ttk.Label(page, text=tr(label)).grid(row=row, column=0, sticky="w")
             choice_box(page, var, keys, width).grid(row=row, column=1, sticky="w", padx=5, pady=3)
 
-        files = ttk.LabelFrame(frame, text=tr("RTF, PDF, EPUB and TXT files"), padding=(10, 5))
-        files.grid(row=2, column=0, sticky="ew", pady=(10, 0))
-        for row, (label, var, keys) in enumerate((
-                ("Make RTF files with:", self.rtf_maker, list(EPUB_CHOICES)),
-                ("Make PDF files with:", self.pdf_maker, list(EPUB_CHOICES)),
-                ("Make EPUB files with:", self.epub_maker, list(EPUB_CHOICES)),
-                ("EPUB line spacing:", self.epub_spacing, list(SPACING_CHOICES)),
-                ("TXT file encoding:", self.encoding, list(ENCODING_CHOICES)))):
-            ttk.Label(files, text=tr(label)).grid(row=row, column=0, sticky="w")
-            choice_box(files, var, keys, 40).grid(row=row, column=1, sticky="w", padx=5, pady=3)
-
-        many = ttk.LabelFrame(frame, text=tr("When converting many files at once"), padding=(10, 5))
-        many.grid(row=3, column=0, sticky="ew", pady=(10, 0))
+        many = ttk.LabelFrame(main, text=tr("When converting many files at once"), padding=(10, 5))
+        many.grid(row=2, column=0, sticky="ew", pady=(10, 0))
         ttk.Label(many, text=tr("What to look for in a folder:")).grid(row=0, column=0, sticky="w")
         choice_box(many, self.folder_kinds, list(FOLDER_CHOICES), 36).grid(row=0, column=1, sticky="w", padx=5,
                                                                            pady=3)
@@ -383,6 +399,28 @@ class App:
         win.bind("<Destroy>", lambda event: event.widget is win and self.names.trace_remove(
             "write", win.example_trace))
 
+        reading = ttk.LabelFrame(advanced, text=tr("Input files"), padding=(10, 5))
+        reading.grid(row=0, column=0, sticky="ew")
+        ttk.Label(reading, text=tr("Encoding of text files:")).grid(row=0, column=0, sticky="w")
+        choice_box(reading, self.input_encoding, list(INPUT_ENCODING_CHOICES), 36).grid(
+            row=0, column=1, sticky="w", padx=5, pady=3)
+        ttk.Label(reading, text=tr("For TXT, Markdown, HTML and FB2 files whose letters come out wrong. A file that "
+                                   "starts with a byte order mark (BOM) is always read by that mark. This choice is "
+                                   "not remembered: at the next start it is Automatic again."),
+                  foreground="gray", wraplength=520, justify="left").grid(row=1, column=0, columnspan=2, sticky="w")
+
+        files = ttk.LabelFrame(advanced, text=tr("Output files"), padding=(10, 5))
+        files.grid(row=1, column=0, sticky="ew", pady=(10, 0))
+        for row, (label, var, keys) in enumerate((
+                ("Make RTF files with:", self.rtf_maker, list(EPUB_CHOICES)),
+                ("Make PDF files with:", self.pdf_maker, list(EPUB_CHOICES)),
+                ("Make EPUB files with:", self.epub_maker, list(EPUB_CHOICES)),
+                ("TXT file encoding:", self.encoding, list(ENCODING_CHOICES)))):
+            ttk.Label(files, text=tr(label)).grid(row=row, column=0, sticky="w")
+            choice_box(files, var, keys, 40).grid(row=row, column=1, sticky="w", padx=5, pady=3)
+        ttk.Checkbutton(files, text=tr("Show the cover as the file thumbnail in Windows Explorer (DOCX only)"),
+                        variable=self.cover_thumbnail).grid(row=4, column=0, columnspan=2, sticky="w", pady=(5, 0))
+
         window = ttk.Frame(frame)
         window.grid(row=4, column=0, sticky="w", pady=(10, 0), padx=(11, 0))
         ttk.Label(window, text=tr("Language:")).pack(side="left")
@@ -396,7 +434,7 @@ class App:
             row=5, column=0, sticky="w", pady=(10, 0))
         buttons = ttk.Frame(frame)
         buttons.grid(row=6, column=0, sticky="ew", pady=(10, 0))
-        ttk.Button(buttons, text=tr("Back to the usual settings"), command=self.usual_settings).pack(side="left")
+        ttk.Button(buttons, text=tr("Restore default settings"), command=self.usual_settings).pack(side="left")
         ttk.Button(buttons, text=tr("Close"), command=win.destroy).pack(side="right")
         center(win, self.root)
 
@@ -405,6 +443,7 @@ class App:
         if code == fb2_i18n.language:
             return
         fb2_i18n.save_language(code)
+        self.settings_tab = self.settings_window.tabs.index("current")
         self.settings_window.destroy()
         self.status.set("")
         self.build()
@@ -428,6 +467,7 @@ class App:
             epub_spacing=SPACING_CHOICES[self.epub_spacing.get()],
             pdf_maker=EPUB_CHOICES[self.pdf_maker.get()],
             rtf_maker=EPUB_CHOICES[self.rtf_maker.get()],
+            input_encoding=INPUT_ENCODING_CHOICES[self.input_encoding.get()],
         )
 
     def chosen(self):
@@ -452,6 +492,9 @@ class App:
         own. When FB2 books are chosen too, their formats apply, and another file that cannot become the
         chosen format becomes FB2."""
         if not self.others_only():
+            sources = self.chosen()
+            if self.every_kind() and len(sources) == 1 and sources[0].is_dir():
+                return FORMATS + ("fb2",)  # the folder's other files become FB2; its FB2 books stay as they are
             return FORMATS
         allowed = KINDLE_FORMATS
         for src in self.chosen():
@@ -492,15 +535,15 @@ class App:
         paths = filedialog.askopenfilenames(
             title=tr("Choose one or more books or documents"), parent=self.root, initialdir=self.start_dir(self.input_dir),
             filetypes=[(tr("All books and documents"),
-                        "*.fb2 *.zip *.docx *.odt *.epub *.mobi *.prc *.azw *.azw3 *.html *.htm *.md *.txt "
-                        "*.rtf *.cbz"),
+                        "*.fb2 *.zip *.docx *.odt *.epub *.mobi *.prc *.azw *.azw3 *.html *.htm *.xhtml *.md "
+                        "*.markdown *.txt *.rtf *.cbz"),
                        (tr("FictionBook files"), "*.fb2 *.zip"),
                        (tr("Word files"), "*.docx"),
                        (tr("ODT files"), "*.odt"),
                        (tr("EPUB books"), "*.epub"),
                        (tr("Kindle books"), "*.mobi *.prc *.azw *.azw3"),
-                       (tr("Web pages"), "*.html *.htm"),
-                       (tr("Markdown files"), "*.md"),
+                       (tr("Web pages"), "*.html *.htm *.xhtml"),
+                       (tr("Markdown files"), "*.md *.markdown"),
                        (tr("Text files"), "*.txt"),
                        (tr("RTF files"), "*.rtf"),
                        (tr("Comic books"), "*.cbz"), (tr("All files"), "*.*")],
@@ -584,9 +627,8 @@ class App:
 
     def cancel(self):
         """Stop the running conversion. The conversion is asked to stop, and does so at its next
-        check (each page, paragraph or picture; see fb2_cancel), where stopping is safe. Only if it
-        has not stopped after STOP_WAIT milliseconds, because it is inside one long step of a library,
-        is the Cancelled exception raised inside its thread from outside, as before."""
+        check (each page, paragraph or picture; see fb2_cancel), where stopping is safe and leaves
+        nothing behind."""
         worker = self.worker
         if worker is None or not worker.is_alive() or self.cancelling or self.result is not None:
             return
@@ -594,13 +636,6 @@ class App:
         self.button.state(["disabled"])
         self.status.set(tr("Cancelling…"))
         fb2_cancel.REQUEST.set()
-        self.root.after(STOP_WAIT, self.stop_from_outside, worker)
-
-    def stop_from_outside(self, worker):
-        if worker is self.worker and worker.is_alive() and self.result is None:
-            # Should the system not allow it, a run of many books still stops before its next book
-            # (see run_many), and a single book ends normally.
-            raise_in_thread(worker, Cancelled)
 
     def start(self):
         self.update_mode()
@@ -644,11 +679,14 @@ class App:
 
     def run_plan(self, sources, out_dir, fmt, pattern, options, every_kind=False):
         try:
-            books = find_books(sources, every_kind=every_kind)
+            found = find_books(sources, every_kind=every_kind)
+            books = books_for(found, fmt)
             if not books:
+                if found:
+                    raise ValueError(tr("Only FB2 books were found there, and they are FB2 files already."))
                 raise ValueError(tr("No files that this program reads were found there." if every_kind
                                     else "No .fb2 or .zip files were found there."))
-            self.result = ("plan", plan_batch(books, out_dir, fmt, pattern), options)
+            self.result = ("plan", plan_batch(books, out_dir, fmt, pattern, options.input_encoding), options)
         except Cancelled:
             self.result = ("cancelled", None, None)
         except Exception as exc:
@@ -770,19 +808,6 @@ class App:
 
 
 MAX_REPORT_LINES = 15
-STOP_WAIT = 2000  # milliseconds that a conversion has to stop by itself after Cancel
-
-
-def raise_in_thread(thread, exc_type):
-    """Raise exc_type inside another thread, as if its next line of Python code had raised it."""
-    try:
-        count = ctypes.pythonapi.PyThreadState_SetAsyncExc(ctypes.c_ulong(thread.ident), ctypes.py_object(exc_type))
-    except (AttributeError, OSError):
-        return False
-    if count > 1:  # cannot happen for a thread's own id; undo rather than disturb other threads
-        ctypes.pythonapi.PyThreadState_SetAsyncExc(ctypes.c_ulong(thread.ident), None)
-        return False
-    return count == 1
 
 
 def report_text(report):

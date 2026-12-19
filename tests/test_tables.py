@@ -152,3 +152,41 @@ def test_paragraphs_and_tables_inside_an_fb2_table_cell(tmp_path):
     assert "<td>First <strong>Second</strong> in1 in2 last</td>" in html
     back = m.convert_file(m.convert_file(src, tmp_path / "t.docx"), tmp_path / "back.fb2")
     assert fb2_table(back) == [[(["A"], None, None), (["First", "Second", "in1", "in2", "last"], None, None)]]
+
+
+def wide_row(cells, first=""):
+    return "<table><tr>" + first + "".join(f"<td>c{i}</td>" for i in range(cells)) + "</tr></table>"
+
+
+def test_table_layout_keeps_at_most_63_columns():
+    for cells in (62, 63, 64, 100, 3000):
+        rows = list(etree.fromstring(wide_row(cells)))
+        places, cols = m.table_layout(rows)
+        assert cols == min(cells, m.MAX_COLUMNS)
+        assert all(c < m.MAX_COLUMNS for _, _, c, _, cs in places)
+        assert len({(r, c) for _, r, c, _, _ in places}) == len(places)  # one cell per place
+        text = " ".join("".join(cell.itertext()) for cell, *_ in places).split()
+        assert text == [f"c{i}" for i in range(cells)]  # nothing lost, in order
+
+
+def test_table_layout_with_joined_cells_keeps_at_most_63_columns():
+    rows = list(etree.fromstring(wide_row(100, '<td colspan="5">wide</td>')
+                                 .replace("<tr>", '<tr><td rowspan="2">tall</td>', 1)
+                                 .replace("</table>", "<tr>" + "<td>x</td>" * 80 + "</tr></table>")))
+    places, cols = m.table_layout(rows)
+    assert cols == m.MAX_COLUMNS
+    assert all(c + cs <= m.MAX_COLUMNS for _, _, c, _, cs in places)
+    assert len({(r, c) for _, r, c, _, _ in places}) == len(places)
+    assert "".join(places[-1][0].itertext()).split().count("x") > 1
+
+
+def test_a_row_of_100_cells_in_word_pdf_and_html(tmp_path):
+    from docx import Document
+    src = tmp_path / "wide.fb2"
+    src.write_text(MD_BOOK.format(wide_row(100)), encoding="utf-8")
+    table = Document(str(m.convert_file(src, tmp_path / "wide.docx"))).tables[0]
+    assert len(table.columns) == m.MAX_COLUMNS
+    assert table.cell(0, 0).text == "c0" and table.cell(0, 62).text.split() == [f"c{i}" for i in range(62, 100)]
+    assert m.convert_file(src, tmp_path / "wide.pdf").stat().st_size > 0
+    html = m.convert_file(src, tmp_path / "wide.html").read_text(encoding="utf-8")
+    assert "<td>c99</td>" in html  # web pages have no such limit

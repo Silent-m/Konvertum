@@ -58,7 +58,30 @@ RU = {
     "A5 (14.8 × 21 cm)": "A5 (14,8 × 21 см)",
     "B5 (17.6 × 25 cm)": "B5 (17,6 × 25 см)",
     "US Letter (21.6 × 27.9 cm)": "US Letter (21,6 × 27,9 см)",
-    "RTF, PDF, EPUB and TXT files": "Файлы RTF, PDF, EPUB и TXT",
+    "Main": "Основные",
+    "Advanced": "Дополнительные",
+    "Input files": "Входные файлы",
+    "Output files": "Выходные файлы",
+    "Encoding of text files:": "Кодировка текстовых файлов:",
+    "For TXT, Markdown, HTML and FB2 files whose letters come out wrong. A file that starts with a byte order "
+    "mark (BOM) is always read by that mark. This choice is not remembered: at the next start it is Automatic "
+    "again.":
+        "Для файлов TXT, Markdown, HTML и FB2, буквы которых получаются неправильными. Файл, начинающийся "
+        "с метки порядка байтов (BOM), всегда читается по этой метке. Этот выбор не сохраняется: при следующем "
+        "запуске снова будет «Автоматически».",
+    "Automatic (recommended)": "Автоматически (рекомендуется)",
+    "UTF-16 LE": "UTF-16 LE",
+    "UTF-16 BE": "UTF-16 BE",
+    "Windows-1251 (Cyrillic)": "Windows-1251 (кириллица)",
+    "KOI8-R (Russian)": "KOI8-R (русский)",
+    "KOI8-U (Ukrainian)": "KOI8-U (украинский)",
+    "DOS 866 (Cyrillic)": "DOS 866 (кириллица)",
+    "ISO 8859-5 (Cyrillic)": "ISO 8859-5 (кириллица)",
+    "Mac Cyrillic": "Mac (кириллица)",
+    "Windows-1252 (Western European)": "Windows-1252 (западноевропейские языки)",
+    "Windows-1250 (Central European)": "Windows-1250 (центральноевропейские языки)",
+    "Only FB2 books were found there, and they are FB2 files already.":
+        "Там найдены только книги FB2, а они уже в формате FB2.",
     "Make RTF files with:": "Чем создавать RTF:",
     "Make PDF files with:": "Чем создавать PDF:",
     "Make EPUB files with:": "Чем создавать EPUB:",
@@ -105,7 +128,7 @@ RU = {
     "These settings apply to the next conversion and are remembered.":
         "Настройки применяются при следующем конвертировании и сохраняются.",
     "Close": "Закрыть",
-    "Back to the usual settings": "Вернуть обычные настройки",
+    "Restore default settings": "Восстановить настройки по умолчанию",
     "Version {version}, {date}": "Версия {version} от {date} г.",
     # other windows and dialogs
     "{title} – Readme": "{title} – Руководство",
@@ -255,6 +278,20 @@ ERRORS = [
     (r"(.+) output needs LibreOffice, which was not found\. It is free: (\S+)",
      r"Для формата \1 нужна программа LibreOffice, а она не найдена. Она бесплатная: \2"),
     (r"the names of the files inside are damaged", "имена файлов внутри повреждены"),
+    (r"The page is nested more than 2,048 levels deep, which no reader of web pages can follow, so the text after "
+     r"that point is missing\.",
+     "Вложенность страницы больше 2048 уровней — такую не может разобрать ни одна программа чтения веб-страниц, "
+     "поэтому текст после этого места пропал."),
+    (r"(\d+) character\(s\) could not be read as (.+?) and were replaced with the sign \ufffd\.",
+     "Символов, которые не удалось прочитать в кодировке \\2: \\1; они заменены знаком \ufffd."),
+    (r"(\d+) character\(s\) could not be read and were replaced with the sign \ufffd\.",
+     "Символов, которые не удалось прочитать: \\1; они заменены знаком \ufffd."),
+    (r"The file was read as (.+?), but this is not certain\. If the letters look wrong, choose the file's encoding "
+     r"in Settings, on the Advanced tab\.",
+     r"Файл прочитан в кодировке \1, но это не наверняка. Если буквы выглядят неправильно, выберите кодировку файла "
+     r"в настройках (вкладка «Дополнительные»)."),
+    (r"The book was read as (.+?), as chosen in Settings, although the file says (.+?)\.",
+     r"Книга прочитана в кодировке \1, как выбрано в настройках, хотя в файле указана \2."),
     (r'An unfinished conversion \(for example during a power cut\) left the folder "(.+)" in (.+)\. It may hold an '
      r'earlier version of a result: look inside, keep what you need, then delete the folder\.',
      r"Незавершённое конвертирование (например, при отключении питания) оставило папку «\1» в \2. В ней может "

@@ -13,6 +13,7 @@ from pathlib import Path
 
 from lxml import html as lxml_html
 
+import fb2_encoding
 from html_to_fb2 import (
     EPUB_NS, NOTE_TITLES, DocumentError, Pictures, decode_text, looks_like_names, page_book, read_document,
     split_names)
@@ -344,9 +345,10 @@ class TextBook:
 
 def txt_book(src, version="", labels=None, data=None):
     """(FB2 root, warnings) for the plain text file src."""
-    text, codec = decode_text(read_document(src, data))
+    text, codec, notes = decode_text(read_document(src, data), fb2_encoding.chosen())
     if not text.strip():
         raise DocumentError(f"{src} has no text to convert.")
     book = TextBook(text, Path(src).stem)
     body = book.body()
-    return page_book(src, body, book.info, Pictures(), version, labels, "text file")
+    root, warnings = page_book(src, body, book.info, Pictures(), version, labels, "text file")
+    return root, notes + warnings

@@ -19,6 +19,7 @@ from pathlib import Path
 from lxml import etree, html as lxml_html
 
 import fb2_cancel
+import fb2_encoding
 from epub_to_fb2 import EpubError, epub_book
 from zip_limits import check_elements
 
@@ -288,6 +289,7 @@ class Mobi:
     def __init__(self, src, data):
         self.src = Path(src)
         self.warnings = []
+        self.lost = 0  # characters of the text that could not be read
         if len(data) < 78 or data[60:68] not in (b"BOOKMOBI", b"TEXtREAd"):
             if data[:3] == b"TPZ":
                 raise MobiError(f"{src} is an old Topaz Kindle book, which cannot be read.")
@@ -786,7 +788,8 @@ def mobi6_pages(book, package, pictures):
     h = book.header
     raw = book.text()
     if book.plain:
-        text = raw.decode("cp1252", "replace")
+        text, lost = fb2_encoding.decode(raw, "cp1252")
+        book.lost += lost
         body = "".join(f"<p>{escape(line.strip())}</p>" for line in text.splitlines() if line.strip())
         package.pages.append(("p0000.xhtml", xhtml_page(body, h["title"])))
         return
@@ -794,7 +797,8 @@ def mobi6_pages(book, package, pictures):
     toc = book.toc(h["encoding"])
     toc_positions = [place for place, _, _ in toc if isinstance(place, int)]
     raw, _ = insert_anchors(raw, links + toc_positions)
-    text = raw.decode(h["encoding"], "replace")
+    text, lost = fb2_encoding.decode(raw, h["encoding"])
+    book.lost += lost
     text = re.sub(r"(?is)<guide\b.*?</guide\s*>", "", text)
     text = body_of(text)
     # Links point to positions in the text; an anchor now sits at each of them.
@@ -899,7 +903,9 @@ def kf8_pages(book, package, pictures):
         end = start + len(data)
         here = [p for p in wanted if start <= p < end or (n == len(parts) - 1 and p == end)]
         data, _ = insert_anchors(data, here, start)
-        pieces.append(data.decode("utf-8", "replace"))
+        text, lost = fb2_encoding.decode(data, "utf-8")
+        book.lost += lost
+        pieces.append(text)
     anchors = {}
     for n, text in enumerate(pieces):
         anchors_of(f"p{n:04d}.xhtml", body_of(text), anchors)
@@ -947,7 +953,7 @@ def mobi_epub(src, data=None):
     info = book.details()
     cover = info["cover"]
     cover_name = f"images/{cover:05d}.{pictures[cover][1]}" if cover in pictures else None
-    return package.epub(info, cover_name), book.warnings
+    return package.epub(info, cover_name), fb2_encoding.replaced_note(book.lost) + book.warnings
 
 
 def read_kindle(src, data=None):

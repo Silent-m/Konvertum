@@ -15,6 +15,7 @@ from pathlib import Path
 
 from lxml import etree
 
+import fb2_cancel
 from zip_limits import OFFICE_MARKS, ZipTooLarge, check_elements, check_ratio, check_zip, open_zip
 
 FB = "http://www.gribuser.ru/xml/fictionbook/2.0"
@@ -510,6 +511,7 @@ class Book:
         ("table", element), ("image", ids), ("empty",)."""
         items = []
         for el in container:
+            fb2_cancel.check()
             if el.tag == w("p"):
                 items += self.paragraph(el)
             elif el.tag == w("tbl"):

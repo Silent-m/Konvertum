@@ -146,8 +146,14 @@ def test_epub_to_html_and_markdown(tmp_path):
     assert "# Глава первая" in m.convert_file(src, tmp_path / "tale.md").read_text(encoding="utf-8")
 
 
-def test_cancel_stops_conversion_and_leaves_nothing(tmp_path, monkeypatch):
-    gui = pytest.importorskip("fb2_gui")
+@pytest.fixture
+def cancel_request():
+    m.fb2_cancel.REQUEST.clear()
+    yield m.fb2_cancel.REQUEST
+    m.fb2_cancel.REQUEST.clear()
+
+
+def test_cancel_stops_conversion_and_leaves_nothing(tmp_path, monkeypatch, cancel_request):
     src = tmp_path / "book.fb2"
     src.write_text(fb2(BODY, NOTES, extra=PICTURE), encoding="utf-8")
     out = tmp_path / "book.md"
@@ -157,7 +163,8 @@ def test_cancel_stops_conversion_and_leaves_nothing(tmp_path, monkeypatch):
     def slow(src, part, *args, **kwargs):
         real(src, part, *args, **kwargs)  # the temporary result is written ...
         started.set()
-        while True:  # ... and the conversion "takes very long"
+        while True:  # ... and the conversion "takes very long", until Cancel
+            m.fb2_cancel.check()
             time.sleep(0.01)
     monkeypatch.setattr(m, "write_result", slow)
     result = []
@@ -171,15 +178,14 @@ def test_cancel_stops_conversion_and_leaves_nothing(tmp_path, monkeypatch):
     worker.start()
     assert started.wait(10)
     assert any(p.name.startswith("~") for p in tmp_path.iterdir())
-    assert gui.raise_in_thread(worker, m.Cancelled)
+    m.fb2_cancel.REQUEST.set()
     worker.join(10)
     assert result == ["cancelled"] and not out.exists()
     assert [p.name for p in tmp_path.iterdir()] == ["book.fb2"]  # temporary file and pictures removed
     assert not m.IN_PROGRESS
 
 
-def test_cancel_many_keeps_books_done(tmp_path, monkeypatch):
-    gui = pytest.importorskip("fb2_gui")
+def test_cancel_many_keeps_books_done(tmp_path, monkeypatch, cancel_request):
     for n in range(3):
         (tmp_path / f"b{n}.fb2").write_text(fb2(BODY), encoding="utf-8")
     plan = m.plan_batch(m.find_books([tmp_path]), tmp_path / "out", "txt")
@@ -190,6 +196,7 @@ def test_cancel_many_keeps_books_done(tmp_path, monkeypatch):
         if src.name == "b1.fb2":
             second.set()
             while True:
+                m.fb2_cancel.check()
                 time.sleep(0.01)
         return real(src, out, **kwargs)
     monkeypatch.setattr(m, "convert_file", convert)
@@ -204,7 +211,7 @@ def test_cancel_many_keeps_books_done(tmp_path, monkeypatch):
     worker = threading.Thread(target=work, daemon=True)
     worker.start()
     assert second.wait(10)
-    gui.raise_in_thread(worker, m.Cancelled)
+    m.fb2_cancel.REQUEST.set()
     worker.join(10)
     assert caught == [True]
     assert [src.name for src, _ in outcome[0]] == ["b0.fb2"] and outcome[2] == []

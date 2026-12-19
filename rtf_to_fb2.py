@@ -15,6 +15,7 @@ from pathlib import Path
 from lxml import etree
 from lxml import html as lxml_html
 
+import fb2_encoding
 from html_to_fb2 import (
     EPUB_NS, DocumentError, Pictures, looks_like_names, page_book, read_document, split_names, tidy)
 
@@ -64,6 +65,7 @@ class Reader:
         self.pictures = pictures
         self.high = None  # the first half of a character outside the basic range, waiting for its second half
         self.codepage = "cp1252"
+        self.lost = 0  # characters that could not be read in their code page
         self.fonts = {}  # font number -> Python codec
         self.default_font = None
         self.styles = {}  # paragraph style number -> (name, outline level)
@@ -153,8 +155,13 @@ class Reader:
         if self.state["skip"]:
             return
         if not text.isascii():  # bytes written as they are, not as \'hh
-            text = text.encode("latin-1").decode(self.font_codec(), errors="replace")
+            text = self.decode(text.encode("latin-1"))
         self.add_text(text)
+
+    def decode(self, raw):
+        text, lost = fb2_encoding.decode(raw, self.font_codec())
+        self.lost += lost
+        return text
 
     def font_codec(self):
         return self.fonts.get(self.state["font"], self.codepage) if self.state["font"] is not None else \
@@ -163,7 +170,7 @@ class Reader:
     def flush_bytes(self):
         if self.bytes:
             raw, self.bytes = bytes(self.bytes), bytearray()
-            self.add_text(raw.decode(self.font_codec(), errors="replace"))
+            self.add_text(self.decode(raw))
 
     def close_group(self):
         closing = self.state
@@ -726,4 +733,5 @@ def rtf_book(src, version="", labels=None, data=None):
         raise DocumentError(f"{src} has no text to convert.")
     if reader.other_pictures:
         pictures.other += reader.other_pictures
-    return page_book(src, body, info, pictures, version, labels, "RTF file")
+    root, warnings = page_book(src, body, info, pictures, version, labels, "RTF file")
+    return root, fb2_encoding.replaced_note(reader.lost) + warnings

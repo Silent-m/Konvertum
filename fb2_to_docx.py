@@ -17,12 +17,15 @@ Usage:
 """
 import argparse
 import base64
+import codecs
+import copy
 import dataclasses
 import html
 import io
 import os
 import re
 import shutil
+import signal
 import string
 import subprocess
 import sys
@@ -44,11 +47,12 @@ from docx.shared import Cm, Inches, RGBColor
 from docx.text.paragraph import Paragraph
 
 import fb2_cancel
+import fb2_encoding
 from fb2_cancel import Cancelled  # noqa: F401 (the window takes it from here)
 from fb2_lang import XML_LANG, passages
 from zip_limits import TooManyElements, check_elements, check_tree, open_zip
 
-__version__ = "0.19.2"
+__version__ = "0.20.0"
 __date__ = "2026-12-19"  # the release date of this version, shown in the About window and by --version
 MONTHS = ("January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
           "November", "December")
@@ -262,6 +266,7 @@ def to_png(data):
     Returns (png_bytes, note) on success, where note describes a partial rescue or is None,
     and (None, problem) when the picture cannot be used.
     """
+    fb2_cancel.check()  # pictures can take a while
     head = data[:300].lstrip()
     if head.startswith(b"<") and b"<svg" in head:
         return None, "is an SVG drawing, which cannot be converted, so it was left out."
@@ -273,8 +278,10 @@ def to_png(data):
     # Pillow's switch for cut-off pictures is shared by the whole program. It is switched on below only
     # for a moment; should Cancel ever have stopped a conversion inside that moment, it is set right here.
     ImageFile.LOAD_TRUNCATED_IMAGES = False
+    images = []  # every picture object made here, closed at the end to free its memory at once
     try:
         image = open_image(data)
+        images.append(image)
         try:
             image.load()
         except Image.DecompressionBombError:
@@ -283,19 +290,25 @@ def to_png(data):
             ImageFile.LOAD_TRUNCATED_IMAGES = True
             try:
                 image = open_image(data)
+                images.append(image)
                 image.load()
             finally:
                 ImageFile.LOAD_TRUNCATED_IMAGES = False
             note = "is cut off in the book file; the part that is there is shown."
         if image.mode not in ("1", "L", "LA", "P", "RGB", "RGBA"):
             image = image.convert("RGBA")
+            images.append(image)
+        fb2_cancel.check()
         out = io.BytesIO()
         image.save(out, "PNG")
         return out.getvalue(), note
     except Image.DecompressionBombError:
         return None, TOO_MANY_PIXELS
-    except Exception:
+    except Exception:  # Cancel (not an Exception) goes through
         return None, "is damaged or in an unknown format, so it was left out."
+    finally:
+        for image in images:
+            image.close()
 
 
 @dataclasses.dataclass
@@ -319,6 +332,7 @@ class Options:
     pdf_maker: str = "builtin"  # this program's own PDF maker; "libreoffice" uses LibreOffice
     epub_spacing: str = "standard"  # line spacing of the program's own EPUB: a name in EPUB_SPACINGS
     rtf_maker: str = "builtin"  # this program's own RTF maker; "libreoffice" uses LibreOffice
+    input_encoding: str = ""  # encoding of text, Markdown, web page and FB2 files read; "" finds it itself
 
     def __post_init__(self):
         self.font = (self.font or "").strip()
@@ -326,6 +340,7 @@ class Options:
             raise ValueError("font must be a plain font name")
         if not 6 <= self.font_size <= 72:
             raise ValueError("font_size must be 6 to 72 points")
+        fb2_encoding.check(self.input_encoding)
         if self.text_encoding not in TEXT_ENCODINGS:
             raise ValueError("text_encoding must be one of " + ", ".join(TEXT_ENCODINGS))
         if self.epub_maker not in EPUB_MAKERS:
@@ -865,7 +880,8 @@ class Converter:
         places, cols = table_layout(rows)
         table = self.doc.add_table(rows=len(rows), cols=cols)
         table.style = "Table Grid"
-        if not any(rowspan > 1 or colspan > 1 for _, _, _, rowspan, colspan in places):
+        if len(places) == sum(len(row_el) for row_el in rows) and \
+                not any(rowspan > 1 or colspan > 1 for _, _, _, rowspan, colspan in places):
             for row_el, row in zip(rows, table.rows):
                 for cell_el, cell in zip(row_el, row.cells):  # one cell lookup per row
                     fmt = frozenset({"bold"}) if local(cell_el.tag) == "th" else frozenset()
@@ -1099,9 +1115,23 @@ def span(cell_el, name):
         return 1
 
 
+def with_cell(cell_el, more):
+    """A copy of the table cell cell_el with the text and markup of the cell more added after a space."""
+    cell_el = copy.deepcopy(cell_el)
+    children = list(cell_el)
+    if children:
+        children[-1].tail = (children[-1].tail or "") + " " + (more.text or "")
+    else:
+        cell_el.text = (cell_el.text or "") + " " + (more.text or "")
+    for child in more:
+        cell_el.append(copy.deepcopy(child))
+    return cell_el
+
+
 def table_layout(rows):
     """Where each cell of a table goes, with joined cells: ([(cell, row, column, rowspan,
-    colspan)], number of columns). A cell takes the first free place in its row, as in HTML."""
+    colspan)], number of columns). A cell takes the first free place in its row, as in HTML. Word
+    tables have at most MAX_COLUMNS columns: cells past the last one join their row's last cell."""
     taken = set()  # (row, column) places already covered by a cell
     places = []
     for r, row_el in enumerate(rows):
@@ -1117,6 +1147,10 @@ def table_layout(rows):
                 rowspan = colspan = 1  # overlaps another joined cell: keep it a plain cell
                 while (r, c) in taken:
                     c += 1
+            if c >= MAX_COLUMNS and places:  # no room left in the row: the text goes into its last cell
+                last = max((i for i, place in enumerate(places) if place[1] == r), default=len(places) - 1)
+                places[last] = (with_cell(places[last][0], cell_el),) + places[last][1:]
+                continue
             taken.update((r + i, c + j) for i in range(rowspan) for j in range(colspan))
             places.append((cell_el, r, c, rowspan, colspan))
             c += colspan
@@ -1264,6 +1298,8 @@ def parse_fb2(raw, report=None):
         raise ET.ParseError(ENTITIES_REFUSED)
     fixes = []
     match = XML_DECLARATION.match(raw)
+    if fb2_encoding.chosen():
+        return chosen_encoding_fb2(raw, match, report)
     if match and saved_as_utf8(raw, match.group(1).decode("ascii")):
         fixes.append(f"the text was read as utf-8, not as {match.group(1).decode('ascii')} as the file claims")
         raw = raw[:match.start(1)] + b"utf-8" + raw[match.end(1):]
@@ -1280,6 +1316,38 @@ def parse_fb2(raw, report=None):
         fixes += more or ["minor fixes"]
     if fixes:
         message = "The book file had errors and was repaired: " + "; ".join(fixes) + "."
+        print(f"Warning: {message}", file=sys.stderr)
+        if report is not None:
+            report.append(message)
+    return root
+
+
+def chosen_encoding_fb2(raw, match, report):
+    """Parse FB2 bytes in the encoding chosen in the settings (a byte order mark still wins)."""
+    if raw.startswith((b"\xef\xbb\xbf", b"\xff\xfe", b"\xfe\xff")):
+        codec = "utf-8-sig" if raw.startswith(b"\xef") else "utf-16"
+    else:
+        codec = fb2_encoding.chosen()
+    text, lost = fb2_encoding.decode(raw, codec)
+    text = re.sub(r"^\s*<\?xml[^>]*\?>", "", text.lstrip("\ufeff"))
+    if re.search("<!ENTITY", text, re.I):
+        raise ET.ParseError(ENTITIES_REFUSED)
+    notes = fb2_encoding.replaced_note(lost, codec)
+    declared = match.group(1).decode("ascii") if match else "utf-8"
+    try:
+        same = codecs.lookup(declared).name == codecs.lookup(codec).name
+    except LookupError:
+        same = False
+    if not same:
+        notes.insert(0, f"The book was read as {fb2_encoding.name(codec)}, as chosen in Settings, "
+                        f"although the file says {fb2_encoding.name(declared)}.")
+    try:
+        root = ET.fromstring(text)
+    except ET.ParseError:
+        text, more = repair_xml(text.encode("utf-8"))
+        root = ET.fromstring(text)
+        notes.append("The book file had errors and was repaired: " + "; ".join(more or ["minor fixes"]) + ".")
+    for message in notes:
         print(f"Warning: {message}", file=sys.stderr)
         if report is not None:
             report.append(message)
@@ -1560,6 +1628,11 @@ def formats_for(src):
     return tuple(f for f in ALL_FORMATS if f != own)
 
 
+def books_for(books, fmt):
+    """The books of a folder that are converted to fmt: for FB2, every file but the FB2 books themselves."""
+    return [b for b in books if is_other(b)] if fmt == "fb2" else list(books)
+
+
 def output_format(src, fmt):
     """The format of the result for src: fmt if src can become it, otherwise src's usual format
     (FB2 for any file that is read into an FB2 book, DOCX for an FB2 book)."""
@@ -1610,11 +1683,14 @@ def registry_soffice():
 
 def run_stoppable(cmd, env, timeout):
     """Run another program (LibreOffice) and return its finished process, with its output as text.
-    Cancel stops it at once: the program is ended and Cancelled is raised."""
+    Cancel stops it at once: the program and every program it started are ended, and Cancelled is
+    raised."""
+    windows = sys.platform == "win32"
     process = subprocess.Popen(
         cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace", env=env,
         stdin=subprocess.DEVNULL,  # a windowed .exe has no stdin
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
+        start_new_session=not windows,  # its own process group, which can be ended as a whole
     )
     deadline = time.monotonic() + timeout
     try:
@@ -1627,9 +1703,29 @@ def run_stoppable(cmd, env, timeout):
                 if time.monotonic() > deadline:
                     raise subprocess.TimeoutExpired(cmd, timeout) from None
     except BaseException:
-        process.kill()
-        process.communicate()
+        end_program_tree(process)
         raise
+
+
+def end_program_tree(process):
+    """End process and the programs it started (soffice starts the office program itself)."""
+    try:
+        if sys.platform == "win32":
+            taskkill = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "taskkill.exe"
+            subprocess.run([str(taskkill), "/T", "/F", "/PID", str(process.pid)], stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, timeout=30,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        else:
+            os.killpg(process.pid, signal.SIGKILL)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    process.kill()  # in case the above was not possible
+    try:
+        process.communicate(timeout=10)
+    except subprocess.TimeoutExpired:  # a program that left the group still holds the output open
+        for pipe in (process.stdout, process.stderr):
+            pipe.close()
+        process.wait()
 
 
 def find_soffice():
@@ -1834,7 +1930,8 @@ def convert_file(src, out, footnotes=True, toc=True, report=None, options=None, 
     part_files = part.with_name(part.stem + "_files")  # the pictures of a Markdown file
     IN_PROGRESS.add(part)
     try:
-        write_result(src, part, options, report, root, final=out)
+        with fb2_encoding.using(options.input_encoding):
+            write_result(src, part, options, report, root, final=out)
         while True:
             try:
                 put_in_place(part, out, part_files)
@@ -2187,10 +2284,16 @@ def needs_details(pattern):
         return True
 
 
-def plan_batch(books, out_dir, fmt, pattern="{file}"):
+def plan_batch(books, out_dir, fmt, pattern="{file}", input_encoding=""):
     """[(src, out, error)] for each book; names that clash get " (2)", " (3)"...
     Without out_dir, each result goes next to its book. Books are read here only if the pattern uses
-    their details, and read again when converted, so a big folder does not fill the memory."""
+    their details, and read again when converted, so a big folder does not fill the memory.
+    input_encoding is the encoding chosen for text files ("" finds it)."""
+    with fb2_encoding.using(input_encoding):
+        return plan_of(books, out_dir, fmt, pattern)
+
+
+def plan_of(books, out_dir, fmt, pattern):
     plan = []
     # The books themselves are never written over, even if a result would get the same name.
     taken = {str(Path(book).resolve()).lower() for book in books}
@@ -2313,6 +2416,9 @@ def main():
                     help="store the cover as the picture Windows Explorer shows for a .docx file")
     ap.add_argument("--encoding", choices=TEXT_ENCODINGS, default="utf-8",
                     help="character encoding of .txt output (default: utf-8)")
+    ap.add_argument("--input-encoding", choices=[c for c in fb2_encoding.INPUT_ENCODINGS if c], default="",
+                    help="character encoding of the text, Markdown, web page and FB2 files read, if the "
+                         "program cannot find it itself (default: found automatically)")
     ap.add_argument("--epub-maker", choices=EPUB_MAKERS, default="builtin",
                     help="make EPUB files with this program's own writer (builtin, the default), which "
                          "needs no LibreOffice, or with LibreOffice")
@@ -2335,7 +2441,7 @@ def main():
             font=args.font, font_size=args.font_size, margins=args.margins, paper=args.paper,
             info_page=args.info_page, cover_thumbnail=args.cover_thumbnail,
             text_encoding=args.encoding, epub_maker=args.epub_maker, pdf_maker=args.pdf_maker,
-            epub_spacing=args.epub_spacing, rtf_maker=args.rtf_maker)
+            epub_spacing=args.epub_spacing, rtf_maker=args.rtf_maker, input_encoding=args.input_encoding)
     except ValueError as exc:
         ap.error(str(exc))
     inputs = args.input
@@ -2357,11 +2463,14 @@ def main():
         print(f"Saved {out}")
         return
 
-    books = find_books(inputs, every_kind=args.all_kinds)
+    found = find_books(inputs, every_kind=args.all_kinds)
+    books = books_for(found, args.format)
     if not books:
+        if found:
+            sys.exit("Error: only FB2 books were found, and they are FB2 files already.")
         sys.exit("Error: no files that this program reads were found." if args.all_kinds
                  else "Error: no .fb2 or .zip files found.")
-    plan = plan_batch(books, args.out_dir, args.format, args.names)
+    plan = plan_batch(books, args.out_dir, args.format, args.names, args.input_encoding)
     done, skipped, failed = convert_many(
         plan, options, replace=not args.skip_existing,
         progress=lambda i, n, src: print(f"[{i + 1}/{n}] {src}", file=sys.stderr))

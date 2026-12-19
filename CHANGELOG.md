@@ -4,6 +4,25 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses [Semantic Versioning](https://semver.org/).
 
+## [0.20.0] - 2026-12-19
+
+### Added
+- Settings has two tabs: **Main** and **Advanced**. **Advanced** holds the new choice of the encoding of the text files read, who makes RTF, PDF and EPUB files, the encoding of TXT files and the cover thumbnail for Windows Explorer.
+- The encoding of text, Markdown, web page and FB2 files can be chosen (Settings, **Advanced**; `--input-encoding` on the command line) for a file whose letters come out wrong. **Automatic** is the default and is chosen again at each start; a file that starts with a byte order mark is always read by that mark.
+- The report says how many characters of a text, Markdown, web page, RTF or Kindle file could not be read (they become `�`), and when the encoding of a short text file is a guess that may be wrong.
+- FB2 can be chosen as the format for a folder when Settings looks for every kind of file: every file except the FB2 books becomes an FB2 book.
+- The **Files…** dialog lists `.xhtml` web pages and `.markdown` files.
+
+### Changed
+- The Settings button that puts every setting back is called "Restore default settings" (in Russian «Восстановить настройки по умолчанию»).
+- Cancel stops the conversion at its next page, paragraph or picture, and nowhere else, so that stopping is always clean. LibreOffice is stopped at once together with the programs it started, so Cancel no longer waits until LibreOffice has finished.
+- Tables wider than 63 columns (Word's limit) keep their extra cells together in the last cell of the row in DOCX, ODT, RTF and PDF files.
+
+### Fixed
+- Russian, Ukrainian and Belarusian text files in UTF-16 without a byte order mark are read correctly.
+- Web pages and EPUB pages with tags nested more than 256 levels deep keep all their text.
+- Zip archives are measured by every end record that Python could read, so an archive cannot hide how many files it lists.
+
 ## [0.19.2] - 2026-12-19
 
 ### Added
