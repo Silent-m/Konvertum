@@ -4,6 +4,13 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses [Semantic Versioning](https://semver.org/).
 
+## [0.17.0]
+
+### Changed
+- The program is now called Konvertum. The window title, the About window, the Readme and the Russian window texts use the new name, and the ready-made programs are `Konvertum.exe` (Windows) and `konvertum` (Linux).
+- Settings are kept in a `Konvertum` folder (`%APPDATA%\Konvertum` on Windows, `~/.config/Konvertum` on Linux). Choices saved under the old name, in the `FB2Converter` folder, are taken over by themselves at the first start; the old folder is left as it is.
+- FB2 books made from Word, EPUB and the other formats name Konvertum as the program that made them, and PDF files name it as their creator. Every other result is exactly the same as in 0.16.1, byte for byte.
+
 ## [0.16.1]
 
 ### Changed

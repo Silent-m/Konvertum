@@ -21,7 +21,7 @@ from fb2_to_docx import (
     __version__, convert_file, convert_many, default_output, find_books, find_soffice, formats_for, holds_books,
     is_other, kind_of, plan_batch, remove_part)
 
-TITLE = "FB2 Converter"
+TITLE = "Konvertum"
 READY = {  # the line under the buttons once a file of each kind is chosen
     "word": "Ready. A Word file can become an FB2 or EPUB book or an RTF, PDF, TXT, HTML or Markdown file.",
     "epub": "Ready. An EPUB book can become an FB2 book or a DOCX, RTF, PDF, TXT, HTML or Markdown file.",

@@ -378,16 +378,30 @@ def message(text):
     return text
 
 
+APP_FOLDER = "Konvertum"
+OLD_APP_FOLDER = "FB2Converter"  # the program's name up to 0.16.1
+
+
 def settings_file():
+    """Where settings are saved: the Konvertum folder."""
     base = os.environ.get("APPDATA") or Path.home() / ".config"
-    return Path(base) / "FB2Converter" / "settings.json"
+    return Path(base) / APP_FOLDER / "settings.json"
+
+
+def _settings_to_read():
+    """The settings file to read: Konvertum's, or, until it exists, the one saved by FB2 Converter (0.16.1 and
+    older), so that earlier choices carry over. The old file is only read, never changed or removed; the next
+    save writes everything to the new folder."""
+    path = settings_file()
+    old = path.parent.parent / OLD_APP_FOLDER / "settings.json"
+    return old if not path.exists() and old.is_file() else path
 
 
 def load_language():
     """The window language saved last time; English if none was saved."""
     global language
     try:
-        saved = json.loads(settings_file().read_text(encoding="utf-8")).get("language")
+        saved = json.loads(_settings_to_read().read_text(encoding="utf-8")).get("language")
     except (OSError, ValueError, AttributeError):
         saved = None
     language = saved if saved in LANGUAGES else "en"
@@ -397,7 +411,7 @@ def load_language():
 def load_settings():
     """Everything saved in the settings file; empty if there is none."""
     try:
-        data = json.loads(settings_file().read_text(encoding="utf-8"))
+        data = json.loads(_settings_to_read().read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
     return data if isinstance(data, dict) else {}

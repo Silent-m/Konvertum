@@ -1049,8 +1049,8 @@ class Epub:
             if number.isdigit():
                 seq.set("number", number)
         doc_info = etree.SubElement(desc, fb("document-info"))
-        etree.SubElement(etree.SubElement(doc_info, fb("author")), fb("nickname")).text = "FB2 Converter"
-        etree.SubElement(doc_info, fb("program-used")).text = f"FB2 Converter {self.version}".strip()
+        etree.SubElement(etree.SubElement(doc_info, fb("author")), fb("nickname")).text = "Konvertum"
+        etree.SubElement(doc_info, fb("program-used")).text = f"Konvertum {self.version}".strip()
         today = datetime.date.today()
         etree.SubElement(doc_info, fb("date"), value=today.isoformat()).text = today.isoformat()
         etree.SubElement(doc_info, fb("id")).text = str(uuid.uuid4())

@@ -1,4 +1,4 @@
-# FB2 to DOCX
+# Konvertum
 
 A small tool that converts FictionBook 2 (`.fb2`) e-books to Microsoft Word (`.docx`), RTF or PDF documents, to EPUB e-books, to plain text (`.txt`), to a web page (`.html`) or to Markdown (`.md`). It also works the other way round: Word files (`.docx`), EPUB e-books (`.epub`), Kindle e-books (`.mobi`, `.prc`, `.azw`, `.azw3`), web pages (`.html`, `.htm`), Markdown (`.md`), plain text (`.txt`), RTF (`.rtf`) files and comic books (`.cbz`) become FB2 books, or, through FB2, any of the other formats. It has a command line and a simple window interface.
 
@@ -6,8 +6,8 @@ A small tool that converts FictionBook 2 (`.fb2`) e-books to Microsoft Word (`.d
 
 Ready-to-run programs that need no Python are on the [Releases](https://github.com/Silent-m/fb2-to-docx/releases) page, under **Assets**:
 
-- **Windows:** `FB2Converter.exe`. It is not code-signed, so Windows SmartScreen may show "Windows protected your PC". Click **More info**, then **Run anyway**.
-- **Linux:** `fb2converter`. Make it executable once with `chmod +x fb2converter`, then start it.
+- **Windows:** `Konvertum.exe`. It is not code-signed, so Windows SmartScreen may show "Windows protected your PC". Click **More info**, then **Run anyway**.
+- **Linux:** `konvertum`. Make it executable once with `chmod +x konvertum`, then start it.
 
 No other program is needed: this program makes DOCX, RTF, PDF, EPUB, TXT, HTML and Markdown files itself. [LibreOffice](https://www.libreoffice.org/) is needed only if you choose it in Settings to make RTF, PDF or EPUB files.
 
@@ -163,7 +163,7 @@ While a conversion runs, the **Convert** button becomes **Cancel**. Pressing it 
 
 The **Settings** menu, next to **Help**, holds the choices described above: how many heading levels the table of contents lists, which headings start a new page, leaving out pictures or the cover and title page, blue underlined contents links, the information page and the cover thumbnail. Under **Page and text** it sets the font, the font size, the margins and the paper size. Under **RTF, PDF, EPUB and TXT files** it chooses who makes RTF, PDF and EPUB files (this program itself, the default, or LibreOffice), the line spacing of EPUB files made by this program, and the encoding of TXT files. It also sets how the results are named when many books are converted at once: the same name as the book file (the default), a folder for each author with the titles inside, "Author - Title", or a folder for each series. Except for who makes RTF, PDF and EPUB files, all settings start the same as version 0.5.0.
 
-Settings also has **Language**: English (the default) or Russian. The window changes at once, and the program remembers the choice for the next start, in `%APPDATA%\FB2Converter\settings.json` on Windows or `~/.config/FB2Converter/settings.json` on Linux. The same file keeps the format and the folders of the last successful conversion: at the next start that format is already chosen, **Files…** and **Folder…** open in the folder of the last books, and **Save as…** opens where the last result was saved. The first time, and until a conversion succeeds, everything is as before: DOCX is chosen and the dialogs open in their usual place. Nothing is written to that file until you change the language or a conversion succeeds. In Russian, **Help > Readme** shows the Russian version of this Readme (`README.ru.md`). The book itself is not translated.
+Settings also has **Language**: English (the default) or Russian. The window changes at once, and the program remembers the choice for the next start, in `%APPDATA%\Konvertum\settings.json` on Windows or `~/.config/Konvertum/settings.json` on Linux. Settings saved by the program under its old name, FB2 Converter (in the `FB2Converter` folder), are taken over by themselves the first time; the old folder is left as it is. The same file keeps the format and the folders of the last successful conversion: at the next start that format is already chosen, **Files…** and **Folder…** open in the folder of the last books, and **Save as…** opens where the last result was saved. The first time, and until a conversion succeeds, everything is as before: DOCX is chosen and the dialogs open in their usual place. Nothing is written to that file until you change the language or a conversion succeeds. In Russian, **Help > Readme** shows the Russian version of this Readme (`README.ru.md`). The book itself is not translated.
 
 If LibreOffice is chosen in Settings for RTF, PDF or EPUB files but is not installed, the window offers to make them with this program itself instead, or else to open the LibreOffice download page.
 
@@ -173,23 +173,23 @@ The **Help** menu opens this Readme and an About window with the program version
 
 ### Windows executable
 
-To build a single-file `FB2Converter.exe` that runs without Python, run this on Windows:
+To build a single-file `Konvertum.exe` that runs without Python, run this on Windows:
 
 ```
 build_exe.bat
 ```
 
-It installs PyInstaller and Pillow, draws the icon and the logo, and writes `dist\FB2Converter.exe`. Parts of Python and of the libraries that the program never uses (test and debugging tools, code colouring, OpenSSL and a few others; the list is in the script) are left out, so the file is smaller and starts sooner. The executable is not code-signed, so Windows SmartScreen may warn on first start. RTF, PDF and EPUB files made by LibreOffice, if chosen in Settings, still need LibreOffice on the computer that runs it.
+It installs PyInstaller and Pillow, draws the icon and the logo, and writes `dist\Konvertum.exe`. Parts of Python and of the libraries that the program never uses (test and debugging tools, code colouring, OpenSSL and a few others; the list is in the script) are left out, so the file is smaller and starts sooner. The executable is not code-signed, so Windows SmartScreen may warn on first start. RTF, PDF and EPUB files made by LibreOffice, if chosen in Settings, still need LibreOffice on the computer that runs it.
 
 ### Linux executable
 
-To build a single-file `dist/fb2converter`, run this on Linux or WSL:
+To build a single-file `dist/konvertum`, run this on Linux or WSL:
 
 ```
 sh build_linux.sh
 ```
 
-It needs the `python3-venv` and `python3-tk` packages, and it installs the build tools into `.venv`. It also writes `dist/fb2converter.desktop`. Copy that file to `~/.local/share/applications/` to add the program to the applications menu. The entry points at the `dist` folder, so rebuild if you move the project.
+It needs the `python3-venv` and `python3-tk` packages, and it installs the build tools into `.venv`. It also writes `dist/konvertum.desktop`. Copy that file to `~/.local/share/applications/` to add the program to the applications menu. The entry points at the `dist` folder, so rebuild if you move the project.
 
 The executable runs on Linux systems as new as the one it was built on, or newer. Build on the oldest system you want to support.
 

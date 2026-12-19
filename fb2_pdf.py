@@ -870,7 +870,7 @@ class PdfWriter:
             subject = seq["name"] + (" " + seq["number"] if seq["number"] else "")
         kw = dict(pagesize=(self.page_w, self.page_h), leftMargin=self.margin, rightMargin=self.margin,
                   topMargin=self.margin, bottomMargin=self.margin, title=self.details["title"],
-                  author=authors, subject=subject, creator="FB2 Converter", producer="FB2 Converter",
+                  author=authors, subject=subject, creator="Konvertum", producer="Konvertum",
                   initialFontName="FbBody", initialFontSize=self.size)
         if self.lang:
             kw["lang"] = self.lang

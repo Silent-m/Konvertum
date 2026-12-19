@@ -481,8 +481,24 @@ def test_language_is_remembered(monkeypatch, tmp_path):
     assert fb2_i18n.save_language("ru")
     monkeypatch.setattr(fb2_i18n, "language", "en")
     assert fb2_i18n.load_language() == "ru"
-    (tmp_path / "FB2Converter" / "settings.json").write_text("broken", encoding="utf-8")
+    (tmp_path / "Konvertum" / "settings.json").write_text("broken", encoding="utf-8")
     assert fb2_i18n.load_language() == "en"
+    monkeypatch.setattr(fb2_i18n, "language", "en")
+
+
+def test_settings_of_old_name_carry_over(monkeypatch, tmp_path):
+    import fb2_i18n
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    old = tmp_path / "FB2Converter" / "settings.json"
+    old.parent.mkdir()
+    old.write_text('{"language": "ru", "format": "pdf"}', encoding="utf-8")
+    assert fb2_i18n.load_language() == "ru"
+    assert fb2_i18n.load_settings()["format"] == "pdf"
+    assert fb2_i18n.save_settings(format="epub")
+    new = tmp_path / "Konvertum" / "settings.json"
+    assert fb2_i18n.load_settings() == {"language": "ru", "format": "epub"}
+    assert new.is_file()
+    assert old.read_text(encoding="utf-8") == '{"language": "ru", "format": "pdf"}'  # old file left as it was
     monkeypatch.setattr(fb2_i18n, "language", "en")
 
 
