@@ -4,8 +4,13 @@ Python's zipfile reads the archive's whole table of contents (its "central direc
 as soon as the archive is opened, before any size check of the files inside can run. A small archive
 can list millions of empty files, which then take gigabytes of memory. So the table of contents is
 measured first, from the record at the end of the archive, and an archive whose table of contents is
-too large is refused before zipfile reads it.
+too large is refused before zipfile reads it. A file inside that unpacks to far more than it takes in the
+archive is refused before it is unpacked.
+
+The amount of markup in a book is limited too: every element of a page takes memory when it is read
+and again when it is written, so a page made of millions of tiny paragraphs is refused before it is read.
 """
+import re
 import struct
 import zipfile
 
@@ -14,10 +19,18 @@ MAX_ZIP_DIRECTORY = 16 * 1024 * 1024  # bytes of the table of contents (about 50
 END_RECORD = b"PK\x05\x06"
 ZIP64_LOCATOR = b"PK\x06\x07"
 ZIP64_END_RECORD = b"PK\x06\x06"
+MAX_RATIO = 200  # unpacked size over packed size of one file inside: ordinary books stay far below
+RATIO_FROM = 1024 * 1024  # files smaller than this unpacked are never refused for their ratio
+MAX_ELEMENTS = 1_000_000  # elements (paragraphs, words in italics, ...) in one book: about 70 times "War and Peace"
+OFFICE_MARKS = 10  # markup signs per element of the book in Word and OpenDocument files, which describe each paragraph in detail
 
 
 class ZipTooLarge(zipfile.BadZipFile):
-    """The archive lists too many files to be opened safely."""
+    """The archive lists too many files, or holds a file that unpacks to far too much, to be opened safely."""
+
+
+class TooManyElements(Exception):
+    """A book has more elements than can be converted safely."""
 
 
 def directory_size(fp):
@@ -67,7 +80,97 @@ def check_zip(source, name=None):
                           f"can be read), so it was not opened, for safety")
 
 
+def check_ratio(info, label="The archive"):
+    """Raise ZipTooLarge if the file info inside an archive unpacks to far more than it takes in it
+    (a "zip bomb")."""
+    if info.file_size > RATIO_FROM and info.file_size > MAX_RATIO * max(1, info.compress_size):
+        raise ZipTooLarge(f"{info.filename} inside {label} unpacks to far more than its size, "
+                          f"so it was refused for safety.")
+
+
+UTF8_NAME = 0x800  # the flag that says a file name inside the archive is written in UTF-8
+CYRILLIC_WORD = re.compile(r"[\u0400-\u04ff]")
+LATIN_WORD = re.compile(r"[A-Za-z\u00c0-\u024f]")
+
+
+def file_name(name):
+    """The real name of a file inside an archive whose name is not marked as UTF-8, so that Python read
+    it in the old DOS encoding (cp437). Some programs write UTF-8 without saying so; Windows' own
+    "Compressed folder" on a Russian computer writes the Russian DOS encoding (cp866). A name stays as
+    it is unless its letters then make whole Russian words, so that names such as "café" are kept."""
+    try:
+        raw = name.encode("cp437")
+    except UnicodeEncodeError:
+        return name
+    if raw.isascii():
+        return name
+    try:
+        utf8 = raw.decode("utf-8")
+        # Russian DOS letters can by chance form a valid UTF-8 sequence, but then of a character of
+        # three or four bytes; letters of European alphabets take two, dashes and quotes three.
+        if all(ord(c) < 0x800 or 0x2010 <= ord(c) <= 0x206F for c in utf8):
+            return utf8
+    except UnicodeDecodeError:
+        pass
+    russian = raw.decode("cp866")
+    words = re.split(r"[^\w]+", russian)
+    if any(CYRILLIC_WORD.search(w) for w in words) and \
+            not any(CYRILLIC_WORD.search(w) and LATIN_WORD.search(w) for w in words) and \
+            not any(c.isalpha() and not CYRILLIC_WORD.match(c) and not c.isascii() for c in russian) and \
+            not any("\u2500" <= c <= "\u259f" for c in russian):  # no box-drawing signs
+        return russian
+    western = raw.decode("cp850")  # Windows' "Compressed folder" in Western Europe: capitals such as "À"
+    if any(not c.isascii() and not LATIN_WORD.match(c) for c in name) and \
+            all(c.isascii() or c.isalpha() or c in "«»" for c in western):
+        return western
+    return name
+
+
+class SafeZipFile(zipfile.ZipFile):
+    """A zip archive for reading whose files are checked by check_ratio before they are unpacked."""
+
+    def __init__(self, source, label=None):
+        super().__init__(source)
+        self.label = label or (source if not hasattr(source, "seek") else "The archive")
+        for info in self.filelist:
+            if not info.flag_bits & UTF8_NAME:
+                name = file_name(info.filename)
+                if name != info.filename and name not in self.NameToInfo:
+                    del self.NameToInfo[info.filename]
+                    info.filename = name
+                    self.NameToInfo[name] = info
+
+    def open(self, name, mode="r", pwd=None, **kwargs):
+        if mode == "r":
+            check_ratio(name if isinstance(name, zipfile.ZipInfo) else self.getinfo(name), self.label)
+        return super().open(name, mode, pwd, **kwargs)
+
+
 def open_zip(source, name=None):
-    """zipfile.ZipFile(source) for reading, after check_zip."""
+    """The zip archive source (a path or a file object), opened for reading after check_zip; each file
+    inside is checked by check_ratio before it is unpacked. name labels the archive in messages."""
     check_zip(source, name)
-    return zipfile.ZipFile(source)
+    return SafeZipFile(source, name)
+
+
+def check_elements(data, label, counted=0, per_element=2):
+    """The number of markup signs "<" in data (bytes or text) plus counted, the number already found in
+    other pages of the same book. Raises TooManyElements if that stands for more than MAX_ELEMENTS
+    elements, at per_element signs per element (an element has an opening and a closing tag; in Word
+    and OpenDocument files one paragraph of the book takes several elements). Counting is quick and
+    takes no memory, so a page is measured before it is read."""
+    marks = counted + data.count(b"<" if isinstance(data, (bytes, bytearray)) else "<")
+    if marks > MAX_ELEMENTS * per_element:
+        raise TooManyElements(too_many(label))
+    return marks
+
+
+def check_tree(root, label):
+    """Raise TooManyElements if the tree root, already read, has more than MAX_ELEMENTS elements."""
+    if sum(1 for _ in root.iter()) > MAX_ELEMENTS:
+        raise TooManyElements(too_many(label))
+
+
+def too_many(label):
+    return (f"{label} has too many elements (paragraphs, italics, notes and the like: more than "
+            f"{MAX_ELEMENTS:,}), so it was refused for safety.")

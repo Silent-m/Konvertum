@@ -265,3 +265,23 @@ def test_markdown_file_is_replaced_only_after_its_pictures(tmp_path, monkeypatch
     with pytest.raises(OSError):
         m.convert_file(src, out)
     assert out.read_text(encoding="utf-8") == "an older result"
+
+
+def test_settings_file_is_never_left_half_written(tmp_path, monkeypatch):
+    import os
+    import fb2_i18n
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    assert fb2_i18n.save_settings(language="ru", font="Arial")
+    path = tmp_path / "Konvertum" / "settings.json"
+    before = path.read_bytes()
+
+    def power_cut(fd):  # the new text is written but has not reached the disk yet
+        raise OSError("power cut")
+    monkeypatch.setattr(os, "fsync", power_cut)
+    assert not fb2_i18n.save_settings(font="Times New Roman")
+    assert path.read_bytes() == before  # the earlier settings are whole
+    assert [p.name for p in path.parent.iterdir()] == ["settings.json"]  # no part file left over
+    monkeypatch.undo()
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    assert fb2_i18n.save_settings(font="Times New Roman")
+    assert fb2_i18n.load_settings()["font"] == "Times New Roman"

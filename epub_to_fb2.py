@@ -18,7 +18,7 @@ from urllib.parse import unquote, urlsplit
 
 from lxml import etree
 
-from zip_limits import open_zip
+from zip_limits import ZipTooLarge, check_elements, open_zip
 from docx_to_fb2 import (
     FB, HREF, KEPT_PICTURES, NOTES_TITLES, XLINK, Book, Inline, fb, fix_section, local, strip_unused_ids)
 
@@ -38,6 +38,35 @@ NOTE_CLASS = re.compile(r"foot-?note|end-?note|\bnote\b|\bfn\d*\b", re.I)
 EXTERNAL = re.compile(r"^(https?|ftp|mailto|tel):", re.I)
 SERIES_SUBJECT = re.compile(r"^(.+), (?:book|книга|кніга) (\S+)$")
 ISBN = re.compile(r"(?:urn:)?isbn:?\s*([0-9Xx-]{10,17})$", re.I)
+
+
+NAMED_CODE = re.compile(rb"&([A-Za-z][A-Za-z0-9]{1,31});")
+XML_NAMES = {b"amp", b"lt", b"gt", b"quot", b"apos"}
+
+
+def web_codes(data):
+    """data with the character codes of web pages, such as &nbsp;, written as numbers (&#160;), which
+    XML understands; data itself if it has none."""
+    import html.entities
+
+    def number(m):
+        name = m.group(1)
+        if name in XML_NAMES:
+            return m.group(0)
+        char = html.entities.html5.get(name.decode("ascii") + ";")
+        return "".join(f"&#{ord(c)};" for c in char).encode("ascii") if char else m.group(0)
+    if b"&" not in data:
+        return data
+    fixed = NAMED_CODE.sub(number, data)
+    return data if fixed == data else fixed
+
+
+def is_plain_html(data):
+    """True for a page written as an ordinary web page rather than as XHTML: no XML declaration and no
+    XHTML namespace at its start. Such a page is read by the web page reader, with its own encoding."""
+    start = data[:4096].lstrip(b"\xef\xbb\xbf \t\r\n")
+    return (start[:5].lower() == b"<html" or start[:9].lower() == b"<!doctype") \
+        and not start.startswith(b"<?xml") and b"http://www.w3.org/1999/xhtml" not in start
 
 
 class EpubError(Exception):
@@ -95,9 +124,12 @@ class Epub:
         self.version = version
         self.labels = labels or {}
         self.warnings = []
+        self.marks = 0  # markup signs in the parts read so far, for check_elements
         try:
             self.zip = open_zip(self.src if data is None else data, self.src)
             infos = self.zip.infolist()
+        except ZipTooLarge as exc:
+            raise EpubError(str(exc)) from exc
         except (OSError, zipfile.BadZipFile) as exc:
             raise EpubError(f"{src} is not a valid EPUB book: {exc}") from exc
         if sum(i.file_size for i in infos) > MAX_EPUB_SIZE:
@@ -151,15 +183,28 @@ class Epub:
         return self.zip.read(name)
 
     def xml(self, name):
-        return etree.fromstring(self.read(name), self.parser())
+        data = self.read(name)
+        self.marks = check_elements(data, self.src, self.marks)
+        return etree.fromstring(data, self.parser())
 
     def page(self, name):
         """The XHTML page name, parsed leniently: broken pages are read as far as possible."""
         data = self.read(name)
+        self.marks = check_elements(data, self.src, self.marks)  # all pages of the book together
+        if is_plain_html(data):  # an old web page: unclosed tags, its encoding only in a <meta> tag
+            from lxml import html
+            from html_to_fb2 import decode_html
+            return html.document_fromstring(re.sub(r"^\s*<\?xml[^>]*\?>", "", decode_html(data)) or "<p></p>")
         try:
             return etree.fromstring(data, self.parser())
         except etree.XMLSyntaxError:
             pass
+        named = web_codes(data)  # such as &nbsp; or &mdash;, which only web pages know
+        if named is not data:
+            try:
+                return etree.fromstring(named, self.parser())
+            except etree.XMLSyntaxError:
+                data = named
         root = None
         try:
             root = etree.fromstring(data, self.parser(recover=True))
@@ -360,7 +405,7 @@ class Epub:
                 continue
             try:
                 text = self.read(name).decode("utf-8", "replace")
-            except KeyError:
+            except (KeyError, ZipTooLarge):
                 continue
             text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
             for selectors, body in re.findall(r"([^{}@]+)\{([^{}]*)\}", text):
@@ -398,7 +443,11 @@ class Epub:
         if name not in self.names:
             self.warnings.append(f'Picture "{shown}" is not stored in the book, so it was left out.')
             return None
-        data = self.read(name)
+        try:
+            data = self.read(name)
+        except ZipTooLarge:
+            self.warnings.append(f'Picture "{shown}" unpacks to far more than its size, so it was left out for safety.')
+            return None
         if data.startswith((b"\xff\xd8", b"\x89PNG")) and too_many_pixels(data):  # header only, nothing unpacked
             self.warnings.append(f'Picture "{shown}" is far too large (more than 80 million pixels), '
                                  f'so it was left out for safety.')
@@ -962,6 +1011,9 @@ class Epub:
                 continue
             try:
                 pages[name] = self.page(name)
+            except ZipTooLarge:
+                self.warnings.append(f'Page "{posixpath.basename(name)}" unpacks to far more than its size, '
+                                     f'so it was left out for safety.')
             except (KeyError, ValueError, etree.ParserError) as exc:
                 self.warnings.append(f'Page "{posixpath.basename(name)}" could not be read ({exc}), '
                                      f'so it was left out.')

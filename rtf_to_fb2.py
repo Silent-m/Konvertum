@@ -62,6 +62,7 @@ class Reader:
     def __init__(self, data, pictures):
         self.data = data  # the file as a str with one character per byte
         self.pictures = pictures
+        self.high = None  # the first half of a character outside the basic range, waiting for its second half
         self.codepage = "cp1252"
         self.fonts = {}  # font number -> Python codec
         self.default_font = None
@@ -197,7 +198,14 @@ class Reader:
             self.flush_bytes()
             if not state["skip"]:
                 code = arg + 65536 if arg < 0 else arg
-                if state["dest"] in ("text", "footnote", "info", "stylesheet-entry", "fldinst"):
+                high, self.high = self.high, None
+                if 0xD800 <= code < 0xDC00:  # the first half of a character outside the basic range, such as 😀
+                    self.high = code
+                elif state["dest"] in ("text", "footnote", "info", "stylesheet-entry", "fldinst"):
+                    if 0xDC00 <= code < 0xE000 and high is not None:  # its second half
+                        code = 0x10000 + ((high - 0xD800) << 10) + (code - 0xDC00)
+                    elif high is not None:
+                        self.add_text("\ufffd")
                     self.add_text(chr(code) if code < 0x110000 and not 0xD800 <= code < 0xE000 else "\ufffd")
             self.skip_chars = state["uc"]
             return
@@ -448,6 +456,9 @@ class Reader:
         dest = state["dest"]
         if state["skip"]:
             return
+        if self.high is not None:  # the first half of a character, never followed by its second half
+            self.high = None
+            text = "\ufffd" + text
         if dest == "fldinst":
             state["field"].inst.append(text)
         elif dest == "pict":

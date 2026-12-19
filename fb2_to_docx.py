@@ -23,6 +23,7 @@ import io
 import os
 import re
 import shutil
+import string
 import subprocess
 import sys
 import tempfile
@@ -41,9 +42,9 @@ from docx.oxml.ns import nsdecls, qn
 from docx.shared import Cm, Inches, RGBColor
 from docx.text.paragraph import Paragraph
 
-from zip_limits import open_zip
+from zip_limits import TooManyElements, check_elements, check_tree, open_zip
 
-__version__ = "0.19.0"
+__version__ = "0.19.1"
 __date__ = "2026-12-19"  # the release date of this version, shown in the About window and by --version
 MONTHS = ("January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
           "November", "December")
@@ -136,6 +137,14 @@ WHITESPACE = re.compile(r"[ \t\r\n]+")  # not \s, which would also swallow non-b
 def local(tag):
     """Strip the XML namespace from a tag name."""
     return tag.rsplit("}", 1)[-1] if isinstance(tag, str) else ""
+
+
+def get_href_raw(el):
+    """The link target of el as written, with its "#"."""
+    for key, value in el.attrib.items():
+        if local(key) == "href":
+            return value
+    return None
 
 
 def get_href(el):
@@ -397,6 +406,20 @@ class Converter:
                     if local(sec.tag) == "section" and sec.get("id"):
                         self.notes.setdefault(sec.get("id"), sec)
         self.used_notes = set()
+        # Places in the book that its own links lead to (not notes, which become footnotes): each gets a
+        # bookmark, and the link leads to it, as links between chapters do in EPUB books and web pages.
+        here = {el.get("id") for body in self.bodies[:1 if footnotes else None] for el in body.iter()
+                if el.get("id") and el.get("id") not in self.notes}
+        targets = []
+        for body in self.bodies:
+            for a in body.iter():
+                href = get_href(a) if local(a.tag) == "a" else None
+                if href and a.get("type") != "note" and href in here and href not in targets \
+                        and (get_href_raw(a) or "").startswith("#"):
+                    targets.append(href)
+        self.anchors = {target: f"_Fb2Link_{n}" for n, target in enumerate(targets, 1)}
+        self.links = dict(self.anchors)  # link target: bookmark name; anchors keeps those not yet placed
+        self.waiting_anchors = []  # bookmarks for the next paragraph of the book
         self.toc = toc
         self.toc_levels = options.toc_levels
         self.at_page_start = True  # nothing written on the current page yet
@@ -466,6 +489,15 @@ class Converter:
     def new_par(self, style=None):
         """Append an empty paragraph to the body or to the footnote being written."""
         p = OxmlElement("w:p")
+        if self.target is None and self.waiting_anchors:
+            for name in self.waiting_anchors:
+                for kind in ("bookmarkStart", "bookmarkEnd"):
+                    mark = OxmlElement(f"w:{kind}")
+                    mark.set(qn("w:id"), str(100000 + int(name.rsplit("_", 1)[-1])))
+                    if kind == "bookmarkStart":
+                        mark.set(qn("w:name"), name)
+                    p.append(mark)
+            self.waiting_anchors = []
         if self.target is None:
             # Document.add_paragraph searches the whole body for <w:sectPr> on every call,
             # which makes long books take quadratic time.
@@ -651,7 +683,18 @@ class Converter:
         if not text:
             return
         run = par.add_run()
-        if "\t" in text or "\n" in text or "\r" in text:
+        if "\xad" in text:  # soft hyphens become Word's own optional hyphens
+            for n, piece in enumerate(text.split("\xad")):
+                if n:
+                    run._r.append(OxmlElement("w:softHyphen"))
+                if "\t" in piece or "\n" in piece or "\r" in piece:
+                    helper = par.add_run(piece)
+                    for child in list(helper._r):
+                        run._r.append(child)
+                    helper._r.getparent().remove(helper._r)
+                elif piece:
+                    run._r.add_t(piece)
+        elif "\t" in text or "\n" in text or "\r" in text:
             run.text = text  # tabs and line breaks become Word's own elements
         else:
             run._r.add_t(text)  # what run.text does for plain text, without its letter-by-letter loop
@@ -680,22 +723,31 @@ class Converter:
                 run = par.add_run()
                 if self.add_picture(run, child, height=Inches(0.25)) is None:
                     run._r.getparent().remove(run._r)
-            elif tag == "a" and child.get("type") == "note" and self.footnote(par, child):
+            elif tag == "a" and self.is_note(child) and self.footnote(par, child):
                 pass  # the link text, such as [1], is replaced by Word's footnote number
-            elif tag == "a" and child.get("type") != "note" and not self.in_link and web_address(get_href(child)):
+            elif tag == "a" and not self.is_note(child) and not self.in_link and web_address(get_href(child)):
                 self.web_link(par, child, fmt)
+            elif tag == "a" and not self.is_note(child) and not self.in_link and get_href(child) in self.links:
+                self.web_link(par, child, fmt, anchor=self.links[get_href(child)])
             else:
                 new_fmt = fmt
                 if tag in INLINE_TAGS:
                     new_fmt = fmt | {INLINE_TAGS[tag]}
-                elif tag == "a" and child.get("type") == "note":
+                elif tag == "a" and self.is_note(child):
                     new_fmt = fmt | {"superscript"}
                 self.add_runs(par, child, new_fmt)
             if child.tail:
                 self.put(par, child.tail, fmt)
 
-    def web_link(self, par, el, fmt):
-        """A clickable link to a web page, e-mail address or phone number."""
+    def is_note(self, link):
+        """True for a link to a note: marked as one, or leading to a note section (FB2 allows the mark
+        to be left out, and EPUB books and web pages made from such a book show it as a note too)."""
+        return link.get("type") == "note" or (get_href(link) in self.notes
+                                              and (get_href_raw(link) or "").startswith("#"))
+
+    def web_link(self, par, el, fmt, anchor=None):
+        """A clickable link to a web page, e-mail address or phone number; or, with anchor, to the
+        bookmark of that name in the book."""
         start = len(par._p)
         self.in_link = True
         try:
@@ -705,12 +757,16 @@ class Converter:
         added = list(par._p)[start:]
         if not added:
             return
-        part = self.footnotes_part if self.target is not None else self.doc.part
-        rid = part.relate_to(web_address(get_href(el)), RT.HYPERLINK, is_external=True)
-        # The footnotes part does not name the "r:" prefix at its top, so a link there names it itself.
-        prefixes = {"w": qn("w:p")[1:].split("}")[0], "r": qn("r:id")[1:].split("}")[0]}
-        link = OxmlElement("w:hyperlink", nsdecls=prefixes if self.target is not None else None)
-        link.set(qn("r:id"), rid)
+        if anchor:
+            link = OxmlElement("w:hyperlink")
+            link.set(qn("w:anchor"), anchor)
+        else:
+            part = self.footnotes_part if self.target is not None else self.doc.part
+            rid = part.relate_to(web_address(get_href(el)), RT.HYPERLINK, is_external=True)
+            # The footnotes part does not name the "r:" prefix at its top, so a link there names it itself.
+            prefixes = {"w": qn("w:p")[1:].split("}")[0], "r": qn("r:id")[1:].split("}")[0]}
+            link = OxmlElement("w:hyperlink", nsdecls=prefixes if self.target is not None else None)
+            link.set(qn("r:id"), rid)
         link.set(qn("w:history"), "1")
         for child in added:
             link.append(child)
@@ -777,6 +833,8 @@ class Converter:
         """Add the children of el. Section titles become headings only if headings is True."""
         for child in el:
             tag = local(child.tag)
+            if child.get("id") in self.anchors and self.target is None:  # once, should the id be given twice
+                self.waiting_anchors.append(self.anchors.pop(child.get("id")))
             if tag == "section":
                 if self.target is None and self.fully_used(child):
                     continue  # all its notes are already footnotes
@@ -1088,7 +1146,10 @@ def repair_xml(raw):
     match = XML_DECLARATION.match(raw)
     declared = match.group(1).decode("ascii") if match else None
     text = None
-    for encoding in [declared, "utf-8", "cp1251"]:
+    for encoding in [declared, "utf-8", "guess"]:
+        if encoding == "guess":
+            from html_to_fb2 import guess_encoding  # Russian or Western European letters
+            encoding = guess_encoding(raw)
         if not encoding:
             continue
         try:
@@ -1146,21 +1207,41 @@ def parse_fb2(raw, report=None):
     # on Python builds whose XML parser has no protection of its own.
     if ENTITY_DECLARATION.search(raw):
         raise ET.ParseError(ENTITIES_REFUSED)
+    fixes = []
+    match = XML_DECLARATION.match(raw)
+    if match and saved_as_utf8(raw, match.group(1).decode("ascii")):
+        fixes.append(f"the text was read as utf-8, not as {match.group(1).decode('ascii')} as the file claims")
+        raw = raw[:match.start(1)] + b"utf-8" + raw[match.end(1):]
     try:
-        return ET.fromstring(raw)  # honours the file's declared encoding
+        root = ET.fromstring(raw)  # honours the file's declared encoding
     except (ET.ParseError, LookupError, ValueError) as first_error:  # ValueError: a multi-byte encoding
-        text, fixes = repair_xml(raw)
+        text, more = repair_xml(raw)
         if re.search("<!ENTITY", text, re.I):  # one that shows only after an unusual encoding is decoded
             raise ET.ParseError(ENTITIES_REFUSED) from None
         try:
             root = ET.fromstring(text)
         except ET.ParseError:
             raise first_error from None
-        message = "The book file had errors and was repaired: " + "; ".join(fixes or ["minor fixes"]) + "."
+        fixes += more or ["minor fixes"]
+    if fixes:
+        message = "The book file had errors and was repaired: " + "; ".join(fixes) + "."
         print(f"Warning: {message}", file=sys.stderr)
         if report is not None:
             report.append(message)
-        return root
+    return root
+
+
+def saved_as_utf8(raw, declared):
+    """True if a book that says it uses a one-byte encoding such as windows-1251 is really saved as UTF-8,
+    as some programs do. Russian text in windows-1251 is practically never also valid UTF-8, and the
+    check stops at the first letter that is not."""
+    if declared.lower().replace("_", "-").startswith(("utf", "ucs", "us-ascii", "ascii")) or raw.isascii():
+        return False
+    try:
+        raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    return True
 
 
 CELL_BLOCKS = {"p", "v", "subtitle", "title", "text-author", "date", "table", "tr", "td", "th", "poem", "stanza",
@@ -1185,6 +1266,128 @@ def flatten_cells(root):
                 cell[-1].tail = (cell[-1].tail or "").rstrip() or None
             elif cell.text:
                 cell.text = cell.text.rstrip()
+
+
+FB2_BLOCKS = {"section", "title", "epigraph", "image", "annotation", "p", "poem", "subtitle", "cite", "empty-line",
+              "table", "text-author", "stanza", "v", "date"}
+FB2_INLINE = {"strong", "emphasis", "style", "a", "strikethrough", "sub", "sup", "code", "image"}
+FB2_KNOWN = FB2_BLOCKS | FB2_INLINE | {"body", "tr", "td", "th"}
+TEXT_HOLDERS = {"p", "v", "subtitle", "text-author", "date", "td", "th"} | FB2_INLINE  # hold text, not blocks
+
+
+def tidy_blocks(root):
+    """Repair two faults of the book's text, in place, and return what was repaired (a list of messages):
+    a paragraph inside a paragraph becomes paragraphs one after another, and parts with names that FB2
+    does not have (such as <div>) are read as their contents, so their text is not lost. A book without
+    such faults is not changed."""
+    found = {"unknown": set(), "nested": False}
+    for body in [el for el in root if local(el.tag) == "body"]:
+        if any(local(el.tag) not in FB2_KNOWN or (local(el.tag) == "p" and is_holding_blocks(el))
+               for el in body.iter()):
+            tidy_children(body, found)
+    messages = []
+    if found["unknown"]:
+        shown = ", ".join(f"<{n}>" for n in sorted(found["unknown"])[:5])
+        messages.append(f"Parts of the book with names that FB2 does not have ({shown}) were read as ordinary text.")
+    if found["nested"]:
+        messages.append("Paragraphs inside paragraphs were made paragraphs of their own.")
+    return messages
+
+
+def is_holding_blocks(el):
+    return any(local(c.tag) in FB2_BLOCKS - FB2_INLINE for c in el)
+
+
+def tidy_children(el, found):
+    """Rebuild the children of el in one pass (so that very many of them take no long time)."""
+    holder = local(el.tag) in TEXT_HOLDERS
+    out = Content(el)
+    for child in list(el):
+        tidy_children(child, found)
+        name = local(child.tag)
+        tail, child.tail = child.tail, None
+        if name not in FB2_KNOWN:
+            found["unknown"].add(name)
+            if holder:  # an inline mark: its text stays where it is
+                out.splice(child)
+            elif is_holding_blocks(child):  # a group of blocks: they take its place, loose text as paragraphs
+                for piece in paragraphs(child, el.tag):
+                    out.add(piece)
+            else:  # text among the blocks: it becomes a paragraph
+                child.tag = child.tag[:-len(name)] + "p" if child.tag.endswith(name) else "p"
+                child.attrib.clear()
+                out.add(child)
+        elif name == "p" and not holder and is_holding_blocks(child):
+            found["nested"] = True
+            for piece in paragraphs(child, child.tag):
+                out.add(piece)
+        else:
+            out.add(child)
+        out.text(tail)
+    out.finish()
+
+
+class Content:
+    """The new text and children of an element, collected in order."""
+
+    def __init__(self, el):
+        self.el, self.lead, self.children = el, el.text, []
+
+    def add(self, child):
+        self.children.append(child)
+
+    def text(self, text):
+        if not text:
+            return
+        if self.children:
+            last = self.children[-1]
+            last.tail = (last.tail or "") + text
+        else:
+            self.lead = (self.lead or "") + text
+
+    def splice(self, child):
+        self.text(child.text)
+        for grandchild in list(child):
+            tail, grandchild.tail = grandchild.tail, None
+            self.add(grandchild)
+            self.text(tail)
+
+    def finish(self):
+        self.el[:] = self.children
+        self.el.text = self.lead
+
+
+def paragraphs(el, tag):
+    """The children of el as blocks one after another: its blocks as they are, and the text and inline
+    marks between them as paragraphs (with the tag of a paragraph, tag)."""
+    p_tag = tag[:-len(local(tag))] + "p" if "}" in tag else "p"
+    pieces, current = [], None
+
+    def text_piece():
+        nonlocal current
+        if current is None:
+            current = ET.Element(p_tag)
+            pieces.append(current)
+        return current
+
+    def add_text(text):
+        if not (text or "").strip() and current is None:
+            return
+        piece = text_piece()
+        if len(piece):
+            piece[-1].tail = (piece[-1].tail or "") + (text or "")
+        else:
+            piece.text = (piece.text or "") + (text or "")
+    add_text(el.text)
+    for child in list(el):
+        tail, child.tail = child.tail, None
+        if local(child.tag) in FB2_BLOCKS - FB2_INLINE:
+            pieces.append(child)
+            current = None
+        else:
+            text_piece().append(child)
+        add_text(tail)
+    return pieces
 
 
 def unwrap(top, el):
@@ -1343,9 +1546,17 @@ def find_soffice():
 def load_book(src, report=None):
     """Read and parse src (.fb2 or .fb2.zip); return the XML root."""
     try:
-        root = parse_fb2(read_fb2(src), report)
+        raw = read_fb2(src)
+        check_elements(raw, src)
+        root = parse_fb2(raw, report)
         flatten_cells(root)
+        for message in tidy_blocks(root):
+            print(f"Warning: {message}", file=sys.stderr)
+            if report is not None:
+                report.append(message)
         return root
+    except TooManyElements as exc:
+        raise ConversionError(str(exc)) from exc
     except (OSError, KeyError, EOFError, zipfile.BadZipFile, zlib.error,
             RuntimeError) as exc:  # RuntimeError: encrypted zip; zlib.error, EOFError: damaged zip
         raise ConversionError(f"Cannot read {src}: {exc}") from exc
@@ -1358,7 +1569,7 @@ def word_book(src):
     from docx_to_fb2 import DocxError, docx_book
     try:
         return docx_book(src, __version__, INFO_LABELS)
-    except DocxError as exc:
+    except (DocxError, TooManyElements) as exc:
         raise ConversionError(str(exc)) from exc
     except OSError as exc:
         raise ConversionError(f"Cannot read {src}: {exc}") from exc
@@ -1401,7 +1612,7 @@ def kindle_book(src):
 def ebook(src, read, error, kind):
     try:
         return read(src, __version__, INFO_LABELS, data=ebook_data(src))
-    except error as exc:
+    except (error, TooManyElements) as exc:
         raise ConversionError(str(exc)) from exc
     except ConversionError:
         raise
@@ -1444,7 +1655,7 @@ def document_book(src):
         read = markdown_book if kind == "md" else html_book
     try:
         return read(src, __version__, INFO_LABELS, data=document_data(src))
-    except DocumentError as exc:
+    except (DocumentError, TooManyElements) as exc:
         raise ConversionError(str(exc)) from exc
     except ConversionError:
         raise
@@ -1465,12 +1676,18 @@ def fb2_source(src):
     """(FB2 tree, warnings) read from a Word file, an EPUB or Kindle book, a web page, or a Markdown,
     plain text or RTF file."""
     if is_epub(src):
-        return epub_book(src)
-    if is_kindle(src):
-        return kindle_book(src)
-    if is_document(src):
-        return document_book(src)
-    return word_book(src)
+        root, warnings = epub_book(src)
+    elif is_kindle(src):
+        root, warnings = kindle_book(src)
+    elif is_document(src):
+        root, warnings = document_book(src)
+    else:
+        root, warnings = word_book(src)
+    try:
+        check_tree(root, src)  # a plain text or RTF file, for example, has no markup to count first
+    except TooManyElements as exc:
+        raise ConversionError(str(exc)) from exc
+    return root, warnings
 
 
 def convert_file(src, out, footnotes=True, toc=True, report=None, options=None, root=None):
@@ -1820,10 +2037,22 @@ def name_from_pattern(pattern, src, details):
     return Path(*parts)
 
 
+NO_DETAILS = {"title": "", "authors": [], "series": "", "number": ""}
+
+
+def needs_details(pattern):
+    """True if the name pattern uses details of the book, not only the name of its file."""
+    try:
+        return any(field is not None and re.split(r"[.\[!:]", field)[0] != "file"
+                   for _, field, _, _ in string.Formatter().parse(pattern))
+    except ValueError:  # not a valid pattern: name_from_pattern reports it
+        return True
+
+
 def plan_batch(books, out_dir, fmt, pattern="{file}"):
     """[(src, out, error)] for each book; names that clash get " (2)", " (3)"...
-    Without out_dir, each result goes next to its book. Books are read here only for their
-    details and read again when converted, so a big folder does not fill the memory."""
+    Without out_dir, each result goes next to its book. Books are read here only if the pattern uses
+    their details, and read again when converted, so a big folder does not fill the memory."""
     plan = []
     # The books themselves are never written over, even if a result would get the same name.
     taken = {str(Path(book).resolve()).lower() for book in books}
@@ -1832,11 +2061,13 @@ def plan_batch(books, out_dir, fmt, pattern="{file}"):
         base = Path(out_dir) if out_dir else (inside[0].parent if inside else src.parent)
         fmt_here = output_format(src, fmt)
         try:
-            if is_other(src):
-                root = fb2_source(src)[0]
+            if not needs_details(pattern):  # the book is read only once, when it is converted
+                details = NO_DETAILS
+            elif is_other(src):
+                details = book_info(fb2_source(src)[0])
             else:
-                root = load_book(src)
-            rel = name_from_pattern(pattern, src, book_info(root))
+                details = book_info(load_book(src))
+            rel = name_from_pattern(pattern, src, details)
         except ConversionError as exc:
             plan.append((src, None, exc))
             continue

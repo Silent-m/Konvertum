@@ -19,12 +19,14 @@ from pathlib import Path
 from lxml import etree, html as lxml_html
 
 from epub_to_fb2 import EpubError, epub_book
+from zip_limits import check_elements
 
 KINDLE_SUFFIXES = (".mobi", ".prc", ".azw", ".azw3")
 MAX_TEXT_SIZE = 256 * 1024 * 1024  # the unpacked text of a book
 MAX_KINDLE_SIZE = 512 * 1024 * 1024  # the book file itself, as for a book inside a zip archive; its pictures
 # are parts of the file, so this limit holds them too
 MAX_RECORDS = 65535
+MAX_CDIC_BITS = 16  # a dictionary record holds at most 2**bits phrases; its offsets are 16 bits, so more cannot fit
 NO_INDEX = 0xFFFFFFFF
 XHTML = "http://www.w3.org/1999/xhtml"
 PICTURE_TYPES = (  # (start of the file, extension, media type)
@@ -107,10 +109,21 @@ class HuffCdic:
             if cdic[:4] != b"CDIC":
                 raise MobiError("its packed text cannot be read")
             count, bits = struct.unpack_from(">LL", cdic, 8)
-            n = min(1 << bits, count - len(self.phrases))
+            remaining = count - len(self.phrases)
+            if bits > MAX_CDIC_BITS or remaining <= 0:
+                raise MobiError("its packed text cannot be read")
+            n = min(1 << bits, remaining)
+            if 16 + 2 * n > len(cdic):  # more phrases than the record can hold
+                raise MobiError("its packed text cannot be read")
             for offset in struct.unpack_from(">%dH" % n, cdic, 16):
+                if 18 + offset > len(cdic):
+                    raise MobiError("its packed text cannot be read")
                 blen, = struct.unpack_from(">H", cdic, 16 + offset)
-                self.phrases.append([cdic[18 + offset:18 + offset + (blen & 0x7FFF)], bool(blen & 0x8000)])
+                end = 18 + offset + (blen & 0x7FFF)
+                if end > len(cdic):
+                    raise MobiError("its packed text cannot be read")
+                self.phrases.append([cdic[18 + offset:end], bool(blen & 0x8000)])
+        self.unpacked = 0  # bytes of the phrases unpacked so far
 
     def unpack(self, data, depth=0):
         if depth > 32:
@@ -142,6 +155,9 @@ class HuffCdic:
             if not done:
                 phrase = self.unpack(phrase, depth + 1)
                 self.phrases[r] = [phrase, True]
+                self.unpacked += len(phrase)  # phrases made of phrases could otherwise fill the memory
+                if self.unpacked > MAX_TEXT_SIZE:
+                    raise TooLarge("it is too large to convert")
             out += phrase
             if len(out) > MAX_TEXT_SIZE:
                 raise TooLarge("it is too large to convert")
@@ -279,7 +295,11 @@ class Mobi:
         if count == 0 or count > MAX_RECORDS or 78 + 8 * count > len(data):
             raise MobiError(f"{src} is not a valid Kindle book: it is damaged.")
         offsets = [struct.unpack_from(">L", data, 78 + 8 * i)[0] for i in range(count)] + [len(data)]
-        self.records = [data[offsets[i]:max(offsets[i], offsets[i + 1])] for i in range(count)]
+        ends = [max(offsets[i], offsets[i + 1]) for i in range(count)]
+        # Parts that overlap would each be a copy of much of the file: measured before they are copied.
+        if sum(max(0, min(end, len(data)) - start) for start, end in zip(offsets, ends)) > len(data):
+            raise MobiError(f"{src} is not a valid Kindle book: it is damaged.")
+        self.records = [data[offsets[i]:ends[i]] for i in range(count)]
         self.plain = data[60:68] == b"TEXtREAd"
         self.title = data[:32].split(b"\0")[0].decode("cp1252", "replace").replace("_", " ")
         self.header = self.first_header = self.read_header(0)
@@ -294,13 +314,14 @@ class Mobi:
         rec = self.records[base] if base < len(self.records) else b""
         if len(rec) < 16:
             raise MobiError(f"{self.src} is not a valid Kindle book: it is damaged.")
-        compression, _, text_length, text_records, _, encryption = struct.unpack_from(">HHLHHH", rec, 0)
+        compression, _, text_length, text_records, record_size, encryption = struct.unpack_from(">HHLHHH", rec, 0)
         if encryption:
             raise MobiError(f"{self.src} is copy-protected (DRM), so it cannot be read. "
                             f"Only Kindle books without copy protection can be converted.")
         if compression not in (1, 2, 17480):
             raise MobiError(f"{self.src} is not a valid Kindle book: its text is packed in an unknown way.")
         h = {"base": base, "compression": compression, "text_records": text_records, "encoding": "cp1252",
+             "text_length": text_length, "record_size": record_size or 4096,
              "version": 0, "first_image": NO_INDEX, "huff": (NO_INDEX, 0), "extra": 0, "ncx": NO_INDEX,
              "fdst": (NO_INDEX, 0), "frag": NO_INDEX, "skel": NO_INDEX, "exth": {}, "kf8": None,
              "title": self.title, "language": ""}
@@ -380,7 +401,7 @@ class Mobi:
         else:
             def unpack(data):
                 return data
-        parts, total = [], 0
+        parts, total, damaged = [], 0, 0
         for i in range(1, h["text_records"] + 1):
             rec = self.record(i)
             rec = rec[:len(rec) - trailing_size(rec, h["extra"])] if h["extra"] else rec
@@ -389,12 +410,20 @@ class Mobi:
             except TooLarge:
                 raise MobiError(f"{self.src} is too large to convert") from None
             except MobiError as exc:
-                raise MobiError(f"{self.src} is not a valid Kindle book: {exc}.") from None
+                damaged += 1
+                if damaged == h["text_records"]:
+                    raise MobiError(f"{self.src} is not a valid Kindle book: {exc}.") from None
+                # Spaces as long as the part should be, so that the places of the rest stay right.
+                part = b" " * min(h["record_size"], max(0, h["text_length"] - total))
             total += len(part)
             if total > MAX_TEXT_SIZE:
                 raise MobiError(f"{self.src} is too large to convert")
             parts.append(part)
-        return b"".join(parts)
+        if damaged:
+            self.warnings.append(f"{damaged} part(s) of the book's text are damaged, so some text is missing.")
+        text = b"".join(parts)
+        check_elements(text, self.src)  # measured before the text is split into pages and read
+        return text
 
     def pictures(self):
         """{number counted from 1: (bytes, extension, media type)} for the pictures of the book."""

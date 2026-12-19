@@ -7,6 +7,7 @@ book's title, authors, language and annotation come from the file's details.
 import base64
 import datetime
 import io
+import posixpath
 import re
 import uuid
 import zipfile
@@ -14,7 +15,7 @@ from pathlib import Path
 
 from lxml import etree
 
-from zip_limits import ZipTooLarge, check_zip, open_zip
+from zip_limits import OFFICE_MARKS, ZipTooLarge, check_elements, check_ratio, check_zip, open_zip
 
 FB = "http://www.gribuser.ru/xml/fictionbook/2.0"
 XLINK = "http://www.w3.org/1999/xlink"
@@ -90,10 +91,24 @@ def safe_parser():
 
 def unpacked_size(src):
     """The size of all parts of the Word file src together, unpacked: a small file can hold gigabytes
-    of packed zeros (a "zip bomb"). 0 if src is not a zip archive, which the Word reader then reports."""
+    of packed zeros (a "zip bomb"). 0 if src is not a zip archive, which the Word reader then reports.
+    Raises ZipTooLarge if a part unpacks to far more than its packed size, and TooManyElements if the
+    parts hold too much markup: the Word reader reads them all, so they are measured first."""
     try:
         with open_zip(src) as zf:
-            return sum(info.file_size for info in zf.infolist())
+            infos = zf.infolist()
+            total = sum(info.file_size for info in infos)
+            if total > MAX_DOCX_SIZE:
+                return total
+            for info in infos:
+                check_ratio(info, src)
+            marks = 0
+            for info in infos:
+                if info.filename.lower().endswith(".xml"):
+                    marks = check_elements(zf.read(info), src, marks, per_element=OFFICE_MARKS)
+            return total
+    except ZipTooLarge:
+        raise
     except (OSError, zipfile.BadZipFile):
         return 0
 
@@ -105,6 +120,41 @@ def is_strict(src):
             return b"purl.oclc.org/ooxml" in zf.read("_rels/.rels")
     except (OSError, KeyError, zipfile.BadZipFile):
         return False
+
+
+def strict_message(src):
+    return (f"{src} is saved as \"Strict Open XML\", which cannot be read. Open it in Word "
+            f"and save it as an ordinary Word document (.docx) first.")
+
+
+def without_missing_parts(src):
+    """A copy of the Word file src, as a file object, without the links between its parts that lead to
+    parts it does not hold, so that the Word reader can open the rest; None if there are none."""
+    out = io.BytesIO()
+    removed = 0
+    with open_zip(src) as zf:
+        names = set(zf.namelist())
+        with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as copy:
+            for info in zf.infolist():
+                data = zf.read(info)
+                if info.filename.endswith(".rels"):
+                    folder = posixpath.dirname(posixpath.dirname(info.filename))
+                    root = etree.fromstring(data, safe_parser())
+                    for rel in list(root):
+                        target = rel.get("Target") or ""
+                        if rel.get("TargetMode") == "External" or "://" in target:
+                            continue
+                        name = target.lstrip("/") if target.startswith("/") else \
+                            posixpath.normpath(posixpath.join(folder, target))
+                        if name not in names:
+                            root.remove(rel)
+                            removed += 1
+                    data = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
+                copy.writestr(info, data)
+    if not removed:
+        return None
+    out.seek(0)
+    return out
 
 
 class Book:
@@ -120,24 +170,35 @@ class Book:
         src = Path(src)
         if src.suffix.lower() == ".doc":
             raise DocxError("Old Word .doc files cannot be read. Open the file in Word and save it as .docx first.")
+        unpacked = 0
         try:
             check_zip(src)
+            unpacked = unpacked_size(src)
         except ZipTooLarge as exc:
             raise DocxError(str(exc)) from exc
         except OSError:
             pass  # reported below by the Word reader
         try:
-            if src.stat().st_size > MAX_DOCX_SIZE or unpacked_size(src) > MAX_DOCX_SIZE:
+            if src.stat().st_size > MAX_DOCX_SIZE or unpacked > MAX_DOCX_SIZE:
                 raise DocxError(f"{src} is too large to convert")
-            self.doc = Document(str(src))
-        except (PackageNotFoundError, zipfile.BadZipFile, KeyError, ValueError, etree.XMLSyntaxError) as exc:
+            try:
+                self.doc = Document(str(src))
+            except KeyError:  # a part that the file names is not in it, such as a picture
+                if is_strict(src):
+                    raise
+                data = without_missing_parts(src)
+                if data is None:
+                    raise
+                self.doc = Document(data)
+            self.doc.element.body  # a "Strict Open XML" file can open, but without a body
+        except (PackageNotFoundError, zipfile.BadZipFile, KeyError, ValueError, AttributeError,
+                etree.XMLSyntaxError) as exc:
             if is_strict(src):
-                raise DocxError(f"{src} is saved as \"Strict Open XML\", which cannot be read. Open it in Word "
-                                f"and save it as an ordinary Word document (.docx) first.") from exc
+                raise DocxError(strict_message(src)) from exc
             raise DocxError(f"{src} is not a valid Word file: {exc}") from exc
         self.src = src
         self.part = self.doc.part
-        self.warnings = []
+        self.warnings = []  # a missing picture is named when the reader comes to it
         self.styles = {}  # style id -> lower-case style name
         self.style_levels = {}  # style id -> outline level from the style
         self.style_numbering = {}  # style id -> its list numbering, as in "List Bullet"

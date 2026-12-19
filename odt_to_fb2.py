@@ -8,6 +8,7 @@ A table of contents made by the word processor is left out, because the converte
 own. The page is built as for a web page and read in the same way (see html_to_fb2).
 """
 import io
+import posixpath
 import re
 import zipfile
 from pathlib import Path
@@ -16,7 +17,7 @@ from lxml import etree
 from lxml import html as lxml_html
 
 from html_to_fb2 import EPUB_NS, MAX_PICTURE_SIZE, DocumentError, Pictures, looks_like_names, page_book, split_names, tidy
-from zip_limits import ZipTooLarge, open_zip
+from zip_limits import OFFICE_MARKS, ZipTooLarge, check_elements, open_zip
 
 MAX_PART_SIZE = 256 * 1024 * 1024  # content.xml, styles.xml or one picture, unpacked
 MAX_TOTAL_SIZE = 1024 * 1024 * 1024  # everything in the file, unpacked
@@ -307,7 +308,11 @@ class Reader:
                         name = None
             if name is not None:
                 dst.append(lxml_html.Element("img", src=name, alt=""))
-            elif href:
+            elif re.match(r"^(https?|ftp):", href, re.I):  # a picture on the internet, which is not fetched
+                self.pictures.web += 1
+            elif href and href not in self.zf.NameToInfo:  # a file outside the ODT file, which is not read
+                self.pictures.outside.append(posixpath.basename(href.replace("\\", "/")) or href)
+            elif href:  # in the file, but in a format that cannot be converted
                 self.other_pictures += 1
         elif box is not None:  # a text box: its text, in the paragraph
             for p in box:
@@ -540,6 +545,7 @@ def xml(zf, name, src):
         data = zf.read(name)
     except KeyError:
         return None
+    check_elements(data, src, per_element=OFFICE_MARKS)
     try:
         root = etree.fromstring(data, parser)
     except etree.XMLSyntaxError as exc:

@@ -419,6 +419,26 @@ def test_many_books(tmp_path):
     assert plan[0][1] == folder / "a.docx"
 
 
+def test_books_are_read_once_when_names_need_no_details(tmp_path, monkeypatch):
+    src = tmp_path / "a.fb2"
+    src.write_text(book_with("Title", "Ivanov", "Ivan"), encoding="utf-8")
+    bad = tmp_path / "bad.fb2"
+    bad.write_text("<oops", encoding="utf-8")
+    read = []
+    load_book = m.load_book
+    monkeypatch.setattr(m, "load_book", lambda *a, **k: read.append(a[0]) or load_book(*a, **k))
+    plan = m.plan_batch([src, bad], tmp_path / "out", "txt", r"x\{file}")
+    assert not read
+    assert [out for _, out, _ in plan] == [tmp_path / "out" / "x" / "a.txt", tmp_path / "out" / "x" / "bad.txt"]
+    done, _, failed = m.convert_many(plan)
+    assert read == [src, bad] and len(done) == 1
+    assert failed[0][0] == bad and "not a valid FB2 file" in failed[0][1]
+    read.clear()
+    plan = m.plan_batch([src], tmp_path / "out", "txt", "{title}")  # the title is read for the name
+    assert read == [src] and plan[0][1].name == "Title.txt"
+    assert m.needs_details("{author} - {title}") and m.needs_details("{") and not m.needs_details("{file}")
+
+
 def test_russian_window_texts(monkeypatch):
     import ast
     import fb2_i18n

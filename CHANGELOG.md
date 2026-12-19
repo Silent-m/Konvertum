@@ -4,6 +4,31 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses [Semantic Versioning](https://semver.org/).
 
+## [0.19.1] - 2026-12-19
+
+### Fixed
+- Links from one place of a book to another (such as "see chapter 2") are clickable in DOCX, ODT and RTF files, as they already were in PDF, EPUB and HTML files. They are blue and underlined, like web links.
+- A link that leads to a note becomes a footnote in DOCX, ODT and RTF files also when the book does not mark it as a note link, as EPUB, HTML, Markdown and PDF files already showed it.
+- Soft hyphens (invisible hyphenation hints, common in Russian books) are written into DOCX files as Word's own optional hyphens.
+- An EPUB book made from a book that gives the same id to two places has every id only once on each page, as the EPUB rules require.
+- An FB2 book that says it is in windows-1251 (or another one-byte encoding) but is really saved as UTF-8 is read as UTF-8, with a note, instead of becoming unreadable letters.
+- An FB2 book that says it is in UTF-8 (or says nothing) but is really saved in a one-byte encoding is read in the one that fits its letters: windows-1251 for Russian, windows-1252 for French and other Western European languages. Before, accented letters such as "é" became Russian letters.
+- FB2 books: text inside parts that FB2 does not have (such as `<div>`) is kept as ordinary text instead of being lost, and paragraphs inside a paragraph become paragraphs of their own instead of running together. A note says so. Other books are not changed.
+- EPUB books: web character codes such as `&nbsp;`, `&mdash;` and `&laquo;` in a page are read as the characters they stand for, and a page written as an old web page (unclosed tags, its encoding named only in a `<meta>` tag) is read whole, in its own encoding.
+- Zip archives made by Windows' own "Compressed (zipped) folder" on a Russian or a Western European (such as French) computer: the names of the books inside, with letters such as "Ё" or "À", are read correctly, so results get the right names. Archives whose names are UTF-8 without saying so are read correctly too.
+- RTF files: characters outside the basic range, such as emoji, are kept instead of becoming "�".
+- A Word file that names a picture missing from the file is converted without that picture, with a note, instead of being refused. A Word file saved as "Strict Open XML" always gets the plain message that says how to save it as an ordinary Word document.
+- A Kindle book with one damaged part of its text is converted with the rest of the text and a note, instead of being refused.
+- ODT files: a picture that is only linked to, outside the file, is named in a note that says so, instead of being called a picture in an unknown format.
+- Every kind of zip-packed file (EPUB, DOCX, CBZ and zipped books, as ODT files already were) is checked for files inside that unpack to far more than their size: such a page or picture is left out with a note, and such a book is refused.
+- A book with more than 1,000,000 elements (paragraphs, italics, notes and the like) is refused at once with a clear message. Before, a very small file with millions of empty paragraphs could take gigabytes of memory.
+- Kindle books: the dictionary that some Kindle books use to pack their text is checked before it is used, and a book whose parts overlap is refused before it is copied, so a damaged book can no longer take a lot of memory.
+- The settings file is written whole: a new file is written first and then takes the old one's place, so a crash or a power cut never leaves it half written.
+- When many books are converted and the results are named after the book files (the usual setting), each book is read only once, which makes converting faster (a 100 MB EPUB book: 1.5 instead of 4.1 seconds).
+
+### Changed
+- Every result of an ordinary book is exactly the same as with 0.19.0, except that links inside the book are clickable in DOCX, ODT and RTF files (FB2 and ODT files name the new version number).
+
 ## [0.19.0] - 2026-12-19
 
 ### Added

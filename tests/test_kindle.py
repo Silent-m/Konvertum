@@ -267,6 +267,42 @@ def test_huffcdic():
     assert unpack(bytes([255, 254, 0])) == b"[0][1][255]"
 
 
+HUFF = (b"HUFF" + struct.pack(">LLL", 24, 24, 24 + 1024) + b"\0" * 8
+        + b"".join(struct.pack(">L", (255 << 8) | 0x80 | 8) for _ in range(256)) + b"\0" * 256)
+
+
+def cdic(count, bits, offsets, blob):
+    return b"CDIC" + struct.pack(">LLL", 16, count, bits) + b"".join(struct.pack(">H", o) for o in offsets) + blob
+
+
+@pytest.mark.parametrize("record", [
+    cdic(1, 0xFFFFFFFF, [2], b"\x80\x01a"),  # far too many bits: 2**bits would be an enormous number
+    cdic(0xFFFFFFFF, 16, [2], b"\x80\x01a"),  # far more phrases than the record holds
+    cdic(0, 8, [], b""),  # no phrases left to read
+    cdic(1, 0, [4000], b"\x80\x01a"),  # a phrase starting outside the record
+    cdic(1, 0, [2], b"\x80\x40a"),  # a phrase running past the end of the record
+], ids=["bits", "count", "none left", "offset", "length"])
+def test_damaged_huffcdic_dictionary_is_refused(record):
+    with pytest.raises(mobi.MobiError, match="packed text cannot be read"):
+        mobi.HuffCdic([HUFF, record])
+
+
+def test_huffcdic_phrases_made_of_phrases_are_limited(monkeypatch):
+    """Phrases 1 to 20 each repeat phrase 0 (code 255) five times: each stays under the limit when
+    unpacked, but all of them together would not."""
+    monkeypatch.setattr(mobi, "MAX_TEXT_SIZE", 10_000)
+    phrases = [b"x" * 1000] + [bytes([255] * 5)] * 20
+    offsets, blob = [], b""
+    for i, phrase in enumerate(phrases):
+        offsets.append(2 * len(phrases) + len(blob))
+        blob += struct.pack(">H", (0x8000 if i == 0 else 0) | len(phrase)) + phrase
+    table = mobi.HuffCdic([HUFF, cdic(len(phrases), 8, offsets, blob)])
+    with pytest.raises(mobi.TooLarge):
+        for k in range(1, 21):  # code 255 - k stands for phrase k
+            assert len(table.unpack(bytes([255 - k]))) == 5000
+    assert table.unpacked <= 15_000
+
+
 def test_mobi6_book(tmp_path):
     root = read(tmp_path, mobi6_book())
     assert texts(root, "book-title") == ["Пример книги"]
@@ -418,3 +454,21 @@ def test_too_large_kindle_book_is_refused_before_reading(tmp_path, monkeypatch):
         zf.writestr("big.mobi", mobi6_book() + b"\0" * 1000)
     with pytest.raises(m.ConversionError, match="is too large to convert"):
         m.convert_file(zipped, tmp_path / "big2.fb2")
+
+
+def test_overlapping_parts_are_refused_before_they_are_copied(tmp_path):
+    """Every other part claims to run from the start of the file almost to its end."""
+    import tracemalloc
+    count, size = 300, 200_000
+    head = bytearray(b"x" * 32 + b"\0" * 28 + b"BOOKMOBI" + b"\0" * 8 + struct.pack(">H", count))
+    for i in range(count):
+        head += struct.pack(">LL", 1 if i % 2 == 0 else size - 1, 0)
+    data = bytes(head) + b"\0" * (size - len(head))
+    tracemalloc.start()
+    try:
+        with pytest.raises(mobi.MobiError, match="damaged"):
+            mobi.Mobi(tmp_path / "a.mobi", data)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < 5 * size  # not 150 copies of the file

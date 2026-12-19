@@ -21,7 +21,7 @@ from urllib.parse import unquote, urlsplit
 from lxml import etree
 from lxml import html as lxml_html
 
-from zip_limits import open_zip
+from zip_limits import ZipTooLarge, check_elements, open_zip
 
 XHTML = "http://www.w3.org/1999/xhtml"
 EPUB_NS = "http://www.idpf.org/2007/ops"
@@ -141,6 +141,7 @@ class Pictures:
         self.total = 0
         self.web = 0  # pictures on the internet, which are not fetched
         self.missing = []
+        self.outside = []  # pictures that a document links to outside itself, which are not read
         self.other = 0
 
     def add(self, data, label=""):
@@ -217,6 +218,10 @@ class Pictures:
             shown = ", ".join(f'"{m}"' for m in self.missing[:5]) + (" …" if len(self.missing) > 5 else "")
             out.append(f"{len(self.missing)} picture(s) were not found next to the file, so they were left out: "
                        f"{shown}.")
+        if self.outside:
+            shown = ", ".join(f'"{m}"' for m in self.outside[:5]) + (" …" if len(self.outside) > 5 else "")
+            out.append(f"{len(self.outside)} picture(s) are only linked to, outside the file, so they were left "
+                       f"out: {shown}.")
         if self.other:
             out.append(f"{self.other} picture(s) are in a format that cannot be converted (such as SVG), "
                        f"so they were left out.")
@@ -573,6 +578,7 @@ def html_details(root, src):
 def html_book(src, version="", labels=None, data=None):
     """(FB2 root, warnings) for the web page src (.html, .htm, .xhtml)."""
     raw = read_document(src, data)
+    check_elements(raw, src)
     root = parse_html(decode_html(raw))
     info = html_details(root, src)
     body = root.find("body")
@@ -709,14 +715,22 @@ def cbz_book(src, version="", labels=None, data=None):
         body = lxml_html.Element("body")
         for item in infos:
             if posixpath.basename(item.filename).lower() == "comicinfo.xml" and item.file_size < 1024 * 1024:
-                info = comic_details(zf.read(item))
+                try:
+                    info = comic_details(zf.read(item))
+                except ZipTooLarge:
+                    pass
         pages = sorted((i for i in infos if re.search(r"\.(jpe?g|png|gif|webp|bmp|tiff?)$", i.filename, re.I)),
                        key=lambda i: natural_key(i.filename))
         for item in pages:
             if item.file_size > MAX_PICTURE_SIZE or pictures.total + item.file_size > MAX_PICTURES_TOTAL:
                 pictures.missing.append(posixpath.basename(item.filename))
                 continue
-            name = pictures.add(zf.read(item), posixpath.basename(item.filename))
+            try:
+                data = zf.read(item)
+            except ZipTooLarge:  # unpacks to far more than its size in the archive
+                pictures.missing.append(posixpath.basename(item.filename))
+                continue
+            name = pictures.add(data, posixpath.basename(item.filename))
             if name:
                 div = lxml_html.Element("div")
                 div.append(lxml_html.Element("img", src=name, alt=""))

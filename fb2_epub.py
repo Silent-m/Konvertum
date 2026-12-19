@@ -81,6 +81,7 @@ class EpubWriter:
         self.warned = set()
         self.ids = {}  # FB2 id: (page file, id in the page)
         self.note_ids = set()  # FB2 ids of notes, which become pop-up footnotes
+        self.id_owners = {}  # FB2 id: the element that has it
         self.refs = {}  # FB2 note id: (page file, id) of its first reference, for the way back
         self.pages = []  # (file name, title, XHTML body)
         self.toc = []  # (level, text, file name, id)
@@ -161,6 +162,7 @@ class EpubWriter:
                 for node in el.iter():
                     if node.get("id") and node.get("id") not in self.ids:
                         self.ids[node.get("id")] = (name, self.new_id())
+                        self.id_owners[node.get("id")] = node  # a book may give the same id twice: the first has it
                         if kind == "notes" and local(node.tag) == "section":
                             self.note_ids.add(node.get("id"))
         return pages
@@ -204,7 +206,9 @@ class EpubWriter:
         return f"<{tag}{id_attr}{cls_attr}>{self.inline(el)}</{tag}>"
 
     def anchor(self, el):
-        return f' id="{self.ids[el.get("id")][1]}"' if el.get("id") in self.ids else ""
+        if el.get("id") in self.ids and self.id_owners.get(el.get("id")) is el:
+            return f' id="{self.ids[el.get("id")][1]}"'
+        return ""
 
     # ---------- blocks ----------
     def heading(self, title_el, level, in_toc=True):
@@ -278,6 +282,8 @@ class EpubWriter:
 
     def note(self, section):
         _, nid = self.ids[section.get("id")]
+        if self.id_owners.get(section.get("id")) is not section:  # a second note with the same id
+            nid = self.new_id()
         title = find(section, "title")
         label = " ".join(plain_text(p) for p in title if local(p.tag) == "p") if title is not None else ""
         back = self.refs.get(section.get("id"))

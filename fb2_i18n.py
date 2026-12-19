@@ -7,6 +7,7 @@ converter (picture notes, repairs, errors) are translated by pattern in message(
 import json
 import os
 import re
+import tempfile
 from pathlib import Path
 
 LANGUAGES = {"en": "English", "ru": "Русский"}
@@ -231,6 +232,8 @@ PICTURE_PROBLEMS = {
         "обрезан в файле книги; показана сохранившаяся часть.",
     "is far too large (more than 80 million pixels), so it was left out for safety.":
         "слишком велик (больше 80 миллионов пикселей), поэтому пропущен ради безопасности.",
+    "unpacks to far more than its size, so it was left out for safety.":
+        "при распаковке во много раз больше своего размера, поэтому пропущен ради безопасности.",
 }
 REPAIRS = [
     (r"the text was read as ([^\s;]+), not as ([^\s;]+) as the file claims",
@@ -251,7 +254,17 @@ ERRORS = [
      r"программа сама создаст файл \1: \3 (в окне: «Настройки»)."),
     (r"(.+) output needs LibreOffice, which was not found\. It is free: (\S+)",
      r"Для формата \1 нужна программа LibreOffice, а она не найдена. Она бесплатная: \2"),
-    (r"Cannot read (.+?): (.*)", r"Не удаётся прочитать \1: \2"),
+    (r"Cannot read (.+?): (.*)", lambda m: f"Не удаётся прочитать {m.group(1)}: {message(m.group(2))}"),
+    (r"(.+) lists too many files inside \(([\d,]+); at most ([\d,]+) can be read\), so it was not opened, "
+     r"for safety",
+     lambda m: f"{m.group(1)} содержит слишком много файлов ({ru_number(m.group(2))}; прочитать можно не больше "
+               f"{ru_number(m.group(3))}), поэтому ради безопасности он не открыт"),
+    (r"(.+) has too many elements \(paragraphs, italics, notes and the like: more than ([\d,]+)\), "
+     r"so it was refused for safety\.",
+     lambda m: f"{m.group(1)} содержит слишком много элементов (абзацев, выделений, сносок и т. п.: больше "
+               f"{ru_number(m.group(2))}), поэтому ради безопасности он не конвертирован."),
+    (r"(.+) inside (.+) unpacks to far more than its size, so it was refused for safety\.",
+     r"\1 внутри \2 при распаковке во много раз больше своего размера, поэтому ради безопасности он не открыт."),
     (r"(.+) is not a valid FB2 file: the file declares XML entities, which FB2 books never use; "
      r"refused for safety",
      r"\1 не прочитан ради безопасности: в файле объявлены сущности XML, которых в книгах FB2 не бывает"),
@@ -302,6 +315,8 @@ ERRORS = [
      r"Рисунков в интернете, а не на этом компьютере: \1; они пропущены."),
     (r"(\d+) picture\(s\) were not found next to the file, so they were left out: (.*)\.",
      r"Рисунков не найдено рядом с файлом: \1; они пропущены: \2."),
+    (r"(\d+) picture\(s\) are only linked to, outside the file, so they were left out: (.*)\.",
+     r"Рисунков, на которые файл только ссылается (они вне файла): \1; они пропущены: \2."),
     (r"(\d+) picture\(s\) are in a format that cannot be converted \(such as SVG\), so they were left out\.",
      r"Рисунков в формате, который нельзя конвертировать (например, SVG): \1; они пропущены."),
     (r"Reading Markdown files needs the Markdown package, which is not installed \(pip install markdown\)\.",
@@ -345,6 +360,14 @@ ERRORS = [
      r"Конвертировать можно только книги Kindle без защиты от копирования."),
     (r'Page "(.*)" has errors; it was read as far as possible\.',
      r"На странице «\1» есть ошибки; она прочитана, насколько это возможно."),
+    (r"Parts of the book with names that FB2 does not have \((.*)\) were read as ordinary text\.",
+     r"Части книги с названиями, которых нет в FB2 (\1), прочитаны как обычный текст."),
+    (r"Paragraphs inside paragraphs were made paragraphs of their own\.",
+     "Абзацы внутри абзацев сделаны отдельными абзацами."),
+    (r"(\d+) part\(s\) of the book's text are damaged, so some text is missing\.",
+     r"Повреждённых частей текста книги: \1; часть текста пропала."),
+    (r'Page "(.*)" unpacks to far more than its size, so it was left out for safety\.',
+     r"Страница «\1» при распаковке во много раз больше своего размера, поэтому пропущена ради безопасности."),
     (r'Page "(.*)" could not be read \((.*)\), so it was left out\.',
      r"Страницу «\1» не удалось прочитать (\2), поэтому она пропущена."),
     (r'The font "(.*)" was not found on this computer, so (.+) was used\.',
@@ -371,6 +394,11 @@ language = "en"
 # Month names as they follow a day number ("19 декабря 2026"), for the release date in the About window.
 MONTHS_RU = ("января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября",
              "ноября", "декабря")
+
+
+def ru_number(number):
+    """1,000,000 written the Russian way: 1 000 000 (with narrow spaces that do not break)."""
+    return number.replace(",", "\u202f")
 
 
 def tr(text, **fields):
@@ -446,10 +474,28 @@ def save_settings(**values):
         data = load_settings()
         data.update(values)
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+        write_whole(path, json.dumps(data, ensure_ascii=False, indent=1))
         return True
     except (OSError, ValueError):
         return False
+
+
+def write_whole(path, text):
+    """Write text to path all at once: it goes to a new file next to it first, which then takes the old
+    file's place in one step, so a crash or power cut leaves either the old file or the new one, whole."""
+    fd, part = tempfile.mkstemp(prefix=path.name + ".", suffix=".part", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(part, str(path))
+    except BaseException:
+        try:
+            os.remove(part)
+        except OSError:
+            pass
+        raise
 
 
 def save_language(code):
