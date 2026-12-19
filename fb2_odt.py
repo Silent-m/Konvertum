@@ -1,0 +1,753 @@
+"""The program's own ODT writer for fb2_to_docx: OpenDocument text files without LibreOffice.
+
+As for RTF, the book is first laid out as the Word document the program makes, with every setting
+applied, and that document is then written out as an OpenDocument text file (.odt), the own format
+of LibreOffice Writer. So the ODT file has the same page size, margins, fonts, font size,
+headings, page breaks, pictures, tables with joined cells, footnotes and clickable table of
+contents as the DOCX file. LibreOffice, OpenOffice, Word, Google Docs and other word processors
+open it.
+"""
+import re
+import zipfile
+from xml.sax.saxutils import escape, quoteattr
+
+from fb2_rtf import EMU_PER_TWIP, R, W, A, WP, RtfWriter, on, only_page_break, png_size
+
+TWIPS_PER_CM = 567
+EMU_PER_CM = 360000
+MIMETYPE = "application/vnd.oasis.opendocument.text"
+NS = {
+    "office": "urn:oasis:names:tc:opendocument:xmlns:office:1.0",
+    "style": "urn:oasis:names:tc:opendocument:xmlns:style:1.0",
+    "text": "urn:oasis:names:tc:opendocument:xmlns:text:1.0",
+    "table": "urn:oasis:names:tc:opendocument:xmlns:table:1.0",
+    "draw": "urn:oasis:names:tc:opendocument:xmlns:drawing:1.0",
+    "fo": "urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0",
+    "xlink": "http://www.w3.org/1999/xlink",
+    "dc": "http://purl.org/dc/elements/1.1/",
+    "meta": "urn:oasis:names:tc:opendocument:xmlns:meta:1.0",
+    "svg": "urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0",
+    "loext": "urn:org:documentfoundation:names:experimental:office:xmlns:loext:1.0",
+}
+NS_DECL = " ".join(f'xmlns:{k}="{v}"' for k, v in NS.items())
+ALIGN = {"left": "start", "start": "start", "center": "center", "right": "end", "end": "end",
+         "both": "justify", "distribute": "justify"}
+BORDER_KINDS = {"single": "solid", "double": "double", "dotted": "dotted", "dashed": "dashed", "thick": "solid"}
+# Word's character property tags that become ODF text properties.
+TEXT_TAGS = ("rFonts", "sz", "b", "i", "strike", "dstrike", "caps", "smallCaps", "vanish", "u", "vertAlign",
+             "color", "spacing", "lang")
+
+
+def cm(value):
+    """A length in centimetres, as ODF writes it."""
+    return f"{value:.3f}".rstrip("0").rstrip(".") + "cm"
+
+
+def twips(value):
+    return cm(int(value) / TWIPS_PER_CM)
+
+
+def pt(value):
+    return f"{value:.1f}".rstrip("0").rstrip(".") + "pt"
+
+
+def style_name(name):
+    """A Word style name as an ODF style name: spaces and other signs become _XX_, as LibreOffice
+    writes them ("Heading 1" -> "Heading_20_1"), so LibreOffice knows its own styles."""
+    out = []
+    for ch in name:
+        if ch.isalnum() and ch.isascii() or ch in "-.":
+            out.append(ch)
+        else:
+            out.append(f"_{ord(ch):x}_")
+    result = "".join(out)
+    return result if result[:1].isalpha() else "S" + result
+
+
+def attrs(props):
+    return "".join(f" {k}={quoteattr(v)}" for k, v in sorted(props.items()))
+
+
+class OdtWriter(RtfWriter):
+    """Reads the Word document as the RTF writer does (styles, theme fonts, footnotes) and writes ODF."""
+
+    def __init__(self, doc):
+        super().__init__(doc)
+        self.named = {}  # Word paragraph style id -> ODF style name, for the styles that are used
+        self.auto = {}  # (family, parent, properties) -> automatic style name
+        self.auto_xml = []
+        self.font_faces = {}  # font name -> family kind
+        self.pictures = {}  # part name -> name in the ODT file
+        self.files = {}  # name in the ODT file -> (bytes, media type)
+        self.note_count = 0
+        self.table_count = 0
+        self.field = []  # stack of fields: True while their instruction is read, False in their result
+        self.in_note = False
+        self.toc_instruction = None
+
+    # ---------- properties ----------
+    def para_odf(self, props):
+        out = {}
+        jc = props.get("jc")
+        if jc is not None and jc.get(W + "val") in ALIGN:
+            out["fo:text-align"] = ALIGN[jc.get(W + "val")]
+        spacing = props.get("spacing")
+        if spacing is not None:
+            for side, key in (("before", "fo:margin-top"), ("after", "fo:margin-bottom")):
+                if spacing.get(W + side) is not None:
+                    out[key] = twips(spacing.get(W + side))
+            line, rule = spacing.get(W + "line"), spacing.get(W + "lineRule", "auto")
+            if line:
+                if rule == "exact":
+                    out["fo:line-height"] = pt(int(line) / 20)
+                elif rule == "atLeast":
+                    out["style:line-height-at-least"] = pt(int(line) / 20)
+                else:
+                    out["fo:line-height"] = f"{round(int(line) * 100 / 240)}%"
+        ind = props.get("ind")
+        if ind is not None:
+            left = ind.get(W + "left") or ind.get(W + "start")
+            right = ind.get(W + "right") or ind.get(W + "end")
+            if left:
+                out["fo:margin-left"] = twips(left)
+            if right:
+                out["fo:margin-right"] = twips(right)
+            if ind.get(W + "firstLine"):
+                out["fo:text-indent"] = twips(ind.get(W + "firstLine"))
+            elif ind.get(W + "hanging"):
+                out["fo:text-indent"] = twips(-int(ind.get(W + "hanging")))
+        if "contextualSpacing" in props and on(props["contextualSpacing"]):
+            out["style:contextual-spacing"] = "true"
+        if "keepNext" in props and on(props["keepNext"]):
+            out["fo:keep-with-next"] = "always"
+        if "keepLines" in props and on(props["keepLines"]):
+            out["fo:keep-together"] = "always"
+        if "pageBreakBefore" in props and on(props["pageBreakBefore"]):
+            out["fo:break-before"] = "page"
+        if "widowControl" in props and on(props["widowControl"]):
+            out["fo:widows"] = out["fo:orphans"] = "2"
+        bdr = props.get("pBdr")
+        if bdr is not None:
+            for side in ("top", "left", "bottom", "right"):
+                b = bdr.find(W + side)
+                if b is not None and b.get(W + "val") not in (None, "nil", "none"):
+                    out[f"fo:border-{side}"] = self.border_odf(b)
+                    if b.get(W + "space"):
+                        out[f"fo:padding-{side}"] = pt(int(b.get(W + "space")))
+        return out
+
+    def border_odf(self, b):
+        kind = BORDER_KINDS.get(b.get(W + "val"), "solid")
+        width = max(0.25, int(b.get(W + "sz", "4")) / 8)
+        color = b.get(W + "color")
+        color = "#" + color.lower() if color and color != "auto" and len(color) == 6 else "#000000"
+        return f"{pt(width)} {kind} {color}"
+
+    def text_odf(self, props):
+        out = {}
+        fonts = props.get("rFonts")
+        name = (self.font_of(fonts) if fonts is not None else None) or self.theme_fonts["minor"]
+        self.font_faces.setdefault(name, None)
+        for key in ("style:font-name", "style:font-name-asian", "style:font-name-complex"):
+            out[key] = name
+        size = props.get("sz")
+        size = pt(int(size.get(W + "val")) / 2) if size is not None else "10pt"
+        for key in ("fo:font-size", "style:font-size-asian", "style:font-size-complex"):
+            out[key] = size
+        if "b" in props and on(props["b"]):
+            for key in ("fo:font-weight", "style:font-weight-asian", "style:font-weight-complex"):
+                out[key] = "bold"
+        if "i" in props and on(props["i"]):
+            for key in ("fo:font-style", "style:font-style-asian", "style:font-style-complex"):
+                out[key] = "italic"
+        if "strike" in props and on(props["strike"]):
+            out["style:text-line-through-style"] = "solid"
+        if "dstrike" in props and on(props["dstrike"]):
+            out["style:text-line-through-style"] = "solid"
+            out["style:text-line-through-type"] = "double"
+        if "caps" in props and on(props["caps"]):
+            out["fo:text-transform"] = "uppercase"
+        if "smallCaps" in props and on(props["smallCaps"]):
+            out["fo:font-variant"] = "small-caps"
+        if "vanish" in props and on(props["vanish"]):
+            out["text:display"] = "none"
+        u = props.get("u")
+        if u is not None and u.get(W + "val", "single") != "none":
+            out["style:text-underline-style"] = "solid"
+            out["style:text-underline-width"] = "auto"
+            out["style:text-underline-color"] = "font-color"
+            if u.get(W + "val") == "double":
+                out["style:text-underline-type"] = "double"
+        va = props.get("vertAlign")
+        if va is not None and va.get(W + "val") in ("superscript", "subscript"):
+            out["style:text-position"] = "super 58%" if va.get(W + "val") == "superscript" else "sub 58%"
+        color = props.get("color")
+        if color is not None and color.get(W + "val") not in (None, "auto") and len(color.get(W + "val")) == 6:
+            out["fo:color"] = "#" + color.get(W + "val").lower()
+        spacing = props.get("spacing")
+        if spacing is not None and spacing.get(W + "val"):
+            out["fo:letter-spacing"] = pt(int(spacing.get(W + "val")) / 20)
+        lang = props.get("lang")
+        if lang is not None and lang.get(W + "val"):
+            code, _, country = lang.get(W + "val").partition("-")
+            out["fo:language"] = code.lower()
+            if country:
+                out["fo:country"] = country.upper()
+        return out
+
+    # ---------- styles ----------
+    def named_style(self, style_id):
+        """The ODF name of a Word paragraph style, written to styles.xml once it is used."""
+        if style_id not in self.named:
+            el = self.style_els.get(style_id)
+            name_el = el.find(W + "name") if el is not None else None
+            display = name_el.get(W + "val") if name_el is not None else style_id
+            if style_id == self.default_para:
+                display = "Standard"
+            self.named[style_id] = (style_name(display), display)
+        return self.named[style_id][0]
+
+    def outline(self, pprops):
+        """The heading level (1 to 10) of a paragraph, or None for ordinary text."""
+        el = pprops.get("outlineLvl")
+        if el is None:
+            return None
+        try:
+            level = int(el.get(W + "val", "9"))
+        except ValueError:
+            return None
+        return level + 1 if 0 <= level <= 8 else None
+
+    def auto_style(self, family, parent, props, extra=""):
+        """The name of an automatic style with these properties; extra is XML inside it."""
+        key = (family, parent, tuple(sorted(props.items())), extra)
+        if key not in self.auto:
+            prefix = {"paragraph": "P", "text": "T", "table": "Tb", "table-column": "Tc",
+                      "table-cell": "Td", "graphic": "fr"}[family]
+            name = f"{prefix}{sum(1 for k in self.auto if k[0] == family) + 1}"
+            self.auto[key] = name
+            parent_attr = f' style:parent-style-name="{parent}"' if parent else ""
+            self.auto_xml.append(f'<style:style style:name="{name}" style:family="{family}"{parent_attr}>'
+                                 f'{extra}</style:style>')
+        return self.auto[key]
+
+    @staticmethod
+    def split(props):
+        """Paragraph-level ODF properties, character-level ones."""
+        para = {k: v for k, v in props.items() if not k.startswith("text:") and k in PARA_KEYS}
+        text = {k: v for k, v in props.items() if k not in para}
+        return para, text
+
+    def props_xml(self, para, text):
+        out = ""
+        if para:
+            out += f"<style:paragraph-properties{attrs(para)}/>"
+        if text:
+            out += f"<style:text-properties{attrs(text)}/>"
+        return out
+
+    # ---------- content ----------
+    def paragraph(self, p, out, in_table=False, table_styles=(), new_page=False):
+        ppr = p.find(W + "pPr")
+        style_el = ppr.find(W + "pStyle") if ppr is not None else None
+        style_id = style_el.get(W + "val") if style_el is not None else self.default_para
+        if style_id not in self.style_els:
+            style_id = self.default_para
+        pprops, rprops = self.para_props(style_id, table_styles)
+        named = self.named_style(style_id)
+        base_para, base_text = self.para_odf(pprops), self.text_odf(rprops)
+        own_para, own_text = dict(base_para), dict(base_text)
+        if ppr is not None:
+            pprops.update(self.merged([ppr], "pPr"))
+            own_para = self.para_odf(pprops)
+            if ppr.find(W + "rPr") is not None:  # the paragraph mark's own look, as for an empty line
+                rprops = dict(rprops, **self.merged([ppr.find(W + "rPr")], "rPr"))
+                own_text = self.text_odf(rprops)
+        if table_styles:  # the table style's look for text: written into each paragraph's own style
+            plain_p, plain_t = self.para_props(style_id)
+            base_para, base_text = self.para_odf(plain_p), self.text_odf(plain_t)
+        if new_page:
+            own_para["fo:break-before"] = "page"
+        if own_para != base_para or own_text != base_text:
+            props = {k: v for k, v in own_para.items() if base_para.get(k) != v}
+            texts = {k: v for k, v in own_text.items() if base_text.get(k) != v}
+            name = self.auto_style("paragraph", named, props, self.props_xml(props, texts))
+        else:
+            name = named
+        level = self.outline(pprops)
+        body = []
+        self.inline(p, body, rprops, own_text)
+        content = "".join(body)
+        if level is not None and not in_table and not self.in_note:
+            out.append(f'<text:h text:style-name="{name}" text:outline-level="{level}">{content}</text:h>')
+        else:
+            out.append(f'<text:p text:style-name="{name}">{content}</text:p>')
+
+    def inline(self, el, out, base, base_odf):
+        for child in el:
+            tag = child.tag
+            if tag == W + "r":
+                self.run(child, out, base, base_odf)
+            elif tag == W + "hyperlink":
+                anchor, rid = child.get(W + "anchor"), child.get(R + "id")
+                target = None
+                if anchor:
+                    target = "#" + anchor
+                elif rid and rid in self.part.rels and self.part.rels[rid].is_external:
+                    target = self.part.rels[rid].target_ref
+                inner = []
+                self.inline(child, inner, base, base_odf)
+                if target is None or self.in_instruction():
+                    out.extend(inner)
+                else:
+                    # The link's look comes from its text, as in the DOCX file, not from the word
+                    # processor's own blue link style.
+                    out.append(f'<text:a xlink:type="simple" xlink:href={quoteattr(target)} '
+                               f'text:style-name="Link" text:visited-style-name="Link">{"".join(inner)}</text:a>')
+            elif tag == W + "bookmarkStart":
+                name = child.get(W + "name", "")
+                self.bookmarks[child.get(W + "id")] = name
+                if name and not name.startswith("_GoBack"):
+                    out.append(f"<text:bookmark-start text:name={quoteattr(name)}/>")
+            elif tag == W + "bookmarkEnd":
+                name = self.bookmarks.get(child.get(W + "id"))
+                if name and not name.startswith("_GoBack"):
+                    out.append(f"<text:bookmark-end text:name={quoteattr(name)}/>")
+            elif tag in (W + "smartTag", W + "ins", W + "fldSimple", W + "customXml"):
+                self.inline(child, out, base, base_odf)
+
+    def in_instruction(self):
+        return bool(self.field) and self.field[-1]
+
+    def run(self, r, out, base, base_odf):
+        rpr = r.find(W + "rPr")
+        props = dict(base)
+        if rpr is not None:
+            rstyle = rpr.find(W + "rStyle")
+            if rstyle is not None and rstyle.get(W + "val") in self.style_els:
+                props.update(self.merged(self.style_chain(rstyle.get(W + "val"), "character"), "rPr"))
+            props.update(self.merged([rpr], "rPr"))
+        look = self.text_odf(props)
+        diff = {k: v for k, v in look.items() if base_odf.get(k) != v}
+        for key in base_odf:  # bold or italic text in a bold heading that is switched off here
+            if key not in look and key in OFF_VALUES:
+                diff[key] = OFF_VALUES[key]
+        parts = []
+
+        def flush():
+            if not parts:
+                return
+            content = "".join(parts)
+            parts.clear()
+            if diff:
+                out.append(f'<text:span text:style-name="{self.auto_style("text", None, diff, self.props_xml({}, diff))}">'
+                           f"{content}</text:span>")
+            else:
+                out.append(content)
+
+        for child in r:
+            tag = child.tag
+            if tag == W + "fldChar":
+                kind = child.get(W + "fldCharType")
+                flush()
+                if kind == "begin":
+                    self.field.append(True)
+                elif kind == "separate" and self.field:
+                    self.field[-1] = False
+                elif kind == "end" and self.field:
+                    self.field.pop()
+                continue
+            if self.in_instruction():
+                if tag == W + "instrText" and (child.text or "").strip().upper().startswith("TOC"):
+                    self.toc_instruction = child.text
+                continue
+            if tag == W + "t":
+                parts.append(odf_text(child.text or ""))
+            elif tag == W + "tab":
+                parts.append("<text:tab/>")
+            elif tag == W + "br":
+                if child.get(W + "type") not in ("page", "column"):
+                    parts.append("<text:line-break/>")
+            elif tag == W + "noBreakHyphen":
+                parts.append("\u2011")
+            elif tag == W + "softHyphen":
+                parts.append("\u00ad")
+            elif tag == W + "footnoteRef":
+                pass  # the note's own number: ODF puts it in by itself
+            elif tag == W + "footnoteReference":
+                flush()
+                out.append(self.footnote(child.get(W + "id")))
+            elif tag == W + "drawing":
+                flush()
+                out.append(self.picture(child))
+        flush()
+
+    def footnote(self, fid):
+        fn = self.footnotes.get(fid)
+        self.note_count += 1
+        body = []
+        if fn is not None and not self.in_note:
+            self.in_note = True
+            fields, self.field = self.field, []
+            for p in (p for p in fn if p.tag == W + "p"):
+                self.paragraph(p, body)
+            self.field = fields
+            self.in_note = False
+        if not body:
+            body.append('<text:p text:style-name="Footnote"/>')
+        return (f'<text:note text:id="ftn{self.note_count}" text:note-class="footnote">'
+                f"<text:note-citation>{self.note_count}</text:note-citation>"
+                f"<text:note-body>{''.join(body)}</text:note-body></text:note>")
+
+    def picture(self, drawing):
+        blip = drawing.find(f".//{A}blip")
+        extent = drawing.find(f".//{WP}extent")
+        if blip is None or extent is None:
+            return ""
+        rid = blip.get(R + "embed")
+        try:
+            part = self.part.related_parts[rid]
+        except KeyError:
+            return ""
+        key = str(part.partname)
+        if key not in self.pictures:
+            data = part.blob
+            if png_size(data) is not None:
+                ext, mtype = "png", "image/png"
+            elif data[:2] == b"\xff\xd8":
+                ext, mtype = "jpg", "image/jpeg"
+            else:  # GIF, BMP, TIFF: kept as PNG, as in the RTF file
+                from fb2_to_docx import to_png
+                data, _ = to_png(data)
+                if data is None:
+                    self.pictures[key] = None
+                    return ""
+                ext, mtype = "png", "image/png"
+            name = f"Pictures/{len(self.files) + 1:04d}.{ext}"
+            self.files[name] = (data, mtype)
+            self.pictures[key] = name
+        name = self.pictures[key]
+        if name is None:
+            return ""
+        width = cm(int(extent.get("cx", "0")) / EMU_PER_CM)
+        height = cm(int(extent.get("cy", "0")) / EMU_PER_CM)
+        frame = self.auto_style("graphic", "Graphics", {}, '<style:graphic-properties style:vertical-pos="top" '
+                                'style:vertical-rel="baseline" fo:border="none" fo:padding="0cm"/>')
+        return (f'<draw:frame draw:style-name="{frame}" draw:name="Picture{len(self.files)}_{self.note_count}" '
+                f'text:anchor-type="as-char" svg:width="{width}" svg:height="{height}" draw:z-index="0">'
+                f'<draw:image xlink:href="{name}" xlink:type="simple" xlink:show="embed" '
+                f'xlink:actuate="onLoad"/></draw:frame>')
+
+    def table(self, tbl, out, new_page=False):
+        tpr = tbl.find(W + "tblPr")
+        style_id = None
+        if tpr is not None and tpr.find(W + "tblStyle") is not None:
+            style_id = tpr.find(W + "tblStyle").get(W + "val")
+        chain = self.style_chain(style_id, "table") if style_id else []
+        borders, margin = {}, 108
+        for el in chain + ([tpr] if tpr is not None else []):
+            source = el if el.tag == W + "tblPr" else el.find(W + "tblPr")
+            if source is None:
+                continue
+            found = source.find(W + "tblBorders")
+            if found is not None:
+                for b in found:
+                    borders[b.tag[len(W):]] = b
+            left = source.find(f"{W}tblCellMar/{W}left")
+            if left is None:
+                left = source.find(f"{W}tblCellMar/{W}start")
+            if left is not None and left.get(W + "w"):
+                margin = int(left.get(W + "w"))
+        grid = [int(g.get(W + "w", "0")) for g in tbl.iter(W + "gridCol")]
+        if not grid or not all(grid):
+            columns = max(1, len(grid))
+            grid = [9000 // columns] * columns
+        rows = [tr for tr in tbl if tr.tag == W + "tr"]
+        # The cells of each row with their first column, width in columns and vertical joining.
+        layout = []
+        for tr in rows:
+            cells, col = [], 0
+            for tc in (c for c in tr if c.tag == W + "tc"):
+                tcpr = tc.find(W + "tcPr")
+                span, vmerge = 1, None
+                if tcpr is not None:
+                    gs = tcpr.find(W + "gridSpan")
+                    if gs is not None:
+                        try:
+                            span = max(1, int(gs.get(W + "val", "1")))
+                        except ValueError:
+                            span = 1
+                    vm = tcpr.find(W + "vMerge")
+                    if vm is not None:
+                        vmerge = vm.get(W + "val", "continue")
+                cells.append((col, span, tc, vmerge))
+                col += span
+            layout.append(cells)
+        columns = max([len(grid)] + [c[0] + c[1] for cells in layout for c in cells])
+        grid = grid + [grid[-1]] * (columns - len(grid))
+        self.table_count += 1
+        table_props = {"style:width": twips(sum(grid)), "table:align": "left",
+                       "fo:margin-left": twips(-margin) if margin else "0cm"}
+        if new_page:
+            table_props["fo:break-before"] = "page"
+        tstyle = self.auto_style("table", None, table_props, f"<style:table-properties{attrs(table_props)}/>")
+        xml = [f'<table:table table:name="Table{self.table_count}" table:style-name="{tstyle}">']
+        for width in grid:
+            cstyle = self.auto_style("table-column", None, {"w": width},
+                                     f'<style:table-column-properties style:column-width="{twips(width)}"/>')
+            xml.append(f'<table:table-column table:style-name="{cstyle}"/>')
+        for n, cells in enumerate(layout):
+            xml.append("<table:table-row>")
+            col = 0
+            for start, span, tc, vmerge in cells:
+                while col < start:
+                    xml.append("<table:covered-table-cell/>")
+                    col += 1
+                if vmerge == "continue":
+                    xml.append("<table:covered-table-cell/>" * span)
+                    col += span
+                    continue
+                down = 1
+                if vmerge == "restart":
+                    for below in layout[n + 1:]:
+                        match = next((c for c in below if c[0] == start), None)
+                        if match is None or match[3] != "continue":
+                            break
+                        down += 1
+                cell_props = {"fo:padding-left": twips(margin), "fo:padding-right": twips(margin),
+                              "fo:padding-top": "0cm", "fo:padding-bottom": "0cm"}
+                last_row = n + down - 1 == len(rows) - 1
+                for side, inner in (("top", "insideH"), ("left", "insideV"), ("bottom", "insideH"),
+                                    ("right", "insideV")):
+                    outer = ((side == "top" and n == 0) or (side == "bottom" and last_row)
+                             or (side == "left" and start == 0) or (side == "right" and start + span >= len(grid)))
+                    b = borders.get(side if outer else inner)
+                    if b is None and outer and side in ("left", "right"):
+                        b = borders.get("start" if side == "left" else "end")
+                    if side in ("top", "left") and not outer:
+                        b = None  # drawn once, as the bottom or right edge of the cell before
+                    if b is not None and b.get(W + "val") not in (None, "nil", "none"):
+                        cell_props[f"fo:border-{side}"] = self.border_odf(b)
+                    else:
+                        cell_props[f"fo:border-{side}"] = "none"
+                dstyle = self.auto_style("table-cell", None, cell_props,
+                                         f"<style:table-cell-properties{attrs(cell_props)}/>")
+                span_attrs = ""
+                if span > 1:
+                    span_attrs += f' table:number-columns-spanned="{span}"'
+                if down > 1:
+                    span_attrs += f' table:number-rows-spanned="{down}"'
+                content = []
+                for item in tc:
+                    if item.tag == W + "p":
+                        self.paragraph(item, content, in_table=True, table_styles=chain)
+                    elif item.tag == W + "tbl":
+                        self.table(item, content)
+                if not content:
+                    content.append('<text:p text:style-name="Standard"/>')
+                xml.append(f'<table:table-cell table:style-name="{dstyle}" office:value-type="string"'
+                           f'{span_attrs}>{"".join(content)}</table:table-cell>')
+                xml.append("<table:covered-table-cell/>" * (span - 1))
+                col += span
+            while col < columns:
+                xml.append("<table:covered-table-cell/>")
+                col += 1
+            xml.append("</table:table-row>")
+        xml.append("</table:table>")
+        out.append("".join(xml))
+
+    def body(self):
+        out = []
+        held = None  # a paragraph that holds only a page break
+        toc = None  # the paragraphs of the table of contents while they are written
+        last_style = None
+        for el in self.doc.element.body:
+            if el.tag == W + "p":
+                if toc is None and is_toc_start(el):
+                    # Word's TOC field becomes an ODF table of contents, with its heading as the title.
+                    title = out.pop() if last_style == "TOCHeading" and out else ""
+                    toc = [title.replace("<text:h ", "<text:p ").replace("</text:h>", "</text:p>")]
+                    if toc[0]:
+                        toc[0] = '<text:index-title text:name="Contents_Head">' + toc[0] + "</text:index-title>"
+                target = toc if toc is not None else out
+                if held is not None:  # the next page starts with this paragraph, without an empty line
+                    self.paragraph(el, target, new_page=True)
+                    held = None
+                elif only_page_break(el):
+                    held = el
+                else:
+                    self.paragraph(el, target)
+                if toc is not None and not self.field:
+                    out.append(f'<text:table-of-content text:name="Contents" text:protected="false">'
+                               f'<text:table-of-content-source text:outline-level="{self.toc_levels()}"/>'
+                               f'<text:index-body>{"".join(toc)}</text:index-body></text:table-of-content>')
+                    toc = None
+                ppr = el.find(W + "pPr")
+                style = ppr.find(W + "pStyle") if ppr is not None else None
+                last_style = style.get(W + "val") if style is not None else None
+            elif el.tag == W + "tbl":
+                self.table(el, out, new_page=held is not None)
+                held = None
+                last_style = None
+        if toc is not None:  # a field that never ends: its paragraphs as they are
+            out.extend(toc)
+        return out
+
+    def toc_levels(self):
+        """The heading levels the table of contents lists, from its field's instruction."""
+        found = re.search(r'\\o\s+"\d+-(\d+)"', self.toc_instruction or "")
+        return found.group(1) if found else "3"
+
+    # ---------- the whole file ----------
+    def page_layout(self):
+        sect = self.doc.element.body.find(W + "sectPr")
+        props = {}
+        if sect is not None:
+            size = sect.find(W + "pgSz")
+            if size is not None:
+                props["fo:page-width"] = twips(size.get(W + "w"))
+                props["fo:page-height"] = twips(size.get(W + "h"))
+                props["style:print-orientation"] = ("landscape" if size.get(W + "orient") == "landscape"
+                                                    else "portrait")
+            margins = sect.find(W + "pgMar")
+            if margins is not None:
+                for side in ("left", "right", "top", "bottom"):
+                    if margins.get(W + side):
+                        props[f"fo:margin-{side}"] = twips(abs(int(margins.get(W + side))))
+        return (f'<style:page-layout style:name="pm1"><style:page-layout-properties{attrs(props)}>'
+                '<style:footnote-sep style:width="0.018cm" style:distance-before-sep="0.101cm" '
+                'style:distance-after-sep="0.101cm" style:line-style="solid" style:adjustment="left" '
+                'style:rel-width="25%" style:color="#000000"/></style:page-layout-properties></style:page-layout>')
+
+    def styles_xml(self):
+        settings = self.doc.settings.element
+        default_p = self.para_odf(self.merged([self.default_ppr], "pPr"))
+        default_t = self.text_odf(self.merged([self.default_rpr], "rPr"))
+        hyphenate = settings.find(W + "autoHyphenation")
+        if hyphenate is not None and on(hyphenate):
+            default_t.update({"fo:hyphenate": "true", "fo:hyphenation-remain-char-count": "2",
+                              "fo:hyphenation-push-char-count": "2"})
+        tab = settings.find(W + "defaultTabStop")
+        if tab is not None and tab.get(W + "val"):
+            default_p["style:tab-stop-distance"] = twips(tab.get(W + "val"))
+        styles = [f'<style:default-style style:family="paragraph">{self.props_xml(*self.split({**default_p, **default_t}))}'
+                  "</style:default-style>",
+                  '<style:style style:name="Graphics" style:family="graphic"/>',
+                  '<style:style style:name="Footnote_20_anchor" style:display-name="Footnote anchor" '
+                  'style:family="text"><style:text-properties style:text-position="super 58%"/></style:style>',
+                  '<style:style style:name="Footnote_20_Symbol" style:display-name="Footnote Symbol" '
+                  'style:family="text"><style:text-properties style:text-position="super 58%"/></style:style>',
+                  '<style:style style:name="Link" style:family="text"/>']
+        for style_id, (name, display) in list(self.named.items()):
+            pprops, rprops = self.para_props(style_id)
+            para, text = self.para_odf(pprops), self.text_odf(rprops)
+            level = self.outline(pprops)
+            extra = f' style:default-outline-level="{level}"' if level is not None else ""
+            shown = f" style:display-name={quoteattr(display)}" if display != name else ""
+            styles.append(f'<style:style style:name="{name}"{shown} style:family="paragraph"{extra}>'
+                          f"{self.props_xml(para, text)}</style:style>")
+        if not any(n == "Standard" for n, _ in self.named.values()):
+            styles.append('<style:style style:name="Standard" style:family="paragraph"/>')
+        if not any(n == "Footnote" for n, _ in self.named.values()):
+            styles.append('<style:style style:name="Footnote" style:family="paragraph"/>')
+        styles.append('<text:notes-configuration text:note-class="footnote" '
+                      'text:citation-style-name="Footnote_20_Symbol" '
+                      'text:citation-body-style-name="Footnote_20_anchor" style:num-format="1" '
+                      'text:start-value="0" text:footnotes-position="page" text:start-numbering-at="document"/>')
+        fonts = "".join(f'<style:font-face style:name={quoteattr(f)} svg:font-family={quoteattr(font_family(f))}/>'
+                        for f in self.font_faces)
+        return (f'<?xml version="1.0" encoding="UTF-8"?>\n<office:document-styles {NS_DECL} office:version="1.3">'
+                f"<office:font-face-decls>{fonts}</office:font-face-decls>"
+                f"<office:styles>{''.join(styles)}</office:styles>"
+                f"<office:automatic-styles>{self.page_layout()}</office:automatic-styles>"
+                '<office:master-styles><style:master-page style:name="Standard" style:page-layout-name="pm1"/>'
+                "</office:master-styles></office:document-styles>")
+
+    def meta_xml(self, generator):
+        props = self.doc.core_properties
+        out = [f"<meta:generator>{escape(generator)}</meta:generator>"]
+        for tag, value in (("dc:title", props.title), ("meta:initial-creator", props.author),
+                           ("dc:creator", props.author), ("dc:subject", props.subject),
+                           ("dc:description", props.comments), ("dc:language", props.language)):
+            if value and value != "generated by python-docx":  # python-docx's own placeholder
+                out.append(f"<{tag}>{escape(clean(value))}</{tag}>")
+        return (f'<?xml version="1.0" encoding="UTF-8"?>\n<office:document-meta {NS_DECL} office:version="1.3">'
+                f"<office:meta>{''.join(out)}</office:meta></office:document-meta>")
+
+    def manifest_xml(self):
+        entries = ['<manifest:file-entry manifest:full-path="/" manifest:version="1.3" '
+                   f'manifest:media-type="{MIMETYPE}"/>']
+        for name in ("content.xml", "styles.xml", "meta.xml"):
+            entries.append(f'<manifest:file-entry manifest:full-path="{name}" manifest:media-type="text/xml"/>')
+        for name, (_, mtype) in self.files.items():
+            entries.append(f'<manifest:file-entry manifest:full-path="{name}" manifest:media-type="{mtype}"/>')
+        return ('<?xml version="1.0" encoding="UTF-8"?>\n<manifest:manifest '
+                'xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0" manifest:version="1.3">'
+                + "".join(entries) + "</manifest:manifest>")
+
+    def write(self, out, generator="Konvertum"):
+        body = "".join(self.body())
+        styles = self.styles_xml()  # after the text, which decides the styles that are used
+        content = (f'<?xml version="1.0" encoding="UTF-8"?>\n<office:document-content {NS_DECL} office:version="1.3">'
+                   "<office:font-face-decls>"
+                   + "".join(f'<style:font-face style:name={quoteattr(f)} svg:font-family={quoteattr(font_family(f))}/>'
+                             for f in self.font_faces)
+                   + f"</office:font-face-decls><office:automatic-styles>{''.join(self.auto_xml)}"
+                   f"</office:automatic-styles><office:body><office:text>{body}</office:text></office:body>"
+                   "</office:document-content>")
+        with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+            z.writestr(zipfile.ZipInfo("mimetype"), MIMETYPE, zipfile.ZIP_STORED)  # first and uncompressed
+            z.writestr("content.xml", content)
+            z.writestr("styles.xml", styles)
+            z.writestr("meta.xml", self.meta_xml(generator))
+            for name, (data, _) in self.files.items():
+                z.writestr(name, data, zipfile.ZIP_STORED)  # pictures are compressed already
+            z.writestr("META-INF/manifest.xml", self.manifest_xml())
+
+
+PARA_KEYS = {"fo:text-align", "fo:margin-top", "fo:margin-bottom", "fo:line-height", "style:line-height-at-least",
+             "fo:margin-left", "fo:margin-right", "fo:text-indent", "style:contextual-spacing",
+             "fo:keep-with-next", "fo:keep-together", "fo:break-before", "fo:widows", "fo:orphans",
+             "fo:border-top", "fo:border-left", "fo:border-bottom", "fo:border-right", "fo:padding-top",
+             "fo:padding-left", "fo:padding-bottom", "fo:padding-right", "style:tab-stop-distance"}
+OFF_VALUES = {"fo:font-weight": "normal", "style:font-weight-asian": "normal", "style:font-weight-complex": "normal",
+              "fo:font-style": "normal", "style:font-style-asian": "normal", "style:font-style-complex": "normal",
+              "style:text-underline-style": "none", "style:text-line-through-style": "none",
+              "style:text-position": "0% 100%", "fo:text-transform": "none", "fo:font-variant": "normal",
+              "text:display": "true"}
+CONTROL = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]")
+SPACES = re.compile("  +")
+
+
+def clean(value):
+    return CONTROL.sub("", value)
+
+
+def odf_text(value):
+    """Text as ODF writes it: runs of spaces as <text:s/>, as XML would otherwise join them."""
+    value = escape(clean(value)).replace("\t", "<text:tab/>").replace("\n", "<text:line-break/>")
+
+    def spaces(m):
+        n = len(m.group()) - 1
+        return " " + (f'<text:s text:c="{n}"/>' if n > 1 else "<text:s/>")
+    value = SPACES.sub(spaces, value)
+    if value.startswith(" "):
+        value = "<text:s/>" + value[1:]
+    return value
+
+
+def is_toc_start(p):
+    """True if the paragraph p starts a Word TOC field."""
+    for instr in p.iter(W + "instrText"):
+        if (instr.text or "").strip().upper().startswith("TOC"):
+            return True
+    return False
+
+
+def font_family(name):
+    return f"'{name}'" if " " in name else name
+
+
+def write_odt(doc, out, version=""):
+    """Write the Word document doc (made by fb2_to_docx.Converter) as an ODT file out."""
+    OdtWriter(doc).write(out, f"Konvertum/{version}" if version else "Konvertum")

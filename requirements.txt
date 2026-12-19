@@ -1,4 +1,5 @@
 python-docx>=1.1
+lxml>=4.9  # used directly, not only through python-docx
 Pillow>=10.3
 reportlab>=4.0,<5,!=4.4.3  # 4.4.3 does not work on Python 3.8
 Markdown>=3.4

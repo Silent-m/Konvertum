@@ -295,8 +295,15 @@ class Reader:
             para["intbl"] = True
         elif word == "itap" and arg is not None:
             para["intbl"] = arg > 0
-        elif word in ("cell", "nestcell"):
+        elif word == "cell":
             self.end_cell()
+        elif word == "nestcell":
+            # A cell of a table inside a table cell: FB2 has no tables in tables, so its text becomes
+            # a paragraph of the outer cell, in order.
+            had = self.para["intbl"]
+            self.para["intbl"] = True
+            self.end_paragraph()
+            self.para["intbl"] = had
         elif word == "row":
             self.end_row()
         elif word == "trowd":
@@ -624,8 +631,7 @@ class Reader:
                 above[column] = td
                 last = td
                 column += span
-            if len(tr):
-                table.append(tr)
+            table.append(tr)  # a row without cells of its own is left out later, and the spans adjusted
         self.table, self.row, self.cell = None, None, None
         if len(table):
             self.blocks.append(("table", table))

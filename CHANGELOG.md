@@ -4,6 +4,30 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses [Semantic Versioning](https://semver.org/).
 
+## [0.18.0]
+
+### Added
+- ODT output: books and every other file can become an OpenDocument text file (`.odt`), the own format of LibreOffice Writer, which Word and Google Docs open too. The program writes it itself, without LibreOffice, with the same page size, margins, fonts, headings, page breaks, cover, pictures, tables with joined cells, footnotes and clickable table of contents as the DOCX file, and with all the settings. A new **ODT** button in the window.
+- ODT input: an `.odt` file becomes an FB2 book, or, through FB2, any other format. Headings, footnotes and endnotes, bold, italic, struck-out, raised and lowered text, links, lists, quotes, tables with joined cells, pictures, the title, authors and language come along; the table of contents is left out, because the converted book makes its own. The program's own ODT files come back with the same chapters, notes, title and authors.
+- **Folder…** can find every kind of file the program reads, not only FB2 books: in Settings, under **When converting many books at once**, choose **Folder… looks for: Every kind of file this program reads**. The default stays **FB2 books only**, as before. On the command line: `--all-kinds`.
+
+### Fixed
+- The book information page (Settings: "Add a page about the book") works for books with an annotation longer than 255 characters. The annotation shown in the file's details is shortened to 255 characters, as Word files allow, and ends in "…".
+- A Kindle book larger than 512 MB is refused with a clear message before it is read into memory, as books inside zip archives already were.
+- When the result cannot be renamed into place because another program holds the old file open, and it is copied in instead, a copy that breaks off half way (for example on a full disk) puts the old file's contents back, so it is never left cut off.
+- Cancel pressed at the very moment a finished result is being put in place no longer leaves it half done: the result is completed and reported as saved.
+- A Markdown file is put in place only after its pictures, so it never points to pictures that are not there yet.
+- Tables in Word, RTF, ODT, EPUB and web page files keep their shape when a whole row consists of cells joined with the cells above it: such a row is left out (FB2 has no empty rows), and the joined cells span one row less, instead of reaching into the rows below.
+- A table inside a table cell of an RTF file becomes the text of that cell, as in the other formats, instead of adding its cells to the outer row.
+- An EPUB page whose broken markup leaves its text outside the page body is read with that text, instead of coming out empty.
+- An FB2 book with paragraphs or a table inside a table cell (which FB2 does not allow, but some books have) keeps that text in the cell, in order and with spaces between the parts, in every format; before, the parts could run together.
+- Markdown: bold, italic, links and characters such as `|` show correctly inside tables with joined cells, which are written in HTML. A table whose first row is not a header row is written in HTML too, so its first row stays an ordinary row.
+
+### Changed
+- `requirements.txt` lists lxml, which the program uses directly; it was already installed with python-docx.
+- The Readme links point to the project's new address, https://github.com/Silent-m/Konvertum.
+- Every result in the formats of 0.17.0 is exactly the same as before, byte for byte (FB2 books name the new version number).
+
 ## [0.17.0]
 
 ### Changed

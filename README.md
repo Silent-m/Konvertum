@@ -1,15 +1,31 @@
 # Konvertum
 
-A small tool that converts FictionBook 2 (`.fb2`) e-books to Microsoft Word (`.docx`), RTF or PDF documents, to EPUB e-books, to plain text (`.txt`), to a web page (`.html`) or to Markdown (`.md`). It also works the other way round: Word files (`.docx`), EPUB e-books (`.epub`), Kindle e-books (`.mobi`, `.prc`, `.azw`, `.azw3`), web pages (`.html`, `.htm`), Markdown (`.md`), plain text (`.txt`), RTF (`.rtf`) files and comic books (`.cbz`) become FB2 books, or, through FB2, any of the other formats. It has a command line and a simple window interface.
+Konvertum is a free e-book and document converter for Windows and Linux. It works offline, needs no other program, and converts books and documents between many formats while keeping their chapters, footnotes, pictures, tables and table of contents. The window can be in English or Russian, and there is a command line too.
+
+| Format | Reads | Writes |
+|---|---|---|
+| FB2 e-books (`.fb2`, `.fb2.zip`) | yes | yes |
+| EPUB e-books (`.epub`) | yes | yes |
+| Kindle e-books (`.mobi`, `.prc`, `.azw`, `.azw3`) | yes | — |
+| Word (`.docx`) | yes | yes |
+| OpenDocument text (`.odt`, LibreOffice) | yes | yes |
+| RTF (`.rtf`) | yes | yes |
+| PDF (`.pdf`) | — | yes |
+| Web pages (`.html`, `.htm`) | yes | yes |
+| Markdown (`.md`) | yes | yes |
+| Plain text (`.txt`) | yes | yes |
+| Comic books (`.cbz`) | yes | — |
+
+Every format can become every other one it writes. Inside, everything goes through FB2, the Russian e-book format the program started with: a file is first read into an FB2 book, and that book is then written in the chosen format, with the same settings for every format (table of contents, page breaks, font, paper size and others). Many books can be converted at once, from a list of files or a whole folder.
 
 ## Download
 
-Ready-to-run programs that need no Python are on the [Releases](https://github.com/Silent-m/fb2-to-docx/releases) page, under **Assets**:
+Ready-to-run programs that need no Python are on the [Releases](https://github.com/Silent-m/Konvertum/releases) page, under **Assets**:
 
 - **Windows:** `Konvertum.exe`. It is not code-signed, so Windows SmartScreen may show "Windows protected your PC". Click **More info**, then **Run anyway**.
 - **Linux:** `konvertum`. Make it executable once with `chmod +x konvertum`, then start it.
 
-No other program is needed: this program makes DOCX, RTF, PDF, EPUB, TXT, HTML and Markdown files itself. [LibreOffice](https://www.libreoffice.org/) is needed only if you choose it in Settings to make RTF, PDF or EPUB files.
+No other program is needed: this program makes DOCX, ODT, RTF, PDF, EPUB, TXT, HTML and Markdown files itself. [LibreOffice](https://www.libreoffice.org/) is needed only if you choose it in Settings to make RTF, PDF or EPUB files.
 
 ## Requirements
 
@@ -28,6 +44,8 @@ pip install -r requirements.txt
 
 ## Usage
 
+The window is the easiest way (see **Window interface** below). On the command line, the program is `fb2_to_docx.py` (the name it had when it only converted FB2 to Word):
+
 ```
 python fb2_to_docx.py book.fb2                # writes book.docx
 python fb2_to_docx.py book.fb2.zip            # zipped input is supported
@@ -35,11 +53,13 @@ python fb2_to_docx.py stories.zip -o out      # a zip with several FB2, EPUB or 
 python fb2_to_docx.py book.fb2 out/my.docx    # explicit output path
 python fb2_to_docx.py book.fb2 book.pdf       # the output extension sets the format
 python fb2_to_docx.py book.fb2 book.epub      # e-book for readers and phones
+python fb2_to_docx.py book.fb2 book.odt       # OpenDocument text, LibreOffice Writer's own format
 python fb2_to_docx.py book.fb2 book.txt       # plain text
 python fb2_to_docx.py book.fb2 book.html      # one web page, pictures inside
 python fb2_to_docx.py book.fb2 book.md        # Markdown, pictures in the folder book_files
 python fb2_to_docx.py story.docx             # Word file to story.fb2
-python fb2_to_docx.py story.docx story.pdf   # Word file to PDF (or .rtf, .epub, .txt, .html, .md)
+python fb2_to_docx.py story.docx story.pdf   # Word file to PDF (or .odt, .rtf, .epub, .txt, .html, .md)
+python fb2_to_docx.py report.odt             # OpenDocument text to report.fb2
 python fb2_to_docx.py page.html              # web page to page.fb2
 python fb2_to_docx.py notes.md notes.epub    # Markdown to EPUB (or any other format)
 python fb2_to_docx.py book.txt               # plain text to book.fb2; chapters and encoding are found by themselves
@@ -89,11 +109,13 @@ The information page comes after the cover and before the title. Its labels (Ser
 
 `--rtf-maker` chooses who makes RTF files: `builtin`, this program itself (the default), or `libreoffice`. The built-in maker needs no LibreOffice. It writes the same document as the DOCX file in Rich Text Format, so Word, LibreOffice, WordPad and other word processors show the same paper size, margins, fonts, font size, headings, page breaks, cover, pictures, tables with joined cells, footnotes and clickable table of contents. The book's language is kept for spelling and hyphenation.
 
+ODT (`.odt`, OpenDocument text) is the own format of LibreOffice Writer and OpenOffice; Word, Google Docs and most other word processors open it too. This program writes it itself, without LibreOffice, from the same document as the DOCX file, so it has the same paper size, margins, fonts, font size, headings (which LibreOffice's Navigator lists), page breaks, cover, pictures, tables with joined cells, footnotes at the bottom of the page and clickable table of contents. The table of contents is a real LibreOffice table of contents: **Tools > Update > Update All** adds page numbers. The book's title, authors and language are kept in the file's properties, and its language for spelling and hyphenation.
+
 Plain text (`.txt`) holds the title and authors, then the text, one line per paragraph, with blank lines around headings and between stanzas. Quotes are indented, table cells are separated by ` | `, and notes come at the end as `[1] text`, marked `[1]` in the text. `--encoding` chooses the encoding: `utf-8` (the default), `utf-8-bom` (UTF-8 with a signature that old Windows programs such as Notepad before 2019 need), `windows-1251`, `koi8-r` or `utf-16`. Lines end with Windows line breaks. Characters that the chosen encoding cannot hold become `?`, and the converter says how many different ones were replaced.
 
 HTML (`.html`) makes the whole book one web page that any browser opens, with nothing else needed: the cover, the title, a table of contents with clickable entries, the chapters, pictures, tables with joined cells, verse and quotes, and the notes at the end, numbered, with links there and back. The pictures are stored inside the page, so the single file can be copied or sent on its own. The settings for the table of contents, pictures, cover and title page, information page, font and font size apply; blue contents links make the contents blue and underlined (otherwise they look like plain text), and the page-break choice applies when the page is printed. The text is shown in a column of comfortable width.
 
-Markdown (`.md`) is plain text with simple marks that many programs show formatted, such as GitHub, Obsidian, Typora, VS Code and Pandoc: `#` for headings, `**bold**`, `*italic*`, `>` for quotes and epigraphs, and a table of contents whose entries link to the chapters. Notes become Markdown footnotes (`[^1]` in the text, `[^1]: text` at the end), which those programs show as real footnotes. Tables become Markdown tables; a table with joined cells is written as a small HTML table, which Markdown allows. The pictures are written as separate files into a folder next to the `.md` file, named like it with `_files` added (for `book.md`, the folder `book_files`), and the text links to them; keep the folder with the file. When a book is converted again, pictures of the same name in that folder are replaced, and other files in it are left alone. A book without pictures gets no folder. The text is UTF-8 with Windows line breaks.
+Markdown (`.md`) is plain text with simple marks that many programs show formatted, such as GitHub, Obsidian, Typora, VS Code and Pandoc: `#` for headings, `**bold**`, `*italic*`, `>` for quotes and epigraphs, and a table of contents whose entries link to the chapters. Notes become Markdown footnotes (`[^1]` in the text, `[^1]: text` at the end), which those programs show as real footnotes. Tables become Markdown tables when their first row is a header row; a table with joined cells or without a header row is written as a small HTML table, which Markdown allows, with bold, italic and links inside it written in HTML. The pictures are written as separate files into a folder next to the `.md` file, named like it with `_files` added (for `book.md`, the folder `book_files`), and the text links to them; keep the folder with the file. When a book is converted again, pictures of the same name in that folder are replaced, and other files in it are left alone. A book without pictures gets no folder. The text is UTF-8 with Windows line breaks.
 
 #### Word to FB2
 
@@ -126,16 +148,17 @@ A Kindle e-book (`.mobi`, `.prc`, `.azw` or `.azw3`) is converted in the same wa
 - The chapters come from the book's headings or, in older books that have none, from the big-letter chapter titles and the book's own table of contents.
 - Notes, pictures, links inside the book, bold and italic text, the cover and the book's details (title, authors, language, annotation, publisher, keywords, date and ISBN) are kept.
 
-#### Web pages, Markdown, text and RTF files
+#### Web pages, Markdown, text, RTF and ODT files
 
-A web page (`.html`, `.htm`), a Markdown text (`.md`), a plain text file (`.txt`) or an RTF document (`.rtf`) is converted like an EPUB book: to an FB2 book named like the file, unless another format is chosen (any format except its own). A file of one of these kinds that is alone in a zip archive is read too. No other program is needed.
+A web page (`.html`, `.htm`), a Markdown text (`.md`), a plain text file (`.txt`), an RTF document (`.rtf`) or an ODT document (`.odt`) is converted like an EPUB book: to an FB2 book named like the file, unless another format is chosen (any format except its own). A file of one of these kinds that is alone in a zip archive is read too. No other program is needed.
 
 - **Web pages:** headings become chapters, and footnotes (links to notes at the end of the page) become FB2 notes. Pictures stored inside the page, and pictures in the page's own folder or below it (such as the `page_files` folder a browser saves next to a page), are kept; pictures on the internet are not downloaded, and the converter says how many were left out. Menus, scripts, forms, page headers and footers are left out; when the page marks its main article, only the article is read. The encoding is taken from the page, or found by itself. The title and authors come from the page's title heading, `<title>` and author line.
 - **Markdown:** headings (`#`, `##`...) become chapters, `[^1]` footnotes become notes, and bold, italic, ~~struck-out~~ text, quotes, lists, tables, code, links and pictures (from the file's folder) are kept. A title block at the start (`title:`, `author:`, `lang:` between `---` lines, as Pandoc and many editors write it) gives the book's details.
 - **Plain text:** the encoding is found by itself (UTF-8, UTF-16, Windows-1251, KOI8-R, DOS 866 or Western Windows-1252). Paragraphs are found whichever way the file writes them: one line per paragraph, paragraphs separated by empty lines, or lines broken at a fixed width with an indent at the start of each paragraph. Chapters are found from lines such as "Chapter 1", "Глава 1", "Часть первая", "Prologue" or a lone Roman number, and from short lines set apart by empty lines. The first short lines give the title and the author. Notes written as `[1]` in the text, listed at the end (under "Notes" or "Примечания", or alone), become real notes.
 - **RTF:** headings (by their outline level or their style, such as "Heading 1" or "Заголовок 1") become chapters, footnotes and endnotes become FB2 notes, and bold, italic, underlined, struck-out, raised and lowered text, links, tables with joined cells and PNG or JPEG pictures are kept. Paragraphs set in from the left become quotes. The title and authors come from the document's properties or its Title paragraph. A table of contents made by the word processor is left out, because the converted book makes its own.
+- **ODT:** headings become chapters, footnotes and endnotes become FB2 notes, and bold, italic, struck-out, raised and lowered text, links, lists (with their bullets and numbers as text), quotes, tables with joined cells and pictures are kept. The title, authors, language, description and keywords come from the document's properties (**File > Properties** in LibreOffice), or from its Title paragraph. The table of contents is left out, because the converted book makes its own.
 - **Comic books:** a `.cbz` file (a zip archive of pictures) becomes a book of its pictures, in the order of their numbers (page 2 before page 10). The first picture is the cover. The title, series, authors and summary come from the `ComicInfo.xml` file inside, if there is one.
-- The program reads its own HTML, Markdown, TXT and RTF files back with the same chapters, notes, title and authors (and pictures, except from TXT).
+- The program reads its own HTML, Markdown, TXT, RTF and ODT files back with the same chapters, notes, title and authors (and pictures, except from TXT).
 
 #### Many books at once
 
@@ -145,7 +168,10 @@ Give several books, or a folder (its subfolders are included). Each result is na
 python fb2_to_docx.py books/                                   # each result next to its book, same name
 python fb2_to_docx.py books/ -o converted --names "{last} {first}\{title}"
 python fb2_to_docx.py a.fb2 b.fb2.zip -f pdf -o converted
+python fb2_to_docx.py documents/ --all-kinds -o converted   # every kind of file the program reads, not only FB2 books
 ```
+
+In a folder, only FB2 books (`.fb2`, `.zip`) are converted, unless you add `--all-kinds`: then every kind of file this program reads is converted (Word, ODT, EPUB, Kindle, web pages, Markdown, text, RTF, comic books). FB2 books become the chosen format, and every other file becomes an FB2 book, or the chosen format if it can. Word's own temporary files (names starting with `~$`) are skipped. Keep the results in another folder (`-o`), or the next run will convert them too.
 
 The pattern fields are `{title}`, `{author}` (last and first name of the first author), `{first}`, `{middle}`, `{last}`, `{series}`, `{number}` (number in the series) and `{file}` (the input file's name, the default). A `\` or `/` makes a folder. Characters that are not allowed in file names become `_`. If two books get the same name, the second one gets " (2)". Existing results are replaced, unless you add `--skip-existing`. Books that cannot be converted are listed at the end; the others are converted anyway.
 
@@ -155,13 +181,13 @@ The pattern fields are `{title}`, `{author}` (last and first name of the first a
 python fb2_gui.py
 ```
 
-Choose the input file and the output format (DOCX, RTF, PDF, EPUB, TXT, HTML or MD, which is Markdown). Then pick where to save the result, or keep the suggested path, and click **Convert**. Every other kind of file can be chosen too: a Word file (`.docx`), an EPUB book (`.epub`), a Kindle book (`.mobi`, `.prc`, `.azw`, `.azw3`), a web page (`.html`, `.htm`), a Markdown file (`.md`), a text file (`.txt`), an RTF file (`.rtf`) or a comic book (`.cbz`). The FB2 button is then chosen for you, and you can pick any other format instead, except the file's own (for an EPUB book, EPUB cannot be picked either). The line under the buttons says what the chosen file can become. The FB2 button can be chosen for every file except FB2 books.
+Choose the input file and the output format (DOCX, ODT, RTF, PDF, EPUB, TXT, HTML or MD, which is Markdown). Then pick where to save the result, or keep the suggested path, and click **Convert**. Every other kind of file can be chosen too: a Word file (`.docx`), an ODT file (`.odt`), an EPUB book (`.epub`), a Kindle book (`.mobi`, `.prc`, `.azw`, `.azw3`), a web page (`.html`, `.htm`), a Markdown file (`.md`), a text file (`.txt`), an RTF file (`.rtf`) or a comic book (`.cbz`). The FB2 button is then chosen for you, and you can pick any other format instead, except the file's own (for an EPUB book, EPUB cannot be picked either). The line under the buttons says what the chosen file can become. The FB2 button can be chosen for every file except FB2 books.
 
-To convert many books at once, choose several files with **Files…**, or a whole folder with **Folder…**, then choose the output folder. A folder is searched for FB2 books only, not for the other kinds of file, so that earlier results are not converted back. To convert several files of other kinds, choose them with **Files…**. If some results already exist, the program asks whether to replace them or keep them.
+To convert many books at once, choose several files with **Files…**, or a whole folder with **Folder…**, then choose the output folder. A folder is searched for FB2 books only, not for the other kinds of file, so that earlier results are not converted back. To convert every kind of file in a folder, choose **Every kind of file this program reads** in Settings, under **Folder… looks for** (the choice holds until the program is closed); FB2 books then become the chosen format, and every other file an FB2 book, or the chosen format if it can. Several files of other kinds can also be chosen with **Files…**. If some results already exist, the program asks whether to replace them or keep them.
 
 While a conversion runs, the **Convert** button becomes **Cancel**. Pressing it stops the conversion at once (if the program is in the middle of a single large step, such as unpacking a big picture, as soon as that step ends). A book that was being converted leaves no file behind, and a file of the same name that was to be replaced stays as it was. When many books are converted, the books finished before **Cancel** keep their results, and a message says how many were not converted. When the conversion ends, the button is **Convert** again.
 
-The **Settings** menu, next to **Help**, holds the choices described above: how many heading levels the table of contents lists, which headings start a new page, leaving out pictures or the cover and title page, blue underlined contents links, the information page and the cover thumbnail. Under **Page and text** it sets the font, the font size, the margins and the paper size. Under **RTF, PDF, EPUB and TXT files** it chooses who makes RTF, PDF and EPUB files (this program itself, the default, or LibreOffice), the line spacing of EPUB files made by this program, and the encoding of TXT files. It also sets how the results are named when many books are converted at once: the same name as the book file (the default), a folder for each author with the titles inside, "Author - Title", or a folder for each series. Except for who makes RTF, PDF and EPUB files, all settings start the same as version 0.5.0.
+The **Settings** menu, next to **Help**, holds the choices described above: how many heading levels the table of contents lists, which headings start a new page, leaving out pictures or the cover and title page, blue underlined contents links, the information page and the cover thumbnail. Under **Page and text** it sets the font, the font size, the margins and the paper size. Under **RTF, PDF, EPUB and TXT files** it chooses who makes RTF, PDF and EPUB files (this program itself, the default, or LibreOffice), the line spacing of EPUB files made by this program, and the encoding of TXT files. It also sets what **Folder…** looks for (FB2 books only, the default, or every kind of file this program reads) and how the results are named when many books are converted at once: the same name as the book file (the default), a folder for each author with the titles inside, "Author - Title", or a folder for each series. Except for who makes RTF, PDF and EPUB files, all settings start the same as version 0.5.0.
 
 Settings also has **Language**: English (the default) or Russian. The window changes at once, and the program remembers the choice for the next start, in `%APPDATA%\Konvertum\settings.json` on Windows or `~/.config/Konvertum/settings.json` on Linux. Settings saved by the program under its old name, FB2 Converter (in the `FB2Converter` folder), are taken over by themselves the first time; the old folder is left as it is. The same file keeps the format and the folders of the last successful conversion: at the next start that format is already chosen, **Files…** and **Folder…** open in the folder of the last books, and **Save as…** opens where the last result was saved. The first time, and until a conversion succeeds, everything is as before: DOCX is chosen and the dialogs open in their usual place. Nothing is written to that file until you change the language or a conversion succeeds. In Russian, **Help > Readme** shows the Russian version of this Readme (`README.ru.md`). The book itself is not translated.
 
@@ -195,6 +221,8 @@ The executable runs on Linux systems as new as the one it was built on, or newer
 
 ## What is converted
 
+How the parts of an FB2 book become a Word (DOCX) document. ODT, RTF and PDF files made by the program look the same; EPUB, HTML, Markdown and TXT files follow the same plan as far as their format allows.
+
 | FB2 element                                            | DOCX result                                  |
 |--------------------------------------------------------|----------------------------------------------|
 | `book-title`, `author`                                 | Document properties; title page if the first body has no title |
@@ -225,21 +253,25 @@ Body paragraphs (`p`), including those in quotes and notes, are justified. Headi
 ## Limitations
 
 - Pictures inside notes are skipped, and tables inside notes become plain lines of text.
-- Web links are not clickable in DOCX and RTF files, nor in PDF files made by LibreOffice. (Note links become footnotes.) In PDF and EPUB files made by this program itself they are.
+- Web links are not clickable in DOCX, ODT and RTF files, nor in PDF files made by LibreOffice. (Note links become footnotes.) In PDF and EPUB files made by this program itself they are.
 - A `colspan` that reaches past the table's last column is cut back to it.
 - If the same note is referenced several times, only the first reference becomes a footnote; the others stay a raised marker such as [1].
+- Pictures inside notes are left out of DOCX, ODT and RTF files, because those files cannot hold pictures in footnotes; the converter says so. PDF, EPUB, HTML and Markdown files keep them.
+- FB2 has no tables inside tables. A table inside a table cell (in a Word, ODT, RTF, EPUB or web page file) becomes the text of that cell, in order, without its rows and columns.
 - PDF files made by this program itself: words are not hyphenated, and notes that are referenced inside a table or another note, or are longer than about 40% of a page, go to a Notes section at the end instead of the page bottom, with links both ways. A picture inside a line of text is shown at the height of the line.
 - For safety, book files that declare XML entities, `.fb2` files, EPUB books and Word files that hold more than 512 MB unpacked, Kindle books whose text unpacks to more than 256 MB, and pictures over 80 million pixels are refused or left out. Links to files on the computer or the network, or to programs (such as `file:` or `javascript:` links), are not carried into the results; the linked words stay as plain text.
 - A result is written under a temporary name in the same folder first and gets its real name only when it is complete. If a conversion fails, no half-written file is left, and a file of the same name that was to be replaced stays as it was. When many books are converted, a result never takes the name of one of the books being converted.
 - Pictures in formats Word cannot show, such as WebP, are converted to PNG. A cut-off picture is shown as far as it goes. Pictures that are missing from the book file, damaged beyond use, or SVG drawings are left out; the converter says which ones and why (in the window, or as warnings on the command line).
 - The table of contents lists the chapters as clickable links, without page numbers. To add page numbers in Word, right-click the table and choose **Update Field**, or use **References > Update Table**, then save. EPUB files have no table of contents in the text, because e-book readers show their own. A TXT file has none either. In HTML and Markdown files the entries are links, without page numbers.
-- Inside a zip archive FB2, EPUB and Kindle books are read; other files, such as Word files or pictures, are skipped. A web page, Markdown, text or RTF file is read from a zip archive only when it is the one such file there and the archive holds no books. A zip archive inside a zip archive is not opened.
+- Inside a zip archive FB2, EPUB and Kindle books are read; other files, such as Word files or pictures, are skipped. A web page, Markdown, text, RTF or ODT file is read from a zip archive only when it is the one such file there and the archive holds no books. A zip archive inside a zip archive is not opened.
 - RTF, PDF and EPUB files made by LibreOffice (when chosen in Settings) are created from the DOCX output, so their layout follows LibreOffice's rendering.
 - RTF files made by this program itself are larger than DOCX files with the same pictures, because RTF stores pictures as text. The cover picture for Windows Explorer is for DOCX files only.
 - EPUB files made by this program itself leave the page size, margins, page breaks and font size to the e-book reader. The information page is included; the Explorer cover picture is for DOCX files only.
+- ODT files made by this program show the table of contents without page numbers until it is updated in LibreOffice (**Tools > Update > Update All**). The cover picture for Windows Explorer is for DOCX files only.
 - TXT files have no pictures, and bold or italic text becomes plain text.
 - HTML and Markdown files have no pages, so the paper size and margins do not apply. In Markdown, links inside the book (other than notes) become plain text, a link whose address has spaces keeps only its words, the font settings do not apply, and raised, lowered and monospaced text is written with small HTML marks (`<sup>`, `<sub>`, `<code>`), which most Markdown programs show correctly. Table of contents links in Markdown use the heading anchors of GitHub, VS Code and Pandoc; some programs, such as Obsidian, do not follow them.
 - Word to FB2: Word drawings (shapes, charts, SmartArt) and EMF or WMF pictures are left out, and the converter says so. Comments, headers, footers, page layout, fonts, colours and underlining are not kept. Old `.doc` files and files saved as "Strict Open XML" cannot be read; save them in Word as an ordinary `.docx` first. The book's genre is set to "unrecognised"; change it in an FB2 editor if you like.
+- ODT: drawings, comments, headers, footers, fonts, colours and page layout are not kept; lists keep their bullets and numbers as text, and the text of a text box stays in its paragraph. Flat OpenDocument files (`.fodt`) are not read.
 - EPUB books: copy-protected (DRM) books, such as many bought in online shops, cannot be read, and the converter says so. SVG drawings are left out. Fonts, colours, page layout and pictures that are only page backgrounds are not kept. EPUB books made by LibreOffice do not mark verse and epigraphs, so these become ordinary text. The book's genre is set to "unrecognised".
 - Kindle books: copy-protected (DRM) books, such as most bought in the Kindle shop, cannot be read, and the converter says so; nor can the old Topaz books. Fonts, colours and page layout are not kept. In older Mobipocket books, a note that has several paragraphs keeps only its first one as the note, and the rest stays in the text. The book's genre is set to "unrecognised".
 - Web pages: pictures on the internet are not downloaded, and pictures outside the page's own folder are not read; scripts and anything a page only shows when it runs in a browser are not kept, nor are fonts, colours and page layout. A page with several articles is read whole. SVG drawings are left out.

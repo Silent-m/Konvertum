@@ -22,6 +22,8 @@ from epub_to_fb2 import EpubError, epub_book
 
 KINDLE_SUFFIXES = (".mobi", ".prc", ".azw", ".azw3")
 MAX_TEXT_SIZE = 256 * 1024 * 1024  # the unpacked text of a book
+MAX_KINDLE_SIZE = 512 * 1024 * 1024  # the book file itself, as for a book inside a zip archive; its pictures
+# are parts of the file, so this limit holds them too
 MAX_RECORDS = 65535
 NO_INDEX = 0xFFFFFFFF
 XHTML = "http://www.w3.org/1999/xhtml"
@@ -916,9 +918,12 @@ def mobi_epub(src, data):
 
 def read_kindle(src, data=None):
     """The bytes of the Kindle book src, from data (a file object) if given."""
-    if data is not None:
-        return data.read()
-    return Path(src).read_bytes()
+    if data is None and Path(src).stat().st_size > MAX_KINDLE_SIZE:
+        raise MobiError(f"{src} is too large to convert")  # checked before the file is read into memory
+    raw = data.read(MAX_KINDLE_SIZE + 1) if data is not None else Path(src).read_bytes()
+    if len(raw) > MAX_KINDLE_SIZE:
+        raise MobiError(f"{src} is too large to convert")
+    return raw
 
 
 def mobi_book(src, version="", labels=None, data=None):

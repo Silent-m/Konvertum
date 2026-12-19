@@ -23,14 +23,16 @@ from fb2_to_docx import (
 
 TITLE = "Konvertum"
 READY = {  # the line under the buttons once a file of each kind is chosen
-    "word": "Ready. A Word file can become an FB2 or EPUB book or an RTF, PDF, TXT, HTML or Markdown file.",
-    "epub": "Ready. An EPUB book can become an FB2 book or a DOCX, RTF, PDF, TXT, HTML or Markdown file.",
-    "kindle": "Ready. A Kindle book can become an FB2 or EPUB book or a DOCX, RTF, PDF, TXT, HTML or Markdown file.",
-    "html": "Ready. A web page can become an FB2 or EPUB book or a DOCX, RTF, PDF, TXT or Markdown file.",
-    "md": "Ready. A Markdown file can become an FB2 or EPUB book or a DOCX, RTF, PDF, TXT or HTML file.",
-    "txt": "Ready. A text file can become an FB2 or EPUB book or a DOCX, RTF, PDF, HTML or Markdown file.",
-    "cbz": "Ready. A comic book can become an FB2 or EPUB book or a DOCX, RTF, PDF, TXT, HTML or Markdown file.",
-    "rtf": "Ready. An RTF file can become an FB2 or EPUB book or a DOCX, PDF, TXT, HTML or Markdown file.",
+    "word": "Ready. A Word file can become an FB2 or EPUB book or an ODT, RTF, PDF, TXT, HTML or Markdown file.",
+    "epub": "Ready. An EPUB book can become an FB2 book or a DOCX, ODT, RTF, PDF, TXT, HTML or Markdown file.",
+    "kindle": "Ready. A Kindle book can become an FB2 or EPUB book or a DOCX, ODT, RTF, PDF, TXT, HTML or Markdown "
+              "file.",
+    "html": "Ready. A web page can become an FB2 or EPUB book or a DOCX, ODT, RTF, PDF, TXT or Markdown file.",
+    "md": "Ready. A Markdown file can become an FB2 or EPUB book or a DOCX, ODT, RTF, PDF, TXT or HTML file.",
+    "txt": "Ready. A text file can become an FB2 or EPUB book or a DOCX, ODT, RTF, PDF, HTML or Markdown file.",
+    "cbz": "Ready. A comic book can become an FB2 or EPUB book or a DOCX, ODT, RTF, PDF, TXT, HTML or Markdown file.",
+    "rtf": "Ready. An RTF file can become an FB2 or EPUB book or a DOCX, ODT, PDF, TXT, HTML or Markdown file.",
+    "odt": "Ready. An ODT file can become an FB2 or EPUB book or a DOCX, RTF, PDF, TXT, HTML or Markdown file.",
 }
 TOC_CHOICES = {"1": 1, "2": 2, "3": 3, "All": ALL_LEVELS}
 BREAK_CHOICES = {
@@ -80,6 +82,10 @@ SPACING_CHOICES = {  # line spacing of EPUB files made by this program itself
     "1.5": "1.5",
     "Double": "double",
     "Left to the e-book reader": "reader",
+}
+FOLDER_CHOICES = {  # what Folder… looks for; the first one is chosen at the start, as before
+    "FB2 books only": False,
+    "Every kind of file this program reads": True,
 }
 NAME_CHOICES = {  # how the results are named when many books are converted at once
     "Same name as the book file": "{file}",
@@ -136,6 +142,7 @@ class App:
         self.input_dir = saved.get("input_folder") if isinstance(saved.get("input_folder"), str) else None
         self.output_dir = saved.get("output_folder") if isinstance(saved.get("output_folder"), str) else None
         self.names = tk.StringVar(value=next(iter(NAME_CHOICES)))
+        self.folder_kinds = tk.StringVar(value=next(iter(FOLDER_CHOICES)))
         self.toc_levels = tk.StringVar(value="3")
         self.breaks = tk.StringVar(value="Never")
         self.no_pictures = tk.BooleanVar(value=False)
@@ -308,10 +315,13 @@ class App:
 
         many = ttk.LabelFrame(frame, text=tr("When converting many books at once"), padding=(10, 5))
         many.grid(row=3, column=0, sticky="ew", pady=(10, 0))
-        ttk.Label(many, text=tr("File names:")).grid(row=0, column=0, sticky="w")
-        choice_box(many, self.names, list(NAME_CHOICES), 36).grid(row=0, column=1, sticky="w", padx=5, pady=3)
+        ttk.Label(many, text=tr("Folder… looks for:")).grid(row=0, column=0, sticky="w")
+        choice_box(many, self.folder_kinds, list(FOLDER_CHOICES), 36).grid(row=0, column=1, sticky="w", padx=5,
+                                                                           pady=3)
+        ttk.Label(many, text=tr("File names:")).grid(row=1, column=0, sticky="w")
+        choice_box(many, self.names, list(NAME_CHOICES), 36).grid(row=1, column=1, sticky="w", padx=5, pady=3)
         example = ttk.Label(many, foreground="gray")
-        example.grid(row=1, column=0, columnspan=2, sticky="w")
+        example.grid(row=2, column=0, columnspan=2, sticky="w")
 
         def show_example(*_):
             example.config(text=tr("For example: {example}", example=tr(NAME_EXAMPLES[self.names.get()])))
@@ -426,9 +436,11 @@ class App:
         paths = filedialog.askopenfilenames(
             title=tr("Choose one or more books or documents"), parent=self.root, initialdir=self.start_dir(self.input_dir),
             filetypes=[(tr("All books and documents"),
-                        "*.fb2 *.zip *.docx *.epub *.mobi *.prc *.azw *.azw3 *.html *.htm *.md *.txt *.rtf *.cbz"),
+                        "*.fb2 *.zip *.docx *.odt *.epub *.mobi *.prc *.azw *.azw3 *.html *.htm *.md *.txt "
+                        "*.rtf *.cbz"),
                        (tr("FictionBook files"), "*.fb2 *.zip"),
                        (tr("Word files"), "*.docx"),
+                       (tr("ODT files"), "*.odt"),
                        (tr("EPUB books"), "*.epub"),
                        (tr("Kindle books"), "*.mobi *.prc *.azw *.azw3"),
                        (tr("Web pages"), "*.html *.htm"),
@@ -441,8 +453,9 @@ class App:
             self.set_sources([Path(p) for p in paths])
 
     def pick_folder(self):
-        path = filedialog.askdirectory(title=tr("Choose a folder with FB2 books (subfolders are included)"),
-                                       parent=self.root, initialdir=self.start_dir(self.input_dir))
+        title = ("Choose a folder with books or documents (subfolders are included)" if self.every_kind()
+                 else "Choose a folder with FB2 books (subfolders are included)")
+        path = filedialog.askdirectory(title=tr(title), parent=self.root, initialdir=self.start_dir(self.input_dir))
         if path:
             self.set_sources([Path(path)])
 
@@ -541,7 +554,8 @@ class App:
                 out_dir = str(first if first.is_dir() else first.parent)
                 self.out.set(out_dir)
             self.status.set(tr("Reading the books…"))
-            self.busy(self.run_plan, sources, out_dir, self.fmt.get(), NAME_CHOICES[self.names.get()], options)
+            self.busy(self.run_plan, sources, out_dir, self.fmt.get(), NAME_CHOICES[self.names.get()], options,
+                      self.every_kind())
             return
         src, out = str(sources[0]), self.out.get().strip()
         if not out:
@@ -562,11 +576,16 @@ class App:
         except Exception as exc:  # report every failure in the window
             self.result = ("error", str(exc), report)
 
-    def run_plan(self, sources, out_dir, fmt, pattern, options):
+    def every_kind(self):
+        """True if Folder… is to find every kind of file the program reads, not only FB2 books."""
+        return FOLDER_CHOICES[self.folder_kinds.get()]
+
+    def run_plan(self, sources, out_dir, fmt, pattern, options, every_kind=False):
         try:
-            books = find_books(sources)
+            books = find_books(sources, every_kind=every_kind)
             if not books:
-                raise ValueError(tr("No .fb2 or .zip files were found there."))
+                raise ValueError(tr("No files that this program reads were found there." if every_kind
+                                    else "No .fb2 or .zip files were found there."))
             self.result = ("plan", plan_batch(books, out_dir, fmt, pattern), options)
         except Cancelled:
             self.result = ("cancelled", None, None)

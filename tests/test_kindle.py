@@ -402,3 +402,19 @@ def test_russian_messages():
         assert i18n.tr("Kindle books") == "Книги Kindle"
     finally:
         i18n.language = "en"
+
+
+def test_too_large_kindle_book_is_refused_before_reading(tmp_path, monkeypatch):
+    monkeypatch.setattr(mobi, "MAX_KINDLE_SIZE", 1000)
+    src = tmp_path / "big.mobi"
+    src.write_bytes(mobi6_book() + b"\0" * 1000)
+    monkeypatch.setattr(mobi.Path, "read_bytes", lambda self: pytest.fail("the whole file was read"))
+    with pytest.raises(m.ConversionError, match="is too large to convert"):
+        m.convert_file(src, tmp_path / "big.fb2")
+    monkeypatch.undo()
+    monkeypatch.setattr(mobi, "MAX_KINDLE_SIZE", 1000)
+    zipped = tmp_path / "big.mobi.zip"
+    with zipfile.ZipFile(zipped, "w") as zf:
+        zf.writestr("big.mobi", mobi6_book() + b"\0" * 1000)
+    with pytest.raises(m.ConversionError, match="is too large to convert"):
+        m.convert_file(zipped, tmp_path / "big2.fb2")

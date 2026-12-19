@@ -1,0 +1,610 @@
+"""OpenDocument text (.odt) to FictionBook 2 (.fb2).
+
+Reads the own format of LibreOffice Writer and OpenOffice, which Word and Google Docs can also save:
+headings become chapters, footnotes and endnotes become FB2 notes, and bold, italic, underlined,
+struck-out, raised and lowered text, links, lists, quotes, tables with joined cells and pictures are
+kept. The title, authors, language, description and keywords come from the document's properties.
+A table of contents made by the word processor is left out, because the converted book makes its
+own. The page is built as for a web page and read in the same way (see html_to_fb2).
+"""
+import io
+import re
+import zipfile
+from pathlib import Path
+
+from lxml import etree
+from lxml import html as lxml_html
+
+from html_to_fb2 import EPUB_NS, DocumentError, Pictures, looks_like_names, page_book, split_names, tidy
+
+MAX_PART_SIZE = 256 * 1024 * 1024  # content.xml, styles.xml or one picture, unpacked
+MAX_TOTAL_SIZE = 1024 * 1024 * 1024  # everything in the file, unpacked
+MAX_RATIO = 200  # unpacked size over packed size of one part: more is a zip bomb
+OFFICE = "urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+STYLE = "urn:oasis:names:tc:opendocument:xmlns:style:1.0"
+TEXT = "urn:oasis:names:tc:opendocument:xmlns:text:1.0"
+TABLE = "urn:oasis:names:tc:opendocument:xmlns:table:1.0"
+DRAW = "urn:oasis:names:tc:opendocument:xmlns:drawing:1.0"
+FO = "urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0"
+XLINK = "http://www.w3.org/1999/xlink"
+DC = "http://purl.org/dc/elements/1.1/"
+META = "urn:oasis:names:tc:opendocument:xmlns:meta:1.0"
+MIMETYPES = ("application/vnd.oasis.opendocument.text", "application/vnd.oasis.opendocument.text-template")
+HEADING_STYLE = re.compile(r"^(?:heading|заголовок|überschrift|titre|título|titolo|nagłówek)\s*(\d)$", re.I)
+TITLE_STYLE = re.compile(r"^(?:title|название|заголовок|titel|titre|título|titolo|tytuł)$", re.I)
+SUBTITLE_STYLE = re.compile(r"^(?:subtitle|подзаголовок|untertitel|sous-titre)$", re.I)
+QUOTE_STYLE = re.compile(r"quot|epigraph|цитата|эпиграф|zitat|citation", re.I)
+SKIPPED = {"table-of-content", "alphabetical-index", "illustration-index", "table-index", "object-index",
+           "user-index", "bibliography", "sequence-decls", "variable-decls", "user-field-decls",
+           "tracked-changes", "soft-page-break", "bookmark-end", "reference-mark-end", "annotation",
+           "annotation-end", "change", "change-start", "change-end", "toc-mark", "alphabetical-index-mark",
+           "page-number", "page-count", "forms", "dde-connection-decls", "note-citation"}
+MAX_DEPTH = 200
+
+
+def q(ns, name):
+    return f"{{{ns}}}{name}"
+
+
+def decode_name(name):
+    """A style name as LibreOffice writes it ("Heading_20_1") as people see it ("Heading 1")."""
+    return re.sub(r"_([0-9a-fA-F]{1,6})_", lambda m: chr(int(m.group(1), 16)), name or "")
+
+
+class Style:
+    def __init__(self):
+        self.name = ""  # the name people see, of this style or the named style it comes from
+        self.parent = None
+        self.props = {}  # bold, italic, underline, strike, position, align, outline
+        self.list_numbered = None
+
+
+class Reader:
+    def __init__(self, zf, pictures):
+        self.zf = zf
+        self.pictures = pictures
+        self.styles = {}  # (family, name) -> Style
+        self.list_styles = {}  # name -> {level: True for numbers, False for bullets}
+        self.notes = []  # (number, [paragraph elements])
+        self.other_pictures = 0
+        self.depth = 0
+        self.lang_counts = {}
+        self.picture_names = {}
+        self.default_lang = ""
+
+    # ---------- styles ----------
+    def read_styles(self, root):
+        for container in (root.find(q(OFFICE, "styles")), root.find(q(OFFICE, "automatic-styles"))):
+            if container is None:
+                continue
+            for el in container:
+                if el.tag == q(STYLE, "style"):
+                    style = Style()
+                    family = el.get(q(STYLE, "family"))
+                    name = el.get(q(STYLE, "name"))
+                    style.name = el.get(q(STYLE, "display-name")) or decode_name(name)
+                    style.parent = el.get(q(STYLE, "parent-style-name"))
+                    if el.get(q(STYLE, "default-outline-level")):
+                        style.props["outline"] = el.get(q(STYLE, "default-outline-level"))
+                    if el.get(q(STYLE, "list-style-name")):
+                        style.props["list"] = el.get(q(STYLE, "list-style-name"))
+                    text = el.find(q(STYLE, "text-properties"))
+                    if text is not None:
+                        weight = text.get(q(FO, "font-weight"))
+                        if weight:
+                            style.props["b"] = weight == "bold" or weight.isdigit() and int(weight) >= 600
+                        slant = text.get(q(FO, "font-style"))
+                        if slant:
+                            style.props["i"] = slant in ("italic", "oblique")
+                        underline = text.get(q(STYLE, "text-underline-style"))
+                        if underline:
+                            style.props["u"] = underline != "none"
+                        strike = text.get(q(STYLE, "text-line-through-style"))
+                        if strike:
+                            style.props["s"] = strike != "none"
+                        position = text.get(q(STYLE, "text-position"))
+                        if position:
+                            style.props["pos"] = text_position(position)
+                        if text.get(q(TEXT, "display")) == "none":
+                            style.props["hidden"] = True
+                        lang = text.get(q(FO, "language"))
+                        if lang and lang not in ("zxx", "none"):
+                            style.props["lang"] = lang.lower()
+                    para = el.find(q(STYLE, "paragraph-properties"))
+                    if para is not None and para.get(q(FO, "text-align")):
+                        style.props["align"] = para.get(q(FO, "text-align"))
+                    self.styles[(family, name)] = style
+                elif el.tag == q(STYLE, "default-style") and el.get(q(STYLE, "family")) == "paragraph":
+                    text = el.find(q(STYLE, "text-properties"))
+                    lang = text.get(q(FO, "language")) if text is not None else None
+                    if lang and lang not in ("zxx", "none"):
+                        self.default_lang = lang.lower()
+                elif el.tag == q(TEXT, "list-style"):
+                    levels = {}
+                    for level in el:
+                        try:
+                            n = int(level.get(q(TEXT, "level"), "1"))
+                        except ValueError:
+                            continue
+                        levels[n] = level.tag == q(TEXT, "list-level-style-number") and \
+                            bool(level.get(q(STYLE, "num-format")))
+                    self.list_styles[el.get(q(STYLE, "name"))] = levels
+
+    def prop(self, family, name, key):
+        """A property of a style, from the style itself or the styles it is based on."""
+        seen = set()
+        while name and (family, name) not in seen:
+            seen.add((family, name))
+            style = self.styles.get((family, name))
+            if style is None:
+                return None
+            if key in style.props:
+                return style.props[key]
+            name = style.parent
+        return None
+
+    def names(self, family, name):
+        """The names people see of a style and the styles it is based on, nearest first."""
+        out, seen = [], set()
+        while name and (family, name) not in seen:
+            seen.add((family, name))
+            style = self.styles.get((family, name))
+            out.append(style.name if style else decode_name(name))
+            name = style.parent if style else None
+        return out
+
+    def kind(self, el):
+        """("h", level), ("title",), ("subtitle",), ("quote",) or ("p",) for a paragraph or heading."""
+        name = el.get(q(TEXT, "style-name"))
+        names = self.names("paragraph", name)
+        if el.tag == q(TEXT, "h"):
+            try:
+                level = int(el.get(q(TEXT, "outline-level")) or self.prop("paragraph", name, "outline") or 1)
+            except ValueError:
+                level = 1
+            if any(TITLE_STYLE.match(n) for n in names) and not any(HEADING_STYLE.match(n) for n in names):
+                return ("title",)
+            return ("h", max(1, min(level, 6)))
+        for n in names:
+            if TITLE_STYLE.match(n):
+                return ("title",)
+            if SUBTITLE_STYLE.match(n):
+                return ("subtitle",)
+            match = HEADING_STYLE.match(n)
+            if match:
+                return ("h", max(1, min(int(match.group(1)), 6)))
+            if QUOTE_STYLE.search(n):
+                return ("quote",)
+        outline = self.prop("paragraph", name, "outline")
+        if outline and str(outline).isdigit() and 1 <= int(outline) <= 10:
+            return ("h", min(int(outline), 6))
+        return ("p",)
+
+    # ---------- text ----------
+    def text_format(self, family, name):
+        out = set()
+        for key in ("b", "i", "u", "s"):
+            if self.prop(family, name, key):
+                out.add(key)
+        pos = self.prop(family, name, "pos")
+        if pos:
+            out.add(pos)
+        if self.prop(family, name, "hidden"):
+            out.add("hidden")
+        lang = self.prop(family, name, "lang")
+        if lang:
+            self.lang_counts[lang] = self.lang_counts.get(lang, 0) + 1
+        return out
+
+    def inline(self, src, dst, formats):
+        """Copy the text and inline parts of the ODF element src into the HTML element dst, with
+        the formats (b, i, u, s, sup, sub) that src's own style adds to those it is inside."""
+        self.depth += 1
+        if self.depth > MAX_DEPTH:
+            self.depth -= 1
+            raise RecursionError
+        try:
+            self.add_text(dst, src.text)
+            for child in src:
+                self.inline_child(child, dst, formats)
+                self.add_text(dst, child.tail)
+        finally:
+            self.depth -= 1
+
+    def inline_child(self, child, dst, formats):
+        tag = child.tag
+        if tag == q(TEXT, "s"):
+            try:
+                n = max(1, min(int(child.get(q(TEXT, "c"), "1")), 1000))
+            except ValueError:
+                n = 1
+            self.add_text(dst, " " * n)
+        elif tag == q(TEXT, "tab"):
+            self.add_text(dst, " ")
+        elif tag == q(TEXT, "line-break"):
+            dst.append(lxml_html.Element("br"))
+        elif tag == q(TEXT, "span"):
+            own = self.text_format("text", child.get(q(TEXT, "style-name")))
+            if "hidden" in own:
+                return
+            self.inline(child, self.wrap(dst, own - formats), formats | own)
+        elif tag == q(TEXT, "a"):
+            href = child.get(q(XLINK, "href")) or ""
+            if href.startswith("#"):
+                href = "#" + bookmark_id(href[1:])
+            a = lxml_html.Element("a", href=href) if href and not href.lower().startswith("javascript:") \
+                else lxml_html.Element("span")
+            dst.append(a)
+            self.inline(child, a, formats)
+        elif tag in (q(TEXT, "bookmark"), q(TEXT, "bookmark-start"), q(TEXT, "reference-mark"),
+                     q(TEXT, "reference-mark-start")):
+            name = child.get(q(TEXT, "name"))
+            if name:
+                dst.append(lxml_html.Element("a", id=bookmark_id(name)))
+        elif tag == q(TEXT, "note"):
+            number = len(self.notes) + 1
+            a = lxml_html.Element("a", href=f"#odtnote{number}")
+            a.set(f"{{{EPUB_NS}}}type", "noteref")
+            a.text = str(number)
+            dst.append(a)
+            paragraphs = []
+            self.notes.append((number, paragraphs))
+            body = child.find(q(TEXT, "note-body"))
+            if body is not None:
+                self.blocks(body, paragraphs, in_note=True)
+        elif tag == q(DRAW, "frame"):
+            self.frame(child, dst, formats)
+        elif tag == q(DRAW, "a"):
+            for inner in child:
+                self.inline_child(inner, dst, formats)
+        elif tag in (q(TEXT, "sequence"), q(TEXT, "date"), q(TEXT, "time"), q(TEXT, "chapter"),
+                     q(TEXT, "title"), q(TEXT, "author-name"), q(TEXT, "bookmark-ref"), q(TEXT, "sequence-ref"),
+                     q(TEXT, "reference-ref"), q(TEXT, "note-ref"), q(TEXT, "user-defined"), q(TEXT, "meta"),
+                     q(TEXT, "variable-get"), q(TEXT, "variable-set"), q(TEXT, "user-field-get"),
+                     q(TEXT, "expression"), q(TEXT, "text-input"), q(TEXT, "drop-down"), q(TEXT, "hidden-text"),
+                     q(TEXT, "ruby"), q(TEXT, "ruby-base"), q(TEXT, "subject"), q(TEXT, "description"),
+                     q(TEXT, "initial-creator"), q(TEXT, "creator"), q(TEXT, "keywords")):
+            if tag == q(TEXT, "hidden-text"):
+                return
+            self.inline(child, dst, formats)  # a field: its text as shown
+        elif tag.rsplit("}", 1)[-1] in SKIPPED:
+            return
+
+    def wrap(self, dst, formats):
+        """dst, or the innermost of new bold, italic... elements put into it for formats."""
+        tags = {"b": "strong", "i": "em", "u": "u", "s": "s", "sup": "sup", "sub": "sub"}
+        for key in ("b", "i", "u", "s", "sup", "sub"):
+            if key in formats:
+                el = lxml_html.Element(tags[key])
+                dst.append(el)
+                dst = el
+        return dst
+
+    @staticmethod
+    def add_text(dst, value):
+        if not value:
+            return
+        value = re.sub(r"[\r\n\t]+", " ", value)  # line breaks in the XML file itself are no text
+        if len(dst):
+            dst[-1].tail = (dst[-1].tail or "") + value
+        else:
+            dst.text = (dst.text or "") + value
+
+    def frame(self, frame, dst, formats):
+        image = frame.find(q(DRAW, "image"))
+        box = frame.find(q(DRAW, "text-box"))
+        if image is not None:
+            href = (image.get(q(XLINK, "href")) or "").lstrip("./")
+            name = self.picture(href)
+            if name is None:
+                binary = image.find(q(OFFICE, "binary-data"))  # a picture inside a flat .fodt file
+                if binary is not None and binary.text:
+                    import base64
+                    try:
+                        name = self.pictures.add(base64.b64decode(binary.text), "picture")
+                    except ValueError:
+                        name = None
+            if name is not None:
+                dst.append(lxml_html.Element("img", src=name, alt=""))
+            elif href:
+                self.other_pictures += 1
+        elif box is not None:  # a text box: its text, in the paragraph
+            for p in box:
+                if p.tag in (q(TEXT, "p"), q(TEXT, "h")):
+                    if len(dst) or (dst.text or "").strip():
+                        dst.append(lxml_html.Element("br"))
+                    self.inline(p, dst, formats)
+                elif p.tag == q(DRAW, "frame"):
+                    self.frame(p, dst, formats)
+
+    def picture(self, href):
+        if not href or re.match(r"^[a-z][a-z0-9+.-]*:", href, re.I):
+            return None  # a picture outside the file, which is not fetched
+        if href in self.picture_names:
+            return self.picture_names[href]
+        name = None
+        try:
+            info = self.zf.getinfo(href)
+        except KeyError:
+            info = None
+        if info is not None and info.file_size <= MAX_PART_SIZE:
+            name = self.pictures.add(self.zf.read(info), Path(href).name)
+        self.picture_names[href] = name
+        return name
+
+    # ---------- blocks ----------
+    def paragraph(self, el):
+        kind = self.kind(el)
+        name = el.get(q(TEXT, "style-name"))
+        tag = {"h": f"h{kind[1]}" if kind[0] == "h" else "p", "title": "h1"}.get(kind[0], "p")
+        out = lxml_html.Element(tag)
+        if kind[0] == "title":
+            out.set("class", "book-title")
+        own = self.text_format("paragraph", name) - {"hidden"}
+        if kind[0] in ("h", "title"):
+            own -= {"b"}
+        inner = self.wrap(out, own)
+        self.inline(el, inner, own)
+        align = self.prop("paragraph", name, "align")
+        if align in ("center", "end", "right", "justify") and kind[0] == "p":
+            out.set("style", "text-align: " + {"end": "right"}.get(align, align))
+        return kind, out
+
+    def blocks(self, container, out, in_note=False, quote=None):
+        """Read the paragraphs, headings, lists and tables in container into the list out."""
+        for el in container:
+            tag = el.tag
+            if tag in (q(TEXT, "p"), q(TEXT, "h")):
+                kind, p = self.paragraph(el)
+                if not text_or_picture(p):
+                    if not in_note:
+                        quote = None
+                    continue
+                if in_note and p.tag != "p":
+                    p.tag = "p"
+                    p.attrib.pop("class", None)
+                if kind[0] == "quote" and not in_note:
+                    if quote is None:
+                        quote = lxml_html.Element("blockquote")
+                        out.append(quote)
+                    quote.append(p)
+                    continue
+                quote = None
+                if kind[0] == "subtitle" and not in_note:
+                    p.set("class", "subtitle")
+                out.append(p)
+            elif tag == q(TEXT, "list"):
+                quote = None
+                lst = self.list(el, 1, el.get(q(TEXT, "style-name")))
+                if lst is not None:
+                    out.append(lst)
+            elif tag == q(TABLE, "table"):
+                quote = None
+                table = self.table(el, in_note)
+                if in_note:
+                    out.extend(table)
+                elif table is not None:
+                    out.append(table)
+            elif tag in (q(TEXT, "section"), q(TEXT, "index-body"), q(OFFICE, "text"), q(TEXT, "list-item"),
+                         q(TEXT, "list-header")):
+                self.blocks(el, out, in_note)
+            elif tag.rsplit("}", 1)[-1] in SKIPPED:
+                continue
+            elif tag == q(DRAW, "frame"):  # a picture anchored to the page or the paragraph
+                p = lxml_html.Element("p")
+                self.frame(el, p, set())
+                if text_or_picture(p):
+                    out.append(p)
+
+    def list(self, el, level, style):
+        self.depth += 1
+        try:
+            if self.depth > MAX_DEPTH:
+                raise RecursionError
+            style = el.get(q(TEXT, "style-name")) or style
+            numbered = self.list_styles.get(style, {}).get(level, False)
+            lst = lxml_html.Element("ol" if numbered else "ul")
+            for item in el:
+                if item.tag not in (q(TEXT, "list-item"), q(TEXT, "list-header")):
+                    continue
+                li = lxml_html.Element("li")
+                for part in item:
+                    if part.tag in (q(TEXT, "p"), q(TEXT, "h")):
+                        _, p = self.paragraph(part)
+                        if text_or_picture(p):
+                            if len(li) or (li.text or "").strip():
+                                li.append(lxml_html.Element("br"))
+                            move_into(p, li)
+                    elif part.tag == q(TEXT, "list"):
+                        inner = self.list(part, level + 1, style)
+                        if inner is not None:
+                            li.append(inner)
+                if len(li) or (li.text or "").strip():
+                    lst.append(li)
+            return lst if len(lst) else None
+        finally:
+            self.depth -= 1
+
+    def table(self, el, in_note=False):
+        """An HTML table; in a note (FB2 notes hold no tables) the paragraphs of its cells."""
+        rows = []
+        for part in el.iter(q(TABLE, "table-row")):
+            if next((a for a in part.iterancestors(q(TABLE, "table"))), None) is not el:
+                continue  # a row of a table inside a cell
+            rows.append(part)
+        table = lxml_html.Element("table")
+        paragraphs = []
+        for row in rows:
+            try:
+                repeat = max(1, min(int(row.get(q(TABLE, "number-rows-repeated"), "1")), 100))
+            except ValueError:
+                repeat = 1
+            for _ in range(repeat):
+                tr = lxml_html.Element("tr")
+                for cell in row:
+                    if cell.tag != q(TABLE, "table-cell"):
+                        continue
+                    td = lxml_html.Element("td")
+                    for key, attr in (("number-columns-spanned", "colspan"), ("number-rows-spanned", "rowspan")):
+                        value = cell.get(q(TABLE, key))
+                        if value and value.isdigit() and int(value) > 1:
+                            td.set(attr, str(min(int(value), 63)))
+                    content = []
+                    self.blocks(cell, content, in_note=True)
+                    if in_note:
+                        paragraphs.extend(content)
+                        continue
+                    for p in content:
+                        td.append(p)
+                    tr.append(td)
+                table.append(tr)  # a row without cells of its own is left out later, and the spans adjusted
+        if in_note:
+            return paragraphs
+        return table if len(table) else None
+
+    # ---------- the result ----------
+    def body(self, root, src):
+        body = lxml_html.Element("body")
+        text = root.find(f"{q(OFFICE, 'body')}/{q(OFFICE, 'text')}")
+        if text is None:
+            raise DocumentError(f"{src} has no text to convert.")
+        self.blocks(text, body)
+        for number, paragraphs in self.notes:
+            aside = lxml_html.Element("aside", id=f"odtnote{number}")
+            aside.set(f"{{{EPUB_NS}}}type", "footnote")
+            for p in paragraphs:
+                aside.append(p)
+            if not len(aside):
+                aside.append(lxml_html.Element("p"))
+                aside[0].text = " "
+            body.append(aside)
+        return body
+
+
+def text_position(value):
+    """"sup", "sub" or None for an ODF text position such as "super 58%", "-33% 58%" or "0% 100%"."""
+    word = value.split()[0] if value.split() else ""
+    if word in ("super", "sub"):
+        return "sup" if word == "super" else "sub"
+    try:
+        shift = float(word.rstrip("%"))
+    except ValueError:
+        return None
+    return "sup" if shift > 0 else "sub" if shift < 0 else None
+
+
+def bookmark_id(name):
+    """A bookmark name as an HTML id (no spaces or other odd signs)."""
+    return "odt-" + re.sub(r"[^A-Za-z0-9_.-]", lambda m: f"_{ord(m.group()):x}_", name)
+
+
+def text_or_picture(el):
+    return bool(el.text_content().strip()) or el.find(".//img") is not None
+
+
+def move_into(p, li):
+    """Move the content of the paragraph p to the end of the list item li."""
+    if p.text:
+        Reader.add_text(li, p.text)
+    for child in list(p):
+        li.append(child)
+
+
+def safe_zip(zf, src):
+    """Refuse a file that would unpack to far more than it holds (a zip bomb)."""
+    total = 0
+    for info in zf.infolist():
+        total += info.file_size
+        if info.file_size > MAX_PART_SIZE or total > MAX_TOTAL_SIZE or \
+                info.file_size > 1024 * 1024 and info.file_size > MAX_RATIO * max(1, info.compress_size):
+            raise DocumentError(f"{src} unpacks to far more than its size, so it was refused for safety.")
+
+
+def xml(zf, name, src):
+    parser = etree.XMLParser(resolve_entities=False, no_network=True, huge_tree=True, load_dtd=False)
+    try:
+        data = zf.read(name)
+    except KeyError:
+        return None
+    if b"<!ENTITY" in data[:4096]:
+        raise DocumentError(f"{src} declares XML entities, which ODT files never use; refused for safety.")
+    return etree.fromstring(data, parser)
+
+
+def details(meta):
+    info = {"title": "", "authors": [], "language": "", "description": "", "subjects": []}
+    if meta is None:
+        return info
+    office_meta = meta.find(q(OFFICE, "meta"))
+    if office_meta is None:
+        return info
+
+    def text(ns, name):
+        el = office_meta.find(q(ns, name))
+        return " ".join((el.text or "").split()) if el is not None else ""
+    info["title"] = text(DC, "title")
+    author = text(META, "initial-creator")
+    info["authors"] = [a.strip() for a in re.split(r"[;,]", author) if a.strip()]
+    info["language"] = text(DC, "language").split("-")[0].lower()
+    info["description"] = text(DC, "description")
+    if info["description"] == "generated by python-docx":  # python-docx's placeholder, kept by LibreOffice
+        info["description"] = ""
+    words = [" ".join((k.text or "").split()) for k in office_meta.iter(q(META, "keyword"))]
+    info["subjects"] = [w for w in words if w][:20]
+    return info
+
+
+def odt_book(src, version="", labels=None, data=None):
+    """(FB2 root, warnings) for the ODT file src; data, if given, is the file's bytes as a file object
+    (for a file inside a zip archive)."""
+    try:
+        zf = zipfile.ZipFile(data if data is not None else src)
+    except zipfile.BadZipFile as exc:
+        if data is None and Path(src).read_bytes()[:5] == b"<?xml":
+            raise DocumentError(f"{src} is a flat OpenDocument file (.fodt); save it as .odt to convert it.") from exc
+        raise DocumentError(f"{src} is not a valid ODT file: it is damaged or not an OpenDocument file.") from exc
+    with zf:
+        safe_zip(zf, src)
+        try:
+            mimetype = zf.read("mimetype").decode("ascii", "replace").strip()
+        except KeyError:
+            mimetype = ""
+        if mimetype and mimetype not in MIMETYPES:
+            kind = mimetype.rsplit(".", 1)[-1]
+            raise DocumentError(f"{src} is not a text document but an OpenDocument {kind} file, "
+                                f"which cannot be converted.")
+        try:
+            content = xml(zf, "content.xml", src)
+            styles = xml(zf, "styles.xml", src)
+            meta = xml(zf, "meta.xml", src)
+        except etree.XMLSyntaxError as exc:
+            raise DocumentError(f"{src} is not a valid ODT file: {exc}") from exc
+        if content is None:
+            raise DocumentError(f"{src} is not a valid ODT file: it has no text part.")
+        pictures = Pictures()
+        reader = Reader(zf, pictures)
+        if styles is not None:
+            reader.read_styles(styles)
+        reader.read_styles(content)
+        body = reader.body(content, src)
+    info = details(meta)
+    if not info["language"]:
+        lang = max(reader.lang_counts, key=reader.lang_counts.get) if reader.lang_counts else reader.default_lang
+        info["language"] = (lang or "").split("-")[0]
+    first = next((el for el in body if isinstance(el.tag, str)), None)
+    if first is not None and first.tag == "h1" and "book-title" in (first.get("class") or ""):
+        # The title paragraph, with the authors' names centred under it (as this program writes them).
+        nxt = first.getnext()
+        if nxt is not None and nxt.tag == "p" and "center" in (nxt.get("style") or "") and \
+                looks_like_names(" ".join(nxt.text_content().split())):
+            if not info["authors"]:
+                info["authors"] = split_names(" ".join(nxt.text_content().split()))
+            body.remove(nxt)
+    tidy(body, info, pictures, Path(src).stem)
+    for el in body.iter("h1"):
+        el.attrib.pop("class", None)
+    if not body.text_content().strip() and not pictures.files:
+        raise DocumentError(f"{src} has no text to convert.")
+    if reader.other_pictures:
+        pictures.other += reader.other_pictures
+    return page_book(src, body, info, pictures, version, labels, "ODT file")

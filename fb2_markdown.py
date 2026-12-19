@@ -7,6 +7,7 @@ files into a folder next to the .md file, named like it with "_files" added, and
 to them.
 """
 import re
+from html import escape as html_escape
 from pathlib import Path
 
 from fb2_epub import EpubWriter, span_attr
@@ -14,6 +15,8 @@ from fb2_to_docx import INFO_LABELS, TOC_LABELS, book_info, clean, find, full_na
 
 NOTE_HEADINGS = {"ru": "Примечания", "uk": "Примітки", "be": "Заўвагі"}
 INLINE = {"strong": "**", "emphasis": "*", "strikethrough": "~~"}
+HTML_INLINE = {"strong": "strong", "emphasis": "em", "strikethrough": "del", "code": "code", "sup": "sup",
+               "sub": "sub"}
 WEB_LINK = re.compile(r"^(https?://|ftp://|mailto:)", re.I)
 SPECIAL = re.compile(r"([\\`*_\[\]<>|~])")
 LINE_START = re.compile(r"^(\s*)([#>+=-]|\d+[.)])(?=\s|$)")
@@ -97,6 +100,32 @@ class MarkdownWriter:
             else:
                 parts.append(self.inline(child))
             parts.append(escape(clean(child.tail or "")))
+        return "".join(parts)
+
+    def html_inline(self, el):
+        """The text of el in HTML, for the cells of an HTML table, where Markdown marks do not work."""
+        parts = [html_escape(clean(el.text or ""), quote=False)]
+        for child in el:
+            tag = local(child.tag)
+            if tag == "image":
+                name = self.pictures.picture(child)
+                if name:
+                    alt = next((v for k, v in child.attrib.items() if local(k) == "alt"), "")
+                    parts.append(f'<img src="{html_escape(self.folder + "/" + name.split("/")[-1])}" '
+                                 f'alt="{html_escape(clean(alt))}">')
+            elif tag == "a":
+                href = next((v for k, v in child.attrib.items() if local(k) == "href"), "") or ""
+                if href.startswith("#") and href[1:] in self.notes:
+                    parts.append(f"<sup>{self.notes[href[1:]]}</sup>")
+                elif WEB_LINK.match(href) and not re.search(r"[\s<>]", href):
+                    parts.append(f'<a href="{html_escape(href)}">{self.html_inline(child)}</a>')
+                else:
+                    parts.append(self.html_inline(child))
+            elif tag in HTML_INLINE:
+                parts.append(f"<{HTML_INLINE[tag]}>{self.html_inline(child)}</{HTML_INLINE[tag]}>")
+            else:
+                parts.append(self.html_inline(child))
+            parts.append(html_escape(clean(child.tail or ""), quote=False))
         return "".join(parts)
 
     def link(self, el):
@@ -186,12 +215,16 @@ class MarkdownWriter:
         rows = [r for r in rows if r]
         if not rows:
             return
-        if any(span_attr(c, "colspan") or span_attr(c, "rowspan") for r in rows for c in r):
-            # Markdown tables cannot join cells; an HTML table can, and Markdown allows it.
+        header = all(local(c.tag) == "th" for c in rows[0]) and \
+            not any(local(c.tag) == "th" for r in rows[1:] for c in r)
+        if not header or any(span_attr(c, "colspan") or span_attr(c, "rowspan") for r in rows for c in r):
+            # A Markdown table always has one header row and cannot join cells; an HTML table can do
+            # both, and Markdown allows it. Markdown marks do not work inside it, so its cells are
+            # written in HTML.
             html = ["<table>"]
             for r in rows:
                 cells = "".join(f"<{local(c.tag)}{span_attr(c, 'colspan')}{span_attr(c, 'rowspan')}>"
-                                f"{self.inline(c).strip()}</{local(c.tag)}>" for c in r)
+                                f"{self.html_inline(c).strip()}</{local(c.tag)}>" for c in r)
                 html.append(f"<tr>{cells}</tr>")
             html.append("</table>")
             self.add(html, prefix)

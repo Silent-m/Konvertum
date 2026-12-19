@@ -42,18 +42,18 @@ from docx.oxml.ns import nsdecls, qn
 from docx.shared import Cm, Inches, RGBColor
 from docx.text.paragraph import Paragraph
 
-__version__ = "0.17.0"
-FORMATS = ("docx", "rtf", "pdf", "epub", "txt", "html", "md")
+__version__ = "0.18.0"
+FORMATS = ("docx", "odt", "rtf", "pdf", "epub", "txt", "html", "md")
 # What an EPUB book can become: an FB2 book (the first choice) or the formats an FB2 book can become.
-EPUB_FORMATS = ("fb2", "docx", "rtf", "pdf", "txt", "html", "md")
-KINDLE_FORMATS = ("fb2", "docx", "rtf", "pdf", "epub", "txt", "html", "md")
+EPUB_FORMATS = ("fb2", "docx", "odt", "rtf", "pdf", "txt", "html", "md")
+KINDLE_FORMATS = ("fb2", "docx", "odt", "rtf", "pdf", "epub", "txt", "html", "md")
 KINDLE_SUFFIXES = (".mobi", ".prc", ".azw", ".azw3")
 ALL_FORMATS = KINDLE_FORMATS  # every format the program writes
 # Other files that are read into an FB2 book: web pages, Markdown, plain text and RTF.
 DOCUMENT_KINDS = {".html": "html", ".htm": "html", ".xhtml": "html", ".md": "md", ".markdown": "md",
-                  ".txt": "txt", ".rtf": "rtf", ".cbz": "cbz"}
+                  ".txt": "txt", ".rtf": "rtf", ".cbz": "cbz", ".odt": "odt"}
 DOCUMENT_NAMES = {"cbz": "comic book", "html": "web page", "md": "Markdown file", "txt": "text file",
-                  "rtf": "RTF file", "word": "Word file", "epub": "EPUB book", "kindle": "Kindle book"}
+                  "rtf": "RTF file", "odt": "ODT file", "word": "Word file", "epub": "EPUB book", "kindle": "Kindle book"}
 TEXT_ENCODINGS = ("utf-8", "utf-8-bom", "windows-1251", "koi8-r", "utf-16")  # for .txt output
 EPUB_MAKERS = ("libreoffice", "builtin")
 EPUB_SPACINGS = ("standard", "1.5", "double", "reader")  # line spacing of the program's own EPUB
@@ -747,8 +747,8 @@ class Converter:
                    for a in details["authors"]]
         authors = [a for a in authors if a]
 
-        self.doc.core_properties.title = book_title
-        self.doc.core_properties.author = ", ".join(authors)
+        self.doc.core_properties.title = core_text(book_title)
+        self.doc.core_properties.author = core_text(", ".join(authors))
         lang_el = find(info, "lang")
         self.setup_page(word_lang(lang_el.text if lang_el is not None else None))
 
@@ -816,10 +816,10 @@ class Converter:
                 self.new_par()
             self.block(annotation, 0, headings=False)
         if annotation is not None:  # Windows Explorer shows it as the file's comments
-            self.doc.core_properties.comments = " ".join(
-                plain_text(p) for p in annotation.iter() if local(p.tag) in ("p", "v"))[:2000]
+            self.doc.core_properties.comments = core_text(" ".join(
+                plain_text(p) for p in annotation.iter() if local(p.tag) in ("p", "v")))
         if details["sequences"]:
-            self.doc.core_properties.subject = lines[0][1]
+            self.doc.core_properties.subject = core_text(lines[0][1])
         self.page_break()
 
     # ---------- fonts ----------
@@ -854,6 +854,17 @@ class Converter:
                     except ValueError:
                         return None
         return None
+
+
+def core_text(text):
+    """text for a document property (title, author, comments...), which Word files hold up to 255
+    characters long; a longer text is cut at a space and ends in "…"."""
+    if len(text) <= 255:
+        return text
+    cut = text[:254]
+    if " " in cut[200:]:
+        cut = cut[:cut.rindex(" ")]
+    return cut.rstrip() + "…"
 
 
 def thumbnail_jpeg(data):
@@ -1072,6 +1083,53 @@ def parse_fb2(raw, report=None):
         return root
 
 
+CELL_BLOCKS = {"p", "v", "subtitle", "title", "text-author", "date", "table", "tr", "td", "th", "poem", "stanza",
+               "cite", "epigraph", "section", "annotation", "empty-line"}
+
+
+def flatten_cells(root):
+    """An FB2 table cell holds only text, pictures and inline marks. Some books put paragraphs or even
+    whole tables into a cell; their text is kept as the cell's text, in order, with a space between
+    the parts, so every format shows the same thing. Books without such cells are not changed."""
+    for cell in [el for el in root.iter() if local(el.tag) in ("td", "th")]:
+        changed = False
+        while True:
+            block = next((el for el in cell.iter() if el is not cell and local(el.tag) in CELL_BLOCKS), None)
+            if block is None:
+                break
+            unwrap(cell, block)
+            changed = True
+        if changed:  # no space at the very start or end of the cell
+            cell.text = (cell.text or "").lstrip() or None
+            if len(cell):
+                cell[-1].tail = (cell[-1].tail or "").rstrip() or None
+            elif cell.text:
+                cell.text = cell.text.rstrip()
+
+
+def unwrap(top, el):
+    """Replace el, somewhere inside top, by its own content, with a space before and after it."""
+    parent = next(p for p in top.iter() if el in list(p))
+    index = list(parent).index(el)
+    text = " " + (el.text or "")
+    if index:
+        prev = parent[index - 1]
+        prev.tail = (prev.tail or "") + text
+    else:
+        parent.text = (parent.text or "") + text
+    children = list(el)
+    tail = " " + (el.tail or "")
+    parent.remove(el)
+    for offset, child in enumerate(children):
+        parent.insert(index + offset, child)
+    if children:
+        children[-1].tail = (children[-1].tail or "") + tail
+    elif index:
+        parent[index - 1].tail = (parent[index - 1].tail or "") + tail
+    else:
+        parent.text = (parent.text or "") + tail
+
+
 def is_word(src):
     """True for a Word file, which is read into an FB2 book."""
     return Path(src).suffix.lower() in (".docx", ".doc")
@@ -1175,7 +1233,7 @@ def default_output(src, fmt=None):
     """Output path next to src, without the .fb2/.zip (or .docx, .epub, .mobi...) extensions."""
     src = Path(src)
     fmt = output_format(src, fmt)
-    return src.with_name(re.sub(r"(\.fb2|\.epub|\.mobi|\.prc|\.azw3?|\.html?|\.xhtml|\.md|\.markdown|\.txt|\.rtf|\.cbz)?"
+    return src.with_name(re.sub(r"(\.fb2|\.epub|\.mobi|\.prc|\.azw3?|\.html?|\.xhtml|\.md|\.markdown|\.txt|\.rtf|\.cbz|\.odt)?"
                                 r"(\.zip)?$|\.docx?$", "", src.name,
                                 count=1, flags=re.I)
                          + "." + fmt)
@@ -1205,7 +1263,9 @@ def find_soffice():
 def load_book(src, report=None):
     """Read and parse src (.fb2 or .fb2.zip); return the XML root."""
     try:
-        return parse_fb2(read_fb2(src), report)
+        root = parse_fb2(read_fb2(src), report)
+        flatten_cells(root)
+        return root
     except (OSError, KeyError, EOFError, zipfile.BadZipFile, zlib.error,
             RuntimeError) as exc:  # RuntimeError: encrypted zip; zlib.error, EOFError: damaged zip
         raise ConversionError(f"Cannot read {src}: {exc}") from exc
@@ -1298,6 +1358,8 @@ def document_book(src):
         from txt_to_fb2 import txt_book as read
     elif kind == "rtf":
         from rtf_to_fb2 import rtf_book as read
+    elif kind == "odt":
+        from odt_to_fb2 import odt_book as read
     else:
         read = markdown_book if kind == "md" else html_book
     try:
@@ -1358,18 +1420,12 @@ def convert_file(src, out, footnotes=True, toc=True, report=None, options=None, 
     IN_PROGRESS.add(part)
     try:
         write_result(src, part, options, report, root, final=out)
-        try:
-            os.replace(part, out)
-        except PermissionError:
-            # Windows cannot replace a file that another program holds open (it can still be
-            # written into, as earlier versions did); the new result is complete, so copy it in.
-            shutil.copyfile(part, out)
-        if part_files.is_dir():
-            # Pictures of the same name in an earlier result's folder are replaced; other files stay.
-            target = out.with_name(out.stem + "_files")
-            target.mkdir(exist_ok=True)
-            for picture in part_files.iterdir():
-                os.replace(picture, target / picture.name)
+        while True:
+            try:
+                put_in_place(part, out, part_files)
+                break
+            except Cancelled:
+                continue  # Cancel came while the finished result was being put in place: that is completed first
     except MemoryError as exc:
         raise ConversionError(f"{src} is too large to convert: the computer ran out of memory.") from exc
     finally:
@@ -1379,6 +1435,43 @@ def convert_file(src, out, footnotes=True, toc=True, report=None, options=None, 
 
 
 IN_PROGRESS = set()  # temporary names of results being written, for clearing up after Cancel
+
+
+def put_in_place(part, out, part_files):
+    """Give the finished result part, and the pictures of a Markdown file in part_files, their real
+    names. The pictures come first, so the Markdown file never points to pictures that are not there
+    yet. Every step can be done again, so an interrupted run is finished by running it again."""
+    if part_files.is_dir():
+        # Pictures of the same name in an earlier result's folder are replaced; other files stay.
+        target = out.with_name(out.stem + "_files")
+        target.mkdir(exist_ok=True)
+        for picture in list(part_files.iterdir()):
+            os.replace(picture, target / picture.name)
+    if part.exists():
+        try:
+            os.replace(part, out)
+        except PermissionError:
+            # Windows cannot replace a file that another program holds open (it can still be
+            # written into, as earlier versions did); the new result is complete, so copy it in.
+            copy_over(part, out)
+
+
+def copy_over(part, out):
+    """Copy part into the existing file out. If the copy fails half way, out gets its earlier
+    contents back from a copy made first, so it is never left cut off."""
+    backup = out.with_name(f"~{secrets.token_hex(4)}.old{out.suffix}")
+    shutil.copyfile(out, backup)  # should this fail, out is still untouched
+    try:
+        shutil.copyfile(part, out)
+    except BaseException:
+        try:
+            shutil.copyfile(backup, out)
+        except OSError:
+            raise ConversionError(f"{out} could not be replaced, and its earlier contents could not be put back; "
+                                  f"they are kept in {backup}") from None
+        backup.unlink()
+        raise
+    backup.unlink()
 
 
 def remove_part(part):
@@ -1418,8 +1511,8 @@ def write_result(src, out, options, report, root, final=None):
             write_fb2(root, out)
             return out
     if fmt not in FORMATS:
-        raise ConversionError(f"Unsupported output format {out.suffix!r}; use .docx, .rtf, .pdf, .epub, .txt, "
-                              ".html or .md")
+        raise ConversionError(f"Unsupported output format {out.suffix!r}; use .docx, .odt, .rtf, .pdf, .epub, "
+                              ".txt, .html or .md")
     if root is None:
         root = load_book(src, report)
     if (fmt in ("txt", "html", "md") or (fmt == "epub" and options.epub_maker == "builtin")
@@ -1463,6 +1556,10 @@ def write_result(src, out, options, report, root, final=None):
     out.parent.mkdir(parents=True, exist_ok=True)
     if fmt == "docx":
         doc.save(out)
+        return out
+    if fmt == "odt":
+        from fb2_odt import write_odt
+        write_odt(doc, out, __version__)
         return out
     if fmt == "rtf" and options.rtf_maker == "builtin":
         from fb2_rtf import write_rtf
@@ -1521,13 +1618,21 @@ RESERVED_NAMES = re.compile(r"^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$", re.
 MAX_NAME_PART = 100
 
 
-def find_books(paths):
-    """The book files among paths; folders are searched, with their subfolders."""
+# Every kind of file the program reads, for searching folders when every kind is asked for.
+READABLE_SUFFIXES = BOOK_SUFFIXES + (".docx", ".epub") + KINDLE_SUFFIXES + tuple(DOCUMENT_KINDS)
+TEMPORARY_NAME = re.compile(r"^~\$|^~[0-9a-f]{8}\.part\.")  # Word's lock files, this program's unfinished results
+
+
+def find_books(paths, every_kind=False):
+    """The book files among paths; folders are searched, with their subfolders. In folders, only FB2
+    books (.fb2, .zip) are found, or, with every_kind, every kind of file the program reads."""
+    suffixes = READABLE_SUFFIXES if every_kind else BOOK_SUFFIXES
     books = []
     for path in map(Path, paths):
         if path.is_dir():
             found = sorted(p for p in path.rglob("*")
-                           if p.is_file() and p.suffix.lower() in BOOK_SUFFIXES)
+                           if p.is_file() and p.suffix.lower() in suffixes
+                           and not (every_kind and TEMPORARY_NAME.match(p.name)))
         else:
             found = [path]
         for book in found:  # a zip archive with several books counts like a folder
@@ -1644,16 +1749,16 @@ def levels(text):
 
 def main():
     ap = argparse.ArgumentParser(
-        description="Convert FB2 books to DOCX, RTF, PDF, EPUB, TXT, HTML or Markdown, and Word (.docx) files, "
-                    "EPUB and Kindle (.mobi, .prc, .azw, .azw3) books, web pages (.html), Markdown (.md), "
-                    "plain text (.txt) and RTF files to FB2 or, through FB2, to the other formats",
+        description="Convert FB2 books to DOCX, ODT, RTF, PDF, EPUB, TXT, HTML or Markdown, and Word (.docx) "
+                    "files, EPUB and Kindle (.mobi, .prc, .azw, .azw3) books, ODT files, web pages (.html), "
+                    "Markdown (.md), plain text (.txt) and RTF files to FB2 or, through FB2, to the other formats",
         epilog="One book: fb2_to_docx.py book.fb2 [output.docx]. Many books: give several files "
                "or folders, and optionally -o FOLDER and --names PATTERN.")
     ap.add_argument("input", nargs="+",
-                    help="input .fb2 or .fb2.zip file(s) or folder(s), .docx file(s), .epub book(s), Kindle "
-                         "book(s) (.mobi, .prc, .azw, .azw3), web pages (.html, .htm), Markdown (.md), plain "
-                         "text (.txt), RTF (.rtf) or comic book (.cbz) files; "
-                         "for one book, an output file may follow, whose extension (.docx, .rtf, .pdf, .epub, "
+                    help="input .fb2 or .fb2.zip file(s) or folder(s), Word (.docx) file(s), .epub book(s), "
+                         "Kindle book(s) (.mobi, .prc, .azw, .azw3), ODT (.odt) files, web pages (.html, .htm), "
+                         "Markdown (.md), plain text (.txt), RTF (.rtf) or comic book (.cbz) files; "
+                         "for one book, an output file may follow, whose extension (.docx, .odt, .rtf, .pdf, .epub, "
                          ".txt, .html, .md or .fb2) sets the format")
     ap.add_argument("-f", "--format", choices=FORMATS + ("fb2",), default=None,
                     help="output format when no output file is given (default: docx for FB2 books, fb2 for all "
@@ -1665,6 +1770,8 @@ def main():
                          + ", ".join("{" + f + "}" for f in NAME_FIELDS) + " (default: {file})")
     ap.add_argument("--skip-existing", action="store_true",
                     help="when converting many books, keep results that already exist")
+    ap.add_argument("--all-kinds", action="store_true",
+                    help="in folders, convert every kind of file this program reads, not only FB2 books")
     ap.add_argument("--no-toc", action="store_true", help="do not add a table of contents")
     ap.add_argument("--toc-levels", choices=("1", "2", "3", "all"), default="3",
                     help="heading levels listed in the table of contents (default: 3)")
@@ -1734,9 +1841,10 @@ def main():
         print(f"Saved {out}")
         return
 
-    books = find_books(inputs)
+    books = find_books(inputs, every_kind=args.all_kinds)
     if not books:
-        sys.exit("Error: no .fb2 or .zip files found.")
+        sys.exit("Error: no files that this program reads were found." if args.all_kinds
+                 else "Error: no .fb2 or .zip files found.")
     plan = plan_batch(books, args.out_dir, args.format, args.names)
     done, skipped, failed = convert_many(
         plan, options, replace=not args.skip_existing,

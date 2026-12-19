@@ -503,6 +503,7 @@ class Book:
             grid_before = tr.find(f"{w('trPr')}/{w('gridBefore')}")
             if grid_before is not None and grid_before.get(w("val"), "").isdigit():
                 col += int(grid_before.get(w("val")))
+            continued = []  # cells of earlier rows that this row continues
             for tc in tr.iterfind(w("tc")):
                 pr = tc.find(w("tcPr"))
                 span = pr.find(w("gridSpan")) if pr is not None else None
@@ -511,6 +512,7 @@ class Book:
                 if merge is not None and merge.get(w("val"), "continue") == "continue" and col in spans:
                     spans[col][1] += 1
                     spans[col][0].set("rowspan", str(spans[col][1]))
+                    continued.append(spans[col])
                     col += span
                     continue
                 cell = etree.SubElement(row, fb("th" if header else "td"))
@@ -530,7 +532,15 @@ class Book:
                     spans.pop(col, None)
                 col += span
             if not len(row):
+                # Every cell of the row continues a cell above it: the row is left out (FB2 has no
+                # empty rows), so those cells span one row less.
                 table.remove(row)
+                for merged in continued:
+                    merged[1] -= 1
+                    if merged[1] > 1:
+                        merged[0].set("rowspan", str(merged[1]))
+                    else:
+                        merged[0].attrib.pop("rowspan", None)
         return table if len(table) else None
 
     # ---------- the book ----------

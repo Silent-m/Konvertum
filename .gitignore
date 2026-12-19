@@ -31,6 +31,9 @@ books/
 *.pdf
 *.epub
 ~$*.docx
+*.odt
+# ...except the small test document the tests need
+!tests/libreoffice.odt
 
 # Personal notes
 RESUME.md

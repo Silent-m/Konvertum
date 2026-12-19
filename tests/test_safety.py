@@ -170,3 +170,98 @@ def test_result_is_copied_in_when_it_cannot_be_renamed(tmp_path, monkeypatch):
     m.convert_file(src, out)
     assert "Hello" in out.read_text(encoding="utf-8")
     assert sorted(p.name for p in tmp_path.iterdir()) == ["book.fb2", "book.txt"]
+
+
+def test_failed_copy_puts_the_earlier_result_back(tmp_path, monkeypatch):
+    """When the result can only be copied in and the copy breaks off half way (a full disk), the
+    file that was there keeps its earlier contents and no temporary file is left."""
+    real_copy = m.shutil.copyfile
+
+    def refused(a, b):
+        raise PermissionError("held open by another program")
+
+    def breaks_off(a, b):
+        if ".part" in Path(a).name:
+            Path(b).write_text("half", encoding="utf-8")
+            raise OSError("the disk is full")
+        return real_copy(a, b)
+
+    monkeypatch.setattr(m.os, "replace", refused)
+    monkeypatch.setattr(m.shutil, "copyfile", breaks_off)
+    src = tmp_path / "book.fb2"
+    src.write_text(FB2.format("<p>Hello</p>"), encoding="utf-8")
+    out = tmp_path / "book.txt"
+    out.write_text("an older result", encoding="utf-8")
+    with pytest.raises(OSError):
+        m.convert_file(src, out)
+    assert out.read_text(encoding="utf-8") == "an older result"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["book.fb2", "book.txt"]
+
+
+def test_cancel_while_the_result_is_put_in_place(tmp_path, monkeypatch):
+    """Cancel that comes while the finished result is being given its name: the result is
+    completed and reported as saved, never left half in place."""
+    real_replace = m.os.replace
+    calls = []
+
+    def cancelled_once(a, b):
+        real_replace(a, b)
+        calls.append(b)
+        if len(calls) == 1:
+            raise m.Cancelled
+
+    monkeypatch.setattr(m.os, "replace", cancelled_once)
+    src = tmp_path / "book.fb2"
+    src.write_text(FB2.format("<p>Hello</p>"), encoding="utf-8")
+    out = tmp_path / "book.txt"
+    out.write_text("an older result", encoding="utf-8")
+    assert m.convert_file(src, out) == out
+    assert "Hello" in out.read_text(encoding="utf-8")
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["book.fb2", "book.txt"]
+
+
+def markdown_book(tmp_path, count):
+    from test_fb2_to_docx import png
+    import base64
+    pictures = "".join(f'<image l:href="#p{i}.png"/>' for i in range(count))
+    binaries = "".join(f'<binary id="p{i}.png" content-type="image/png">{base64.b64encode(png(4, 4 + i)).decode()}</binary>'
+                       for i in range(count))
+    src = tmp_path / "book.fb2"
+    src.write_text(FB2.format(f"<p>Hello</p>{pictures}").replace("</FictionBook>", binaries + "</FictionBook>"),
+                   encoding="utf-8")
+    return src
+
+
+def test_cancel_while_markdown_pictures_are_put_in_place(tmp_path, monkeypatch):
+    src = markdown_book(tmp_path, 3)
+    real_replace = m.os.replace
+    calls = []
+
+    def cancelled_once(a, b):
+        real_replace(a, b)
+        calls.append(b)
+        if len(calls) == 1:
+            raise m.Cancelled
+
+    monkeypatch.setattr(m.os, "replace", cancelled_once)
+    out = m.convert_file(src, tmp_path / "book.md")
+    assert sorted(p.name for p in (tmp_path / "book_files").iterdir()) == ["img1.png", "img2.png", "img3.png"]
+    assert "img3.png" in out.read_text(encoding="utf-8")
+    assert not [p for p in tmp_path.iterdir() if p.name.startswith("~")]
+
+
+def test_markdown_file_is_replaced_only_after_its_pictures(tmp_path, monkeypatch):
+    src = markdown_book(tmp_path, 2)
+    out = tmp_path / "book.md"
+    out.write_text("an older result", encoding="utf-8")
+    real_replace = m.os.replace
+
+    def picture_refused(a, b):
+        if Path(b).suffix == ".png":
+            raise OSError("the picture is held open by another program")
+        real_replace(a, b)
+
+    monkeypatch.setattr(m.os, "replace", picture_refused)
+    with pytest.raises(OSError):
+        m.convert_file(src, out)
+    assert out.read_text(encoding="utf-8") == "an older result"

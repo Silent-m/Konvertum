@@ -167,6 +167,20 @@ class Epub:
         if root is None or not any(tag(el) == "body" for el in root.iter()):
             from lxml import html
             root = html.fromstring(data)
+        else:
+            body = next((el for el in root if tag(el) == "body"), None)
+            if body is not None:  # text that a broken tag left outside the body is put back into it
+                ahead = 0  # elements before the body go to its start, in order; those after it, to its end
+                after = False
+                for el in list(root):
+                    if el is body:
+                        after = True
+                    elif isinstance(el.tag, str) and tag(el) != "head":
+                        if after:
+                            body.append(el)
+                        else:
+                            body.insert(ahead, el)
+                            ahead += 1
         self.warnings.append(f'Page "{posixpath.basename(name)}" has errors; it was read as far as possible.')
         return root
 
@@ -878,8 +892,7 @@ class Epub:
                 self.inline(td, out, page)
                 out.finish_cell()
                 rstrip_line(cell)
-            if not len(row):
-                table.remove(row)
+        drop_empty_rows(table)
         return table if len(table) else None
 
     @staticmethod
@@ -1170,3 +1183,24 @@ def epub_book(src, version="", labels=None, data=None):
         raise EpubError(f"{src} is not a valid EPUB book: {exc}") from exc
     strip_unused_ids(root)
     return root, book.warnings
+
+
+def drop_empty_rows(table):
+    """Remove the rows of an FB2 table that have no cells of their own (FB2 has no empty rows),
+    such as a row whose cells all continue the cells above it; those cells then span one row less."""
+    rows = list(table)
+    empty = [i for i, row in enumerate(rows) if not len(row)]
+    if not empty:
+        return
+    for i, row in enumerate(rows):
+        for cell in row:
+            span = cell.get("rowspan", "1")
+            span = int(span) if span.isdigit() else 1
+            gone = sum(1 for j in empty if i < j < i + span)
+            if gone:
+                if span - gone > 1:
+                    cell.set("rowspan", str(span - gone))
+                else:
+                    cell.attrib.pop("rowspan", None)
+    for i in empty:
+        table.remove(rows[i])
