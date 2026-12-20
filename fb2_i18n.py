@@ -130,6 +130,29 @@ RU = {
     "Close": "Закрыть",
     "Restore default settings": "Восстановить настройки по умолчанию",
     "Version {version}, {date}": "Версия {version} от {date} г.",
+    "A free e-book and document converter. It converts books and documents between FB2, EPUB, Kindle, DOCX, ODT, "
+    "RTF, PDF, TXT, HTML and Markdown, keeping their chapters, footnotes, pictures, tables and table of contents. "
+    "It works offline and needs no other program.":
+        "Бесплатный конвертер электронных книг и документов. Переводит книги и документы между форматами FB2, EPUB, "
+        "Kindle, DOCX, ODT, RTF, PDF, TXT, HTML и Markdown, сохраняя главы, сноски, рисунки, таблицы и оглавление. "
+        "Работает без интернета и не требует других программ.",
+    "Check for updates…": "Проверить обновления…",
+    "All the rights belong to their owners": "Все права принадлежат их владельцам",
+    "Checking for updates…": "Проверка обновлений…",
+    "the computer is not connected to the internet, or GitHub cannot be reached":
+        "компьютер не подключён к интернету, или GitHub недоступен",
+    "GitHub did not answer in time": "GitHub не ответил вовремя",
+    "the connection to GitHub could not be checked as secure": "не удалось убедиться, что связь с GitHub безопасна",
+    "GitHub's answer was not understood": "ответ GitHub не удалось понять",
+    "GitHub's answer was too long": "ответ GitHub слишком длинный",
+    "the curl program was not found": "не найдена программа curl",
+    "GitHub did not give the version number; please try again later":
+        "GitHub не сообщил номер версии; попробуйте позже",
+    "GitHub could not be reached to check for updates ({error}). Open the download page in your browser?":
+        "Не удалось связаться с GitHub для проверки обновлений ({error}). Открыть страницу загрузки в браузере?",
+    "Version {latest} is available; you have {version}. Open the download page in your browser?":
+        "Доступна версия {latest}; у вас версия {version}. Открыть страницу загрузки в браузере?",
+    "You have the newest version, {version}.": "У вас самая новая версия — {version}.",
     # other windows and dialogs
     "{title} – Readme": "{title} – Руководство",
     "Cannot open the Readme: {error}": "Не удаётся открыть руководство: {error}",
@@ -170,6 +193,9 @@ RU = {
         "Готово к работе. Файл RTF можно конвертировать в книгу FB2 или EPUB или в файл DOCX, ODT, PDF, TXT, HTML "
         "или Markdown.",
     "ODT files": "Файлы ODT",
+    "Ready. An old Word document can become an FB2 or EPUB book or a DOCX, ODT, RTF, PDF, TXT, HTML or Markdown file.":
+        "Готово к работе. Старый документ Word можно конвертировать в книгу FB2 или EPUB или в файл DOCX, ODT, RTF, "
+        "PDF, TXT, HTML или Markdown.",
     "Ready. An ODT file can become an FB2 or EPUB book or a DOCX, RTF, PDF, TXT, HTML or Markdown file.":
         "Готово к работе. Файл ODT можно конвертировать в книгу FB2 или EPUB или в файл DOCX, RTF, PDF, TXT, HTML "
         "или Markdown.",
@@ -348,7 +374,7 @@ ERRORS = [
      r"\1 при распаковке во много раз больше своего размера, поэтому он отклонён из соображений безопасности."),
     (r"(.+) declares XML entities, which ODT files never use; refused for safety\.",
      r"\1 объявляет сущности XML, которых в файлах ODT не бывает; файл отклонён из соображений безопасности."),
-    (r"(.+) is not a valid (web page|Markdown file|text file|RTF file|ODT file): (.*)",
+    (r"(.+) is not a valid (web page|Markdown file|text file|RTF file|ODT file|old Word document): (.*)",
      lambda m: f"{m.group(1)} — повреждённый {KINDS[m.group(2)].replace('веб-страницу', 'файл веб-страницы')}: "
                f"{m.group(3)}"),
     (r"(.+) has no text to convert\.", r"\1 — в файле нет текста для конвертирования."),
@@ -368,6 +394,17 @@ ERRORS = [
      r"ordinary Word document \(\.docx\) first\.",
      r"\1 сохранён в формате «Strict Open XML», который не читается. Откройте его в Word и сохраните "
      r"как обычный документ Word (.docx)."),
+    (r"(.+) is not an old Word document \(\.doc\)\.", r"\1 — это не старый документ Word (.doc)."),
+    (r"(.+) is not a valid Word document: it is damaged(.*)\.", r"\1 — повреждённый документ Word\2."),
+    (r"(.+) was made by Word 6 or Word 95, which cannot be read\. Open it in Word or LibreOffice and save it "
+     r"as \.docx first\.",
+     r"\1 создан в Word 6 или Word 95, такие файлы не читаются. Откройте его в Word или LibreOffice и "
+     r"сохраните как .docx."),
+    (r"(.+) is protected with a password, so it cannot be read\.", r"\1 защищён паролем, поэтому его нельзя прочитать."),
+    (r"(.+) is a new Word document \(\.docx\) with the wrong name\. Rename it to \.docx and convert it again\.",
+     r"\1 — это новый документ Word (.docx) с неверным расширением. Переименуйте его в .docx и конвертируйте снова."),
+    (r"(\d+) picture\(s\) or drawing\(s\) float beside the text in the Word document, so they were left out\.",
+     r"Рисунков или фигур рядом с текстом в документе Word: \1; они пропущены."),
     (r"Old Word \.doc files cannot be read\. Open the file in Word and save it as \.docx first\.",
      "Старые файлы Word .doc не читаются. Откройте файл в Word и сохраните его как .docx."),
     (r"A chart or shape drawn in Word cannot be converted, so it was left out\.",
@@ -427,7 +464,7 @@ ERRORS = [
 ]
 
 KINDS = {"Word file": "файл Word", "web page": "веб-страницу", "Markdown file": "файл Markdown",
-         "text file": "текстовый файл", "RTF file": "файл RTF", "ODT file": "файл ODT", "comic book": "комикс",
+         "text file": "текстовый файл", "RTF file": "файл RTF", "ODT file": "файл ODT", "old Word document": "старый документ Word", "comic book": "комикс",
          "EPUB book": "книгу EPUB", "Kindle book": "книгу Kindle"}
 
 language = "en"

@@ -1108,4 +1108,8 @@ def docx_book(src, version="", labels=None):
 
 def write_fb2(root, out):
     """Write the FB2 tree root to the file out."""
-    Path(out).write_bytes(etree.tostring(root, xml_declaration=True, encoding="utf-8", pretty_print=True))
+    # Written straight to the file, without first making the whole text in memory (a book with many
+    # pictures is mostly their text form, which would otherwise be held twice).
+    with open(out, "wb") as f:
+        f.write(b"<?xml version='1.0' encoding='utf-8'?>\n")
+        etree.ElementTree(root).write(f, encoding="utf-8", pretty_print=True)

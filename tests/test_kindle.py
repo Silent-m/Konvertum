@@ -472,3 +472,39 @@ def test_overlapping_parts_are_refused_before_they_are_copied(tmp_path):
     finally:
         tracemalloc.stop()
     assert peak < 5 * size  # not 150 copies of the file
+
+
+def test_kindle_book_leaves_no_temporary_file(tmp_path, monkeypatch):
+    import tempfile
+    temp = tmp_path / "temp"
+    temp.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(temp))
+    src = tmp_path / "book.mobi"
+    src.write_bytes(mobi6_book())
+    m.convert_file(src, tmp_path / "book.fb2")
+    assert list(temp.iterdir()) == []  # the EPUB made on the way is on disk only while it is read
+
+
+def test_fb2_is_written_straight_to_the_file(tmp_path):
+    from docx_to_fb2 import write_fb2
+    src = tmp_path / "book.mobi"
+    src.write_bytes(mobi6_book())
+    root, _ = mobi.mobi_book(src)
+    from lxml import etree
+    write_fb2(root, tmp_path / "book.fb2")
+    assert (tmp_path / "book.fb2").read_bytes() == etree.tostring(root, xml_declaration=True, encoding="utf-8",
+                                                                  pretty_print=True)
+
+
+def test_pdf_keeps_pictures_compact(tmp_path, monkeypatch):
+    import tempfile
+    temp = tmp_path / "temp"
+    temp.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(temp))
+    src = tmp_path / "book.mobi"
+    src.write_bytes(mobi6_book())
+    out = m.convert_file(src, tmp_path / "book.pdf", m.Options(pdf_maker="builtin"))
+    data = out.read_bytes()
+    assert b"/Subtype /Image" in data
+    assert b"ASCII85Decode" not in data  # pictures and pages stored as they are, not a quarter larger as text
+    assert list(temp.iterdir()) == []  # the pictures waited on disk only while the PDF was made

@@ -619,7 +619,7 @@ class RtfWriter:
         return r"{\info" + "".join(out) + "}" if out else ""
 
     def write(self, out):
-        body = "".join(self.body())
+        body = list(self.body())  # made first: it chooses the fonts and colours the head lists
         settings = self.doc.settings.element
         tab = settings.find(W + "defaultTabStop")
         head = [r"{\rtf1\ansi\ansicpg1252\deff0\uc1"]
@@ -643,9 +643,13 @@ class RtfWriter:
         head.append(r"{\*\ftnsep \pard\plain\sa0\sl240\slmult1 {\chftnsep}\par}"
                     r"{\*\ftnsepc \pard\plain\sa0\sl240\slmult1 {\chftnsepc}\par}")  # the short line above footnotes
         head.append(r"\widowctrl\ftnbj\ftnnar\ftnrstcont\fet0\viewkind1\sectd\sbknone" + self.page() + "\n")
-        data = "".join(head) + body + "}"
+        # Written piece by piece: joined into one text first, a book with many pictures (whose text form
+        # is twice their size) would be held in memory twice more.
         with open(out, "w", encoding="ascii", newline="\r\n") as f:
-            f.write(data)
+            f.write("".join(head))
+            for piece in body:
+                f.write(piece)
+            f.write("}")
 
 
 def only_page_break(p):

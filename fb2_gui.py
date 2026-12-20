@@ -20,8 +20,12 @@ from fb2_to_docx import (
     ALL_LEVELS, DEFAULT_FONT_SIZE, FORMATS, KINDLE_FORMATS, IN_PROGRESS, LIBREOFFICE_URL, Cancelled, Options,
     MONTHS, __version__, convert_file, release_date, batch_notes, books_for, convert_many, default_output, find_books, find_soffice, formats_for, holds_books,
     is_other, kind_of, plan_batch, remove_part)
+from fb2_update import PROJECT_URL, RELEASES_URL, UpdateError, is_newer, latest_version
 
 TITLE = "Konvertum"
+DESCRIPTION = ("A free e-book and document converter. It converts books and documents between FB2, EPUB, Kindle, "
+               "DOCX, ODT, RTF, PDF, TXT, HTML and Markdown, keeping their chapters, footnotes, pictures, tables "
+               "and table of contents. It works offline and needs no other program.")
 READY = {  # the line under the buttons once a file of each kind is chosen
     "word": "Ready. A Word file can become an FB2 or EPUB book or an ODT, RTF, PDF, TXT, HTML or Markdown file.",
     "epub": "Ready. An EPUB book can become an FB2 book or a DOCX, ODT, RTF, PDF, TXT, HTML or Markdown file.",
@@ -32,6 +36,8 @@ READY = {  # the line under the buttons once a file of each kind is chosen
     "txt": "Ready. A text file can become an FB2 or EPUB book or a DOCX, ODT, RTF, PDF, HTML or Markdown file.",
     "cbz": "Ready. A comic book can become an FB2 or EPUB book or a DOCX, ODT, RTF, PDF, TXT, HTML or Markdown file.",
     "rtf": "Ready. An RTF file can become an FB2 or EPUB book or a DOCX, ODT, PDF, TXT, HTML or Markdown file.",
+    "doc": "Ready. An old Word document can become an FB2 or EPUB book or a DOCX, ODT, RTF, PDF, TXT, HTML or "
+           "Markdown file.",
     "odt": "Ready. An ODT file can become an FB2 or EPUB book or a DOCX, RTF, PDF, TXT, HTML or Markdown file.",
 }
 TOC_CHOICES = {"1": 1, "2": 2, "3": 3, "All": ALL_LEVELS}
@@ -250,6 +256,7 @@ class App:
         menubar.add_command(label=tr("Settings"), command=self.show_settings)
         help_menu = tk.Menu(menubar, tearoff=False)
         help_menu.add_command(label=tr("Readme"), command=self.show_readme)
+        help_menu.add_command(label=tr("Check for updates…"), command=self.check_updates)
         help_menu.add_separator()
         help_menu.add_command(label=tr("About"), command=self.show_about)
         menubar.add_cascade(label=tr("Help"), menu=help_menu)
@@ -321,20 +328,73 @@ class App:
         win.title(tr("About {title}", title=TITLE))
         win.resizable(False, False)
         win.transient(self.root)
-        frame = ttk.Frame(win, padding=20)
-        frame.pack()
+        frame = ttk.Frame(win, padding=15)
+        frame.pack(fill="both", expand=True)
+        tabs = ttk.Notebook(frame)
+        tabs.pack(fill="both", expand=True)
+        win.tabs = tabs
+        program = ttk.Frame(tabs, padding=15)
+        maker = ttk.Frame(tabs, padding=15)
+        tabs.add(program, text=TITLE)
+        tabs.add(maker, text="ISM")
+
+        ttk.Label(program, text=TITLE, font=("TkDefaultFont", 16, "bold")).pack(anchor="w")
+        months = fb2_i18n.MONTHS_RU if fb2_i18n.language == "ru" else MONTHS
+        ttk.Label(program, text=tr("Version {version}, {date}", version=__version__,
+                                   date=release_date(months))).pack(anchor="w", pady=(2, 10))
+        ttk.Label(program, text=tr(DESCRIPTION), wraplength=380, justify="left").pack(anchor="w")
+        link = ttk.Label(program, text=PROJECT_URL, foreground="blue", cursor="hand2")
+        link.pack(anchor="w", pady=(10, 10))
+        link.bind("<Button-1>", lambda event: webbrowser.open(PROJECT_URL))
+        ttk.Button(program, text=tr("Check for updates…"), command=lambda: self.check_updates(win)).pack(anchor="w")
+
         try:
             win.logo = tk.PhotoImage(file=str(resource("ism_logo.png")))  # kept so it is not garbage-collected
-            ttk.Label(frame, image=win.logo).pack(pady=(0, 10))
+            ttk.Label(maker, image=win.logo).pack(pady=(10, 10))
         except tk.TclError:
             pass  # logo not generated yet
-        ttk.Label(frame, text=TITLE).pack()
-        months = fb2_i18n.MONTHS_RU if fb2_i18n.language == "ru" else MONTHS
-        ttk.Label(frame, text=tr("Version {version}, {date}", version=__version__,
-                                 date=release_date(months))).pack()
-        ttk.Label(frame, text="International Stupid Machines").pack(pady=(2, 12))
-        ttk.Button(frame, text=tr("OK"), command=win.destroy).pack()
+        ttk.Label(maker, text="International Stupid Machines").pack()
+        ttk.Label(maker, text=tr("All the rights belong to their owners")).pack(pady=(8, 0))
+
+        ttk.Button(frame, text=tr("OK"), command=win.destroy).pack(pady=(12, 0))
         center(win, self.root)
+
+    def check_updates(self, parent=None):
+        """Ask GitHub for the newest version, in the background, and say what was found."""
+        parent = parent if parent is not None and parent.winfo_exists() else self.root
+        if getattr(self, "update_check", None) is not None and self.update_check.is_alive():
+            return
+        answer = {}
+
+        def ask():
+            try:
+                answer["latest"] = latest_version()
+            except UpdateError as exc:
+                answer["error"] = str(exc)
+        self.update_check = threading.Thread(target=ask, daemon=True)
+        self.update_check.start()
+        self.status.set(tr("Checking for updates…"))
+
+        def wait():
+            if self.update_check.is_alive():
+                self.root.after(200, wait)
+                return
+            self.status.set("")
+            where = parent if parent.winfo_exists() else self.root
+            if "error" in answer:
+                if messagebox.askyesno(TITLE, tr("GitHub could not be reached to check for updates ({error}). "
+                                                 "Open the download page in your browser?",
+                                                 error=tr(answer["error"])), parent=where):
+                    webbrowser.open(RELEASES_URL)
+            elif is_newer(answer["latest"], __version__):
+                if messagebox.askyesno(TITLE, tr("Version {latest} is available; you have {version}. Open the "
+                                                 "download page in your browser?", latest=answer["latest"],
+                                                 version=__version__), parent=where):
+                    webbrowser.open(RELEASES_URL)
+            else:
+                messagebox.showinfo(TITLE, tr("You have the newest version, {version}.", version=__version__),
+                                    parent=where)
+        wait()
 
     def show_settings(self):
         if self.settings_window is not None and self.settings_window.winfo_exists():
@@ -535,10 +595,10 @@ class App:
         paths = filedialog.askopenfilenames(
             title=tr("Choose one or more books or documents"), parent=self.root, initialdir=self.start_dir(self.input_dir),
             filetypes=[(tr("All books and documents"),
-                        "*.fb2 *.zip *.docx *.odt *.epub *.mobi *.prc *.azw *.azw3 *.html *.htm *.xhtml *.md "
+                        "*.fb2 *.zip *.docx *.doc *.odt *.epub *.mobi *.prc *.azw *.azw3 *.html *.htm *.xhtml *.md "
                         "*.markdown *.txt *.rtf *.cbz"),
                        (tr("FictionBook files"), "*.fb2 *.zip"),
-                       (tr("Word files"), "*.docx"),
+                       (tr("Word files"), "*.docx *.doc"),
                        (tr("ODT files"), "*.odt"),
                        (tr("EPUB books"), "*.epub"),
                        (tr("Kindle books"), "*.mobi *.prc *.azw *.azw3"),

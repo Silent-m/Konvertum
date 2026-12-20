@@ -1231,10 +1231,13 @@ class Epub:
                 note_items = self.strip_label(note_items, number)
                 self.sections_content(sec, [("p", n[2], "") if n[0] == "heading" else n for n in note_items])
                 fix_section(sec)
-        for bid, ctype, data in self.binaries.values():
+        for name in list(self.binaries):
+            bid, ctype, data = self.binaries[name]
+            self.binaries[name] = (bid, ctype, None)  # each picture's bytes let go once it is written in
             el = etree.SubElement(root, fb("binary"), id=bid)
             el.set("content-type", ctype)
             el.text = base64.b64encode(data).decode("ascii")
+            del data
         return root
 
     def page_of(self, el):

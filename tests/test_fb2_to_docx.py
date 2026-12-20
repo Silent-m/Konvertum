@@ -893,7 +893,7 @@ def test_word_footnotes_become_notes(tmp_path):
 
 
 @pytest.mark.parametrize("name, data, message", [
-    ("old.doc", b"\xd0\xcf\x11\xe0", "save it as .docx"),
+    ("old.doc", b"\xd0\xcf\x11\xe0", r"is not an old Word document \(\.doc\)"),
     ("broken.docx", b"not a zip", "is not a valid Word file"),
 ])
 def test_unreadable_word_files(tmp_path, name, data, message):

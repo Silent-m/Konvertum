@@ -52,8 +52,8 @@ from fb2_cancel import Cancelled  # noqa: F401 (the window takes it from here)
 from fb2_lang import XML_LANG, passages
 from zip_limits import TooManyElements, check_elements, check_tree, open_zip
 
-__version__ = "0.20.0"
-__date__ = "2026-12-19"  # the release date of this version, shown in the About window and by --version
+__version__ = "0.21.0"
+__date__ = "2026-12-20"  # the release date of this version, shown in the About window and by --version
 MONTHS = ("January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
           "November", "December")
 
@@ -70,9 +70,10 @@ KINDLE_SUFFIXES = (".mobi", ".prc", ".azw", ".azw3")
 ALL_FORMATS = KINDLE_FORMATS  # every format the program writes
 # Other files that are read into an FB2 book: web pages, Markdown, plain text and RTF.
 DOCUMENT_KINDS = {".html": "html", ".htm": "html", ".xhtml": "html", ".md": "md", ".markdown": "md",
-                  ".txt": "txt", ".rtf": "rtf", ".cbz": "cbz", ".odt": "odt"}
+                  ".txt": "txt", ".rtf": "rtf", ".cbz": "cbz", ".odt": "odt",
+                  ".doc": "doc"}
 DOCUMENT_NAMES = {"cbz": "comic book", "html": "web page", "md": "Markdown file", "txt": "text file",
-                  "rtf": "RTF file", "odt": "ODT file", "word": "Word file", "epub": "EPUB book", "kindle": "Kindle book"}
+                  "rtf": "RTF file", "odt": "ODT file", "doc": "old Word document", "word": "Word file", "epub": "EPUB book", "kindle": "Kindle book"}
 TEXT_ENCODINGS = ("utf-8", "utf-8-bom", "windows-1251", "koi8-r", "utf-16")  # for .txt output
 EPUB_MAKERS = ("libreoffice", "builtin")
 EPUB_SPACINGS = ("standard", "1.5", "double", "reader")  # line spacing of the program's own EPUB
@@ -417,9 +418,10 @@ class Converter:
         self.footnotes_part = None
         self.in_link = False  # inside a clickable web link (links cannot be nested)
         self.next_footnote_id = 1
-        # Kept as base64 text and decoded on use, so unused or corrupt images cost nothing.
+        # The binary elements themselves: their base64 text is read and decoded only on use, so unused or
+        # corrupt images cost nothing and no second copy of every picture's text is held.
         self.binaries = {
-            b.get("id"): b.text or ""
+            b.get("id"): b
             for b in root
             if local(b.tag) == "binary" and b.get("id")
         }
@@ -482,7 +484,7 @@ class Converter:
         if self.target is not None:
             self.warn(href, "is inside a note, and pictures in footnotes are not supported, so it was left out.")
             return None
-        text = self.binaries.get(href)
+        text = self.binary_text(href)
         if not text:
             self.warn(href, "is missing from the book file, so it was left out.")
             return None
@@ -1054,13 +1056,18 @@ class Converter:
                     half_points = int(size.get(qn("w:val")))
                     size.set(qn("w:val"), str(max(2, round(half_points * factor))))
 
+    def binary_text(self, href):
+        """The base64 text of the picture href in the book, or ""."""
+        el = self.binaries.get(href)
+        return (el.text or "") if el is not None else ""
+
     def cover_bytes(self, cover):
         """The cover picture's bytes, or None if the book has no usable cover."""
         if cover is None:
             return None
         for img in cover:
             if local(img.tag) == "image":
-                text = self.binaries.get(get_href(img) or "")
+                text = self.binary_text(get_href(img) or "")
                 if text:
                     try:
                         return base64.b64decode(text)
@@ -1538,7 +1545,7 @@ def unwrap(top, el):
 
 def is_word(src):
     """True for a Word file, which is read into an FB2 book."""
-    return Path(src).suffix.lower() in (".docx", ".doc")
+    return Path(src).suffix.lower() == ".docx"
 
 
 def is_epub(src):
@@ -1861,6 +1868,8 @@ def document_book(src):
         from rtf_to_fb2 import rtf_book as read
     elif kind == "odt":
         from odt_to_fb2 import odt_book as read
+    elif kind == "doc":
+        from doc_to_fb2 import doc_book as read
     else:
         read = markdown_book if kind == "md" else html_book
     try:
@@ -2076,7 +2085,7 @@ def write_result(src, out, options, report, root, final=None):
             names = [{"md": "Markdown"}.get(f, f.upper()) for f in allowed]
             ends = ["." + f for f in allowed]
             name = DOCUMENT_NAMES[kind_of(src)]
-            article = "An" if name[0] in "AEIOUR" else "A"
+            article = "An" if name[0] in "AEIOURaeiou" else "A"
             raise ConversionError(f"{article} {name} can be converted to {', '.join(names[:-1])} or {names[-1]}; "
                                   f"the result's name must end in {', '.join(ends[:-1])} or {ends[-1]}.")
         root, warnings = fb2_source(src)

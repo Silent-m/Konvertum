@@ -1,0 +1,989 @@
+"""Old Word documents (.doc, Word 97 to 2003) to FictionBook 2 (.fb2).
+
+A .doc file is a small file system of its own (an OLE compound file) whose "WordDocument" part holds
+the text and the formatting in Word's binary layout. This reader finds the text through the file's
+piece table, splits it into paragraphs, and keeps what a book needs: headings (by their style or
+outline level), bold, italic, underlined, struck-out, raised and lowered text, web links, tables,
+footnotes and endnotes, and pictures that sit in the text (PNG and JPEG). The title, authors and
+keywords come from the document's properties. A table of contents made by Word is left out,
+because the converted book makes its own.
+
+Not kept: the numbers and bullets of lists (Word makes them while it shows the page, so they are
+not in the text), pictures that float beside the text, drawings, text boxes, headers and footers.
+Word 6 and Word 95 files and password-protected files cannot be read.
+
+The page is then built as for a web page and read in the same way (see html_to_fb2).
+"""
+import io
+import re
+import struct
+from bisect import bisect_right
+from pathlib import Path
+
+from lxml import html as lxml_html
+
+from html_to_fb2 import EPUB_NS, DocumentError, Pictures, looks_like_names, page_book, split_names, tidy
+from rtf_to_fb2 import LANGUAGES, Reader as RtfReader
+
+MAX_DOC_SIZE = 256 * 1024 * 1024
+FREE, END_OF_CHAIN = 0xFFFFFFFF, 0xFFFFFFFE
+OLE_SIGNATURE = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+HEADING_STYLE = re.compile(r"^(?:heading|заголовок|überschrift|titre|título|titolo|nagłówek)\s*(\d)$", re.I)
+TITLE_STYLE = re.compile(r"^(?:title|название|заголовок|titel|titre|título|titolo|tytuł)$", re.I)
+SUBTITLE_STYLE = re.compile(r"^(?:subtitle|подзаголовок|untertitel|sous-titre)$", re.I)
+QUOTE_STYLE = re.compile(r"quot|epigraph|цитата|эпиграф|zitat|citation", re.I)
+TOC_STYLE = re.compile(r"^(?:toc\s*\d*|toc heading|оглавление\s*\d*|заголовок оглавления|contents\s*\d*)$", re.I)
+
+
+# ---------- the compound file ----------
+class Compound:
+    """The streams (files) inside an OLE compound file, read safely: every chain of sectors is
+    checked for loops and for sectors outside the file."""
+
+    def __init__(self, data, src):
+        self.data = data
+        self.src = src
+        if data[:8] != OLE_SIGNATURE or len(data) < 512:
+            raise DocumentError(f"{src} is not an old Word document (.doc).")
+        shift, mini_shift = struct.unpack_from("<HH", data, 0x1E)
+        if shift not in (9, 12) or mini_shift != 6:
+            raise self.damaged()
+        self.size = 1 << shift
+        self.mini_size = 1 << mini_shift
+        n_fat, first_dir, _, self.cutoff, first_minifat, n_minifat, first_difat, n_difat = \
+            struct.unpack_from("<IIIIIIII", data, 0x2C)
+        self.sectors = max(0, (len(data) - self.size) // self.size)
+        difat = list(struct.unpack_from("<109I", data, 0x4C))
+        sector, seen = first_difat, set()
+        while sector not in (FREE, END_OF_CHAIN) and len(difat) < n_fat + 109:
+            if sector in seen or sector >= self.sectors:
+                raise self.damaged()
+            seen.add(sector)
+            per = self.size // 4 - 1
+            values = struct.unpack_from(f"<{per + 1}I", data, self.offset(sector))
+            difat.extend(values[:per])
+            sector = values[per]
+        fat = []
+        for sector in difat[:n_fat]:
+            if sector in (FREE, END_OF_CHAIN):
+                continue
+            if sector >= self.sectors:
+                raise self.damaged()
+            fat.extend(struct.unpack_from(f"<{self.size // 4}I", data, self.offset(sector)))
+        self.fat = fat
+        directory = self.chain(first_dir)
+        self.entries = []
+        for i in range(0, len(directory) - 127, 128):
+            entry = directory[i:i + 128]
+            name_len = struct.unpack_from("<H", entry, 0x40)[0]
+            name = entry[:max(0, min(name_len, 64) - 2)].decode("utf-16-le", "replace")
+            kind = entry[0x42]
+            left, right, child = struct.unpack_from("<III", entry, 0x44)
+            start, size = struct.unpack_from("<IQ", entry, 0x74)
+            if self.size == 512:
+                size &= 0xFFFFFFFF
+            self.entries.append((name, kind, start, size, left, right, child))
+        if not self.entries or self.entries[0][1] != 5:
+            raise self.damaged()
+        # The streams in the root folder: the tree of entries under the root, not those in sub-folders.
+        self.top, todo, seen = {}, [self.entries[0][6]], set()
+        while todo:
+            n = todo.pop()
+            if n >= len(self.entries) or n in seen:
+                continue
+            seen.add(n)
+            name, kind, start, size, left, right, _ = self.entries[n]
+            if kind == 2:
+                self.top.setdefault(name, (start, size))
+            todo += [left, right]
+        root = self.entries[0]
+        self.mini_stream = self.chain(root[2])[:root[3]] if root[3] else b""
+        minifat_data = self.chain(first_minifat) if n_minifat else b""
+        self.minifat = list(struct.unpack_from(f"<{len(minifat_data) // 4}I", minifat_data))
+
+    def damaged(self):
+        return DocumentError(f"{self.src} is not a valid Word document: it is damaged.")
+
+    def offset(self, sector):
+        return (sector + 1) * self.size
+
+    def chain(self, start, fat=None, size=None, read=None):
+        """The bytes of the chain of sectors that starts at start."""
+        fat = self.fat if fat is None else fat
+        size = self.size if size is None else size
+        read = read or (lambda s: self.data[self.offset(s):self.offset(s) + size])
+        parts, seen, sector = [], set(), start
+        while sector not in (FREE, END_OF_CHAIN):
+            if sector in seen or sector >= len(fat):
+                raise self.damaged()
+            seen.add(sector)
+            parts.append(read(sector))
+            sector = fat[sector]
+        return b"".join(parts)
+
+    def stream(self, name):
+        """The bytes of the stream called name in the root folder, or None."""
+        if name not in self.top:
+            return None
+        start, size = self.top[name]
+        if size > MAX_DOC_SIZE:
+            raise DocumentError(f"{self.src} is too large to convert")
+        if size < self.cutoff:
+            def read(s):
+                return self.mini_stream[s * self.mini_size:(s + 1) * self.mini_size]
+            return self.chain(start, self.minifat, self.mini_size, read)[:size]
+        return self.chain(start)[:size]
+
+
+# ---------- properties (sprms) ----------
+def sprms(data):
+    """(sprm, operand bytes) for each property change in data."""
+    i, n = 0, len(data)
+    while i + 2 <= n:
+        sprm = struct.unpack_from("<H", data, i)[0]
+        i += 2
+        spra = sprm >> 13
+        if spra in (0, 1):
+            size = 1
+        elif spra in (2, 4, 5):
+            size = 2
+        elif spra == 3:
+            size = 4
+        elif spra == 7:
+            size = 3
+        else:
+            if sprm in (0xD608, 0xD606) and i + 2 <= n:  # table definitions have a two-byte size
+                size = struct.unpack_from("<H", data, i)[0] - 1
+                i += 2
+            elif i < n:
+                size = data[i]
+                i += 1
+            else:
+                break
+            if sprm == 0xC615 and size == 255:  # tab changes of 255 bytes or more: the size is not needed
+                break
+        yield sprm, data[i:i + size]
+        i += size
+
+
+CHAR_SPRMS = {0x0835: "b", 0x0836: "i", 0x0837: "s", 0x083C: "hidden", 0x0855: "spec"}
+
+
+def char_props(grpprl, base=None):
+    """Character properties of a list of property changes, on top of base (a style's)."""
+    props = dict(base or {})
+    for sprm, op in sprms(grpprl):
+        if sprm in CHAR_SPRMS and op:
+            value = op[0]
+            key = CHAR_SPRMS[sprm]
+            if value in (0, 1):
+                props[key] = bool(value)
+            elif value == 0x81:  # the opposite of the style's
+                props[key] = not (base or {}).get(key, False)
+            elif value == 0x80:
+                props[key] = (base or {}).get(key, False)
+        elif sprm == 0x2A3E and op:
+            props["u"] = op[0] != 0
+        elif sprm == 0x2A48 and op:
+            props["pos"] = {1: "sup", 2: "sub"}.get(op[0])
+        elif sprm == 0x4845 and len(op) == 2:  # raised or lowered by some points, as LibreOffice writes it
+            shift = struct.unpack("<h", op)[0]
+            props["pos"] = "sup" if shift > 0 else "sub" if shift < 0 else None
+        elif sprm == 0x6A03 and len(op) == 4:
+            props["pic"] = struct.unpack("<I", op)[0]
+        elif sprm == 0x0806 and op:
+            props["data"] = bool(op[0])
+        elif sprm == 0x080A and op:
+            props["ole"] = bool(op[0])
+        elif sprm == 0x4A30 and len(op) == 2:
+            props["istd"] = struct.unpack("<H", op)[0]
+        elif sprm in (0x486D, 0x4A4F, 0x4873) and len(op) == 2:
+            props["lid"] = struct.unpack("<H", op)[0]
+    return props
+
+
+def para_props(grpprl, base=None):
+    props = dict(base or {})
+    for sprm, op in sprms(grpprl):
+        if sprm == 0x2640 and op:
+            props["outline"] = op[0]
+        elif sprm in (0x2403, 0x2461) and op:
+            props["align"] = {1: "center", 2: "right", 3: "justify"}.get(op[0])
+        elif sprm == 0x2416 and op:
+            props["table"] = bool(op[0])
+        elif sprm == 0x2417 and op:
+            props["ttp"] = bool(op[0])
+        elif sprm == 0x6649 and len(op) == 4:
+            props["itap"] = struct.unpack("<I", op)[0]
+            props["table"] = props["itap"] > 0
+        elif sprm == 0x664A and len(op) == 4:  # the depth of a nested table, as a change
+            props["itap"] = max(0, props.get("itap", 0) + struct.unpack("<i", op)[0])
+        elif sprm == 0x244B and op:  # sprmPFInnerTableCell
+            props["inner_cell"] = bool(op[0])
+        elif sprm == 0x244C and op:  # sprmPFInnerTtp
+            props["inner_ttp"] = bool(op[0])
+        elif sprm == 0x460B and len(op) == 2:  # sprmPIlfo: which list the paragraph belongs to
+            props["ilfo"] = struct.unpack("<h", op)[0]
+        elif sprm == 0x260A and op:  # sprmPIlvl: its level in that list
+            props["ilvl"] = min(op[0], 8)
+        elif sprm == 0xD608 and op:  # sprmTDefTable: the cells of a table row
+            props["cells"] = table_row(op)
+        elif sprm == 0xD62B and len(op) >= 2:  # sprmTVertMerge: a cell joined to the one above, or the first
+            props.setdefault("vmerge", {})[op[0]] = op[1]
+    return props
+
+
+def table_row(op):
+    """[(left edge, right edge, joined to the left, joined to the cell above)] of a row's cells, from a
+    sprmTDefTable operand: the number of cells, their edges in twips, then 20 bytes of flags for each."""
+    count = op[0]
+    if count == 0 or len(op) < 1 + 2 * (count + 1):
+        return None
+    edges = struct.unpack_from(f"<{count + 1}h", op, 1)
+    cells = []
+    for k in range(count):
+        at = 1 + 2 * (count + 1) + 20 * k
+        flags = struct.unpack_from("<H", op, at)[0] if at + 2 <= len(op) else 0
+        merged = bool(flags & 0x02)  # fMerged: joined to the cell on its left
+        below = bool(flags & 0x20) and not flags & 0x40  # fVertMerge without fVertRestart
+        cells.append((edges[k], edges[k + 1], merged, below))
+    return cells
+
+
+def row_cells(pp):
+    """The row's cells as table_row gives them, with the joins to the cells above that Word 2000 and
+    later keep apart (sprmTVertMerge: 1 joined to the cell above, 3 the first of such cells)."""
+    cells = pp.get("cells")
+    if not cells or not pp.get("vmerge"):
+        return cells
+    return [(left, right, merged, below if k not in pp["vmerge"] else pp["vmerge"][k] == 1)
+            for k, (left, right, merged, below) in enumerate(cells)]
+
+
+# ---------- the document ----------
+class Style:
+    def __init__(self, name="", kind=1, base=None, papx=b"", chpx=b""):
+        self.name, self.kind, self.base, self.papx, self.chpx = name, kind, base, papx, chpx
+
+
+class Document:
+    def __init__(self, src, data):
+        self.src = src
+        ole = Compound(data, src)
+        word = ole.stream("WordDocument")
+        if word is None or len(word) < 0x22:
+            raise DocumentError(f"{src} is not an old Word document (.doc).")
+        ident, nfib = struct.unpack_from("<HH", word, 0)
+        if ident in (0xA5DC, 0xA699, 0xA697) or ident == 0xA5EC and nfib < 0xC0:
+            raise DocumentError(f"{src} was made by Word 6 or Word 95, which cannot be read. Open it in Word "
+                                f"or LibreOffice and save it as .docx first.")
+        if ident != 0xA5EC:
+            raise DocumentError(f"{src} is not an old Word document (.doc).")
+        flags = struct.unpack_from("<H", word, 0x0A)[0]
+        if flags & 0x0100:
+            raise DocumentError(f"{src} is protected with a password, so it cannot be read.")
+        table = ole.stream("1Table" if flags & 0x0200 else "0Table")
+        if table is None:
+            raise ole.damaged()
+        self.word, self.table, self.data_stream = word, table, ole.stream("Data") or b""
+        self.ole = ole
+        i = 0x20
+        csw = struct.unpack_from("<H", word, i)[0]
+        i += 2 + csw * 2
+        cslw = struct.unpack_from("<H", word, i)[0]
+        lw = struct.unpack_from(f"<{cslw}i", word, i + 2)
+        i += 2 + cslw * 4
+        cb = struct.unpack_from("<H", word, i)[0]
+        pairs = struct.unpack_from(f"<{cb * 2}I", word, i + 2)
+        self.fclcb = [(pairs[k * 2], pairs[k * 2 + 1]) for k in range(cb)]
+        self.ccp = {"text": lw[3], "ftn": lw[4], "hdd": lw[5], "mcr": lw[6], "atn": lw[7], "edn": lw[8]}
+        self.read_pieces()
+        self.read_styles()
+        self.read_lists()
+        self.chp_runs = self.read_bte(12, chp=True)
+        self.pap_runs = self.read_bte(13, chp=False)
+        self.chp_starts = [r[0] for r in self.chp_runs]
+        self.pap_starts = [r[0] for r in self.pap_runs]
+
+    def part(self, index):
+        """The bytes of the table stream that FibRgFcLcb entry index points to."""
+        if index >= len(self.fclcb):
+            return b""
+        fc, lcb = self.fclcb[index]
+        if not lcb or fc + lcb > len(self.table):
+            return b""
+        return self.table[fc:fc + lcb]
+
+    def read_pieces(self):
+        clx = self.part(33)
+        i = 0
+        while i < len(clx) and clx[i] == 1:  # property changes kept for pieces: not needed here
+            i += 3 + struct.unpack_from("<H", clx, i + 1)[0]
+        if i >= len(clx) or clx[i] != 2:
+            raise self.ole.damaged()
+        lcb = struct.unpack_from("<I", clx, i + 1)[0]
+        plc = clx[i + 5:i + 5 + lcb]
+        n = (len(plc) - 4) // 12
+        cps = struct.unpack_from(f"<{n + 1}I", plc)
+        text, fcs = [], []
+        for k in range(n):
+            start, end = cps[k], cps[k + 1]
+            if end <= start:
+                continue
+            fc = struct.unpack_from("<I", plc, 4 * (n + 1) + 8 * k + 2)[0]
+            compressed = bool(fc & 0x40000000)
+            fc &= 0x3FFFFFFF
+            count = end - start
+            if compressed:
+                fc //= 2
+                raw = self.word[fc:fc + count]
+                text.append(raw.decode("cp1252", "replace"))
+                fcs.append((start, fc, 1, len(raw)))
+            else:
+                raw = self.word[fc:fc + 2 * count]
+                text.append(raw.decode("utf-16-le", "replace"))
+                fcs.append((start, fc, 2, len(raw) // 2))
+        self.text = "".join(text)
+        self.pieces = fcs  # (first character, its place in the WordDocument stream, bytes per character)
+        self.piece_starts = [p[0] for p in fcs]
+
+    def fc(self, cp):
+        k = bisect_right(self.piece_starts, cp) - 1
+        if k < 0:
+            return None
+        start, fc, width, count = self.pieces[k]
+        return fc + (cp - start) * width if cp - start < count else None
+
+    def read_lists(self):
+        """self.lists: list id -> its levels [(start number, number format, text, follower)];
+        self.list_of: list override number (as paragraphs name it, from 1) -> list id."""
+        self.lists, self.list_of = {}, {}
+        if len(self.fclcb) <= 74:
+            return
+        fc, lcb = self.fclcb[73]
+        table = self.table
+        if lcb >= 2 and fc + lcb <= len(table):
+            count = struct.unpack_from("<h", table, fc)[0]
+            ids = []
+            for k in range(max(0, min(count, (lcb - 2) // 28))):
+                at = fc + 2 + 28 * k
+                lsid = struct.unpack_from("<i", table, at)[0]
+                simple = table[at + 26] & 1
+                ids.append((lsid, 1 if simple else 9))
+            at = fc + lcb  # the levels of every list follow
+            for lsid, levels in ids:
+                found = []
+                for _ in range(levels):
+                    if at + 28 > len(table):
+                        break
+                    start = struct.unpack_from("<i", table, at)[0]
+                    nfc, follow = table[at + 4], table[at + 15]
+                    at += 28 + table[at + 24] + table[at + 25]  # the level's own character and paragraph changes
+                    if at + 2 > len(table):
+                        break
+                    cch = struct.unpack_from("<H", table, at)[0]
+                    text = table[at + 2:at + 2 + 2 * cch].decode("utf-16-le", "replace")
+                    at += 2 + 2 * cch
+                    found.append((start, nfc, text, follow))
+                self.lists[lsid] = found
+        fc, lcb = self.fclcb[74]
+        if lcb >= 4 and fc + lcb <= len(table):
+            count = struct.unpack_from("<i", table, fc)[0]
+            for k in range(max(0, min(count, (lcb - 4) // 16))):
+                self.list_of[k + 1] = struct.unpack_from("<i", table, fc + 4 + 16 * k)[0]
+
+    def read_bte(self, index, chp):
+        """[(first fc, end fc, grpprl, istd)] from the PlcBteChpx (12) or PlcBtePapx (13) and its pages."""
+        plc = self.part(index)
+        n = (len(plc) - 4) // 8
+        if n <= 0:
+            return []
+        pages = struct.unpack_from(f"<{n}I", plc, 4 * (n + 1))
+        runs = []
+        for pn in pages:
+            pn &= 0x3FFFFF
+            page = self.word[pn * 512:pn * 512 + 512]
+            if len(page) < 512:
+                continue
+            crun = page[511]
+            if not 0 < crun <= (101 if chp else 29):
+                continue
+            rgfc = struct.unpack_from(f"<{crun + 1}I", page)
+            for k in range(crun):
+                if chp:
+                    offset = page[4 * (crun + 1) + k] * 2
+                    grpprl = page[offset + 1:offset + 1 + page[offset]] if offset else b""
+                    runs.append((rgfc[k], rgfc[k + 1], grpprl, None))
+                else:
+                    offset = page[4 * (crun + 1) + 13 * k] * 2
+                    if not offset:
+                        runs.append((rgfc[k], rgfc[k + 1], b"", 0))
+                        continue
+                    cb = page[offset]
+                    if cb:
+                        body = page[offset + 1:offset + 1 + 2 * cb - 1]
+                    else:
+                        cb2 = page[offset + 1] if offset + 1 < 512 else 0
+                        body = page[offset + 2:offset + 2 + 2 * cb2]
+                    istd = struct.unpack_from("<H", body)[0] if len(body) >= 2 else 0
+                    runs.append((rgfc[k], rgfc[k + 1], body[2:], istd))
+        runs.sort(key=lambda r: r[0])
+        return runs
+
+    def read_styles(self):
+        self.styles = {}
+        data = self.part(1)
+        if len(data) < 4:
+            return
+        cb_stshi = struct.unpack_from("<H", data, 0)[0]
+        stshi = data[2:2 + cb_stshi]
+        if len(stshi) < 4:
+            return
+        cstd, cb_base = struct.unpack_from("<HH", stshi, 0)
+        i = 2 + cb_stshi
+        for istd in range(cstd):
+            if i + 2 > len(data):
+                break
+            cb = struct.unpack_from("<H", data, i)[0]
+            std = data[i + 2:i + 2 + cb]
+            i += 2 + cb
+            if not cb or len(std) < 10:
+                continue
+            sti = struct.unpack_from("<H", std, 0)[0] & 0x0FFF
+            kind_base = struct.unpack_from("<H", std, 2)[0]
+            kind, base = kind_base & 0x0F, kind_base >> 4
+            cupx = struct.unpack_from("<H", std, 4)[0] & 0x0F
+            j = cb_base
+            if j + 2 > len(std):
+                continue
+            cch = struct.unpack_from("<H", std, j)[0]
+            name = std[j + 2:j + 2 + 2 * cch].decode("utf-16-le", "replace")
+            j += 2 + 2 * cch + 2
+            upx = []
+            for _ in range(cupx):
+                if j + 2 > len(std):
+                    break
+                size = struct.unpack_from("<H", std, j)[0]
+                upx.append(std[j + 2:j + 2 + size])
+                j += 2 + size + (size & 1)
+            papx = chpx = b""
+            if kind == 1:  # a paragraph style: its paragraph, then its character properties
+                papx = upx[0][2:] if upx else b""
+                chpx = upx[1] if len(upx) > 1 else b""
+            elif kind == 2:
+                chpx = upx[0] if upx else b""
+            if not name:
+                name = {0: "Normal", 62: "Title", 74: "Subtitle"}.get(sti, f"heading {sti}" if 1 <= sti <= 9 else "")
+            self.styles[istd] = Style(name, kind, base if base != 0x0FFF else None, papx, chpx)
+        self.style_cache = {}
+
+    def style_props(self, istd):
+        """(paragraph properties, character properties, names from the style itself to its base)."""
+        if istd in self.style_cache:
+            return self.style_cache[istd]
+        chain, seen, s = [], set(), istd
+        while s is not None and s in self.styles and s not in seen:
+            seen.add(s)
+            chain.insert(0, self.styles[s])
+            s = self.styles[s].base
+        pp, cp = {}, {}
+        for style in chain:
+            pp = para_props(style.papx, pp)
+            cp = char_props(style.chpx, cp)
+        result = (pp, cp, [st.name for st in reversed(chain)])
+        self.style_cache[istd] = result
+        return result
+
+    def paragraph_at(self, cp):
+        """(paragraph properties, style istd) of the paragraph whose mark is at cp."""
+        fc = self.fc(cp)
+        k = bisect_right(self.pap_starts, fc) - 1 if fc is not None else -1
+        if k < 0 or fc >= self.pap_runs[k][1]:
+            pp, _, _ = self.style_props(0)
+            return pp, 0
+        start, end, grpprl, istd = self.pap_runs[k]
+        base, _, _ = self.style_props(istd)
+        return para_props(grpprl, base), istd
+
+    def chars_at(self, cp, style_chars):
+        fc = self.fc(cp)
+        k = bisect_right(self.chp_starts, fc) - 1 if fc is not None else -1
+        if k < 0 or fc >= self.chp_runs[k][1]:
+            return style_chars
+        grpprl = self.chp_runs[k][2]
+        base = style_chars
+        for sprm, op in sprms(grpprl):
+            if sprm == 0x4A30 and len(op) == 2:  # a character style under the direct changes
+                _, style_cp, _ = self.style_props(struct.unpack("<H", op)[0])
+                base = dict(style_chars, **style_cp)
+        return char_props(grpprl, base)
+
+    def note_ranges(self, ref_index, txt_index, first_cp):
+        """[(reference cp, start cp, end cp)] of the footnotes (2, 3) or endnotes (46, 47)."""
+        refs = self.part(ref_index)
+        texts = self.part(txt_index)
+        n = (len(refs) - 4) // 6
+        m = len(texts) // 4 - 1
+        if n <= 0 or m <= 0:
+            return []
+        ref_cps = struct.unpack_from(f"<{n}I", refs)
+        txt_cps = struct.unpack_from(f"<{m + 1}I", texts)
+        return [(ref_cps[k], first_cp + txt_cps[k], first_cp + txt_cps[k + 1]) for k in range(min(n, m))]
+
+    def metadata(self):
+        """Title, authors, subject, keywords and comments from the SummaryInformation stream."""
+        info = {}
+        data = self.ole.stream("\x05SummaryInformation")
+        if not data or len(data) < 48:
+            return info
+        try:
+            offset = struct.unpack_from("<I", data, 44)[0]
+            count = struct.unpack_from("<I", data, offset + 4)[0]
+            props = {}
+            for k in range(min(count, 200)):
+                pid, poff = struct.unpack_from("<II", data, offset + 8 + 8 * k)
+                props[pid] = offset + poff
+            codepage = 1252
+            if 1 in props:
+                codepage = struct.unpack_from("<h", data, props[1] + 4)[0] & 0xFFFF
+            for pid, key in ((2, "title"), (3, "subject"), (4, "author"), (5, "keywords"), (6, "comments")):
+                if pid not in props:
+                    continue
+                pos = props[pid]
+                kind = struct.unpack_from("<I", data, pos)[0]
+                size = struct.unpack_from("<I", data, pos + 4)[0]
+                if kind == 0x1E:
+                    raw = data[pos + 8:pos + 8 + min(size, 4096)].split(b"\0")[0]
+                    encoding = "utf-8" if codepage == 65001 else "utf-16-le" if codepage == 1200 else f"cp{codepage}"
+                    try:
+                        info[key] = raw.decode(encoding, "replace").strip()
+                    except LookupError:
+                        info[key] = raw.decode("cp1252", "replace").strip()
+                elif kind == 0x1F:
+                    info[key] = data[pos + 8:pos + 8 + min(size, 2048) * 2].decode("utf-16-le", "replace") \
+                        .split("\0")[0].strip()
+        except struct.error:
+            return info
+        return info
+
+
+# ---------- the page ----------
+class Builder:
+    def __init__(self, doc, pictures):
+        self.doc = doc
+        self.pictures = pictures
+        self.blocks = []  # ("p" | "h" | "title" | "quote" | "table" | "subtitle", element)
+        self.notes = []  # (number, [elements])
+        self.note_at = {}  # reference cp -> (start, end)
+        self.fields = []  # [kind, instruction characters, link]
+        self.other_pictures = 0
+        self.floating = 0
+        self.lang_counts = {}
+        self.table = None  # rows of cells of paragraphs
+        self.row = []
+        self.cell = []
+        self.row_cells = []  # for each row of the table: its cells' edges and joins, or None
+        self.counters = {}  # list id -> the numbers reached at each level
+
+    def run(self):
+        doc = self.doc
+        main_end = min(doc.ccp["text"], len(doc.text))
+        ftn_start = doc.ccp["text"]
+        edn_start = ftn_start + doc.ccp["ftn"] + doc.ccp["hdd"] + doc.ccp["mcr"] + doc.ccp["atn"]
+        for ref, start, end in doc.note_ranges(2, 3, ftn_start) + doc.note_ranges(46, 47, edn_start):
+            self.note_at[ref] = (start, min(end, len(doc.text)))
+        self.read_range(0, main_end, self.blocks, main=True)
+        self.end_table()
+
+    def read_range(self, start, end, target, main=False):
+        """Read the paragraphs from cp start to end into target."""
+        doc = self.doc
+        text = doc.text
+        cp = start
+        while cp < end:
+            stop = cp
+            while stop < end and text[stop] not in "\r\x07\x0c":
+                stop += 1
+            mark = stop if stop < end else end - 1
+            pp, istd = doc.paragraph_at(mark)
+            _, style_chars, names = doc.style_props(istd)
+            segments = self.segments(cp, stop, style_chars)
+            label = self.list_label(pp)
+            if label and segments:
+                segments.insert(0, ("text", label, frozenset(), None))
+            if main and pp.get("table") and stop < end and text[stop] == "\x07":
+                if pp.get("ttp") or pp.get("inner_ttp") and pp.get("itap", 1) > 1:
+                    self.end_row(row_cells(pp) if not pp.get("inner_ttp") else None)
+                else:
+                    self.add_paragraph(segments, pp, names, self.cell, in_cell=True)
+                    self.end_cell()
+            elif main and pp.get("table") and pp.get("itap", 1) >= 1 and stop < end:
+                if self.table is None:
+                    self.table = []
+                self.add_paragraph(segments, pp, names, self.cell, in_cell=True)
+            else:
+                if main:
+                    self.end_table()
+                self.add_paragraph(segments, pp, names, target, in_cell=not main)
+            cp = stop + 1
+
+    def segments(self, start, stop, style_chars):
+        """The parts of a paragraph, as the RTF reader builds them: ("text", text, formats, link),
+        ("br",), ("img", name), ("note", number)."""
+        doc = self.doc
+        out = []
+        for cp in range(start, stop):
+            ch = doc.text[cp]
+            props = doc.chars_at(cp, style_chars)
+            if ch == "\x13":
+                self.fields.append(["instr", [], None])
+                continue
+            if ch == "\x14" and self.fields:
+                field = self.fields[-1]
+                instr = "".join(field[1]).strip()
+                field[0] = "toc" if re.match(r"(?i)toc\b", instr) else "result"
+                found = re.match(r'(?i)hyperlink\s+(?:\\[a-z]\s+)*"([^"]+)"', instr)
+                if found and not found.group(1).startswith("#"):
+                    field[2] = found.group(1)
+                continue
+            if ch == "\x15" and self.fields:
+                self.fields.pop()
+                continue
+            if self.fields and self.fields[-1][0] == "instr":
+                self.fields[-1][1].append(ch)
+                continue
+            if any(f[0] == "toc" for f in self.fields):
+                continue
+            if props.get("hidden"):
+                continue
+            link = next((f[2] for f in reversed(self.fields) if f[2]), None)
+            fmt = frozenset(k for k in ("b", "i", "u", "s") if props.get(k)) | \
+                (frozenset({props["pos"]}) if props.get("pos") else frozenset())
+            if props.get("lid"):
+                code = LANGUAGES.get(props["lid"])
+                if code:
+                    self.lang_counts[code] = self.lang_counts.get(code, 0) + 1
+            if ch == "\x02" and props.get("spec"):
+                if cp in self.note_at:
+                    out.append(("note", self.note(cp)))
+                continue
+            if ch == "\x01" and props.get("spec"):
+                name = self.picture(props.get("pic"))
+                if name:
+                    out.append(("img", name))
+                continue
+            if ch == "\x08" and props.get("spec"):
+                self.floating += 1
+                continue
+            if ch == "\x0b":
+                out.append(("br",))
+                continue
+            if ch == "\x1e":
+                ch = "\u2011"
+            elif ch == "\x1f":
+                ch = "\u00ad"
+            elif ch == "\t":
+                ch = " "
+            elif ch < " ":
+                continue
+            if out and out[-1][0] == "text" and out[-1][2] == fmt and out[-1][3] == link:
+                out[-1] = ("text", out[-1][1] + ch, fmt, link)
+            else:
+                out.append(("text", ch, fmt, link))
+        return out
+
+    def note(self, ref):
+        number = len(self.notes) + 1
+        start, end = self.note_at.pop(ref)
+        paragraphs = []
+        self.notes.append((number, paragraphs))
+        fields, self.fields = self.fields, []
+        self.read_range(start, end, paragraphs)
+        self.fields = fields
+        return number
+
+    def picture(self, offset):
+        """The picture at offset in the Data stream (an inline picture), as a name in the book."""
+        data = self.doc.data_stream
+        if offset is None or offset + 6 > len(data):
+            self.other_pictures += 1
+            return None
+        lcb, cb_header = struct.unpack_from("<IH", data, offset)
+        if lcb < cb_header or offset + lcb > len(data):
+            self.other_pictures += 1
+            return None
+        found = find_blip(data, offset + cb_header, offset + lcb)
+        if found is None:
+            self.other_pictures += 1
+            return None
+        return self.pictures.add(found, "picture")  # None for a format it cannot take, which it counts
+
+    def add_paragraph(self, segments, pp, names, target, in_cell=False):
+        p = RtfReader.paragraph_element(None, segments)  # the RTF reader's way to build a paragraph
+        if p is None:
+            return
+        kind = "p"
+        level = None
+        for name in names:
+            if TOC_STYLE.match(name):
+                return  # a table of contents left behind without its field
+            if TITLE_STYLE.match(name):
+                kind = "title"
+                break
+            if SUBTITLE_STYLE.match(name):
+                kind = "subtitle"
+                break
+            found = HEADING_STYLE.match(name)
+            if found:
+                kind, level = "h", int(found.group(1))
+                break
+            if QUOTE_STYLE.search(name):
+                kind = "quote"
+                break
+        if kind == "p" and pp.get("outline") is not None and pp["outline"] < 9:
+            kind, level = "h", pp["outline"] + 1
+        if in_cell or target is not self.blocks:
+            if pp.get("align") in ("center", "right", "justify"):
+                p.set("style", f"text-align: {pp['align']}")
+            target.append(p if target is not self.blocks else ("p", p))
+            return
+        if kind == "h":
+            p.tag = f"h{max(1, min(level, 6))}"
+            p.attrib.pop("style", None)
+        elif kind == "title":
+            p.tag = "h1"
+            p.set("class", "book-title")
+        else:
+            if kind == "subtitle":
+                p.set("class", "subtitle")
+            if pp.get("align") in ("center", "right", "justify"):
+                p.set("style", f"text-align: {pp['align']}")
+        target.append((kind, p))
+
+    def end_cell(self):
+        self.row.append(self.cell)
+        self.cell = []
+
+    def end_row(self, cells=None):
+        if self.table is None:
+            self.table = []
+        if self.cell:
+            self.row.append(self.cell)
+            self.cell = []
+        self.table.append(self.row)
+        self.row_cells.append(cells if cells and len(cells) == len(self.row) else None)
+        self.row = []
+
+    def list_label(self, pp):
+        """The bullet or number that Word shows before a paragraph of a list, with a space after it."""
+        lsid = self.doc.list_of.get(pp.get("ilfo") or 0)
+        levels = self.doc.lists.get(lsid)
+        if not levels:
+            return ""
+        level = min(pp.get("ilvl", 0), len(levels) - 1)
+        counts = self.counters.setdefault(lsid, [None] * 9)
+        counts[level] = levels[level][0] if counts[level] is None else counts[level] + 1
+        for deeper in range(level + 1, 9):
+            counts[deeper] = None
+        start, nfc, text, follow = levels[level]
+        out = []
+        for ch in text:
+            if ord(ch) < 9:
+                k = ord(ch)
+                number = counts[k] if counts[k] is not None else (levels[k][0] if k < len(levels) else 1)
+                out.append(list_number(number, levels[k][1] if k < len(levels) else 0))
+            else:
+                out.append(BULLETS.get(ch, ch) if nfc == 23 or 0xF000 <= ord(ch) <= 0xF0FF else ch)
+        label = "".join(out).strip()
+        if not label:
+            return ""
+        return label + ("" if follow == 2 else " ")
+
+    def end_table(self):
+        if self.table is None and not self.row and not self.cell:
+            return
+        if self.row or self.cell:
+            self.end_row()
+        table = lxml_html.Element("table")
+        rows = self.table or []
+        defs = self.row_cells + [None] * (len(rows) - len(self.row_cells))
+        grid = sorted({edge for cells in defs if cells for c in cells for edge in c[:2]})
+        above = {}  # left edge -> the cell (td) that started there in an earlier row, while it goes on down
+        for cells, layout in zip(rows, defs):
+            tr = lxml_html.Element("tr")
+            here = {}
+            last = None
+            for k, paragraphs in enumerate(cells):
+                place = layout[k] if layout else None
+                if place and place[2] and last is not None:  # joined to the cell on its left
+                    for p in paragraphs:
+                        if (p.text or "").strip() or len(p):
+                            last.append(p)
+                    span = int(last.get("colspan", "1")) + 1
+                    last.set("colspan", str(span))
+                    last.right = place[1]
+                    continue
+                if place and place[3] and place[0] in above:  # joined to the cell above
+                    td = above[place[0]]
+                    td.set("rowspan", str(int(td.get("rowspan", "1")) + 1))
+                    here[place[0]] = td
+                    for p in paragraphs:
+                        if (p.text or "").strip() or len(p):
+                            td.append(p)
+                    last = None
+                    continue
+                td = lxml_html.Element("td")
+                for p in paragraphs:
+                    td.append(p)
+                tr.append(td)
+                if place:
+                    td.left, td.right = place[0], place[1]
+                    here[place[0]] = td
+                last = td
+            if layout and grid:
+                for td in tr:
+                    left, right = getattr(td, "left", None), getattr(td, "right", None)
+                    if left is not None and right is not None:
+                        span = max(1, sum(1 for edge in grid if left < edge <= right))
+                        if span > 1:
+                            td.set("colspan", str(span))
+                        else:
+                            td.attrib.pop("colspan", None)
+            above = here
+            if len(tr):
+                table.append(tr)
+        self.table, self.row, self.cell, self.row_cells = None, [], [], []
+        if len(table):
+            self.blocks.append(("table", table))
+
+    def body(self):
+        body = lxml_html.Element("body")
+        quote = None
+        for kind, el in self.blocks:
+            if kind == "quote":
+                if quote is None:
+                    quote = lxml_html.Element("blockquote")
+                    body.append(quote)
+                quote.append(el)
+                continue
+            quote = None
+            body.append(el)
+        for number, paragraphs in self.notes:
+            aside = lxml_html.Element("aside", id=f"docnote{number}")
+            aside.set(f"{{{EPUB_NS}}}type", "footnote")
+            for item in paragraphs:
+                aside.append(item[1] if isinstance(item, tuple) else item)
+            if not len(aside):
+                aside.append(lxml_html.Element("p"))
+                aside[0].text = " "
+            body.append(aside)
+        for a in body.iter("a"):  # the RTF reader's note links, renamed for this reader
+            href = a.get("href") or ""
+            if href.startswith("#rtfnote"):
+                a.set("href", "#docnote" + href[len("#rtfnote"):])
+        return body
+
+
+BULLETS = {"\uf0b7": "•", "\uf0a7": "▪", "\uf0d8": "➢", "\uf0fc": "✓", "\uf076": "❖", "\uf06f": "◦",
+           "\uf0a8": "◦", "\uf0e0": "➢", "\uf02d": "–", "o": "◦", "\u00b7": "•"}
+
+
+def list_number(number, nfc):
+    """A list number written as Word's number format nfc asks: 1, I, i, A, a, 01."""
+    if nfc in (1, 2):
+        values = ((1000, "M"), (900, "CM"), (500, "D"), (400, "CD"), (100, "C"), (90, "XC"), (50, "L"),
+                  (40, "XL"), (10, "X"), (9, "IX"), (5, "V"), (4, "IV"), (1, "I"))
+        n, out = max(1, min(number, 3999)), ""
+        for value, letters in values:
+            while n >= value:
+                out, n = out + letters, n - value
+        return out if nfc == 1 else out.lower()
+    if nfc in (3, 4):
+        n, out = max(1, number), ""
+        while n:
+            n, rest = divmod(n - 1, 26)
+            out = chr(65 + rest) + out
+        return out if nfc == 3 else out.lower()
+    if nfc == 22:
+        return f"{number:02d}"
+    if nfc in (23, 255):
+        return ""
+    return str(number)
+
+
+BLIP_TYPES = {0xF01D: "jpeg", 0xF02A: "jpeg", 0xF01E: "png"}
+
+
+def find_blip(data, start, end, depth=0):
+    """The bytes of the first PNG or JPEG picture in the OfficeArt records from start to end."""
+    i = start
+    while i + 8 <= end and depth < 10:
+        ver_inst, rtype, length = struct.unpack_from("<HHI", data, i)
+        body, i = i + 8, i + 8 + length
+        if i > end:
+            break
+        if ver_inst & 0x0F == 0x0F:  # a container: look inside
+            found = find_blip(data, body, i, depth + 1)
+            if found is not None:
+                return found
+        elif rtype == 0xF007 and length > 36:  # a picture record (FBSE) with the picture inside it
+            found = find_blip(data, body + 36 + data[body + 33], i, depth + 1)
+            if found is not None:
+                return found
+        elif rtype in BLIP_TYPES:
+            inst = ver_inst >> 4
+            skip = 17 + (16 if inst in (0x46B, 0x6E1, 0x6E3, 0x6E5) else 0)
+            return data[body + skip:i]
+    return None
+
+
+def doc_book(src, version="", labels=None, data=None):
+    """(FB2 root, warnings) for the old Word document src (.doc)."""
+    if data is not None:
+        raw = data.read(MAX_DOC_SIZE + 1)
+    else:
+        if Path(src).stat().st_size > MAX_DOC_SIZE:
+            raise DocumentError(f"{src} is too large to convert")
+        raw = Path(src).read_bytes()
+    if len(raw) > MAX_DOC_SIZE:
+        raise DocumentError(f"{src} is too large to convert")
+    if raw[:5] == b"{\\rtf":
+        from rtf_to_fb2 import rtf_book  # an RTF file named .doc, as some programs save them
+        return rtf_book(src, version, labels, data=io.BytesIO(raw))
+    if raw[:4] == b"PK\x03\x04":
+        raise DocumentError(f"{src} is a new Word document (.docx) with the wrong name. Rename it to .docx "
+                            f"and convert it again.")
+    try:
+        doc = Document(src, raw)
+        pictures = Pictures()
+        builder = Builder(doc, pictures)
+        builder.run()
+        body = builder.body()
+        meta = doc.metadata()
+    except (struct.error, IndexError, ValueError) as exc:
+        raise DocumentError(f"{src} is not a valid Word document: it is damaged ({exc}).") from exc
+    info = {"title": meta.get("title", ""),
+            "authors": [a.strip() for a in re.split(r"[;,]", meta.get("author", "")) if a.strip()],
+            "description": "" if meta.get("comments") == "generated by python-docx" else meta.get("comments", ""),
+            "subjects": [k.strip() for k in re.split(r"[;,]", meta.get("keywords", "")) if k.strip()][:20],
+            "language": max(builder.lang_counts, key=builder.lang_counts.get) if builder.lang_counts else ""}
+    first = next((el for el in body if isinstance(el.tag, str)), None)
+    if first is not None and first.tag == "h1" and "book-title" in (first.get("class") or ""):
+        nxt = first.getnext()
+        if nxt is not None and nxt.tag == "p" and "center" in (nxt.get("style") or "") and \
+                looks_like_names(" ".join(nxt.text_content().split())):
+            if not info["authors"]:
+                info["authors"] = split_names(" ".join(nxt.text_content().split()))
+            body.remove(nxt)
+    tidy(body, info, pictures, Path(src).stem)
+    for el in body.iter("h1"):
+        el.attrib.pop("class", None)
+    if not body.text_content().strip() and not pictures.files:
+        raise DocumentError(f"{src} has no text to convert.")
+    pictures.other += builder.other_pictures
+    warnings = []
+    if builder.floating:
+        warnings.append(f"{builder.floating} picture(s) or drawing(s) float beside the text in the Word "
+                        f"document, so they were left out.")
+    root, more = page_book(src, body, info, pictures, version, labels, "Word document")
+    return root, warnings + more

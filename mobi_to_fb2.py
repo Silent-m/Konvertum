@@ -12,6 +12,7 @@ import io
 import posixpath
 import re
 import struct
+import tempfile
 import zipfile
 from html import escape
 from pathlib import Path
@@ -663,7 +664,9 @@ class Package:
         self.toc = []  # (file name, fragment, title, depth)
 
     def epub(self, info, cover_name):
-        out = io.BytesIO()
+        # Written to a temporary file on disk, not kept in memory: a large picture-heavy book would
+        # otherwise be held once more while it is read. The file goes away by itself when it is closed.
+        out = tempfile.TemporaryFile(prefix="~konvertum-")
         with zipfile.ZipFile(out, "w", zipfile.ZIP_STORED) as zf:
             zf.writestr("mimetype", "application/epub+zip")
             zf.writestr("META-INF/container.xml",
@@ -701,7 +704,7 @@ class Package:
                         + "".join(items) + '</manifest><spine toc="ncx">' + "".join(spine) + "</spine></package>")
             zf.writestr("toc.ncx", self.ncx())
         out.seek(0)
-        return out  # the file object itself: a copy of its bytes would hold the whole book once more
+        return out
 
     def ncx(self):
         parts = ['<?xml version="1.0" encoding="utf-8"?><ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" '
@@ -973,8 +976,9 @@ def mobi_book(src, version="", labels=None, data=None):
         epub, warnings = mobi_epub(src, data)
     except (struct.error, IndexError, ValueError, KeyError, zipfile.BadZipFile) as exc:
         raise MobiError(f"{src} is not a valid Kindle book: it is damaged ({type(exc).__name__}).") from exc
-    try:
-        root, more = epub_book(src, version, labels, data=epub)
-    except EpubError as exc:
-        raise MobiError(str(exc).replace("EPUB book", "Kindle book")) from exc
+    with epub:  # the temporary file is removed when it is closed
+        try:
+            root, more = epub_book(src, version, labels, data=epub)
+        except EpubError as exc:
+            raise MobiError(str(exc).replace("EPUB book", "Kindle book")) from exc
     return root, warnings + more

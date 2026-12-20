@@ -162,7 +162,7 @@ def test_folder_finds_fb2_books_only_by_default(tmp_path):
         (tmp_path / name).write_bytes(b"x")
     assert [p.name for p in m.find_books([tmp_path])] == ["a.fb2"]
     found = [p.name for p in m.find_books([tmp_path], every_kind=True)]
-    assert found == ["a.fb2", "b.docx", "d.odt", "e.epub", "f.txt", "g.mobi"]
+    assert found == ["a.fb2", "b.docx", "c.doc", "d.odt", "e.epub", "f.txt", "g.mobi"]
 
 
 def test_folder_of_every_kind_from_the_command_line(tmp_path, monkeypatch, capsys):

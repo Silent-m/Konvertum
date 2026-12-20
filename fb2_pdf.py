@@ -21,6 +21,11 @@ from reportlab.lib.enums import TA_CENTER, TA_JUSTIFY, TA_LEFT, TA_RIGHT
 from reportlab.lib.styles import ParagraphStyle
 from reportlab.lib.units import cm
 from reportlab.lib.utils import ImageReader
+from reportlab import rl_config
+
+# Pictures and pages are stored in the PDF file as they are, not also written out as ASCII85 text, which
+# made every picture a quarter larger in the file. PDF readers have read binary data since PDF 1.0.
+rl_config.useA85 = 0
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.platypus import (
@@ -361,9 +366,11 @@ class PdfWriter:
         self.bodies = [b for b in root if local(b.tag) == "body"]
         self.warnings = []
         self.warned = set()
-        self.pictures = {}  # FB2 picture name: (bytes, width in points, height in points) or None
-        self.tmp = None  # folder for pictures inside lines of text
-        self.inline_files = {}
+        # FB2 picture name: (its file in self.tmp, width in points, height in points) or None. The pictures
+        # wait on disk, not in memory, and are given to the PDF maker by file name, so that it copies a
+        # JPEG picture as it is instead of unpacking every picture into pixels.
+        self.pictures = {}
+        self.tmp = None  # folder for the pictures
         self.size = options.font_size
         self.page_w, self.page_h = (v * cm for v in PAPER_SIZES[options.paper])
         self.margin = options.margins * cm
@@ -482,19 +489,30 @@ class PdfWriter:
                 try:
                     reader = ImageReader(io.BytesIO(data))
                     w, h = reader.getSize()
-                    result = (data, w * 0.75, h * 0.75)  # 96 pixels to the inch, as Word does
+                    del reader
+                    result = (self.picture_file(data), w * 0.75, h * 0.75)  # 96 pixels to the inch, as Word does
                 except Exception:
                     self.warn(href, "is damaged or in an unknown format, so it was left out.")
         self.pictures[href] = result
         return result
 
+    def picture_file(self, data):
+        """The path of a new file in self.tmp that holds the picture data."""
+        if self.tmp is None:
+            self.tmp = tempfile.mkdtemp(prefix="fb2pdf")
+        ext = "jpg" if data[:2] == b"\xff\xd8" else "png"
+        path = os.path.join(self.tmp, f"p{len(self.pictures)}.{ext}")
+        with open(path, "wb") as f:
+            f.write(data)
+        return path
+
     def image(self, el):
         pic = self.picture(el)
         if pic is None:
             return None
-        data, w, h = pic
+        path, w, h = pic
         scale = min(1, self.text_w / w, self.text_h * 0.9 / h)
-        img = Image(io.BytesIO(data), width=w * scale, height=h * scale)
+        img = Image(path, width=w * scale, height=h * scale)
         img.hAlign = "CENTER"
         img.spaceAfter = self.size * 10 / 11
         return img
@@ -503,19 +521,10 @@ class PdfWriter:
         pic = self.picture(el)
         if pic is None:
             return ""
-        data, w, h = pic
-        href = get_href(el)
-        if href not in self.inline_files:
-            if self.tmp is None:
-                self.tmp = tempfile.mkdtemp(prefix="fb2pdf")
-            ext = "jpg" if data[:2] == b"\xff\xd8" else "png"
-            path = os.path.join(self.tmp, f"i{len(self.inline_files)}.{ext}")
-            with open(path, "wb") as f:
-                f.write(data)
-            self.inline_files[href] = path
+        path, w, h = pic
         height = self.size * 1.3  # about the height of a line, as in the Word document
         width = w * height / h
-        return f'<img src="{escape(self.inline_files[href])}" width="{width:.1f}" height="{height:.1f}" valign="middle"/>'
+        return f'<img src="{escape(path)}" width="{width:.1f}" height="{height:.1f}" valign="middle"/>'
 
     # ---------- inline content ----------
     def text(self, value):
@@ -755,9 +764,9 @@ class PdfWriter:
             img = next((c for c in cover if local(c.tag) == "image"), None)
             pic = self.picture(img) if img is not None else None
             if pic:
-                data, w, h = pic
+                path, w, h = pic
                 scale = min(self.text_w / w, self.text_h / h)
-                image = Image(io.BytesIO(data), width=w * scale, height=h * scale)
+                image = Image(path, width=w * scale, height=h * scale)
                 image.hAlign = "CENTER"
                 out.extend([image, PageBreak()])
                 self.has_cover = True

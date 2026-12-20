@@ -4,6 +4,19 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses [Semantic Versioning](https://semver.org/).
 
+## [0.21.0] - 2026-12-20
+
+### Added
+- Old Word documents (`.doc`, Word 97 to 2003) can be converted to every format: text, headings, bold, italic, underlined, struck-out, raised and lowered text, links, footnotes and endnotes, pictures in the text, tables with joined cells, list bullets and numbers, and the title and authors from the document's properties. They can be chosen in the **Files…** dialog and are found in folders when every kind of file is searched.
+- **Help > Check for updates…** (also a button in the About window) asks GitHub for the number of the newest version and offers to open the download page when a newer one is out. The program goes on the internet only when this is clicked, using the `curl` program of Windows 10 and later or of Linux.
+
+### Changed
+- Books with many pictures need much less memory: a Kindle book about a third as much when it becomes FB2 (the EPUB made on the way is kept in a temporary file on disk, and each picture's bytes are let go once it is in the book), and every book less when it becomes DOCX, RTF or PDF (a PDF with many pictures needs less than half the memory and is made about three times faster). The results look the same as before.
+- **Check for updates** uses only HTTPS with the certificate checked, follows no redirect, ignores curl's own settings files, takes at most 64 KB and 15 seconds, reads nothing from GitHub's answer but the version number, sends nothing about the computer or the user, and says in plain words why GitHub could not be asked.
+- PDF files made by the program are smaller (a book full of pictures by about a fifth), because pictures and pages are stored as they are rather than as text. The pages look exactly the same.
+- New program icon: a green page and a pink page with a two-headed arrow above them.
+- The About window has two tabs: **Konvertum**, with the name, version and date, a short description, the GitHub address and the update check; and **ISM**, with the International Stupid Machines logo, now wearing a black trilby with a blue ribbon.
+
 ## [0.20.0] - 2026-12-19
 
 ### Added

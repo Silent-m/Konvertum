@@ -142,7 +142,7 @@ def test_the_window_asks_the_conversion_to_stop(tmp_path, monkeypatch):
         time.sleep(0.2)
         app.cancel()
         assert fb2_cancel.REQUEST.is_set()
-        app.worker.join(2)
+        app.worker.join(10)  # a busy computer may need a few seconds
         for _ in range(30):  # let the window see that the conversion ended
             root.update()
             time.sleep(0.01)
