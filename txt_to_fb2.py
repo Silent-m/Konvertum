@@ -17,6 +17,7 @@ import fb2_encoding
 from html_to_fb2 import (
     EPUB_NS, NOTE_TITLES, DocumentError, Pictures, decode_text, looks_like_names, page_book, read_document,
     split_names)
+from zip_limits import ElementBudget
 
 WORDS_1 = r"(?:часть|книга|том|раздел|part|book|volume|частина|кніга)"
 WORDS_2 = r"(?:глава|chapter|розділ|раздзел)"
@@ -46,11 +47,18 @@ class Line:
         self.blank_after = 0
 
 
-def read_lines(text):
-    """The non-empty lines with their indent and the count of empty lines around them."""
-    lines, blanks = [], 0
-    for raw in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
-        raw = raw.replace("\t", "    ").replace("\f", "").rstrip()
+def read_lines(text, budget=None):
+    """The non-empty lines with their indent and the count of empty lines around them. Each line becomes
+    at most one paragraph, so budget (an ElementBudget) is charged one element for each, and the reading
+    stops as soon as the book would have too many. Runs of empty lines are skipped without being split
+    into a list, so a file of nothing but line breaks costs no memory."""
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    lines, blanks, end = [], 0, None
+    for found in re.finditer(r"[^\n]+", text):
+        if end is not None:
+            blanks += text.count("\n", end, found.start()) - 1  # the empty lines in between
+        end = found.end()
+        raw = found.group().replace("\t", "    ").replace("\f", "").rstrip()
         if not raw.strip():
             blanks += 1
             continue
@@ -59,6 +67,8 @@ def read_lines(text):
         if lines:
             lines[-1].blank_after = blanks
         lines.append(line)
+        if budget is not None:
+            budget.spend()
         blanks = 0
     if lines:
         lines[-1].blank_after = 9
@@ -108,8 +118,8 @@ def heading_kind(line, lines_count):
 
 
 class TextBook:
-    def __init__(self, text, stem):
-        self.lines = read_lines(text)
+    def __init__(self, text, stem, label=None):
+        self.lines = read_lines(text, ElementBudget(label or stem))
         self.stem = stem
         self.info = {}
         self.notes = {}  # number -> list of paragraphs
@@ -348,7 +358,7 @@ def txt_book(src, version="", labels=None, data=None):
     text, codec, notes = decode_text(read_document(src, data), fb2_encoding.chosen())
     if not text.strip():
         raise DocumentError(f"{src} has no text to convert.")
-    book = TextBook(text, Path(src).stem)
+    book = TextBook(text, Path(src).stem, src)
     body = book.body()
     root, warnings = page_book(src, body, book.info, Pictures(), version, labels, "text file")
     return root, notes + warnings

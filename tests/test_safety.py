@@ -173,6 +173,40 @@ def test_result_is_copied_in_when_it_cannot_be_renamed(tmp_path, monkeypatch):
     assert sorted(p.name for p in tmp_path.iterdir()) == ["book.fb2", "book.txt"]
 
 
+def test_result_replaces_a_link_and_leaves_the_linked_file_alone(tmp_path):
+    src = tmp_path / "book.fb2"
+    src.write_text(FB2.format("<p>Hello</p>"), encoding="utf-8")
+    elsewhere = tmp_path / "elsewhere.txt"
+    elsewhere.write_text("keep me", encoding="utf-8")
+    out = tmp_path / "book.txt"
+    try:
+        out.symlink_to(elsewhere)
+    except OSError:  # Windows makes links only in developer mode
+        pytest.skip("links cannot be made here")
+    m.convert_file(src, out)
+    assert not out.is_symlink() and "Hello" in out.read_text(encoding="utf-8")
+    assert elsewhere.read_text(encoding="utf-8") == "keep me"
+
+
+def test_result_is_never_copied_through_a_link(tmp_path, monkeypatch):
+    def refused(a, b):
+        raise PermissionError("held open by another program")
+
+    monkeypatch.setattr(m.os, "replace", refused)
+    src = tmp_path / "book.fb2"
+    src.write_text(FB2.format("<p>Hello</p>"), encoding="utf-8")
+    elsewhere = tmp_path / "elsewhere.txt"
+    elsewhere.write_text("keep me", encoding="utf-8")
+    out = tmp_path / "book.txt"
+    try:
+        out.symlink_to(elsewhere)
+    except OSError:  # Windows makes links only in developer mode
+        pytest.skip("links cannot be made here")
+    with pytest.raises(m.ConversionError, match="is a link to another file"):
+        m.convert_file(src, out)
+    assert out.is_symlink() and elsewhere.read_text(encoding="utf-8") == "keep me"
+
+
 def test_failed_copy_puts_the_earlier_result_back(tmp_path, monkeypatch):
     """When the result can only be copied in and the copy breaks off half way (a full disk), the
     file that was there keeps its earlier contents and no temporary file is left."""

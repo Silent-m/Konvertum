@@ -99,6 +99,45 @@ def test_settings_have_a_main_and_an_advanced_tab(start):
     assert app.settings_window.tabs.index("current") == 1
 
 
+def every_widget(widget):
+    yield widget
+    for child in widget.winfo_children():
+        yield from every_widget(child)
+
+
+def test_the_language_is_chosen_in_one_place_on_the_main_tab(start):
+    app = start()
+    app.show_settings()
+    win = app.settings_window
+    tabs = win.tabs
+    main, advanced = (win.nametowidget(t) for t in tabs.tabs())
+    boxes = [w for w in every_widget(win) if isinstance(w, tk.ttk.Combobox) and "English" in w.cget("values")]
+    assert len(boxes) == 1
+    assert boxes[0] in list(every_widget(main)) and boxes[0] not in list(every_widget(advanced))
+    win.destroy()
+
+
+def test_no_choice_is_highlighted_at_opening_or_after_a_choice(start):
+    app = start()
+    for again in range(2):  # opened, and opened again
+        app.show_settings()
+        win = app.settings_window
+        win.update()
+        assert not isinstance(win.focus_get(), tk.ttk.Combobox)
+        for tab in win.tabs.tabs():  # what the Tab key or a click on a tab would focus first
+            first = win.tk.call("ttk::focusFirst", tab)
+            assert not first or not isinstance(win.nametowidget(str(first)), tk.ttk.Combobox)
+        boxes = [w for w in every_widget(win) if isinstance(w, tk.ttk.Combobox)]
+        box = boxes[1]  # a choice made in a drop-down list
+        box.focus_set()
+        box.current(1)
+        box.event_generate("<<ComboboxSelected>>")
+        win.update()
+        assert not isinstance(win.focus_get(), tk.ttk.Combobox)
+        assert box.selection_present() == 0
+        win.destroy()
+
+
 def test_the_input_encoding_is_used_but_not_remembered(start, tmp_path):
     app = start()
     assert app.options().input_encoding == ""

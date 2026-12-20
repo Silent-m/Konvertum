@@ -56,6 +56,14 @@ def test_book_saying_windows_1251_but_saved_as_utf8(tmp_path):
     assert report == []
 
 
+def test_book_in_windows_1251_whose_few_letters_happen_to_be_utf8(tmp_path):
+    data = fb2("<p>Сё</p>", declaration='<?xml version="1.0" encoding="windows-1251"?>')
+    data.encode("cp1251").decode("utf-8")  # valid UTF-8 by chance
+    report = []
+    assert "Сё" in to_text(tmp_path, data.encode("cp1251"), "c.fb2", report)
+    assert report == []
+
+
 def test_epub_page_with_web_character_codes(tmp_path):
     src = epub(tmp_path / "a.epub", [("one.xhtml", "<p>Текст&nbsp;с пробелами &mdash; тире &laquo;кавычки&raquo;.</p>")])
     root, warnings = m.fb2_source(src)
@@ -378,3 +386,47 @@ def test_russian_book_saying_utf8_but_saved_as_windows_1251(tmp_path):
 def test_french_names_in_archives(name):
     for encoding in ("cp850", "utf-8"):
         assert zip_limits.file_name(name.encode(encoding).decode("cp437")) == name
+
+
+# ---------- unusual books found by trying hard cases ----------
+NOTE_CHAIN = ('<body name="notes"><section id="n1"><p>See note<a l:href="#n2" type="note">2</a>.</p></section>'
+         '<section id="n2"><p>Second note.</p></section></body>')
+
+
+@pytest.mark.parametrize("body", [
+    '<p>One<a l:href="#n1" type="note">1</a>, two<a l:href="#n2" type="note">2</a>.</p>',  # a note points to a note
+    '<table><tr><td>Cell<a l:href="#n1" type="note">1</a></td></tr></table><p>Text<a l:href="#n1" type="note">1</a>'
+    '<a l:href="#n2" type="note">2</a>.</p>',  # a note mark in a table, and the same note later in the text
+    '<p>One<a l:href="#n1" type="note">1</a>.</p>'])  # the note points on to a note never used in the text
+def test_notes_that_point_to_notes_become_a_pdf(tmp_path, body):
+    src = tmp_path / "notes.fb2"
+    src.write_text(fb2(body, NOTE_CHAIN), encoding="utf-8")
+    out = m.convert_file(src, tmp_path / "notes.pdf")
+    assert out.read_bytes().startswith(b"%PDF")
+
+
+@pytest.mark.parametrize("code", ["&#0;", "&#1;", "&#xD800;", "&#xFFFE;", "&#x110000;", "&#99999999999;"])
+def test_codes_of_forbidden_characters_are_taken_out(tmp_path, code):
+    report = []
+    text = to_text(tmp_path, fb2(f"<p>Начало{code} и конец &#x44F;.</p>").encode("utf-8"), report=report)
+    assert "Начало и конец я." in text
+    assert report == ["The book file had errors and was repaired: 1 invisible control character(s) were removed."]
+
+
+def test_text_paragraph_longer_than_ten_megabytes_is_kept_whole(tmp_path):
+    src = tmp_path / "long.txt"
+    src.write_text("слово " * 2_000_000 + "конец", encoding="utf-8")  # 12 million letters in one line
+    report = []
+    m.convert_file(src, tmp_path / "long.fb2", report=report)
+    text = (tmp_path / "long.fb2").read_text(encoding="utf-8")
+    assert text.count("слово") == 2_000_000 and "конец" in text and not report
+
+
+def test_long_rtf_paragraph_is_read_quickly(tmp_path):
+    import time
+    src = tmp_path / "long.rtf"  # every Cyrillic letter is a code of its own in RTF
+    src.write_text("{\\rtf1\\ansi " + "\\u1089?\\u1083?\\u1086?\\u1074?\\u1086? " * 100_000 + "\\par}", encoding="ascii")
+    start = time.monotonic()
+    m.convert_file(src, tmp_path / "long.fb2")
+    assert time.monotonic() - start < 20
+    assert (tmp_path / "long.fb2").read_text(encoding="utf-8").count("слово") == 100_000

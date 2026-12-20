@@ -196,6 +196,21 @@ def check_tree(root, label):
         raise TooManyElements(too_many(label))
 
 
+class ElementBudget:
+    """Counts the elements a reader makes, as it makes them, for files that have no markup to count
+    before they are read (text, RTF, old Word): the reader stops as soon as the book would have more than
+    MAX_ELEMENTS elements, before it has built them all."""
+
+    def __init__(self, label):
+        self.label = label
+        self.used = 0
+
+    def spend(self, count=1):
+        self.used += count
+        if self.used > MAX_ELEMENTS:
+            raise TooManyElements(too_many(self.label))
+
+
 def too_many(label):
     return (f"{label} has too many elements (paragraphs, italics, notes and the like: more than "
             f"{MAX_ELEMENTS:,}), so it was refused for safety.")

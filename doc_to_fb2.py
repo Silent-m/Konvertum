@@ -24,6 +24,7 @@ from lxml import html as lxml_html
 
 from html_to_fb2 import EPUB_NS, DocumentError, Pictures, looks_like_names, page_book, split_names, tidy
 from rtf_to_fb2 import LANGUAGES, Reader as RtfReader
+from zip_limits import ElementBudget
 
 MAX_DOC_SIZE = 256 * 1024 * 1024
 FREE, END_OF_CHAIN = 0xFFFFFFFF, 0xFFFFFFFE
@@ -569,9 +570,10 @@ class Document:
 
 # ---------- the page ----------
 class Builder:
-    def __init__(self, doc, pictures):
+    def __init__(self, doc, pictures, budget=None):
         self.doc = doc
         self.pictures = pictures
+        self.budget = budget  # an ElementBudget, charged for each paragraph as it is made
         self.blocks = []  # ("p" | "h" | "title" | "quote" | "table" | "subtitle", element)
         self.notes = []  # (number, [elements])
         self.note_at = {}  # reference cp -> (start, end)
@@ -722,6 +724,8 @@ class Builder:
         p = RtfReader.paragraph_element(None, segments)  # the RTF reader's way to build a paragraph
         if p is None:
             return
+        if self.budget is not None:
+            self.budget.spend(sum(1 for _ in p.iter()))
         kind = "p"
         level = None
         for name in names:
@@ -956,7 +960,7 @@ def doc_book(src, version="", labels=None, data=None):
     try:
         doc = Document(src, raw)
         pictures = Pictures()
-        builder = Builder(doc, pictures)
+        builder = Builder(doc, pictures, ElementBudget(src))
         builder.run()
         body = builder.body()
         meta = doc.metadata()

@@ -26,6 +26,7 @@ import os
 import re
 import shutil
 import signal
+import stat
 import string
 import subprocess
 import sys
@@ -52,7 +53,7 @@ from fb2_cancel import Cancelled  # noqa: F401 (the window takes it from here)
 from fb2_lang import XML_LANG, passages
 from zip_limits import TooManyElements, check_elements, check_tree, open_zip
 
-__version__ = "0.21.0"
+__version__ = "0.21.1"
 __date__ = "2026-12-20"  # the release date of this version, shown in the About window and by --version
 MONTHS = ("January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
           "November", "December")
@@ -1264,14 +1265,20 @@ def repair_xml(raw):
     text = text.lstrip("\ufeff")
     text = re.sub(r"^\s*<\?xml[^>]*\?>", "", text)  # the declaration no longer applies
 
-    counts = {"amp": 0, "html": 0}
+    counts = {"amp": 0, "html": 0, "control": 0}
 
     def entity(m):
         name = m.group(1)
         if name is None:
             counts["amp"] += 1
             return "&amp;"
-        if name.startswith("#") or name[:-1] in XML_ENTITIES:
+        if name.startswith("#"):
+            code = int(name[2:-1], 16) if name[1] in "xX" else int(name[1:-1])
+            if code in (9, 10, 13) or 0x20 <= code <= 0xD7FF or 0xE000 <= code <= 0xFFFD or 0x10000 <= code <= 0x10FFFF:
+                return m.group(0)
+            counts["control"] += 1  # the code of a character that XML forbids, such as &#0;
+            return ""
+        if name[:-1] in XML_ENTITIES:
             return m.group(0)
         char = html.unescape(m.group(0))
         if char == m.group(0):  # unknown name: keep the text as written
@@ -1286,6 +1293,7 @@ def repair_xml(raw):
     if counts["html"]:
         fixes.append(f"{counts['html']} web-page character code(s) such as &nbsp; were replaced")
     text, n = CONTROL_CHARS.subn("", text)
+    n += counts["control"]
     if n:
         fixes.append(f"{n} invisible control character(s) were removed")
     return text, fixes
@@ -1363,15 +1371,15 @@ def chosen_encoding_fb2(raw, match, report):
 
 def saved_as_utf8(raw, declared):
     """True if a book that says it uses a one-byte encoding such as windows-1251 is really saved as UTF-8,
-    as some programs do. Russian text in windows-1251 is practically never also valid UTF-8, and the
-    check stops at the first letter that is not."""
+    as some programs do. Russian text in windows-1251 is practically never also valid UTF-8; a few letters
+    that happen to be valid UTF-8 read as rare signs, and then the declared encoding is kept."""
     if declared.lower().replace("_", "-").startswith(("utf", "ucs", "us-ascii", "ascii")) or raw.isascii():
         return False
     try:
-        raw.decode("utf-8")
+        text = raw.decode("utf-8")
     except UnicodeDecodeError:
         return False
-    return True
+    return fb2_encoding.looks_like_utf8(text)
 
 
 CELL_BLOCKS = {"p", "v", "subtitle", "title", "text-author", "date", "table", "tr", "td", "th", "poem", "stanza",
@@ -1766,6 +1774,7 @@ def load_book(src, report=None):
         raw = read_fb2(src)
         check_elements(raw, src)
         root = parse_fb2(raw, report)
+        check_tree(root, src)  # a short tag such as <empty-line/> has one "<" sign only
         flatten_cells(root)
         for message in tidy_blocks(root):
             print(f"Warning: {message}", file=sys.stderr)
@@ -1993,6 +2002,16 @@ def is_junction(path):
     return bool(check and check(path))
 
 
+def is_link(path):
+    """True for a link of any kind (on Windows also a junction or another reparse point)."""
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0)
+                                              & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0))
+
+
 def put_in_place(part, out, part_files):
     """Give the finished result part, and the pictures of a Markdown file in part_files, their real
     names. The pictures come first, so the Markdown file never points to pictures that are not there
@@ -2023,6 +2042,10 @@ def put_in_place(part, out, part_files):
             except PermissionError:
                 # Windows cannot replace a file that another program holds open (it can still be
                 # written into, as earlier versions did); the new result is complete, so copy it in.
+                # A link is never written through: that would change the file it points to instead.
+                if is_link(out):
+                    raise ConversionError(f"{out} is a link to another file and could not be replaced, "
+                                          f"so the result was not saved.") from None
                 copy_over(part, out)
     except BaseException:
         for name in reversed(placed):

@@ -1,4 +1,4 @@
-"""Help > Check for updates asks GitHub for the newest version only when clicked, and About shows two tabs.
+"""Help > Check for updates asks GitHub for the latest version only when clicked, and About shows two tabs.
 Run with: python -m pytest"""
 import io
 import subprocess
@@ -158,7 +158,7 @@ def test_newer_version_offers_the_download_page(app, monkeypatch):
 def test_same_version_says_it_is_the_newest(app, monkeypatch):
     import fb2_gui
     said, opened = check(app, monkeypatch, latest=fb2_gui.__version__, yes=True)
-    assert said == [f"You have the newest version, {fb2_gui.__version__}."]
+    assert said == [f"You have the latest version, {fb2_gui.__version__}."]
     assert opened == []
 
 
@@ -173,6 +173,21 @@ def test_about_has_program_and_ism_tabs(app):
     app.show_about()
     about = [w for w in app.root.winfo_children() if isinstance(w, tk.Toplevel)][-1]
     assert [about.tabs.tab(i, "text") for i in range(about.tabs.index("end"))] == ["Konvertum", "ISM"]
+    about.destroy()
+
+
+def test_about_has_no_second_check_for_updates_button(app):
+    import tkinter as tk
+    from tkinter import ttk
+    app.show_about()
+    about = [w for w in app.root.winfo_children() if isinstance(w, tk.Toplevel)][-1]
+    found, todo = [], [about]
+    while todo:
+        widget = todo.pop()
+        todo += widget.winfo_children()
+        if isinstance(widget, ttk.Button):
+            found.append(widget.cget("text"))
+    assert found == ["OK"]
     about.destroy()
 
 

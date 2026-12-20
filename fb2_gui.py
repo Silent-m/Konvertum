@@ -164,10 +164,19 @@ def center(win, parent):
 
 def choice_box(parent, var, keys, width):
     """A drop-down list that shows the choices in the window language but keeps the
-    English key of the chosen one in var."""
-    box = ttk.Combobox(parent, values=[tr(k) for k in keys], width=width, state="readonly")
+    English key of the chosen one in var.
+
+    Windows paints a drop-down list blue while it has the keyboard focus, so the list never
+    takes the focus by itself (when a tab is shown or the Tab key is pressed), and gives it
+    back to its window as soon as a choice is made: no list is ever left blue."""
+    box = ttk.Combobox(parent, values=[tr(k) for k in keys], width=width, state="readonly", takefocus=False)
     box.current(keys.index(var.get()))
-    box.bind("<<ComboboxSelected>>", lambda event: var.set(keys[box.current()]))
+
+    def chosen(event):
+        var.set(keys[box.current()])
+        box.selection_clear()
+        box.winfo_toplevel().focus_set()
+    box.bind("<<ComboboxSelected>>", chosen)
     return box
 
 
@@ -344,9 +353,8 @@ class App:
                                    date=release_date(months))).pack(anchor="w", pady=(2, 10))
         ttk.Label(program, text=tr(DESCRIPTION), wraplength=380, justify="left").pack(anchor="w")
         link = ttk.Label(program, text=PROJECT_URL, foreground="blue", cursor="hand2")
-        link.pack(anchor="w", pady=(10, 10))
+        link.pack(anchor="w", pady=(10, 0))
         link.bind("<Button-1>", lambda event: webbrowser.open(PROJECT_URL))
-        ttk.Button(program, text=tr("Check for updates…"), command=lambda: self.check_updates(win)).pack(anchor="w")
 
         try:
             win.logo = tk.PhotoImage(file=str(resource("ism_logo.png")))  # kept so it is not garbage-collected
@@ -392,7 +400,7 @@ class App:
                                                  version=__version__), parent=where):
                     webbrowser.open(RELEASES_URL)
             else:
-                messagebox.showinfo(TITLE, tr("You have the newest version, {version}.", version=__version__),
+                messagebox.showinfo(TITLE, tr("You have the latest version, {version}.", version=__version__),
                                     parent=where)
         wait()
 
@@ -481,22 +489,25 @@ class App:
         ttk.Checkbutton(files, text=tr("Show the cover as the file thumbnail in Windows Explorer (DOCX only)"),
                         variable=self.cover_thumbnail).grid(row=4, column=0, columnspan=2, sticky="w", pady=(5, 0))
 
-        window = ttk.Frame(frame)
-        window.grid(row=4, column=0, sticky="w", pady=(10, 0), padx=(11, 0))
-        ttk.Label(window, text=tr("Language:")).pack(side="left")
+        window = ttk.LabelFrame(main, text=tr("Program window"), padding=(10, 5))
+        window.grid(row=3, column=0, sticky="ew", pady=(10, 0))
+        ttk.Label(window, text=tr("Language:")).grid(row=0, column=0, sticky="w")
         codes = list(LANGUAGES)
-        language = ttk.Combobox(window, values=list(LANGUAGES.values()), width=10, state="readonly")
+        language = ttk.Combobox(window, values=list(LANGUAGES.values()), width=10, state="readonly",
+                                takefocus=False)
         language.current(codes.index(fb2_i18n.language))
         language.bind("<<ComboboxSelected>>", lambda event: self.set_language(codes[language.current()]))
-        language.pack(side="left", padx=5)
+        language.grid(row=0, column=1, sticky="w", padx=5, pady=3)
 
-        ttk.Label(frame, text=tr("These settings apply to the next conversion and are remembered."), foreground="gray").grid(
-            row=5, column=0, sticky="w", pady=(10, 0))
+        ttk.Label(frame, text=tr("These settings apply to the next conversion and are remembered, except the "
+                                 "encoding of text files."),
+                  foreground="gray", wraplength=520, justify="left").grid(row=5, column=0, sticky="w", pady=(10, 0))
         buttons = ttk.Frame(frame)
         buttons.grid(row=6, column=0, sticky="ew", pady=(10, 0))
         ttk.Button(buttons, text=tr("Restore default settings"), command=self.usual_settings).pack(side="left")
         ttk.Button(buttons, text=tr("Close"), command=win.destroy).pack(side="right")
         center(win, self.root)
+        win.after_idle(lambda: win.winfo_exists() and win.focus_set())  # nothing in the window has the focus
 
     def set_language(self, code):
         """Switch the window language at once, and remember it for the next start."""

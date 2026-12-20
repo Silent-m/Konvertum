@@ -138,3 +138,34 @@ def test_settings_accept_only_known_encodings():
         m.Options(input_encoding=codec)
         if codec:
             "Мир".encode("utf-8").decode(codec, errors="replace")  # a name Python knows
+
+
+@pytest.mark.parametrize("raw", ["Сё".encode("cp1251"), "Я»".encode("cp1251"), "сноска".encode("cp866")])
+def test_a_few_letters_that_only_happen_to_be_utf8_are_reported(raw):
+    raw.decode("utf-8")  # these bytes are valid UTF-8 ...
+    codec, sure = html_to_fb2.guess(raw)
+    assert codec == "utf-8" and not sure  # ... but read as rare signs, so the guess is not certain
+
+
+@pytest.mark.parametrize("text", ["Café", "Всё", "«Ça va ?» — oui", "Привет, мир", "日本語", "🙂"])
+def test_usual_utf8_text_leaves_no_doubt(text):
+    assert html_to_fb2.guess(text.encode("utf-8")) == ("utf-8", True)
+
+
+def test_mixed_french_and_russian_text_is_read(tmp_path):
+    text = "Князь Андрей сказал: «Je vous connais, mon cher, ça m'étonne» — и улыбнулся. Ёлка, щётка, cœur, Noël."
+    for codec in ("utf-8", "utf-16-le"):
+        found, report = fb2_of(tmp_path, f"m-{codec}.txt", text.encode(codec))
+        assert found == [text] and not report
+
+
+def test_letters_beyond_the_first_unicode_pages_are_kept(tmp_path):
+    text = "Знаки 𝔄𝔅 и 😀 и 𠀋 в книге."
+    found, report = fb2_of(tmp_path, "s.txt", text.encode("utf-8"))
+    assert found == [text] and not report
+
+
+@pytest.mark.parametrize("raw,lost", [(b"ok\xff\xfe\x80 x", 3), (b"a\xe2\x82 b", 1),
+                                      (b"\xf0\x9f\x98 c \xef\xbf\xbd d", 1), (b"\xc3", 1), (b"\xef\xbf\xbd", 0)])
+def test_damaged_utf8_letters_are_counted_exactly(raw, lost):
+    assert fb2_encoding.decode(raw, "utf-8")[1] == lost

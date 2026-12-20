@@ -125,8 +125,9 @@ RU = {
     "war_and_peace.fb2 becomes war_and_peace.docx": "voyna_i_mir.fb2 станет voyna_i_mir.docx",
     "For example: {example}": "Например: {example}",
     "Language:": "Язык:",
-    "These settings apply to the next conversion and are remembered.":
-        "Настройки применяются при следующем конвертировании и сохраняются.",
+    "Program window": "Окно программы",
+    "These settings apply to the next conversion and are remembered, except the encoding of text files.":
+        "Настройки применяются при следующем конвертировании и сохраняются, кроме кодировки текстовых файлов.",
     "Close": "Закрыть",
     "Restore default settings": "Восстановить настройки по умолчанию",
     "Version {version}, {date}": "Версия {version} от {date} г.",
@@ -152,7 +153,7 @@ RU = {
         "Не удалось связаться с GitHub для проверки обновлений ({error}). Открыть страницу загрузки в браузере?",
     "Version {latest} is available; you have {version}. Open the download page in your browser?":
         "Доступна версия {latest}; у вас версия {version}. Открыть страницу загрузки в браузере?",
-    "You have the newest version, {version}.": "У вас самая новая версия — {version}.",
+    "You have the latest version, {version}.": "У вас последняя версия — {version}.",
     # other windows and dialogs
     "{title} – Readme": "{title} – Руководство",
     "Cannot open the Readme: {error}": "Не удаётся открыть руководство: {error}",
@@ -338,6 +339,11 @@ ERRORS = [
      r"\1 отклонён из соображений безопасности: в файле объявлены сущности XML, которых в книгах FB2 не бывает"),
     (r"(.+) is not a valid FB2 file: (.*)", r"\1 — повреждённый файл FB2: \2"),
     (r"(.+) is nested too deeply to convert\.", r"\1: слишком глубокая вложенность, конвертировать нельзя."),
+    (r"(.+) has a paragraph with too many marks such as \* or \[ \(more than ([\d,]+)\), so it was refused for safety\.",
+     lambda m: f"{m.group(1)} содержит абзац со слишком большим числом знаков разметки, таких как * или [ (больше "
+               f"{ru_number(m.group(2))}), поэтому он отклонён из соображений безопасности."),
+    (r"(.+) is a link to another file and could not be replaced, so the result was not saved\.",
+     r"\1 — ссылка на другой файл, и заменить её не удалось, поэтому результат не сохранён."),
     (r"The output file must not be the input file\.", "Результат не может быть тем же файлом, что и книга."),
     (r"No \.fb2 file found inside (.+)", r"Внутри \1 нет файла .fb2"),
     (r"(.+) inside (.+) is too large to convert",

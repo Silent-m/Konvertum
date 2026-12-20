@@ -71,3 +71,23 @@ def test_deep_page_becomes_a_word_file(tmp_path):
     doc = Document(str(m.convert_file(src, tmp_path / "deep.docx")))
     text = " ".join(p.text for p in doc.paragraphs)
     assert text.split().count("x") == 1000 and "End." in text
+
+
+def test_many_deep_tags_side_by_side_are_quick(tmp_path):
+    import time
+    words = "".join(f"<b>word{i} </b>" for i in range(100_000))
+    src = tmp_path / "wide.html"
+    src.write_text(f"<html><body>{'<div>' * 120}<p>{words}</p>{'</div>' * 120}</body></html>", encoding="utf-8")
+    start = time.monotonic()
+    m.convert_file(src, tmp_path / "wide.fb2")
+    assert time.monotonic() - start < 30
+    text = text_of(tmp_path / "wide.fb2")
+    assert "word0 " in text and "word99999" in text
+
+
+def test_deep_tags_keep_text_tails_and_comments_in_order():
+    from lxml import etree
+    import html_to_fb2
+    root = etree.fromstring("<r>A<a>B<b>C<c>D</c>E<!--x-->F</b>G</a>H<a>I</a>J</r>")
+    assert html_to_fb2.flatten_deep(root, limit=1) == 2  # b and c
+    assert etree.tostring(root, method="html") == b"<r>A<a>BCDE<!--x-->FG</a>H<a>I</a>J</r>"

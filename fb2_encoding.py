@@ -47,6 +47,33 @@ class using:
         CHOSEN.reset(self.token)
 
 
+# Letters and signs that real UTF-8 text is made of. A few letters of another encoding can by chance also
+# be valid UTF-8 ("Сё" in Windows-1251), but they then stand for rare signs such as U+0478 or U+07FB.
+# Signs beyond U+FFFF take four bytes in a row that a one-byte encoding very seldom gives.
+USUAL_RANGES = ((0x00A0, 0x024F), (0x0300, 0x036F), (0x0370, 0x03FF), (0x0400, 0x045F), (0x0490, 0x04FF),
+                (0x2000, 0x20CF), (0x2100, 0x218F), (0x2190, 0x23FF), (0x2460, 0x27BF), (0x3000, 0x9FFF),
+                (0xAC00, 0xD7AF), (0xFB00, 0xFB4F), (0xFE30, 0xFE4F), (0xFF00, 0xFFFF), (0x10000, 0x10FFFF))
+MANY = 20  # so many letters beyond ASCII leave no doubt about valid UTF-8
+
+
+def looks_like_utf8(text):
+    """True if text, valid UTF-8, also reads like UTF-8 text: it has many letters beyond ASCII, or the few it
+    has are usual ones. False for a few bytes of a one-byte encoding that only happen to be valid UTF-8."""
+    rare = 0
+    usual = 0
+    for ch in text:
+        code = ord(ch)
+        if code < 0x80:
+            continue
+        if any(low <= code <= high for low, high in USUAL_RANGES):
+            usual += 1
+        else:
+            rare += 1
+        if usual + rare >= MANY:
+            return True
+    return not rare
+
+
 def decode(raw, codec):
     """(text, number of characters that could not be read and became the sign U+FFFD)."""
     text = raw.decode(codec, errors="replace")

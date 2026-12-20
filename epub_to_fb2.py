@@ -229,15 +229,11 @@ class Epub:
             root = parse_html(decode_html(data), notes)
             self.warnings += [f'Page "{posixpath.basename(name)}": {note}' for note in notes]
             return root
-        try:
-            return etree.fromstring(data, self.parser())
-        except etree.XMLSyntaxError as exc:
-            if "Excessive depth" in str(exc):  # more than 256 levels: the size was checked above
-                try:
-                    return etree.fromstring(data, etree.XMLParser(resolve_entities=False, no_network=True,
-                                                                  huge_tree=True))
-                except etree.XMLSyntaxError:
-                    pass
+        for huge in (False, True):  # huge: deeper than 256 levels, or a paragraph over 10 MB (size checked above)
+            try:
+                return etree.fromstring(data, etree.XMLParser(resolve_entities=False, no_network=True, huge_tree=huge))
+            except etree.XMLSyntaxError:
+                pass
         named = web_codes(data)  # such as &nbsp; or &mdash;, which only web pages know
         if named is not data:
             try:

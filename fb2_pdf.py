@@ -588,6 +588,8 @@ class PdfWriter:
         self.in_cell -= 1
         flows = [f for f in flatten(flows) if isinstance(f, Paragraph)] or [Paragraph("", self.st["note"])]
         mark = f'<a name="fbfn{number}"/><super><a href="#fbref{number}">{number}</a></super> '
+        if sec.get("id") in self.ids:  # links to the note from other notes and from tables lead here
+            mark = f'<a name="{self.ids[sec.get("id")]}"/>' + mark
         first = flows[0]
         flows[0] = Paragraph(mark + first.text, self.st["note"])
         return flows

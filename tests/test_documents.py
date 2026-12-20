@@ -332,3 +332,17 @@ def test_window_texts_for_new_files_in_russian():
     for label in ("All books and documents", "Web pages", "Markdown files", "Text files", "RTF files", "Comic books",
                   "Word files", "Choose one or more books or documents"):
         assert label in fb2_i18n.RU
+
+
+MIXED = ("Князь Андрей сказал: «Je vous connais, mon cher, ça m'étonne» — и улыбнулся. "
+         "Ёлка, щётка, їжак, ґанок, cœur, Noël, Straße, 𝔄 и 😀.")
+
+
+@pytest.mark.parametrize("fmt", ["docx", "odt", "epub", "html", "md", "rtf", "txt"])
+def test_mixed_letters_survive_repeated_conversions(tmp_path, fmt):
+    src = tmp_path / "mixed.fb2"
+    src.write_text(BOOK.replace("Последний абзац книги.", MIXED), encoding="utf-8")
+    for turn in range(3):  # there and back three times: nothing may change on the way
+        out = m.convert_file(src, tmp_path / f"turn{turn}.{fmt}", options=m.Options())
+        src = m.convert_file(out, tmp_path / f"turn{turn}.fb2", options=m.Options())
+        assert MIXED in " ".join(m.load_book(src).itertext()), (turn, fmt)

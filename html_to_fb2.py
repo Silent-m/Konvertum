@@ -23,7 +23,8 @@ from lxml import html as lxml_html
 
 import fb2_cancel
 import fb2_encoding
-from zip_limits import ZipTooLarge, check_elements, open_zip
+import zip_limits
+from zip_limits import TooManyElements, ZipTooLarge, check_elements, open_zip, too_many
 
 XHTML = "http://www.w3.org/1999/xhtml"
 EPUB_NS = "http://www.idpf.org/2007/ops"
@@ -83,7 +84,8 @@ def guess_encoding(raw):
 
 
 def guess(raw):
-    """(encoding, sure) for text bytes; sure is False when two Russian encodings fit almost as well."""
+    """(encoding, sure) for text bytes; sure is False when two Russian encodings fit almost as well, or when
+    a few letters are valid UTF-8 but read as rare signs."""
     if raw.startswith(b"\xef\xbb\xbf"):
         return "utf-8-sig", True
     if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
@@ -97,8 +99,7 @@ def guess(raw):
     if wide:
         return wide, True
     try:
-        sample.decode("utf-8")
-        return "utf-8", True
+        return "utf-8", fb2_encoding.looks_like_utf8(sample.decode("utf-8"))
     except UnicodeDecodeError as exc:
         if exc.start >= len(sample) - 4 and len(sample) < len(raw):
             return "utf-8", True  # the sample merely ends inside a letter
@@ -408,7 +409,8 @@ def flatten_deep(root, limit=MAX_DEPTH):
     """Take away the tags nested more than limit levels deep, keeping their text and pictures in place:
     the reading and writing of a book go down level by level, and books are never that deep on purpose.
     Returns the number of tags taken away."""
-    deep = []
+    deep = {}  # depth -> {parent: None}, the parents of the tags to take away at that depth, in order
+    count = 0
     stack = [(root, 0)]
     while stack:  # without recursion: the page may be nested thousands of levels deep
         el, depth = stack.pop()
@@ -416,34 +418,39 @@ def flatten_deep(root, limit=MAX_DEPTH):
             if not isinstance(child.tag, str):
                 continue
             if depth + 1 > limit:
-                deep.append(child)
+                deep.setdefault(depth + 1, {})[el] = None
+                count += 1
             stack.append((child, depth + 1))
-    for el in reversed(deep):  # the deepest first: each one's content moves up to its parent
-        unwrap(el)
-    return len(deep)
+    for depth in sorted(deep, reverse=True):  # the deepest first: each one's content moves up to its parent
+        for parent in deep[depth]:
+            unwrap_children(parent)
+    return count
 
 
-def unwrap(el):
-    """Replace el by its text, children and tail."""
-    parent = el.getparent()
-    index = parent.index(el)
-    text = el.text or ""
-    if index:
-        before = parent[index - 1]
-        before.tail = (before.tail or "") + text
-    else:
-        parent.text = (parent.text or "") + text
-    children = list(el)
-    tail = el.tail or ""
-    parent.remove(el)
-    for offset, child in enumerate(children):
-        parent.insert(index + offset, child)
-    if children:
-        children[-1].tail = (children[-1].tail or "") + tail
-    elif index:
-        parent[index - 1].tail = (parent[index - 1].tail or "") + tail
-    else:
-        parent.text = (parent.text or "") + tail
+def unwrap_children(parent):
+    """Replace each tag child of parent by its text, children and tail, in one pass over the children,
+    so that a parent with very many such children takes no longer than reading them."""
+    text = parent.text or ""
+    kept = []  # [child, its tail]
+    taken = list(parent)  # held until the end, so that what they hold is not let go
+    for child in taken:
+        if isinstance(child.tag, str):
+            if kept:
+                kept[-1][1] += child.text or ""
+            else:
+                text += child.text or ""
+            kept.extend([grandchild, grandchild.tail or ""] for grandchild in child)
+            if kept:
+                kept[-1][1] += child.tail or ""
+            else:
+                text += child.tail or ""
+        else:
+            kept.append([child, child.tail or ""])
+    del parent[:]
+    parent.text = text or None
+    for child, tail in kept:
+        parent.append(child)
+        child.tail = tail or None
 
 
 def meta(root, *names):
@@ -738,6 +745,81 @@ def heading_anchor(text, separator="-"):
     return re.sub(r"[^\w\- ]", "", text.strip().lower()).replace(" ", separator)
 
 
+def check_markdown_size(text, label):
+    """Refuse a Markdown text that could make more than MAX_ELEMENTS elements, before the Markdown
+    library spends time and memory on it. Every line makes at most one paragraph, heading or list item,
+    and every element inside a line needs signs such as *, _, `, [, <, | or ~ (most need two)."""
+    lines = len(re.findall(r"(?m)^[ \t]*\S", text))
+    signs = sum(text.count(sign) for sign in "*_`[<|~")
+    if lines + signs // 2 > zip_limits.MAX_ELEMENTS:
+        raise TooManyElements(too_many(label))
+    # The Markdown library goes through a line once for every level it is nested in (four spaces or a
+    # tab each), so very deep indentation of many lines takes time and memory far beyond the file's size.
+    work = 0
+    for match in re.finditer(r"(?m)^[ \t]{8,}(?=\S).*", text):
+        line = match.group()
+        indent = len(line) - len(line.lstrip(" \t"))
+        work += line[:indent].expandtabs(4).count(" ") // 4 * len(line)
+    if work > MARKDOWN_WORK:
+        raise DocumentError(f"{label} is nested too deeply to convert.")
+    # The library also takes time that grows with the square of the number of marks in one paragraph.
+    for paragraph in re.finditer(PARAGRAPH_RUN, text):
+        marks = sum(paragraph.group().count(sign) for sign in "*_`[~^<")
+        if marks > PARAGRAPH_MARKS:
+            raise DocumentError(f"{label} has a paragraph with too many marks such as * or [ (more than "
+                                f"{PARAGRAPH_MARKS:,}), so it was refused for safety.")
+
+
+MARKDOWN_WORK = 300_000_000  # about 300 MB of memory in the Markdown library; books need a tiny part of it
+PARAGRAPH_MARKS = 60_000  # in one paragraph: some 30,000 words in italics, about 15 seconds of reading
+# Lines that go on one paragraph: not blank, and not the start of a list item, heading, quote, table row
+# or indented code, each of which the library reads on its own.
+PARAGRAPH_RUN = re.compile(r"(?m)^(?![ \t]*(?:[-+*]\s|\d+[.)]\s|#|>|\|)|[ \t]*$|    |\t).*(?:\n(?![ \t]*(?:[-+*]\s|\d+[.)]\s|#|>|\|)|[ \t]*$|    |\t).*)*")
+UNCLOSED_LINKS = 50  # more links than this left open with "](" are written as plain text before reading
+
+
+def close_open_links(text):
+    """Text with the "(" of each "](" that is never closed written as "\\(", which the Markdown library shows
+    as the same "(" but no longer tries as the start of a link: it would search the rest of the paragraph
+    for the end of each one in turn. Only done when a text has very many of them, so ordinary files are
+    read exactly as they are."""
+    unclosed = []
+    for chunk in re.finditer(r"(?:[^\n]|\n(?![ \t]*\n))+", text):  # paragraphs end at a blank line
+        opened = []
+        for match in re.finditer(r"\]\(|[()]", chunk.group()):
+            if match.group() == ")":
+                if opened:
+                    opened.pop()
+            else:
+                opened.append(chunk.start() + match.end() - 1 if match.group() == "](" else -1)
+        unclosed.extend(position for position in opened if position >= 0)
+    if len(unclosed) <= UNCLOSED_LINKS:
+        return text
+    parts, last = [], 0
+    for position in unclosed:
+        parts += [text[last:position], "\\("]
+        last = position + 1
+    return "".join(parts) + text[last:]
+
+
+def quick_link_text(processor):
+    """Make processor (one of the Markdown library's link readers) find the end of a link's text by looking
+    forward from its start. The library finds the ends of all brackets of the paragraph again after each
+    link, which made a paragraph of 4,000 links take over half a minute. The result is the same."""
+    full_search = processor.getText
+    brackets = re.compile(r"[\[\]]")
+
+    def get_text(data, index):
+        if getattr(processor, "_bracket_data", None) is not data:  # else the library knows the ends already
+            depth = 0
+            for match in brackets.finditer(data, index, index + 1000):
+                depth += 1 if match.group() == "[" else -1
+                if depth < 0:
+                    return data[index:match.start()], match.end(), True
+        return full_search(data, index)  # far away or never closed: the library's own search
+    processor.getText = get_text
+
+
 def markdown_html(text):
     """The HTML of a Markdown text: CommonMark-style, with footnotes ([^1]), tables, fenced code and
     ~~struck-out~~ text."""
@@ -747,7 +829,7 @@ def markdown_html(text):
     from markdown.extensions.tables import TableExtension
     from markdown.extensions.toc import TocExtension
     from markdown.extensions.smarty import SmartyExtension
-    from markdown.inlinepatterns import SimpleTagInlineProcessor
+    from markdown.inlinepatterns import LinkInlineProcessor, SimpleTagInlineProcessor
 
     dashes = SmartyExtension(smart_dashes=True, smart_quotes=False, smart_angled_quotes=False,
                              smart_ellipses=False)  # --- and -- as dashes; quotes stay as written
@@ -756,10 +838,14 @@ def markdown_html(text):
     # Python-Markdown knows only two spaces there.
     text = re.sub(r"(?<!\\)((?:\\\\)*)\\(\r?\n)(?=[^\r\n])", r"\1  \2", text)
     text = re.sub(r"(?m)^:::+.*$", "", text)  # Pandoc's fenced divs: their content stays
+    text = close_open_links(text)
     md = markdown.Markdown(extensions=[FootnoteExtension(BACKLINK_TEXT=""), TableExtension(), dashes,
                                        FencedCodeExtension(), TocExtension(slugify=heading_anchor, separator="-")],
                             output_format="html")
     md.ESCAPED_CHARS.extend(c for c in "<>|~" if c not in md.ESCAPED_CHARS)
+    for processor in md.inlinePatterns:
+        if isinstance(processor, LinkInlineProcessor):
+            quick_link_text(processor)
     md.inlinePatterns.register(SimpleTagInlineProcessor(r"()~~(.+?)~~", "del"), "strike", 40)
     # Pandoc's H~2~O and x^2^
     md.inlinePatterns.register(SimpleTagInlineProcessor(r"()(?<![~\\])~(?!~)([^\s~]+)~", "sub"), "sub", 39)
@@ -772,6 +858,7 @@ def markdown_book(src, version="", labels=None, data=None):
     text, _, notes = decode_text(read_document(src, data), fb2_encoding.chosen())
     text = text.replace("\r\n", "\n")
     info, text = front_matter(text)
+    check_markdown_size(text, src)
     root = parse_html(f"<html><body>{markdown_html(text)}</body></html>", notes)
     body = root.find("body")
     pictures = Pictures(None if data is not None else Path(src).parent)

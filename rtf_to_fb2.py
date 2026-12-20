@@ -16,6 +16,7 @@ from lxml import etree
 from lxml import html as lxml_html
 
 import fb2_encoding
+from zip_limits import ElementBudget
 from html_to_fb2 import (
     EPUB_NS, DocumentError, Pictures, looks_like_names, page_book, read_document, split_names, tidy)
 
@@ -59,10 +60,32 @@ class Field:
         self.toc = False
 
 
+def joined_text(segments):
+    """segments with each run of text pieces of the same look and link joined into one: RTF gives many
+    letters one by one (each Cyrillic letter has its own code), and adding them to the paragraph one at a
+    time took a time that grew with the square of its length."""
+    out, run = [], []
+    for seg in segments:
+        if seg[0] == "text" and run and run[0][2:] == seg[2:]:
+            run.append(seg)
+            continue
+        if run:
+            out.append(("text", "".join(piece[1] for piece in run)) + run[0][2:])
+            run = []
+        if seg[0] == "text":
+            run = [seg]
+        else:
+            out.append(seg)
+    if run:
+        out.append(("text", "".join(piece[1] for piece in run)) + run[0][2:])
+    return out
+
+
 class Reader:
-    def __init__(self, data, pictures):
+    def __init__(self, data, pictures, budget=None):
         self.data = data  # the file as a str with one character per byte
         self.pictures = pictures
+        self.budget = budget  # an ElementBudget, charged for each paragraph as it is made
         self.high = None  # the first half of a character outside the basic range, waiting for its second half
         self.codepage = "cp1252"
         self.lost = 0  # characters that could not be read in their code page
@@ -499,6 +522,8 @@ class Reader:
         el = self.paragraph_element(segments)
         if el is None:
             return
+        if self.budget is not None:
+            self.budget.spend(sum(1 for _ in el.iter()))
         if para["intbl"] and self.target is self.blocks:
             if self.table is None:
                 self.table, self.row, self.cell = [], [], []
@@ -527,6 +552,7 @@ class Reader:
             self.target.append(("p", el) if self.target is self.blocks else el)
 
     def paragraph_element(self, segments):
+        """The paragraph made of segments, as a <p> element."""
         p = lxml_html.Element("p")
         has = False
         anchors = []
@@ -558,7 +584,7 @@ class Reader:
                     node_stack.append((child, have, have_link))
                     el = child
 
-        for seg in segments:
+        for seg in joined_text(segments):
             kind = seg[0]
             if kind == "text":
                 if not seg[1]:
@@ -711,7 +737,7 @@ def rtf_book(src, version="", labels=None, data=None):
     if not raw.lstrip()[:5] == b"{\\rtf":
         raise DocumentError(f"{src} is not an RTF file.")
     pictures = Pictures()
-    reader = Reader(raw.decode("latin-1"), pictures)
+    reader = Reader(raw.decode("latin-1"), pictures, ElementBudget(src))
     reader.run()
     body = reader.body()
     info = reader.details()

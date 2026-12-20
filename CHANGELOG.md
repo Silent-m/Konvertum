@@ -4,6 +4,27 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses [Semantic Versioning](https://semver.org/).
 
+## [0.21.1] - 2026-12-20
+
+### Changed
+- The window language is chosen in one place only, on the **Main** tab of Settings.
+- Updates are checked from one place only, **Help > Check for updates…**.
+- Settings tabs open with no choice highlighted.
+- Labels modified.
+- Readme updated.
+
+### Fixed
+- Text, RTF, old Word and Markdown files with far too many paragraphs are refused as soon as the limit of 1,000,000 elements is reached, while they are read, so they no longer take minutes and gigabytes of memory first. An FB2 book made of very many short tags such as `<empty-line/>` is counted too.
+- Web and EPUB pages with very many deeply nested tags side by side are read quickly (100,000 of them in well under a second).
+- When the old result is a link to another file (a symbolic link) and Windows cannot replace it, the program says so and never writes into the file the link points to.
+- A short text file whose few letters only happen to be valid UTF-8 is reported as a guess that may be wrong.
+- PDF files are made for books whose notes point to other notes, or that have a note mark in a table.
+- Markdown files with thousands of links in one paragraph are read quickly; Markdown files nested thousands of levels deep, or with one paragraph of more than 60,000 marks such as `*` or `[`, are refused at once with a clear message.
+- A text file with a paragraph longer than 10 MB is read whole.
+- Long RTF paragraphs are read quickly (a paragraph of 50,000 Russian words in about a second).
+- An FB2 book with a code of a character that cannot be in a book, such as `&#0;`, is read: the code is taken out and the report says so.
+- Two messages are shown in Russian too: a result that is a link, and a Markdown paragraph with too many marks.
+
 ## [0.21.0] - 2026-12-20
 
 ### Added
@@ -27,19 +48,19 @@ and this project uses [Semantic Versioning](https://semver.org/).
 - The **Files…** dialog lists `.xhtml` web pages and `.markdown` files.
 
 ### Changed
-- The Settings button that puts every setting back is called "Restore default settings" (in Russian «Восстановить настройки по умолчанию»).
+- Labels modified.
 - Cancel stops the conversion at its next page, paragraph or picture, and nowhere else, so that stopping is always clean. LibreOffice is stopped at once together with the programs it started, so Cancel no longer waits until LibreOffice has finished.
 - Tables wider than 63 columns (Word's limit) keep their extra cells together in the last cell of the row in DOCX, ODT, RTF and PDF files.
 
 ### Fixed
-- Russian, Ukrainian and Belarusian text files in UTF-16 without a byte order mark are read correctly.
+- Cyrillic text files in UTF-16 without a byte order mark are read correctly.
 - Web pages and EPUB pages with tags nested more than 256 levels deep keep all their text.
 - Zip archives are measured by every end record that Python could read, so an archive cannot hide how many files it lists.
 
 ## [0.19.2] - 2026-12-19
 
 ### Added
-- Passages in another language than the book's, such as the French in *War and Peace*, are marked with their own language in DOCX, ODT, RTF, EPUB and HTML files, so Word, LibreOffice and e-book readers hyphenate them and check their spelling in that language. The language is taken from the book's own marks (`xml:lang`), or else found from the words when it is clear; names and single words are left as they are.
+- Passages in another language than the book's, such as French passages in a bilingual book, are marked with their own language in DOCX, ODT, RTF, EPUB and HTML files, so Word, LibreOffice and e-book readers hyphenate them and check their spelling in that language. The language is taken from the book's own marks (`xml:lang`), or else found from the words when it is clear; names and single words are left as they are.
 - Markdown files: links inside the book (such as "see chapter 2") lead to the place they name.
 - DOCX, ODT and RTF files with notes kept at the end (no footnotes): note links are clickable and lead to the note.
 - LibreOffice is also found where Windows records its installation, so an installation outside the usual folders is found without changing the PATH.
@@ -48,7 +69,7 @@ and this project uses [Semantic Versioning](https://semver.org/).
 
 ### Changed
 - Cancel asks the conversion to stop, and it stops at its next page, paragraph or picture. Only a conversion that has not stopped after two seconds, because it is inside one long step, is stopped from outside as before. LibreOffice is stopped at once.
-- Window wording, in English and in Russian: "Input files", "Output file", "Konvertum" as the maker of RTF, PDF and EPUB files, "Let the e-book reader decide", "What to look for in a folder", "UTF-8 with BOM", "Same base name as the input file", "Make table-of-contents links blue and underlined", file thumbnails in Windows Explorer, and messages that count files rather than books. In Russian also «Размер бумаги», «Руководство» for the Readme, «отклонён из соображений безопасности», «некорректная книга» and a clearer message about characters missing from a PDF font.
+- Labels modified, in English and in Russian.
 
 ### Fixed
 - A zip archive whose file names say they are UTF-8 but are not is refused with a clear message instead of stopping the program with an error.
@@ -149,7 +170,7 @@ and this project uses [Semantic Versioning](https://semver.org/).
 - A web page, Markdown, text or RTF file that is alone in a zip archive is read too.
 - Word files can now become RTF, PDF, EPUB, TXT, HTML and Markdown files as well as FB2 books, with all the settings.
 - The program reads its own HTML, Markdown, TXT and RTF files back with the same chapters, notes, title and authors. Its HTML files now also name the authors in the page's details.
-- In the window, **Files…** offers the new kinds of file (also «Комиксы» / comic books), the line under the buttons says what the chosen file can become, and every file except an FB2 book can become FB2 or any other format but its own. Russian versions of the new window texts and messages.
+- In the window, **Files…** offers the new kinds of file (also comic books), the line under the buttons says what the chosen file can become, and every file except an FB2 book can become FB2 or any other format but its own. Russian versions of the new window texts and messages.
 
 ## [0.15.0] - 2026-12-18
 
@@ -159,7 +180,7 @@ and this project uses [Semantic Versioning](https://semver.org/).
 - In older Mobipocket books, which have no heading marks, chapter titles set in big letters become real chapter headings.
 - Kindle books inside a zip archive are read too, alone or several together.
 - A copy-protected (DRM) Kindle book gives a plain message that it cannot be read, in English or Russian.
-- Russian versions of the new window texts («Книги Kindle» and the others).
+- Russian versions of the new window texts.
 
 ## [0.14.0] - 2026-12-18
 
@@ -168,7 +189,7 @@ and this project uses [Semantic Versioning](https://semver.org/).
 - Markdown: choose **MD** (on the command line `.md` or `-f md`), and the book becomes a Markdown text with headings, bold and italic text, quotes, verse, tables, a table of contents with links to the chapters, and the notes as Markdown footnotes. The pictures go into a folder next to the file, named like it with `_files` added.
 - EPUB books can become HTML and Markdown files too.
 - A Cancel button: while a conversion runs, **Convert** becomes **Cancel**. It stops a book that takes very long, and also a run of many books; books finished before it keep their results, and a half-converted book leaves no file behind.
-- Russian versions of the new window texts («Отмена», «Отменено. Ничего не сохранено.» and the others).
+- Russian versions of the new window texts.
 
 ## [0.13.1] - 2026-12-16
 
@@ -202,10 +223,9 @@ and this project uses [Semantic Versioning](https://semver.org/).
 - EPUB line spacing in Settings (on the command line `--epub-spacing`): standard, 1.5, double, or left to the e-book reader. The font chosen in Settings applies to these EPUB files too.
 
 ### Changed
-- Clearer Russian window texts, for example «Начинать с новой страницы:», «Не включать рисунки», «Чем создавать PDF:», «Формат:», «Как файл книги» and «Книга конвертирована. Замечания:».
-- Shorter English Settings labels: "Language:", "File names:" and "LibreOffice".
+- Labels modified, in English and in Russian.
 - PDF and EPUB files are now made by this program itself by default, so they need no LibreOffice. LibreOffice can still be chosen in Settings (on the command line `--pdf-maker libreoffice` or `--epub-maker libreoffice`), and RTF still needs it. Files made this way look somewhat different from those of version 0.11.0.
-- In Russian, the buttons of the question and message windows are Russian too («Да», «Нет», «Отмена», «ОК»): the program now draws these windows itself, because the system's follow the Windows language.
+- In Russian, the buttons of the question and message windows are Russian too: the program now draws these windows itself, because the system's follow the Windows language.
 - Safer reading of damaged or hostile files: XML entities are refused in UTF-16 books too, Word footnotes and numbering are parsed with safe settings, and a damaged zip archive or an unusual text encoding gives a plain message instead of stopping a many-book run.
 
 ## [0.11.0] - 2026-12-15
@@ -217,7 +237,7 @@ and this project uses [Semantic Versioning](https://semver.org/).
 
 ### Changed
 - The Windows program is much smaller (about 20 MB instead of 35 MB): the build leaves out parts it never used, such as a maths library and an AVIF picture reader.
-- Russian window texts: «Имена результатов» is now «Названия файлов», and «LibreOffice, как раньше» is now «LibreOffice».
+- Russian labels modified.
 
 ## [0.10.0] - 2026-12-14
 
@@ -237,7 +257,7 @@ and this project uses [Semantic Versioning](https://semver.org/).
 - Russian versions of all the new window texts and messages.
 
 ### Changed
-- Russian texts say «конвертировать» instead of «преобразовать» throughout.
+- Russian labels modified.
 
 ## [0.8.0] - 2026-12-14
 
@@ -251,7 +271,7 @@ and this project uses [Semantic Versioning](https://semver.org/).
 
 ### Added
 - Page and text choices in Settings (on the command line `--font`, `--font-size`, `--margins`, `--paper`): one font for all text, the size of the body text (headings grow in proportion), the page margins and the paper size (A4, A5, B5 or US Letter). They start at today's values: Word's standard fonts, 11 points, 2 cm and A4.
-- A page about the book, after the cover: series and number, translator, publisher, city, year, ISBN and the annotation, with labels in the book's language for Russian, Ukrainian and Belarusian books. The annotation and series also go into the file's details. Off unless chosen in Settings (`--info-page`).
+- A page about the book, after the cover: series and number, translator, publisher, city, year, ISBN and the annotation, with labels in the book's language for Russian books and books in closely related languages. The annotation and series also go into the file's details. Off unless chosen in Settings (`--info-page`).
 - The cover as the picture Windows Explorer shows for the .docx file, instead of a blank page. Off unless chosen in Settings (`--cover-thumbnail`).
 - Russian versions of all the new window texts.
 

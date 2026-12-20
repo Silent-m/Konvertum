@@ -226,3 +226,51 @@ def test_window_texts_in_russian():
                 "The conversion was cancelled. Files left unprocessed: {count}."):
         assert key in fb2_i18n.RU and f'"{key}"' in source, key
     assert re.search(r"HTML or Markdown file", source)
+
+
+# ---------- Markdown files that are hard for the Markdown library ----------
+def test_markdown_paragraph_with_thousands_of_links_is_quick(tmp_path):
+    src = tmp_path / "links.md"
+    src.write_text("[link](http://example.com/a) " * 4000, encoding="utf-8")
+    start = time.monotonic()
+    m.convert_file(src, tmp_path / "links.fb2")
+    assert time.monotonic() - start < 20
+    assert (tmp_path / "links.fb2").read_text(encoding="utf-8").count('l:href="http://example.com/a"') == 4000
+
+
+def test_markdown_links_never_closed_are_quick_and_shown_as_written(tmp_path):
+    src = tmp_path / "open.md"
+    src.write_text("[a](" * 20000 + "end", encoding="utf-8")
+    start = time.monotonic()
+    m.convert_file(src, tmp_path / "open.txt")
+    assert time.monotonic() - start < 20
+    assert "[a](" * 20000 + "end" in (tmp_path / "open.txt").read_text(encoding="utf-8")
+
+
+def test_a_few_open_links_are_left_to_the_markdown_library():
+    import html_to_fb2
+    text = "Text [a](b and [c](d) and (e)."
+    assert html_to_fb2.close_open_links(text) is text
+
+
+def test_markdown_nested_far_too_deep_is_refused_at_once(tmp_path):
+    src = tmp_path / "deep.md"
+    src.write_text("".join("\t" * i + "- x\n" for i in range(2000)), encoding="utf-8")
+    start = time.monotonic()
+    with pytest.raises(m.ConversionError, match="nested too deeply"):
+        m.convert_file(src, tmp_path / "deep.fb2")
+    assert time.monotonic() - start < 10
+
+
+def test_markdown_paragraph_with_far_too_many_marks_is_refused(tmp_path):
+    src = tmp_path / "marks.md"
+    src.write_text("*a* " * 40000, encoding="utf-8")
+    with pytest.raises(m.ConversionError, match="too many marks"):
+        m.convert_file(src, tmp_path / "marks.fb2")
+
+
+def test_long_markdown_lists_and_books_are_not_refused():
+    import html_to_fb2
+    html_to_fb2.check_markdown_size("- [a](b) *c*\n" * 100_000, "list.md")  # each line is read on its own
+    html_to_fb2.check_markdown_size("Line *one* here.\nAnother _line_.\n\n" * 50_000, "book.md")
+    html_to_fb2.check_markdown_size("Text.\n\n" + "        code\n" * 50_000, "code.md")  # indented code

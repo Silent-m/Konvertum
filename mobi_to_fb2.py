@@ -633,12 +633,12 @@ def xhtml_page(body_html, title="", css=(), find_headings=False):
     move_anchors(body)
     if find_headings and not any(el.tag in ("h1", "h2", "h3", "h4", "h5", "h6") for el in body.iter()):
         font_headings(body)
-    inner =etree.tostring(body, encoding="unicode", method="xml")
+    inner = etree.tostring(body, encoding="unicode", method="xml")
     links = "".join(f'<link rel="stylesheet" type="text/css" href="{escape(c)}"/>' for c in css)
     page = (f'<?xml version="1.0" encoding="utf-8"?>\n<html xmlns="{XHTML}"><head><title>{escape(title)}'
             f'</title>{links}</head>{inner}</html>')
     try:
-        etree.fromstring(page.encode("utf-8"))
+        etree.fromstring(page.encode("utf-8"), etree.XMLParser(resolve_entities=False, no_network=True, huge_tree=True))
     except etree.XMLSyntaxError:  # something lxml.html let through; keep the text only
         inner = "<body>" + "".join(f"<p>{escape(line)}</p>" for line in body.text_content().splitlines()
                                    if line.strip()) + "</body>"

@@ -179,11 +179,102 @@ def test_kindle_book_with_too_many_elements_is_refused(tmp_path, small_limit):
         m.convert_file(src, tmp_path / "o.fb2")
 
 
-def test_text_file_is_counted_after_it_is_read(tmp_path, small_limit):
+@pytest.fixture
+def spent(monkeypatch):
+    """Records how many elements each reader had made when it stopped."""
+    used = []
+    spend = zip_limits.ElementBudget.spend
+
+    def spend_and_record(self, count=1):
+        used.append(self.used + count)
+        spend(self, count)
+    monkeypatch.setattr(zip_limits.ElementBudget, "spend", spend_and_record)
+    return used
+
+
+def test_text_file_stops_as_soon_as_it_has_too_many_elements(tmp_path, small_limit, spent):
     src = tmp_path / "p.txt"
-    src.write_text("\n\n".join(f"Paragraph {i}" for i in range(1200)), encoding="utf-8")
+    src.write_text("\n\n".join(f"Paragraph {i}" for i in range(50_000)), encoding="utf-8")
     with pytest.raises(m.ConversionError, match="too many elements"):
         m.convert_file(src, tmp_path / "p.fb2")
+    assert max(spent) == 1001  # stopped at the first element over the limit, not after reading 50,000
+
+
+def test_text_file_with_many_empty_lines_is_read_quickly(tmp_path, spent):
+    src = tmp_path / "q.txt"
+    src.write_text("Start\n" + "\n" * 3_000_000 + "End\n", encoding="utf-8")
+    m.convert_file(src, tmp_path / "q.fb2")
+    assert max(spent) <= 3
+
+
+def test_rtf_file_stops_as_soon_as_it_has_too_many_elements(tmp_path, small_limit, spent):
+    src = tmp_path / "r.rtf"
+    src.write_text("{\\rtf1\\ansi " + "".join(f"Paragraph {i}\\par " for i in range(50_000)) + "}",
+                   encoding="ascii")
+    with pytest.raises(m.ConversionError, match="too many elements"):
+        m.convert_file(src, tmp_path / "r.fb2")
+    assert 1000 < max(spent) < 1010
+
+
+def test_old_word_document_stops_as_soon_as_it_has_too_many_elements(tmp_path, monkeypatch, spent):
+    monkeypatch.setattr(zip_limits, "MAX_ELEMENTS", 3)
+    with pytest.raises(m.ConversionError, match="too many elements"):
+        m.convert_file(Path(__file__).parent / "word97.doc", tmp_path / "w.fb2")
+    assert max(spent) < 10
+
+
+def test_markdown_file_with_too_many_elements_is_refused_before_it_is_read(tmp_path, small_limit, monkeypatch):
+    import html_to_fb2
+    monkeypatch.setattr(html_to_fb2, "markdown_html", lambda text: pytest.fail("the Markdown text was read"))
+    src = tmp_path / "s.md"
+    src.write_text("\n\n".join(f"Paragraph *{i}*" for i in range(800)), encoding="utf-8")
+    with pytest.raises(m.ConversionError, match="too many elements"):
+        m.convert_file(src, tmp_path / "s.fb2")
+
+
+def test_markdown_file_under_the_limit_is_read(tmp_path, small_limit):
+    src = tmp_path / "t.md"
+    src.write_text("\n\n".join(f"Paragraph *{i}*" for i in range(300)), encoding="utf-8")
+    m.convert_file(src, tmp_path / "t.fb2")
+    assert "Paragraph <emphasis>299</emphasis>" in (tmp_path / "t.fb2").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("encoding", ["utf-16", "utf-16-le", "utf-16-be"])
+def test_web_page_in_utf16_with_too_many_elements_is_refused(tmp_path, small_limit, encoding):
+    src = tmp_path / "w.html"
+    src.write_bytes(("<html><body>" + "<p>Слово</p>" * 1200 + "</body></html>").encode(encoding))
+    with pytest.raises(m.ConversionError, match="too many elements"):
+        m.convert_file(src, tmp_path / "w.fb2")
+
+
+def test_epub_page_in_utf16_with_too_many_elements_is_refused(tmp_path, small_limit):
+    made = epub(tmp_path / "made.epub", [("p.xhtml", "")])
+    page = XHTML.format("<p>Слово</p>" * 1200).replace('encoding="utf-8"', 'encoding="utf-16"').encode("utf-16")
+    src = tmp_path / "x.epub"
+    with zipfile.ZipFile(made) as old, zipfile.ZipFile(src, "w", zipfile.ZIP_DEFLATED) as new:
+        for name in old.namelist():
+            new.writestr(name, page if name == "OEBPS/p.xhtml" else old.read(name))
+    with pytest.raises(m.ConversionError, match="too many elements"):
+        m.convert_file(src, tmp_path / "x.fb2")
+
+
+def test_fb2_book_of_short_tags_is_refused(tmp_path, small_limit):
+    src = tmp_path / "u.fb2"  # one "<" sign per element: fewer than two signs per element pass the first count
+    src.write_text(fb2_book(0).replace("<section>", "<section>" + "<empty-line/>" * 1500), encoding="utf-8")
+    with pytest.raises(m.ConversionError, match="too many elements"):
+        m.convert_file(src, tmp_path / "u.docx")
+
+
+@pytest.mark.parametrize("encoding,mark", [
+    ("utf-16-le", b"\xff\xfe"), ("utf-16-be", b"\xfe\xff"), ("utf-16-le", b""), ("utf-16-be", b""),
+    ("utf-32-le", b"\xff\xfe\x00\x00")])
+def test_fb2_book_in_utf16_is_counted_too(tmp_path, small_limit, monkeypatch, encoding, mark):
+    monkeypatch.setattr(m, "parse_fb2", lambda *args: pytest.fail("the book was read"))
+    text = fb2_book(1200).replace("Paragraph", "Слово").replace('encoding="utf-8"', f'encoding="{encoding[:6]}"')
+    src = tmp_path / "v.fb2"
+    src.write_bytes(mark + text.encode(encoding))
+    with pytest.raises(m.ConversionError, match="too many elements"):
+        m.convert_file(src, tmp_path / "v.docx")
 
 
 # ---------- messages in Russian ----------
