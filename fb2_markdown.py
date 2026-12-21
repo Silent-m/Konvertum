@@ -344,6 +344,7 @@ class MarkdownWriter:
                     self.add([text])
         if bodies and find(bodies[0], "title") is None and self.options.title_page and details["title"]:
             self.add(["# " + escape(details["title"])])
+            slug(details["title"], self.slugs)  # the title's anchor is taken: a chapter of the same name gets "-1"
             authors = ", ".join(n for n in map(full_name, details["authors"]) if n)
             if authors:
                 self.add(["**" + escape(authors) + "**"])

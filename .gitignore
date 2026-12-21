@@ -35,6 +35,9 @@ books/
 # ...except the small test document the tests need
 !tests/libreoffice.odt
 
+# Real books for the there-and-back tests: kept on this computer only
+tests/sample-books/
+
 # Personal notes
 RESUME.md
 TODO.md

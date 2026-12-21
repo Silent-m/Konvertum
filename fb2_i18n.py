@@ -297,6 +297,19 @@ REPAIRS = [
     (r"(\d+) invisible control character\(s\) were removed", r"удалены невидимые служебные символы: \1"),
     (r"minor fixes", "мелкие исправления"),
 ]
+FILE_PROBLEMS = {
+    "it is open in another program (for example Word). Close it there and convert again.":
+        "файл открыт в другой программе (например, в Word). Закройте его там и конвертируйте снова.",
+    "the folder path and the name together are too long for Windows. Choose a shorter name or folder.":
+        "путь к папке вместе с именем слишком длинный для Windows. Выберите имя или папку короче.",
+    "the folder is kept by a cloud service (such as OneDrive) that is not running or not reachable.":
+        "папка хранится в облачной службе (например, OneDrive), которая не запущена или недоступна.",
+    "the disk is full.": "диск заполнен.",
+    "access was refused (the folder may be read-only or protected, or the file may be open in another program).":
+        "доступ запрещён (папка может быть только для чтения или защищена, либо файл открыт в другой программе).",
+    "the disk or folder can only be read, not written.": "на диск или в папку можно только читать, но не записывать.",
+}
+
 ERRORS = [
     (r"(.+) output needs LibreOffice, which was not found\. It is free: (\S+) Or let this program make the "
      r"\S+ file itself: (--\S+ builtin) \(in the window: Settings\)\.",
@@ -342,6 +355,9 @@ ERRORS = [
     (r"(.+) has a paragraph with too many marks such as \* or \[ \(more than ([\d,]+)\), so it was refused for safety\.",
      lambda m: f"{m.group(1)} содержит абзац со слишком большим числом знаков разметки, таких как * или [ (больше "
                f"{ru_number(m.group(2))}), поэтому он отклонён из соображений безопасности."),
+    (r"(.+) is open in another program \(for example Word\)\. Close it there and convert again\.",
+     r"Файл \1 открыт в другой программе (например, в Word). Закройте его там и конвертируйте снова."),
+    (r"(.+) could not be saved: (.*)", lambda m: f"Не удалось сохранить {m.group(1)}: {FILE_PROBLEMS.get(m.group(2), m.group(2))}"),
     (r"(.+) is a link to another file and could not be replaced, so the result was not saved\.",
      r"\1 — ссылка на другой файл, и заменить её не удалось, поэтому результат не сохранён."),
     (r"The output file must not be the input file\.", "Результат не может быть тем же файлом, что и книга."),
@@ -426,6 +442,8 @@ ERRORS = [
      r"Конвертировать можно только книги EPUB без защиты от копирования."),
     (r"(.+) is not a Kindle book \(\.mobi, \.prc, \.azw or \.azw3\)\.",
      r"\1 — это не книга Kindle (.mobi, .prc, .azw или .azw3)."),
+    (r"(.+) is a newer Kindle book \(KFX\), which cannot be read\.",
+     r"\1 — новая книга Kindle в формате KFX, её прочитать нельзя."),
     (r"(.+) is an old Topaz Kindle book, which cannot be read\.",
      r"\1 — старая книга Kindle в формате Topaz, её прочитать нельзя."),
     (r"(.+) is not a valid Kindle book: it is damaged \((.*)\)\.",

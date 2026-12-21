@@ -53,8 +53,8 @@ from fb2_cancel import Cancelled  # noqa: F401 (the window takes it from here)
 from fb2_lang import XML_LANG, passages
 from zip_limits import TooManyElements, check_elements, check_tree, open_zip
 
-__version__ = "0.21.1"
-__date__ = "2026-12-20"  # the release date of this version, shown in the About window and by --version
+__version__ = "0.22.0"
+__date__ = "2026-12-21"  # the release date of this version, shown in the About window and by --version
 MONTHS = ("January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
           "November", "December")
 
@@ -220,10 +220,58 @@ def footnote_mark_run(mark):
 MAX_IMAGE_PIXELS = 40_000_000  # Pillow refuses pictures over twice this (decompression bombs)
 
 
+# The picture kinds that books use. Pillow knows many more (EPS, WMF and others); some of them hand the
+# data to other programs (EPS to Ghostscript), so a book's picture is never opened as one of those.
+PICTURE_KINDS = ("JPEG", "MPO", "PNG", "GIF", "BMP", "DIB", "WEBP", "TIFF", "ICO")
+
+
 def open_image(data):
     from PIL import Image
+    from PIL import (BmpImagePlugin, GifImagePlugin, IcoImagePlugin, JpegImagePlugin,  # noqa: F401
+                     MpoImagePlugin, PngImagePlugin, TiffImagePlugin, WebPImagePlugin)
     Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
-    return Image.open(io.BytesIO(data))
+    return Image.open(io.BytesIO(data), formats=[k for k in PICTURE_KINDS if k in Image.OPEN])
+
+
+def tidy_pictures(root):
+    """Prepare the pictures of the book root before it is written: the code of a picture that lacks its
+    closing "=" signs gets them (readers show such pictures), and a photo with a note "turn me" (as
+    phones save them) is turned, so that it stands upright in every format."""
+    for el in root.iter():
+        if local(el.tag) != "binary" or not el.text:
+            continue
+        fb2_cancel.check()
+        text = "".join(el.text.split())
+        if len(text) % 4 in (2, 3):
+            el.text = text = text + "=" * (-len(text) % 4)
+        if not text.startswith("/9j/"):  # JPEG pictures only
+            continue
+        try:
+            data = base64.b64decode(text)
+            upright = turned_upright(data)
+        except Exception:  # a damaged picture is reported when it is used
+            continue
+        if upright is not None:
+            el.text = base64.b64encode(upright).decode("ascii")
+            el.set("content-type", "image/jpeg")
+
+
+def turned_upright(data):
+    """The JPEG picture data turned as its note "turn me" (EXIF orientation) says, or None if it needs
+    no turning."""
+    try:
+        from PIL import ImageOps
+    except ImportError:
+        return None
+    with open_image(data) as image:
+        if image.getexif().get(0x0112, 1) not in (2, 3, 4, 5, 6, 7, 8):
+            return None
+        turned = ImageOps.exif_transpose(image)
+        out = io.BytesIO()
+        extra = {"icc_profile": image.info["icc_profile"]} if image.info.get("icc_profile") else {}
+        turned.save(out, "JPEG", quality=95, **extra)
+        turned.close()
+        return out.getvalue()
 
 
 def loads_fully(data):
@@ -311,6 +359,12 @@ def to_png(data):
     finally:
         for image in images:
             image.close()
+
+
+# Paragraph styles of the program's own, each looking exactly like the style it is based on. They mark
+# what Word has no style for, so that a poem or a subtitle is known again when the file is read back.
+BOOK_STYLES = {"Verse": "Normal", "Verse Quote": "Quote", "Poem Title": "Normal", "Text Author": "Normal",
+               "Section Subtitle": "Normal"}
 
 
 @dataclasses.dataclass
@@ -516,6 +570,11 @@ class Converter:
 
     def style(self, name):
         if name not in self.styles:
+            if name in BOOK_STYLES and name not in self.doc.styles:
+                from docx.enum.style import WD_STYLE_TYPE
+                added = self.doc.styles.add_style(name, WD_STYLE_TYPE.PARAGRAPH)
+                added.base_style = self.doc.styles[BOOK_STYLES[name]]
+                added.quick_style = True
             self.styles[name] = self.doc.styles[name]
         return self.styles[name]
 
@@ -538,7 +597,7 @@ class Converter:
             self.at_page_start = False
         else:
             self.target.append(p)
-            style = style or "footnote text"
+            style = "footnote text" if style is None or style in BOOK_STYLES else style
         par = Paragraph(p, self.doc._body)
         if style:
             par.style = self.style(style)
@@ -842,7 +901,9 @@ class Converter:
     def para(self, el, style=None, align=None, fmt=frozenset()):
         par = self.new_par(style)
         self.add_runs(par, el, fmt)
-        runs = par._p.findall(qn("w:r"))  # drop the indentation of pretty-printed source files
+        # Drop the indentation of pretty-printed source files: the spaces at the very start and end of the
+        # paragraph, also when it starts or ends with a link (a space next to a link inside it stays).
+        runs = list(par._p.iter(qn("w:r")))
         if runs:
             first, last = runs[0].find(qn("w:t")), runs[-1].find(qn("w:t"))
             if first is not None and first.text:
@@ -929,15 +990,16 @@ class Converter:
                 if local(el.tag) == "body" or (headings and local(el.tag) == "section"):
                     self.heading(text, depth)
                 else:  # poem, stanza and note titles stay out of the navigation pane
+                    own = "Poem Title" if style is None and local(el.tag) in ("poem", "stanza") else style
                     for p in child:
                         if local(p.tag) == "p":
-                            self.para(p, style, WD_ALIGN_PARAGRAPH.CENTER, frozenset({"bold"}))
+                            self.para(p, own, WD_ALIGN_PARAGRAPH.CENTER, frozenset({"bold"}))
             elif tag == "p":
                 self.para(child, style, WD_ALIGN_PARAGRAPH.JUSTIFY)
-            elif tag == "v":
-                self.para(child, style)
+            elif tag == "v":  # a style of their own, so that the lines are known as verse when read back
+                self.para(child, "Verse" if style is None else "Verse Quote" if style == "Quote" else style)
             elif tag == "subtitle":
-                self.para(child, align=WD_ALIGN_PARAGRAPH.CENTER, fmt=frozenset({"bold"}))
+                self.para(child, "Section Subtitle", align=WD_ALIGN_PARAGRAPH.CENTER, fmt=frozenset({"bold"}))
             elif tag == "empty-line":
                 self.new_par()
             elif tag == "image":
@@ -950,7 +1012,7 @@ class Converter:
                 self.block(child, depth, style)
                 self.new_par()
             elif tag in ("text-author", "date"):
-                self.para(child, style, WD_ALIGN_PARAGRAPH.RIGHT, frozenset({"italic"}))
+                self.para(child, style or "Text Author", WD_ALIGN_PARAGRAPH.RIGHT, frozenset({"italic"}))
             elif tag == "table":
                 self.table(child)
 
@@ -1942,8 +2004,11 @@ def convert_file(src, out, footnotes=True, toc=True, report=None, options=None, 
     # inside the result's folder (so it is on the same disk), which only this program creates and, on
     # Linux and macOS, only its user can enter: nobody can put a link there that would make the program
     # write somewhere else.
-    out.parent.mkdir(parents=True, exist_ok=True)
-    work = Path(tempfile.mkdtemp(prefix=WORK_PREFIX, dir=out.parent))
+    try:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        work = Path(tempfile.mkdtemp(prefix=WORK_PREFIX, dir=out.parent))
+    except OSError as exc:
+        raise ConversionError(f"{out} could not be saved: {file_problem(exc)}") from exc
     part = work / f"result.part{out.suffix}"
     part_files = part.with_name(part.stem + "_files")  # the pictures of a Markdown file
     IN_PROGRESS.add(part)
@@ -1958,6 +2023,8 @@ def convert_file(src, out, footnotes=True, toc=True, report=None, options=None, 
                 continue  # Cancel came while the finished result was being put in place: that is completed first
     except MemoryError as exc:
         raise ConversionError(f"{src} is too large to convert: the computer ran out of memory.") from exc
+    except OSError as exc:  # writing the result: the disk, the folder or the file refused
+        raise ConversionError(f"{out} could not be saved: {file_problem(exc)}") from exc
     finally:
         if remove_part(part):
             IN_PROGRESS.discard(part)
@@ -2061,9 +2128,35 @@ def put_in_place(part, out, part_files):
         raise
 
 
+def file_problem(exc):
+    """What went wrong with a file, in plain words, for the OSError exc."""
+    import errno
+    win = getattr(exc, "winerror", None)
+    if win in (32, 33):
+        return "it is open in another program (for example Word). Close it there and convert again."
+    if win == 206 or exc.errno == errno.ENAMETOOLONG:
+        return "the folder path and the name together are too long for Windows. Choose a shorter name or folder."
+    if win in (362, 388) or win is not None and 360 <= win <= 399:
+        return "the folder is kept by a cloud service (such as OneDrive) that is not running or not reachable."
+    if exc.errno == errno.ENOSPC or win == 112:
+        return "the disk is full."
+    if exc.errno in (errno.EACCES, errno.EPERM) or win == 5:
+        return "access was refused (the folder may be read-only or protected, or the file may be open in " \
+               "another program)."
+    if exc.errno == errno.EROFS:
+        return "the disk or folder can only be read, not written."
+    return exc.strerror or str(exc)
+
+
 def copy_over(part, out):
     """Copy part into the existing file out. If the copy fails half way, out gets its earlier
     contents back from a copy made first, so it is never left cut off."""
+    try:
+        with open(out, "r+b"):  # opened for writing only to check; nothing is changed yet
+            pass
+    except PermissionError:
+        raise ConversionError(f"{out} is open in another program (for example Word). Close it there and "
+                              f"convert again.") from None
     backup = part.with_name(f"earlier{out.suffix}")  # in the result's own temporary folder
     shutil.copyfile(out, backup)  # should this fail, out is still untouched
     try:
@@ -2117,6 +2210,7 @@ def write_result(src, out, options, report, root, final=None):
         if report is not None:
             report.extend(warnings)
         if fmt == "fb2":
+            tidy_pictures(root)
             out.parent.mkdir(parents=True, exist_ok=True)
             from docx_to_fb2 import write_fb2
             write_fb2(root, out)
@@ -2126,6 +2220,7 @@ def write_result(src, out, options, report, root, final=None):
                               ".txt, .html or .md")
     if root is None:
         root = load_book(src, report)
+    tidy_pictures(root)
     if (fmt in ("txt", "html", "md") or (fmt == "epub" and options.epub_maker == "builtin")
             or (fmt == "pdf" and options.pdf_maker == "builtin")):
         if fmt == "txt":
@@ -2221,7 +2316,7 @@ NAME_PATTERNS = (  # offered in the window; {file} keeps the input file's name
 )
 NAME_FIELDS = ("file", "title", "author", "first", "middle", "last", "series", "number")
 UNSAFE_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
-RESERVED_NAMES = re.compile(r"^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$", re.I)
+RESERVED_NAMES = re.compile(r"^(con|prn|aux|nul|conin\$|conout\$|com[1-9¹²³]|lpt[1-9¹²³])(\..*)?$", re.I)
 MAX_NAME_PART = 100
 
 
@@ -2291,6 +2386,9 @@ def name_from_pattern(pattern, src, details):
         "number": details["number"],
     }
     values["author"] = " ".join(v for v in (values["last"], values["first"]) if v)
+    # A "/" or "\" in the book's own details ("Poems / Стихи", "Part 1/2") is part of the name: only the
+    # pattern's own ones make folders.
+    values = {k: re.sub(r"[\\/]", "-", v) if isinstance(v, str) else v for k, v in values.items()}
     try:
         text = pattern.format_map(values)
     except (KeyError, ValueError, IndexError, AttributeError) as exc:

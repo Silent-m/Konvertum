@@ -30,7 +30,7 @@ No other program is needed: this program makes DOCX, ODT, RTF, PDF, EPUB, TXT, H
 
 ## Requirements
 
-- Python 3.8 or newer
+- Python 3.11 or newer
 - [python-docx](https://python-docx.readthedocs.io/) 1.1 or newer
 - [Pillow](https://python-pillow.org/) 10.3 or newer, for pictures in formats Word cannot show directly (such as WebP) and for pictures that are cut off. Without it, such pictures are left out.
 - [ReportLab](https://www.reportlab.com/opensource/) 4.0 or newer (below 5), for PDF files made by this program itself (the default)
@@ -42,6 +42,8 @@ No other program is needed: this program makes DOCX, ODT, RTF, PDF, EPUB, TXT, H
 ```
 pip install -r requirements.txt
 ```
+
+`requirements.txt` names the exact versions the program is tested and built with.
 
 ## Usage
 
@@ -129,6 +131,7 @@ A Word file (`.docx`) is converted the other way, to an FB2 book named like the 
 - Pictures are kept; GIF, BMP, TIFF and WebP pictures are turned into PNG. A picture that stands before any text becomes the cover.
 - Tables are kept, with joined cells. Quotes (Word's Quote style) become quotes, or epigraphs when they come right after a heading; a right-aligned line in a quote becomes its author. Text boxes are placed after the paragraph that holds them.
 - Lists keep their bullets and numbers as text.
+- Poems come back as poems, with their stanzas, titles and authors, and subtitles as subtitles, when their paragraphs have the styles this program gives them: **Verse**, **Verse Quote**, **Poem Title**, **Text Author** and **Section Subtitle**.
 - The book's title, authors, language and annotation come from the Word file's details (**File > Info** in Word). If the details have no title, a Title-style paragraph at the start is used, and failing that the file name. Several authors are separated with `;` or `,`.
 - A Word file made by this program from an FB2 book comes back without its table of contents, title page and book information page, and the series, translator and publisher go back into the book's details.
 
@@ -158,7 +161,7 @@ A web page (`.html`, `.htm`), a Markdown text (`.md`), a plain text file (`.txt`
 - **Markdown:** headings (`#`, `##`...) become chapters, `[^1]` footnotes become notes, and bold, italic, ~~struck-out~~ text, quotes, lists, tables, code, links and pictures (from the file's folder) are kept. A title block at the start (`title:`, `author:`, `lang:` between `---` lines, as Pandoc and many editors write it) gives the book's details.
 - **Plain text:** the encoding is found by itself (UTF-8, UTF-16 with or without a byte order mark, Windows-1251, KOI8-R, DOS 866 or Western Windows-1252). If a short text leaves a doubt, or some characters cannot be read (they become `�`), the converter says so; the encoding can then be chosen in Settings, on the **Advanced** tab, or with `--input-encoding`. That choice also applies to Markdown files, web pages and FB2 books. Paragraphs are found whichever way the file writes them: one line per paragraph, paragraphs separated by empty lines, or lines broken at a fixed width with an indent at the start of each paragraph. Chapters are found from lines such as "Chapter 1", "Глава 1", "Часть первая", "Prologue" or a lone Roman number, and from short lines set apart by empty lines. The first short lines give the title and the author. Notes written as `[1]` in the text, listed at the end (under "Notes" or "Примечания", or alone), become real notes.
 - **RTF:** headings (by their outline level or their style, such as "Heading 1" or "Заголовок 1") become chapters, footnotes and endnotes become FB2 notes, and bold, italic, underlined, struck-out, raised and lowered text, links, tables with joined cells and PNG or JPEG pictures are kept. Paragraphs set in from the left become quotes. The title and authors come from the document's properties or its Title paragraph. A table of contents made by the word processor is left out, because the converted book makes its own.
-- **ODT:** headings become chapters, footnotes and endnotes become FB2 notes, and bold, italic, struck-out, raised and lowered text, links, lists (with their bullets and numbers as text), quotes, tables with joined cells and pictures are kept. The title, authors, language, description and keywords come from the document's properties (**File > Properties** in LibreOffice), or from its Title paragraph. The table of contents is left out, because the converted book makes its own.
+- **ODT:** headings become chapters, footnotes and endnotes become FB2 notes, and bold, italic, struck-out, raised and lowered text, links, lists (with their bullets and numbers as text), quotes, tables with joined cells and pictures are kept. Poems and subtitles in this program's own styles (as in Word files) come back as poems and subtitles. The title, authors, language, description and keywords come from the document's properties (**File > Properties** in LibreOffice), or from its Title paragraph. The table of contents is left out, because the converted book makes its own.
 - **Comic books:** a `.cbz` file (a zip archive of pictures) becomes a book of its pictures, in the order of their numbers (page 2 before page 10). The first picture is the cover. The title, series, authors and summary come from the `ComicInfo.xml` file inside, if there is one.
 - The program reads its own HTML, Markdown, TXT, RTF and ODT files back with the same chapters, notes, title and authors (and pictures, except from TXT).
 
@@ -197,7 +200,7 @@ LibreOffice is looked for in its usual folders, then where Windows records its i
 
 If some pictures could not be shown, a message lists each one and says why, for example that it is missing from the book file.
 
-The **Help** menu opens this Readme, **Check for updates…** and an About window. About has two tabs: **Konvertum**, with the program version, its release date (on the command line: `fb2_to_docx.py --version`), a short description and the GitHub address; and **ISM**, with the logo. **Check for updates…** asks GitHub for the number of the latest version and offers to open the download page when a newer one is out, or when GitHub cannot be reached. The program goes on the internet only then, using the `curl` program that comes with Windows 10 and later and with almost every Linux: over HTTPS only, with the certificate checked and no redirects followed, and it sends nothing about the computer or you. Nothing is downloaded or installed by the program. The Settings, Readme and About windows open over the middle of the main window. The window icon and the About logo are drawn by `make_icon.py` and `make_logo.py`, which need Pillow.
+The **Help** menu opens this Readme, **Check for updates…** and an About window. About has two tabs: **Konvertum**, with the program version, its release date (on the command line: `fb2_to_docx.py --version`), a short description and the GitHub address; and **ISM**, with the logo. **Check for updates…** asks GitHub for the number of the latest version and offers to open the download page when a newer one is out, or when GitHub cannot be reached. The program goes on the internet only then, using the `curl` program that comes with Windows 10 and later and with almost every Linux: over HTTPS only, with the certificate checked and no redirects followed, and it sends nothing about the computer or you. Nothing is downloaded or installed by the program. The Settings, Readme and About windows open over the middle of the main window. On a screen set to more than 100% in the Windows display settings (for example 125%), the window is drawn sharp at that size rather than stretched. The window icon and the About logo are drawn by `make_icon.py` and `make_logo.py`, which need Pillow.
 
 ### Windows executable
 
@@ -231,14 +234,14 @@ How the parts of an FB2 book become a Word (DOCX) document. ODT, RTF and PDF fil
 | `coverpage`                                            | Centered cover image followed by a page break |
 | `section` / `title`                                    | Headings, one level per nesting depth (max 9) |
 | (generated)                                            | Table of contents before the first chapter, listing three heading levels (or as chosen), if the book has at least two chapters |
-| `poem` / `stanza` title                                | Centered bold paragraph (not a heading)      |
-| `p`, `v`                                               | Paragraphs                                   |
+| `poem` / `stanza` title                                | Centered bold paragraph (not a heading), "Poem Title" style |
+| `p`, `v`                                               | Paragraphs; lines of verse in the "Verse" style ("Verse Quote" in quotes) |
 | `strong`, `emphasis`, `strikethrough`, `sup`, `sub`    | Bold, italic, strikethrough, superscript, subscript |
 | `code`                                                 | Courier New font                             |
-| `subtitle`                                             | Centered bold paragraph                      |
+| `subtitle`                                             | Centered bold paragraph, "Section Subtitle" style |
 | `epigraph`, `cite`                                     | "Quote" paragraph style                      |
 | `poem`, `stanza`                                       | Verse lines, with a blank line after each stanza |
-| `text-author`, `date`                                  | Right-aligned italic paragraph               |
+| `text-author`, `date`                                  | Right-aligned italic paragraph, "Text Author" style (in quotes, "Quote") |
 | `empty-line`                                           | Empty paragraph                              |
 | `image` (block)                                        | Centered picture, scaled down to fit the page |
 | `image` (inline)                                       | Small picture, 0.25 inches high              |
@@ -251,6 +254,8 @@ The file's declared encoding (for example UTF-8 or windows-1251) is respected.
 The document uses A4 paper with 2 cm margins, unless chosen otherwise in Settings. Its language is taken from the book's `lang` field, so Word checks the spelling in the right language, and automatic hyphenation is on. Passages in another language, such as French passages in a bilingual book, are marked with their own language in DOCX, ODT, RTF, EPUB and HTML files, so they are hyphenated and checked in that language: where the book marks them (`xml:lang`), or else when their language is clear from their words (at least two words, eight letters, in the other alphabet with common words such as "et", "que", "the" or "und" among them: French, English, German, Italian or Spanish in a book in Cyrillic letters; Russian or a closely related language in other books). Names and single words are left as they are.
 
 Body paragraphs (`p`), including those in quotes and notes, are justified. Headings, verse lines and table cells are not.
+
+The styles for verse, poem titles, authors and subtitles look like ordinary text (verse in quotes like a quote). They are there so that the program knows these parts again when the file is converted back.
 
 ## Limitations
 

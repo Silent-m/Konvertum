@@ -227,7 +227,7 @@ def test_failed_copy_puts_the_earlier_result_back(tmp_path, monkeypatch):
     src.write_text(FB2.format("<p>Hello</p>"), encoding="utf-8")
     out = tmp_path / "book.txt"
     out.write_text("an older result", encoding="utf-8")
-    with pytest.raises(OSError):
+    with pytest.raises(m.ConversionError, match="could not be saved"):
         m.convert_file(src, out)
     assert out.read_text(encoding="utf-8") == "an older result"
     assert sorted(p.name for p in tmp_path.iterdir()) == ["book.fb2", "book.txt"]
@@ -297,7 +297,7 @@ def test_markdown_file_is_replaced_only_after_its_pictures(tmp_path, monkeypatch
         real_replace(a, b)
 
     monkeypatch.setattr(m.os, "replace", picture_refused)
-    with pytest.raises(OSError):
+    with pytest.raises(m.ConversionError, match="could not be saved"):
         m.convert_file(src, out)
     assert out.read_text(encoding="utf-8") == "an older result"
 

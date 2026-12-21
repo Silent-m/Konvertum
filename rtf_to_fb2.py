@@ -540,8 +540,8 @@ class Reader:
         elif self.target is self.blocks and TITLE_STYLE.match(name or ""):
             etree.strip_tags(el, "strong")
             self.target.append(("title", el))
-        elif QUOTE_STYLE.search(name or "") or self.target is self.blocks and para["li"] >= 500 and \
-                para["fi"] >= 0 and not re.match(r"^\s*([•·\-–—*▪◦]|\d{1,3}[.)])\s", el.text_content()):
+        elif self.target is self.blocks and (QUOTE_STYLE.search(name or "") or para["li"] >= 500 and
+                para["fi"] >= 0 and not re.match(r"^\s*([•·\-–—*▪◦]|\d{1,3}[.)])\s", el.text_content())):
             # A quote by its style, or a paragraph set in from the left that is no list entry.
             self.target.append(("quote", el))
         else:
@@ -752,6 +752,17 @@ def rtf_book(src, version="", labels=None, data=None):
                 looks_like_names(" ".join(body[0].text_content().split())):
             info["authors"] = info["authors"] + split_names(" ".join(body[0].text_content().split()))
             body.remove(body[0])
+    # The title paragraph after the cover picture, with the authors' names centred under it (as this
+    # program writes them).
+    title = next((el for el in body if isinstance(el.tag, str) and
+                  (el.text_content().strip() or next(el.iter("img"), None) is None)), None)
+    if title is not None and title.tag == "h1" and "book-title" in (title.get("class") or ""):
+        nxt = title.getnext()
+        if nxt is not None and nxt.tag == "p" and "center" in (nxt.get("style") or "") and \
+                looks_like_names(" ".join(nxt.text_content().split())):
+            if not info["authors"]:
+                info["authors"] = split_names(" ".join(nxt.text_content().split()))
+            body.remove(nxt)
     tidy(body, info, pictures, Path(src).stem)
     for el in body.iter("h1"):
         el.attrib.pop("class", None)

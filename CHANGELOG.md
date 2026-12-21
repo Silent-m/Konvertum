@@ -4,6 +4,34 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses [Semantic Versioning](https://semver.org/).
 
+## [0.22.0] - 2026-12-21
+
+### Added
+- Poems stay poems when a book goes to Word or ODT and back: lines of verse, stanzas, poem titles, authors' lines and subtitles get their own paragraph styles (Verse, Verse Quote, Poem Title, Text Author, Section Subtitle), which look as before.
+- Tests that send real books to every format and back and compare chapters, notes, poems, tables, links and every word. The books are not part of the repository; without them these tests are skipped.
+
+### Changed
+- The window is sharp on screens set to more than 100% (for example 125%).
+- `requirements.txt` names exact library versions (Pillow 13.0.0, lxml 6.2.1, python-docx 1.2.0, reportlab 4.5.1, Markdown 3.11.4). Running from the source code needs Python 3.11 or newer.
+- When the result cannot be saved, the message says why in plain words: open in another program such as Word, disk full, path too long, access refused, or a cloud folder not available. In English and Russian.
+- Book pictures are opened only as JPEG, PNG, GIF, BMP, WebP, TIFF or ICO.
+- Readme updated.
+
+### Fixed
+- FB2 files saved by the program have no stray spaces inside formatted text.
+- Word, ODT and RTF files keep the space next to a link at the start or end of a paragraph.
+- RTF files with a quotation inside a footnote are read.
+- EPUB: an author with several roles keeps the name; poems marked as poems become poems, and a poem with its own heading stays in the table of contents; page numbers of the printed book are left out of the text.
+- EPUB books whose file names differ from their list in capital letters or use `\` are read.
+- Reading back the program's own Markdown and web pages: a table of contents with short entries (I, II, III) is left out; in Markdown, the contents line of a chapter named like the book leads to the chapter.
+- Reading back the program's own ODT, RTF and EPUB files with a cover: the authors' line under the title is recognised.
+- Phone photos stored on their side with a note to turn them stand upright in every format.
+- Pictures whose code lacks its closing `=` signs are shown.
+- A font chosen for PDF files is used at once, without restarting the program.
+- A `/` or `\` in a title or series makes no extra folders when files are named from the book's details.
+- More Windows device names (such as CONIN$ and COM¹) are made safe as file names.
+- Newer Kindle books (KFX) get a clear message that they cannot be read.
+
 ## [0.21.1] - 2026-12-20
 
 ### Changed

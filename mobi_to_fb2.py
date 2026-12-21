@@ -294,6 +294,8 @@ class Mobi:
         if len(data) < 78 or data[60:68] not in (b"BOOKMOBI", b"TEXtREAd"):
             if data[:3] == b"TPZ":
                 raise MobiError(f"{src} is an old Topaz Kindle book, which cannot be read.")
+            if data[:4] == b"CONT" or data[:8] == b"\xeaDRMION\xee" or data[:6] == b"DRMION":
+                raise MobiError(f"{src} is a newer Kindle book (KFX), which cannot be read.")
             raise MobiError(f"{src} is not a Kindle book (.mobi, .prc, .azw or .azw3).")
         count, = struct.unpack_from(">H", data, 76)
         if count == 0 or count > MAX_RECORDS or 78 + 8 * count > len(data):

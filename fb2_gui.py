@@ -351,13 +351,13 @@ class App:
         months = fb2_i18n.MONTHS_RU if fb2_i18n.language == "ru" else MONTHS
         ttk.Label(program, text=tr("Version {version}, {date}", version=__version__,
                                    date=release_date(months))).pack(anchor="w", pady=(2, 10))
-        ttk.Label(program, text=tr(DESCRIPTION), wraplength=380, justify="left").pack(anchor="w")
+        ttk.Label(program, text=tr(DESCRIPTION), wraplength=px(380), justify="left").pack(anchor="w")
         link = ttk.Label(program, text=PROJECT_URL, foreground="blue", cursor="hand2")
         link.pack(anchor="w", pady=(10, 0))
         link.bind("<Button-1>", lambda event: webbrowser.open(PROJECT_URL))
 
         try:
-            win.logo = tk.PhotoImage(file=str(resource("ism_logo.png")))  # kept so it is not garbage-collected
+            win.logo = sized(tk.PhotoImage(file=str(resource("ism_logo.png"))))  # kept so it is not garbage-collected
             ttk.Label(maker, image=win.logo).pack(pady=(10, 10))
         except tk.TclError:
             pass  # logo not generated yet
@@ -475,7 +475,7 @@ class App:
         ttk.Label(reading, text=tr("For TXT, Markdown, HTML and FB2 files whose letters come out wrong. A file that "
                                    "starts with a byte order mark (BOM) is always read by that mark. This choice is "
                                    "not remembered: at the next start it is Automatic again."),
-                  foreground="gray", wraplength=520, justify="left").grid(row=1, column=0, columnspan=2, sticky="w")
+                  foreground="gray", wraplength=px(520), justify="left").grid(row=1, column=0, columnspan=2, sticky="w")
 
         files = ttk.LabelFrame(advanced, text=tr("Output files"), padding=(10, 5))
         files.grid(row=1, column=0, sticky="ew", pady=(10, 0))
@@ -501,7 +501,7 @@ class App:
 
         ttk.Label(frame, text=tr("These settings apply to the next conversion and are remembered, except the "
                                  "encoding of text files."),
-                  foreground="gray", wraplength=520, justify="left").grid(row=5, column=0, sticky="w", pady=(10, 0))
+                  foreground="gray", wraplength=px(520), justify="left").grid(row=5, column=0, sticky="w", pady=(10, 0))
         buttons = ttk.Frame(frame)
         buttons.grid(row=6, column=0, sticky="ew", pady=(10, 0))
         ttk.Button(buttons, text=tr("Restore default settings"), command=self.usual_settings).pack(side="left")
@@ -890,8 +890,46 @@ def report_text(report):
         "• " + line for line in lines)
 
 
+SCALE = 1.0  # screen points per pixel of the original design: 1.25 on a Windows screen set to 125%
+
+
+def px(size):
+    """A size in pixels, grown with the screen's scale setting."""
+    return round(size * SCALE)
+
+
+def sized(image):
+    """The picture grown with the screen's scale setting (in steps of a quarter)."""
+    quarters = round(SCALE * 4)
+    if quarters <= 4:
+        return image
+    return image.zoom(quarters).subsample(4)
+
+
+def sharp_on_windows():
+    """Tell Windows that the program draws its window at the screen's own scale. Otherwise Windows,
+    set to 125% or 150%, stretches the finished window like a picture, and its letters look blurry."""
+    if sys.platform != "win32":
+        return
+    import ctypes
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)  # Windows 8.1 and newer
+    except (AttributeError, OSError):
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()  # Windows 7
+        except (AttributeError, OSError):
+            pass
+
+
 def main():
+    global SCALE
+    sharp_on_windows()
     root = tk.Tk()
+    if sys.platform == "win32":
+        try:
+            SCALE = max(1.0, root.winfo_fpixels("1i") / 96)
+        except tk.TclError:
+            pass
     try:
         root.iconbitmap(default=str(resource("icon.ico")))  # Windows; also used by the Help windows
     except tk.TclError:

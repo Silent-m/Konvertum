@@ -151,6 +151,15 @@ def font_index():
     return _FONT_INDEX
 
 
+def forget_font(name):
+    """Take the font registered as name off ReportLab's list. ReportLab keeps the first font registered
+    under a name and quietly ignores any later one, so without this a font chosen for a later PDF
+    would not be used until the program is started again."""
+    font = pdfmetrics._fonts.pop(name, None)
+    if font is not None and pdfmetrics._dynFaceNames.get(getattr(getattr(font, "face", None), "name", None)) is font:
+        del pdfmetrics._dynFaceNames[font.face.name]
+
+
 def register_family(alias, family):
     """Register the four styles of family as alias, alias-B, alias-I and alias-BI; True if it worked."""
     styles = font_index().get(family.lower())
@@ -160,6 +169,7 @@ def register_family(alias, family):
     names = {}
     for key, suffix in (((False, False), ""), ((True, False), "-B"), ((False, True), "-I"), ((True, True), "-BI")):
         path, face = styles.get(key) or (styles.get((True, False)) if key == (True, True) else None) or regular
+        forget_font(alias + suffix)
         try:
             pdfmetrics.registerFont(TTFont(alias + suffix, path, subfontIndex=face))
         except Exception:  # damaged, or the font's maker does not allow embedding it

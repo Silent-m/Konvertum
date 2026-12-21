@@ -104,6 +104,10 @@ ROLES = (
 )
 
 
+# Poems as the structure vocabulary of EPUB 3 (from DAISY) names them in epub:type.
+DAISY_POEMS = {"z3998:poem", "z3998:verse", "z3998:song", "z3998:hymn", "z3998:lyrics"}
+
+
 def roles(value):
     """The parts that the class names in value stand for (see ROLES)."""
     found = set()
@@ -112,6 +116,21 @@ def roles(value):
             if pattern.match(name):
                 found.add(role)
     return found
+
+
+def drop_page_numbers(root):
+    """Leave out the page numbers of the printed book that a page marks as such (epub:type="pagebreak",
+    role="doc-pagebreak"): they would otherwise stand in the text, often in the middle of a sentence.
+    The mark itself stays, empty, so that a link to the page still finds its place."""
+    for el in list(root.iter()):
+        if isinstance(el.tag, str) and (words(attr(el, "type")) | words(el.get("role"))) & {"pagebreak", "doc-pagebreak"}:
+            el.text = None
+            for child in list(el):
+                el.remove(child)
+            before = el.getprevious().tail if el.getprevious() is not None else \
+                el.getparent().text if el.getparent() is not None else None
+            if el.tail and el.tail[:1].isspace() and (before or "")[-1:].isspace():
+                el.tail = el.tail.lstrip()  # "comply 175 with" becomes "comply with", not "comply  with"
 
 
 def style_value(el, prop):
@@ -159,14 +178,23 @@ class Epub:
             raise EpubError(f"{src} is not a valid EPUB book: {exc}") from exc
         if sum(i.file_size for i in infos) > MAX_EPUB_SIZE:
             raise EpubError(f"{src} is too large to convert")
-        self.names = {i.filename for i in infos}
+        # Names inside the book, with "/" between folders also where a careless maker wrote "\\"; and the
+        # same in small letters, for books whose lists differ from their files in capital letters only
+        # (Windows does not tell them apart, so such books are made there unnoticed).
+        self.real = {}
+        for info in infos:
+            self.real.setdefault(info.filename.replace("\\", "/"), info.filename)
+        self.names = set(self.real)
+        self.by_lower = {}
+        for name in sorted(self.names):
+            self.by_lower.setdefault(name.lower(), name)
         self.check_protection()
         try:
             container = self.xml("META-INF/container.xml")
             rootfile = next((el.get("full-path") for el in container.iter() if tag(el) == "rootfile"), None)
             if not rootfile:
                 raise KeyError("no package file")
-            self.opf_path = unquote(rootfile)
+            self.opf_path = self.found(unquote(rootfile).replace("\\", "/"))
             self.opf = self.xml(self.opf_path)
         except (KeyError, etree.XMLSyntaxError, ValueError) as exc:
             raise EpubError(f"{src} is not a valid EPUB book: {exc}") from exc
@@ -204,8 +232,13 @@ class Epub:
     def parser(recover=False):
         return etree.XMLParser(resolve_entities=False, no_network=True, recover=recover, huge_tree=False)
 
+    def found(self, name):
+        """The name of the file in the book for name, also if it differs in capital letters only."""
+        return name if name in self.names else self.by_lower.get(name.lower(), name)
+
     def read(self, name):
-        return self.zip.read(name)
+        name = self.found(name)
+        return self.zip.read(self.real.get(name, name))
 
     def xml(self, name):
         data = self.read(name)
@@ -220,6 +253,7 @@ class Epub:
         self.marks = check_elements(data, self.src, self.marks)  # all pages of the book together
         root = self.parsed_page(name, data)
         flatten_deep(root)
+        drop_page_numbers(root)
         return root
 
     def parsed_page(self, name, data):
@@ -269,8 +303,9 @@ class Epub:
         """The file name in the book and the fragment for a link href in the file base."""
         parts = urlsplit(href)
         path = unquote(parts.path)
+        path = path.replace("\\", "/")
         name = posixpath.normpath(posixpath.join(posixpath.dirname(base), path)) if path else base
-        return name.lstrip("/"), unquote(parts.fragment)
+        return self.found(name.lstrip("/")), unquote(parts.fragment)
 
     def read_package(self):
         meta = next((el for el in self.opf if tag(el) == "metadata"), None)
@@ -348,11 +383,15 @@ class Epub:
         dc = {}
         refines = {}  # id -> {property: value}
         named = {}
+        roles_of = {}  # id of a person: all their roles
         for el in self.meta.iter():
             name = tag(el)
             if name == "meta":
                 if el.get("refines"):
-                    refines.setdefault(el.get("refines").lstrip("#"), {})[el.get("property", "")] = (el.text or "").strip()
+                    found = refines.setdefault(el.get("refines").lstrip("#"), {})
+                    found[el.get("property", "")] = (el.text or "").strip()
+                    if el.get("property") == "role":  # a person may have several roles, such as author and editor
+                        roles_of.setdefault(el.get("refines").lstrip("#"), set()).add((el.text or "").strip().lower())
                 elif el.get("name"):
                     named[el.get("name")] = el.get("content", "")
                 elif el.get("property"):
@@ -363,8 +402,10 @@ class Epub:
                 dc.setdefault(name, []).append(el)
 
         def role(el):
-            value = refines.get(el.get("id"), {}).get("role") or el.get("{http://www.idpf.org/2007/opf}role") \
-                or el.get("role") or ""
+            if el.get("id") in roles_of:
+                found = roles_of[el.get("id")]
+                return "aut" if "aut" in found else "trl" if "trl" in found else sorted(found)[0]
+            value = el.get("{http://www.idpf.org/2007/opf}role") or el.get("role") or ""
             return value.lower()
 
         def text(el):
@@ -819,6 +860,8 @@ class Epub:
         if el.get("id") and (page, el.get("id")) in self.targets:
             self.pending_anchors.append(self.fb2_id((page, el.get("id"))))
         cls = words(el.get("class")) | words(attr(el, "type")) | roles(el.get("class"))
+        if words(attr(el, "type")) & DAISY_POEMS:
+            cls.add("poem")  # epub:type="z3998:poem" and the like, as Standard Ebooks and others mark poems
         if name in ("nav",) and ({"toc", "landmarks", "page-list"} & words(attr(el, "type"))):
             return []
         if name in HEADINGS:
@@ -844,10 +887,27 @@ class Epub:
             return [("cite" if ctx.get("cite") else "p", out, "")]
         if name in ("ul", "ol"):
             return self.list_items(el, page, ctx)
-        if cls & {"poem", "verse", "poetry"} and name in ("div", "section", "blockquote", "aside"):
+        if name in ("section", "article") and (cls & {"poem", "verse", "poetry"} or ctx.get("poem")):
+            heads = [c for c in el if tag(c) in HEADINGS or tag(c) == "hgroup"]
+            if heads:
+                # A poem that is a chapter of its own: its heading stays a chapter title (and so in the
+                # table of contents), the poem is the chapter's text. Its parts with headings of their
+                # own (I, II, III) are chapters in the same way.
+                items = []
+                for child in heads:
+                    items += self.block(child, page, ctx)
+                if any(tag(c) in ("section", "article") for c in el):
+                    for child in el:
+                        if child not in heads:
+                            items += self.block(child, page, {**ctx, "poem": True})
+                    return items
+                poem = self.poem(el, page, skip=heads)
+                if poem is not None:
+                    return items + [("poem", poem)]
+        if cls & {"poem", "verse", "poetry"} and name in ("div", "section", "blockquote", "aside", "article"):
             poem = self.poem(el, page)
             if poem is not None:
-                return [("poem", poem)]
+                return [("poem", poem, bool(ctx.get("cite")))]  # a poem in a quote stays in the quote
         if name in ("blockquote",) or cls & {"epigraph", "cite", "quote", "blockquote", "poem", "stanza", "verse"}:
             if name in ("p",) and not any(tag(c) in BLOCKS for c in el):
                 out = self.new_inline()
@@ -868,8 +928,9 @@ class Epub:
             ctx = {**ctx, "subtitle": True}
         return self.paragraph_item(out, ctx, self.alignment(el))
 
-    def poem(self, el, page):
-        """An FB2 <poem> from a block marked as a poem, or None if it has no lines."""
+    def poem(self, el, page, skip=()):
+        """An FB2 <poem> from a block marked as a poem, or None if it has no lines. The children in skip, if
+        given, are left out."""
         title, stanzas, authors, date = [], [], [], None
         loose = None
 
@@ -887,7 +948,7 @@ class Epub:
         for child in el:
             name = tag(child)
             cls = words(child.get("class")) | roles(child.get("class"))
-            if not name or name in SKIPPED:
+            if not name or name in SKIPPED or child in skip:
                 continue
             if name in HEADINGS or cls & {"poem-title", "title"} or any("title" in c for c in cls):
                 title += lines_of(child)
@@ -927,6 +988,9 @@ class Epub:
             head = etree.SubElement(poem, fb("title"))
             for line in title:
                 line.tag = fb("p")
+                if len(line) == 1 and local(line[0].tag) == "strong" and not (line.text or "").strip() \
+                        and not (line[0].tail or "").strip():
+                    etree.strip_tags(line, fb("strong"))  # a title is bold by its look
                 head.append(line)
         poem.extend(stanzas)
         for line in authors:
@@ -1046,7 +1110,10 @@ class Epub:
                 text = " ".join("".join(el.itertext()).lower().split())
                 if text:
                     lines.append(text)
-        return bool(lines) and info["title"].lower() in " ".join(lines) and all(line in known for line in lines)
+
+        def is_known(line):  # also several authors on one line, as "Anna Ivanova, Boris Petrov"
+            return line in known or all(part in known for part in re.split(r"\s*,\s*|\s+(?:and|и|et|und)\s+", line))
+        return bool(lines) and info["title"].lower() in " ".join(lines) and all(is_known(line) for line in lines)
 
     def cover_page(self, root, name, cover):
         """The picture of a page that only shows the cover, or None."""

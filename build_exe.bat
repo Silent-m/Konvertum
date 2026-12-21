@@ -1,6 +1,6 @@
 @echo off
 rem Builds dist\Konvertum.exe. Run on Windows, in the project folder.
-python -m pip install -r requirements.txt pyinstaller pillow || exit /b 1
+python -m pip install -r requirements.txt "pyinstaller>=6" || exit /b 1
 python make_icon.py || exit /b 1
 python make_logo.py || exit /b 1
 rem Parts of Python and of the libraries that the program never uses are left out:

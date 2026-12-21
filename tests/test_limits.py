@@ -307,7 +307,7 @@ def test_failed_picture_puts_the_earlier_pictures_back(tmp_path, monkeypatch):
             raise OSError("the picture is held open by another program")
         real_replace(a, b)
     monkeypatch.setattr(m.os, "replace", third_refused)
-    with pytest.raises(OSError):
+    with pytest.raises(m.ConversionError, match="could not be saved"):
         m.convert_file(src, out)
     assert out.read_text(encoding="utf-8") == "an older result"
     assert {p.name: p.read_bytes() for p in folder.iterdir()} == {

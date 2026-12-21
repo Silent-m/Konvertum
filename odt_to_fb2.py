@@ -34,7 +34,10 @@ META = "urn:oasis:names:tc:opendocument:xmlns:meta:1.0"
 MIMETYPES = ("application/vnd.oasis.opendocument.text", "application/vnd.oasis.opendocument.text-template")
 HEADING_STYLE = re.compile(r"^(?:heading|заголовок|überschrift|titre|título|titolo|nagłówek)\s*(\d)$", re.I)
 TITLE_STYLE = re.compile(r"^(?:title|название|заголовок|titel|titre|título|titolo|tytuł)$", re.I)
-SUBTITLE_STYLE = re.compile(r"^(?:subtitle|подзаголовок|untertitel|sous-titre)$", re.I)
+SUBTITLE_STYLE = re.compile(r"^(?:(?:section )?subtitle|подзаголовок|untertitel|sous-titre)$", re.I)
+# The program's own styles for poems (see BOOK_STYLES in fb2_to_docx), so that poems come back as poems.
+POEM_STYLES = {"verse": ("verse", False), "verse quote": ("verse", True), "poem title": ("poemtitle",),
+               "text author": ("textauthor",)}
 QUOTE_STYLE = re.compile(r"quot|epigraph|цитата|эпиграф|zitat|citation", re.I)
 SKIPPED = {"table-of-content", "alphabetical-index", "illustration-index", "table-index", "object-index",
            "user-index", "bibliography", "sequence-decls", "variable-decls", "user-field-decls",
@@ -156,7 +159,8 @@ class Reader:
         return out
 
     def kind(self, el):
-        """("h", level), ("title",), ("subtitle",), ("quote",) or ("p",) for a paragraph or heading."""
+        """("h", level), ("title",), ("subtitle",), ("quote",), the program's own poem kinds ("verse", quoted),
+        ("poemtitle",) and ("textauthor",), or ("p",) for a paragraph or heading."""
         name = el.get(q(TEXT, "style-name"))
         names = self.names("paragraph", name)
         if el.tag == q(TEXT, "h"):
@@ -168,6 +172,8 @@ class Reader:
                 return ("title",)
             return ("h", max(1, min(level, 6)))
         for n in names:
+            if n.lower() in POEM_STYLES:
+                return POEM_STYLES[n.lower()]
             if TITLE_STYLE.match(n):
                 return ("title",)
             if SUBTITLE_STYLE.match(n):
@@ -349,21 +355,41 @@ class Reader:
         if kind[0] == "title":
             out.set("class", "book-title")
         own = self.text_format("paragraph", name) - {"hidden"}
-        if kind[0] in ("h", "title"):
-            own -= {"b"}
+        if kind[0] in ("h", "title", "poemtitle"):
+            own -= {"b", "i"}  # bold or in italics by the heading's look
+        if kind[0] == "quote" or kind == ("verse", True):
+            own -= {"i"}  # a quote is in italics by its look
         inner = self.wrap(out, own)
         self.inline(el, inner, own)
         align = self.prop("paragraph", name, "align")
-        if align in ("center", "end", "right", "justify") and kind[0] == "p":
+        if align in ("center", "end", "right", "justify") and kind[0] in ("p", "quote"):
             out.set("style", "text-align: " + {"end": "right"}.get(align, align))
         return kind, out
 
     def blocks(self, container, out, in_note=False, quote=None):
         """Read the paragraphs, headings, lists and tables in container into the list out."""
+        poem = None  # the poem being read: [its <div class="poem">, the stanza, quoted, ended by its author]
+        titles = []  # "Poem Title" paragraphs waiting for the lines of their poem
+
+        def flush_titles():
+            nonlocal quote
+            if titles:
+                quote = None
+                for p in titles:  # titles with no lines after them stay paragraphs
+                    p.attrib.pop("class", None)
+                out.extend(titles)
+                titles.clear()
+
         for el in container:
             tag = el.tag
             if tag in (q(TEXT, "p"), q(TEXT, "h")):
                 kind, p = self.paragraph(el)
+                if not in_note:
+                    poem, quote, done = self.poem_part(kind, p, poem, titles, out, quote)
+                    if done:
+                        continue
+                    flush_titles()
+                    poem = None
                 if not text_or_picture(p):
                     if not in_note:
                         quote = None
@@ -383,11 +409,15 @@ class Reader:
                 out.append(p)
             elif tag == q(TEXT, "list"):
                 quote = None
+                flush_titles()
+                poem = None
                 lst = self.list(el, 1, el.get(q(TEXT, "style-name")))
                 if lst is not None:
                     out.append(lst)
             elif tag == q(TABLE, "table"):
                 quote = None
+                flush_titles()
+                poem = None
                 table = self.table(el, in_note)
                 if in_note:
                     out.extend(table)
@@ -395,14 +425,71 @@ class Reader:
                     out.append(table)
             elif tag in (q(TEXT, "section"), q(TEXT, "index-body"), q(OFFICE, "text"), q(TEXT, "list-item"),
                          q(TEXT, "list-header")):
+                flush_titles()
+                poem = None
                 self.nested_blocks(el, out, in_note)
             elif tag.rsplit("}", 1)[-1] in SKIPPED:
                 continue
             elif tag == q(DRAW, "frame"):  # a picture anchored to the page or the paragraph
+                flush_titles()
+                poem = None
                 p = lxml_html.Element("p")
                 self.frame(el, p, set())
                 if text_or_picture(p):
                     out.append(p)
+
+        flush_titles()
+
+    @staticmethod
+    def poem_part(kind, p, poem, titles, out, quote):
+        """Take p into a poem when it is one of the program's own poem paragraphs ("Verse", "Poem Title",
+        "Text Author") or an empty line inside a poem: (poem, quote, True). Otherwise (poem, quote, False)
+        and the caller reads p as usual. A poem is a <div class="poem"> with the title lines, stanzas
+        (<div class="stanza">) and author lines, which the web page reader turns into an FB2 poem."""
+        if kind[0] == "poemtitle":
+            if poem is not None and not poem[3]:
+                poem = None  # a title after lines: the next poem
+            p.attrib.pop("style", None)
+            p.set("class", "poem-title")
+            titles.append(p)
+            return poem, quote, True
+        if kind[0] == "verse":
+            if poem is None or poem[3] or poem[2] != kind[1]:
+                div = lxml_html.Element("div")
+                div.set("class", "poem")
+                if kind[1]:  # a poem inside a quote or an epigraph
+                    if quote is None:
+                        quote = lxml_html.Element("blockquote")
+                        out.append(quote)
+                    quote.append(div)
+                else:
+                    quote = None
+                    out.append(div)
+                div.extend(titles)
+                titles.clear()
+                poem = [div, None, kind[1], False]
+            if poem[1] is None:
+                poem[1] = lxml_html.Element("div")
+                poem[0].append(poem[1])
+                poem[1].set("class", "stanza")
+            p.attrib.pop("style", None)
+            poem[1].append(p)
+            return poem, quote, True
+        if poem is None or titles:
+            return poem, quote, False
+        if kind[0] == "textauthor" and not poem[2] and text_or_picture(p):
+            p.attrib.pop("style", None)
+            if len(p) == 1 and p[0].tag in ("em", "i") and not (p.text or "").strip() and not (
+                    p[0].tail or "").strip():
+                p[0].drop_tag()  # the author is in italics by its look
+            p.set("class", "text-author")
+            poem[0].append(p)
+            poem[1], poem[3] = None, True
+            return poem, quote, True
+        if not text_or_picture(p) and not poem[3]:
+            poem[1] = None  # an empty line between stanzas
+            return poem, quote, True
+        return poem, quote, False
 
     def nested_blocks(self, container, out, in_note=False):
         """blocks() for a part inside another (a section, a table cell, a note), under the same depth
@@ -628,7 +715,9 @@ def odt_book(src, version="", labels=None, data=None):
     if not info["language"]:
         lang = max(reader.lang_counts, key=reader.lang_counts.get) if reader.lang_counts else reader.default_lang
         info["language"] = (lang or "").split("-")[0]
-    first = next((el for el in body if isinstance(el.tag, str)), None)
+    # The first paragraph after the cover picture, if there is one.
+    first = next((el for el in body if isinstance(el.tag, str) and
+                  (el.text_content().strip() or next(el.iter("img"), None) is None)), None)
     if first is not None and first.tag == "h1" and "book-title" in (first.get("class") or ""):
         # The title paragraph, with the authors' names centred under it (as this program writes them).
         nxt = first.getnext()

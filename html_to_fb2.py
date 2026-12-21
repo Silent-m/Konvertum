@@ -500,8 +500,10 @@ def is_toc_list(el):
     links = [a for a in el.iter("a") if (a.get("href") or "").startswith("#")]
     if len(links) < 2:
         return False
-    linked = sum(len(text_of(a)) for a in links)
-    return linked >= 0.9 * len(text_of(el))
+    def letters(e):  # spaces left out, so that the room between short entries ("I", "II") does not count
+        return len("".join(text_of(e).split()))
+    linked = sum(letters(a) for a in links)
+    return linked >= 0.9 * letters(el)
 
 
 def is_name_line(el):

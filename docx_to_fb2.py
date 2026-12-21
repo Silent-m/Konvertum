@@ -563,8 +563,14 @@ class Book:
         kind = "p"
         if name == "title":
             kind = "title"
-        elif name == "subtitle":
+        elif name in ("subtitle", "section subtitle"):
             kind = "subtitle"
+        elif name in ("verse", "verse quote"):  # the program's own styles for poems (see BOOK_STYLES)
+            return [("verse", out, align, name == "verse quote")]
+        elif name == "poem title":
+            kind = "poemtitle"
+        elif name == "text author":
+            kind = "textauthor"
         elif name in ("quote", "intense quote", "block text") or "quote" in name or "epigraph" in name:
             kind = "cite"
         return [(kind, out, align)]
@@ -784,6 +790,7 @@ class Book:
 
     def sections(self, body, items):
         """Nest the items into sections by heading level."""
+        items = poems(items)
         stack = [(0, body)]  # (level, element)
         lead = []
         for item in items:
@@ -826,6 +833,16 @@ class Book:
             elif kind == "image":
                 for bid in item[1]:
                     etree.SubElement(sec, fb("image"), {HREF: "#" + bid})
+            elif kind == "poem" and len(item) > 2 and item[2]:  # a poem in a quote or an epigraph
+                last = [c for c in sec if local(c.tag) != "empty-line"]
+                if last and local(last[-1].tag) in ("cite", "epigraph") and last[-1].find(fb("text-author")) is None:
+                    while local(sec[-1].tag) == "empty-line":
+                        sec.remove(sec[-1])
+                    sec[-1].append(item[1])
+                else:
+                    starts = not any(local(c.tag) not in ("title", "epigraph") for c in sec)
+                    etree.SubElement(sec, fb("epigraph" if starts and sec.find(fb("title")) is not None
+                                             else "cite")).append(item[1])
             elif kind in ("table", "poem"):
                 if item[1] is not None:
                     sec.append(item[1])
@@ -851,11 +868,85 @@ class Book:
                 for line in item[1].lines():
                     if kind != "p":
                         line.tag = fb("subtitle")
+                        if len(line) == 1 and local(line[0].tag) == "strong" and not (line.text or "").strip() \
+                                and not (line[0].tail or "").strip():
+                            etree.strip_tags(line, fb("strong"))  # a subtitle is bold by its look
                     sec.append(line)
             elif kind == "heading":  # a heading inside a note
                 for line in item[2].lines():
                     line.tag = fb("subtitle")
                     sec.append(line)
+
+
+def poems(items):
+    """The items with the program's own verse lines ("Verse" style) joined into poems: the "Poem Title"
+    paragraphs before them are the poem's title (later ones, a stanza's), an empty paragraph between
+    lines starts a new stanza, and "Text Author" paragraphs after them are the poem's author."""
+    out, i, n = [], 0, len(items)
+
+    def kind(at):
+        return items[at][0] if at < n else None
+
+    while i < n:
+        if kind(i) not in ("poemtitle", "verse"):
+            item = items[i]
+            out.append(("p",) + item[1:] if item[0] in ("poemtitle", "textauthor") else item)
+            i += 1
+            continue
+        start = i
+        titles = []
+        while kind(i) == "poemtitle":
+            titles.append(items[i][1])
+            i += 1
+        if kind(i) != "verse":  # titles with no verse after them stay paragraphs
+            out += [("p",) + item[1:] for item in items[start:i]]
+            continue
+        quote = items[i][3]
+        poem = etree.Element(fb("poem"))
+        if titles:
+            title = etree.SubElement(poem, fb("title"))
+            for inline in titles:
+                for line in inline.lines():
+                    line.tag = fb("p")
+                    etree.strip_tags(line, fb("strong"))  # bold by its look
+                    title.append(line)
+        stanza = etree.SubElement(poem, fb("stanza"))
+        while i < n:
+            if kind(i) == "verse" and items[i][3] == quote:
+                for line in items[i][1].lines():
+                    line.tag = fb("v")
+                    stanza.append(line)
+                i += 1
+            elif kind(i) == "empty" and kind(i + 1) in ("verse", "poemtitle", "textauthor"):
+                i += 1  # between stanzas, or before the author
+                if kind(i) != "textauthor":
+                    stanza = etree.SubElement(poem, fb("stanza"))
+            elif kind(i) == "poemtitle" and kind(i + 1) == "verse":
+                if len(stanza):
+                    stanza = etree.SubElement(poem, fb("stanza"))
+                title = etree.SubElement(stanza, fb("title"))
+                for line in items[i][1].lines():
+                    line.tag = fb("p")
+                    etree.strip_tags(line, fb("strong"))
+                    title.append(line)
+                i += 1
+            else:
+                break
+        for st in poem.findall(fb("stanza")):
+            if not len(st.findall(fb("v"))):
+                poem.remove(st)
+        while kind(i) == "textauthor" and not quote:
+            for line in items[i][1].lines():
+                line.tag = fb("text-author")
+                if len(line) == 1 and local(line[0].tag) == "emphasis" and not (line.text or "").strip() \
+                        and not (line[0].tail or "").strip():
+                    etree.strip_tags(line, fb("emphasis"))  # the author is in italics by its look
+                poem.append(line)
+            i += 1
+        if kind(i) == "empty" and kind(i + 1) not in ("empty",):
+            i += 1  # the empty paragraph the program writes after each stanza
+        out.append(("poem", poem, quote))
+    return out
 
 
 def fix_section(sec):
@@ -1106,10 +1197,36 @@ def docx_book(src, version="", labels=None):
     return root, book.warnings
 
 
+# Elements whose content is running text: lines and spaces are never added inside them.
+TEXT_HOLDERS = {"p", "v", "subtitle", "text-author", "td", "th", "date"}
+
+
+def lay_out(root):
+    """Put each block of the book on a line of its own, indented by its depth, so that the file is easy to
+    read. Only the room between blocks is touched: inside a paragraph, a verse or a table cell nothing is
+    added, because there a line break would read as a space (a name in bold followed by a full stop in
+    italics would get a space before the full stop)."""
+    stack = [(root, 0)]
+    while stack:
+        el, level = stack.pop()
+        if (not len(el) or local(el.tag) in TEXT_HOLDERS or (el.text or "").strip()
+                or any((child.tail or "").strip() for child in el)):
+            continue  # running text, or an element with no children
+        inner = "\n" + "  " * (level + 1)
+        el.text = inner
+        for child in el:
+            child.tail = inner
+            stack.append((child, level + 1))
+        el[-1].tail = "\n" + "  " * level
+    root.tail = None
+
+
 def write_fb2(root, out):
     """Write the FB2 tree root to the file out."""
+    lay_out(root)
     # Written straight to the file, without first making the whole text in memory (a book with many
     # pictures is mostly their text form, which would otherwise be held twice).
     with open(out, "wb") as f:
         f.write(b"<?xml version='1.0' encoding='utf-8'?>\n")
-        etree.ElementTree(root).write(f, encoding="utf-8", pretty_print=True)
+        etree.ElementTree(root).write(f, encoding="utf-8")
+        f.write(b"\n")
