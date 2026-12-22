@@ -44,6 +44,8 @@ RU = {
         "Добавить страницу о книге: аннотация, серия, переводчик, издательство",
     "Show the cover as the file thumbnail in Windows Explorer (DOCX only)":
         "Показывать обложку в виде миниатюры файла в Проводнике Windows (только DOCX)",
+    "Keep text deleted with Track Changes, struck out (Word, RTF and ODT files)":
+        "Сохранять зачёркнутым текст, удалённый в режиме исправлений (файлы Word, RTF и ODT)",
     "Page and text": "Страница и текст",
     "Font:": "Шрифт:",
     "Font size:": "Размер шрифта:",
@@ -324,6 +326,12 @@ ERRORS = [
      r"программа сама создаст файл \1: \3 (в окне: «Настройки»)."),
     (r"(.+) output needs LibreOffice, which was not found\. It is free: (\S+)",
      r"Для формата \1 нужна программа LibreOffice, а она не найдена. Она бесплатная: \2"),
+    (r"The document has (\d+) comment\(s\) in the margin\. They were left out\.",
+     r"В документе есть примечания рецензентов на полях (\1). Они пропущены."),
+    (r"(\d+) formula\(s\) could not be read and were left out\.", r"Формулы не удалось прочитать, они пропущены: \1."),
+    (r"(\d+) formula\(s\) were written in one line of text, for example a/b for a fraction\. "
+     r"Compare them with the original\.",
+     r"Формулы записаны одной строкой текста, например дробь как a/b (таких формул: \1). Сравните их с оригиналом."),
     (r"This document contains macros \(small programs\)\. They were left out\.",
      "Документ содержит макросы (небольшие программы). Они пропущены."),
     (r"the names of the files inside are damaged", "имена файлов внутри повреждены"),

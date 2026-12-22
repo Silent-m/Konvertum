@@ -143,6 +143,32 @@ def test_index_entry_reads_only_its_own_bytes():
         mobi.tag_values(data, 0, 4, [(1, 255, 0x0F, 0)], 1)
 
 
+def index_with(places, tags=1, name=b"a"):
+    head = bytearray(192)
+    head[:4] = b"INDX"
+    struct.pack_into(">L", head, 4, 192)
+    struct.pack_into(">L", head, 24, 1)
+    head += b"TAGX" + struct.pack(">LL", 12 + 4 * tags, 1) + bytes([1, 0, 1, 0]) * tags
+    record = bytearray(192)
+    record[:4] = b"INDX"
+    record += (bytes([len(name)]) + name + b"\0") * 3
+    struct.pack_into(">LL", record, 20, len(record), len(places))
+    record += b"IDXT" + b"".join(struct.pack(">H", 192 + p) for p in places)
+    return [bytes(head), bytes(record)]
+
+
+def test_index_is_read():
+    assert mobi.read_index(index_with([0, 3, 6]), 0, "utf-8")[0] == [(b"a", {})] * 3
+
+
+@pytest.mark.parametrize("records", [
+    index_with([0] * 60000), index_with([0, 3, 6], tags=20000), index_with([0, 1, 2], name=b"a" * 200)],
+    ids=["entries at one place", "too many kinds of values", "names that overlap"])
+def test_index_made_to_fill_the_memory_is_refused(records):
+    peak, result = peak_memory(lambda: pytest.raises(ValueError, mobi.read_index, records, 0, "utf-8"))
+    assert peak < 10_000_000
+
+
 # ---------- old Word documents ----------
 def test_ole_file_whose_sector_table_repeats_takes_little_memory():
     """An old Word file of 1 MB whose list of table sectors names the same sector 250,000 times: read

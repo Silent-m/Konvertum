@@ -16,6 +16,8 @@ from pathlib import Path
 from lxml import etree
 
 import fb2_cancel
+import fb2_changes
+import fb2_math
 from zip_limits import (
     MAX_ELEMENTS, OFFICE_MARKS, TooManyElements, ZipTooLarge, check_elements, check_ratio, check_zip, is_number, open_zip,
     too_many)
@@ -27,7 +29,6 @@ R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 A = "http://schemas.openxmlformats.org/drawingml/2006/main"
 V = "urn:schemas-microsoft-com:vml"
 MC = "http://schemas.openxmlformats.org/markup-compatibility/2006"
-M = "http://schemas.openxmlformats.org/officeDocument/2006/math"
 RT_FOOTNOTES = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes"
 RT_ENDNOTES = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/endnotes"
 RT_NUMBERING = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering"
@@ -42,6 +43,54 @@ CONVERTIBLE_PICTURES = ("image/gif", "image/bmp", "image/tiff", "image/webp", "i
 NOTES_TITLES = {"ru": "Примечания", "uk": "Примітки", "be": "Заўвагі"}
 MONOSPACE = re.compile(r"courier|consolas|mono|menlo|lucida console", re.I)
 SERIES_SUBJECT = re.compile(r"^(.+), (?:book|книга|кніга) (\S+)$")
+
+
+def comments_note(count):
+    """The message about comments that were left out of the book, as a list."""
+    return [f"The document has {count} comment(s) in the margin. They were left out."] if count else []
+
+
+def leave_out_deleted(root):
+    """Take out of root the table rows that were deleted with Track Changes, and join each paragraph whose end was
+    deleted with the paragraph after it, as Word does when the changes are accepted. (Deleted words are passed over
+    when the text is read.)"""
+    for mark in list(root.iterfind(f".//{w('tr')}/{w('trPr')}/{w('del')}")):
+        row = mark.getparent().getparent()
+        table = row.getparent()
+        if table is not None:
+            table.remove(row)
+            if table.tag == w("tbl") and table.find(w("tr")) is None and table.getparent() is not None:
+                table.getparent().remove(table)
+    waiting, last = [], None  # what goes to the next paragraph, and the last paragraph it comes from
+    ends = [p for p in root.iter(w("p")) if any(
+        p.find(f"{w('pPr')}/{w('rPr')}/{w(name)}") is not None for name in ("del", "moveFrom"))]
+    for p in ends:
+        fb2_cancel.check()
+        after = p.getnext()
+        content = [c for c in p if c.tag != w("pPr")]
+        if last is not p:
+            waiting = []
+        if after is None or after.tag != w("p"):  # nothing to join it with: only an empty paragraph goes
+            if not waiting and all(c.tag in (w("del"), w("moveFrom")) for c in content) and (
+                    after is not None or p.getprevious() is not None and p.getparent().tag != w("tc")):
+                p.getparent().remove(p)
+            else:
+                put_first(p, waiting)
+            waiting, last = [], None
+            continue
+        waiting += content
+        p.getparent().remove(p)
+        last = after
+        if after.find(f"{w('pPr')}/{w('rPr')}/{w('del')}") is None and \
+                after.find(f"{w('pPr')}/{w('rPr')}/{w('moveFrom')}") is None:
+            put_first(after, waiting)
+            waiting, last = [], None
+
+
+def put_first(p, content):
+    """Put the elements content at the start of the paragraph p, after its properties."""
+    start = 1 if len(p) and p[0].tag == w("pPr") else 0
+    p[start:start] = content
 
 
 class DocxError(Exception):
@@ -263,10 +312,14 @@ class Book:
         self.word_notes = {"footnote": self.note_parts(RT_FOOTNOTES, "footnote"),
                            "endnote": self.note_parts(RT_ENDNOTES, "endnote")}
         self.pending = []  # paragraphs of text boxes, placed after the paragraph that holds them
+        self.built_formulas = 0  # formulas with fractions, roots and the like, written in one line
         self.numbering = self.read_numbering()
         self.counters = {}  # list -> {level: the number reached}
         self.in_toc = False  # inside Word's table of contents field
         body = self.doc.element.body
+        self.struck = False  # inside deleted text, which is kept only if the user chose so
+        if not fb2_changes.kept():
+            leave_out_deleted(body)
         # Bookmarks that links point to; Word's own table of contents marks (_Toc...) are left out.
         self.targets = {h.get(w("anchor")) for h in body.iter(w("hyperlink")) if h.get(w("anchor"))}
         for instr in body.iter(w("instrText")):
@@ -276,12 +329,18 @@ class Book:
         self.targets = {t for t in self.targets if not t.startswith("_Toc")}
         self.ids = {}  # bookmark name -> FB2 id
 
+    def comments(self):
+        """How many comments the Word file has."""
+        return sum(1 for _ in self.doc.element.body.iter(w("commentReference")))
+
     # ---------- reading helpers ----------
     def note_parts(self, reltype, kind):
         for rel in self.part.rels.values():
             if rel.reltype == reltype and not rel.is_external:
                 self.note_part[kind] = rel.target_part
                 root = etree.fromstring(rel.target_part.blob, safe_parser())
+                if not fb2_changes.kept():
+                    leave_out_deleted(root)
                 return {n.get(w("id")): n for n in root.iterfind(w(kind))
                         if n.get(w("type")) in (None, "normal")}
         return {}
@@ -440,6 +499,10 @@ class Book:
             elif child.tag == w("bookmarkStart"):
                 if child.get(w("name")) in self.targets:
                     out.anchors.append(self.fb2_id(child.get(w("name"))))
+            elif child.tag == w("del") and fb2_changes.kept():
+                before, self.struck = self.struck, True
+                self.runs(child, out)
+                self.struck = before
             elif child.tag in (w("del"), w("moveFrom")) or tag in ("pPr", "rPr", "proofErr"):
                 continue
             elif child.tag == w("fldSimple"):
@@ -459,13 +522,17 @@ class Book:
                 if choice is not None:
                     self.runs(choice, out)
             elif tag in ("oMath", "oMathPara"):
-                out.text("".join(t.text or "" for t in child.iter("{%s}t" % M)))
+                if out.field_skip or out.in_toc_field:
+                    continue
+                for text, level in fb2_math.formula(child):
+                    out.text(text, {level} if level else ())
+                self.built_formulas += fb2_math.is_built(child)
             elif tag in ("ins", "moveTo", "smartTag", "customXml", "sdt", "sdtContent", "dir", "bdo"):
                 self.runs(child, out)
 
     def run(self, r, out):
         props = r.find(w("rPr"))
-        fmt = set()
+        fmt = {"strikethrough"} if self.struck else set()
         if props is not None:
             if on(props.find(w("b"))):
                 fmt.add("strong")
@@ -501,7 +568,7 @@ class Book:
                 out.field_instr(child.text or "")
             elif out.field_skip or out.in_instr:
                 continue
-            elif child.tag == w("t"):
+            elif child.tag == w("t") or child.tag == w("delText") and self.struck:
                 out.text(child.text or "", fmt)
             elif tag in ("tab", "ptab"):
                 out.text(" ", fmt)
@@ -1260,7 +1327,7 @@ def docx_book(src, version="", labels=None):
     except RecursionError as exc:
         raise DocxError(f"{src} is nested too deeply to convert.") from exc
     strip_unused_ids(root)
-    return root, book.warnings
+    return root, book.warnings + comments_note(book.comments()) + fb2_math.formula_note(book.built_formulas)
 
 
 # Elements whose content is running text: lines and spaces are never added inside them.

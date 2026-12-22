@@ -25,6 +25,7 @@ from pathlib import Path
 from lxml import html as lxml_html
 
 import fb2_cancel
+import fb2_changes
 from docx_to_fb2 import MACROS_MESSAGE
 
 from html_to_fb2 import EPUB_NS, DocumentError, Pictures, looks_like_names, page_book, split_names, tidy
@@ -184,7 +185,7 @@ def sprms(data):
         i += size
 
 
-CHAR_SPRMS = {0x0835: "b", 0x0836: "i", 0x0837: "s", 0x083C: "hidden", 0x0855: "spec"}
+CHAR_SPRMS = {0x0800: "deleted", 0x0835: "b", 0x0836: "i", 0x0837: "s", 0x083C: "hidden", 0x0855: "spec"}
 
 
 def char_props(grpprl, base=None):
@@ -626,6 +627,7 @@ class Builder:
         doc = self.doc
         text = doc.text
         cp = start
+        waiting = []  # the text of paragraphs whose end was deleted: it goes to the paragraph after them
         while cp < end:
             stop = cp
             while stop < end and text[stop] not in "\r\x07\x0c":
@@ -633,7 +635,14 @@ class Builder:
             mark = stop if stop < end else end - 1
             pp, istd = doc.paragraph_at(mark)
             _, style_chars, names = doc.style_props(istd)
-            segments = self.segments(cp, stop, style_chars)
+            segments = waiting + self.segments(cp, stop, style_chars)
+            waiting = []
+            if stop + 1 < end and text[stop] == "\r" and not pp.get("table") and not fb2_changes.kept() and \
+                    doc.chars_at(stop, style_chars).get("deleted") and \
+                    not doc.paragraph_at(self.paragraph_end(stop + 1, end))[0].get("table"):
+                waiting = segments
+                cp = stop + 1
+                continue
             label = self.list_label(pp)
             if label and segments:
                 segments.insert(0, ("text", label, frozenset(), None))
@@ -652,6 +661,11 @@ class Builder:
                     self.end_table()
                 self.add_paragraph(segments, pp, names, target, in_cell=not main)
             cp = stop + 1
+
+    def paragraph_end(self, cp, end):
+        while cp < end - 1 and self.doc.text[cp] not in "\r\x07\x0c":
+            cp += 1
+        return cp
 
     def segments(self, start, stop, style_chars):
         """The parts of a paragraph, as the RTF reader builds them: ("text", text, formats, link),
@@ -682,10 +696,11 @@ class Builder:
                 continue
             if any(f[0] == "toc" for f in self.fields):
                 continue
-            if props.get("hidden"):
+            if props.get("hidden") or props.get("deleted") and not fb2_changes.kept():
                 continue
             link = next((f[2] for f in reversed(self.fields) if f[2]), None)
             fmt = frozenset(k for k in ("b", "i", "u", "s") if props.get(k)) | \
+                (frozenset("s") if props.get("deleted") else frozenset()) | \
                 (frozenset({props["pos"]}) if props.get("pos") else frozenset())
             if props.get("lid"):
                 code = LANGUAGES.get(props["lid"])
@@ -1011,6 +1026,7 @@ def doc_book(src, version="", labels=None, data=None):
     if not body.text_content().strip() and not pictures.files:
         raise DocumentError(f"{src} has no text to convert.")
     pictures.other += builder.other_pictures
+    pictures.comments = max(0, (len(doc.part(4)) - 4) // 34)  # comments: a place and 30 bytes for each
     warnings = []
     if "Macros" in doc.ole.folders:  # where Word keeps them; they are never read or run
         warnings.append(MACROS_MESSAGE)

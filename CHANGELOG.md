@@ -4,15 +4,26 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses [Semantic Versioning](https://semver.org/).
 
+## [0.24.0] - 2026-12-22
+
+### New
+- Formulas from Word, web pages, EPUB and ODT files are written as text in one line, for example a/b, √(x+1), and sums and integrals with their limits. A message says how many to compare with the original.
+- Text deleted with Track Changes can be kept, struck out: Settings, **Advanced** tab. By default it is left out.
+- PDF files show Chinese, Japanese and Korean characters and rare signs when a font on the computer has them.
+- The subtitle, editors, illustrators and rights of an EPUB book are kept in FB2 and return in EPUB; so do its subjects.
+- A message says how many comments were left out of Word, RTF and ODT files, and how many formulas were left out of RTF files.
+
+### Fixed
+- Text deleted with Track Changes no longer appears in the result of RTF and old Word (`.doc`) files.
+- Kindle files made to fill the memory or to run without end are refused at once.
+
 ## [0.23.1] - 2026-12-22
 
 ### Added
 - **Formats shown** in Settings (Main tab, Program window): the formats never used can be hidden from the main window. All are shown at first; at least two stay.
-- From 25 December to 7 January the ISM globe in the About window wears a Santa Claus hat.
 - A message when a Word file (`.docx`, `.docm` or old `.doc`) holds macros: they are never run, and are left out of the result. Word files with macros (`.docm`) are read.
 
 ### Changed
-- Tick boxes are white on every computer.
 - The Linux program is named `Konvertum`, with a capital K, like the Windows one.
 - ReportLab 5.1.3; the build tool PyInstaller has an exact version (6.22.3).
 - The Linux program is built with Python 3.14.11.

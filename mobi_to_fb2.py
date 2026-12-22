@@ -33,6 +33,8 @@ MAX_RECORDS = 65535
 MAX_CDIC_PHRASES = 1 << 20  # phrases of a HUFF/CDIC dictionary, all records together (real books: tens of thousands)
 MAX_EXTH = 10_000  # details (EXTH entries) of a book; real books have a few dozen
 MAX_VARINT = 5  # bytes of one number in an index: 5 hold 35 bits, more than any value in a book
+MAX_INDEX_ENTRIES = 200_000  # entries or labels of one index; real books have a few thousand
+MAX_INDEX_TAGS = 100  # kinds of values in one index; real books have about ten
 MAX_CDIC_BITS = 16  # a dictionary record holds at most 2**bits phrases; its offsets are 16 bits, so more cannot fit
 NO_INDEX = 0xFFFFFFFF
 XHTML = "http://www.w3.org/1999/xhtml"
@@ -227,6 +229,8 @@ def read_index(records, first, encoding):
     tags, control_bytes = [], 0
     if head[length:length + 4] == b"TAGX":
         end, control_bytes = struct.unpack_from(">LL", head, length + 4)
+        if end > 12 + 4 * MAX_INDEX_TAGS:
+            raise ValueError("an index is damaged")
         for i in range(12, end, 4):
             tags.append(tuple(head[length + i:length + i + 4]))
     labels = {}
@@ -238,18 +242,28 @@ def read_index(records, first, encoding):
             size, pos = varint(data, pos)
             labels[start + j * 0x10000] = data[pos:pos + size].decode(encoding, "replace")
             pos += size
+            if len(labels) > MAX_INDEX_ENTRIES:
+                raise ValueError("an index is damaged")
+        fb2_cancel.check()
     entries = []
     for i in range(first + 1, min(first + 1 + count, len(records))):
         data = records[i]
         if data[:4] != b"INDX":
             continue
         idxt, n = struct.unpack_from(">LL", data, 20)
+        if len(entries) + n > MAX_INDEX_ENTRIES:
+            raise ValueError("an index is damaged")
         positions = [struct.unpack_from(">H", data, idxt + 4 + 2 * j)[0] for j in range(n)] + [idxt]
-        if positions != sorted(positions):  # entries that overlap could read the same bytes over and over
+        if any(a >= b for a, b in zip(positions, positions[1:])):
+            # Entries that overlap, or start at the same place, could read the same bytes over and over.
             raise ValueError("an index is damaged")
         for j in range(n):
+            if j % 1000 == 0:
+                fb2_cancel.check()
             start, end = positions[j], positions[j + 1]
             size = data[start]
+            if start + 1 + size > end:
+                raise ValueError("an index is damaged")
             name = data[start + 1:start + 1 + size]
             entries.append((name, tag_values(data, start + 1 + size, end, tags, control_bytes)))
     return entries, labels

@@ -19,6 +19,7 @@ from urllib.parse import unquote, urlsplit
 from lxml import etree
 
 import fb2_cancel
+import fb2_math
 from zip_limits import ZipTooLarge, check_elements, is_number, open_zip
 from docx_to_fb2 import (
     FB, HREF, KEPT_PICTURES, NOTES_TITLES, XLINK, Book, Inline, fb, fix_section, local, strip_unused_ids)
@@ -168,6 +169,7 @@ class Epub:
         self.version = version
         self.labels = labels or {}
         self.warnings = []
+        self.built_formulas = 0  # formulas with fractions, roots and the like, written in one line
         self.marks = 0  # markup signs in the parts read so far, for check_elements
         try:
             self.zip = open_zip(self.src if data is None else data, self.src)
@@ -253,6 +255,7 @@ class Epub:
         self.marks = check_elements(data, self.src, self.marks)  # all pages of the book together
         root = self.parsed_page(name, data)
         flatten_deep(root)
+        self.built_formulas += fb2_math.write_out(root)
         drop_page_numbers(root)
         return root
 
@@ -414,6 +417,13 @@ class Epub:
         authors = [text(el) for el in dc.get("creator", []) if role(el) in ("", "aut") and text(el)]
         translators = [text(el) for el in dc.get("creator", []) + dc.get("contributor", [])
                        if role(el) == "trl" and text(el)]
+        # Details that FB2 has no place of its own for, kept under these names.
+        people = dc.get("creator", []) + dc.get("contributor", [])
+        extra = [("subtitle", text(t)) for t in dc.get("title", [])
+                 if refines.get(t.get("id"), {}).get("title-type") == "subtitle"]
+        extra += [("editor", text(el)) for el in people if role(el) == "edt"]
+        extra += [("illustrator", text(el)) for el in people if role(el) == "ill"]
+        extra += [("rights", text(el)) for el in dc.get("rights", [])]
         titles = dc.get("title", [])
         main = next((t for t in titles if refines.get(t.get("id"), {}).get("title-type") == "main"), None)
         title = text(main if main is not None else titles[0]) if titles else ""
@@ -451,6 +461,7 @@ class Epub:
             "series": series,
             "cover": named.get("cover", ""),
             "date": date,
+            "extra": [(name, value) for name, value in extra if value],
         }
 
     @staticmethod
@@ -1281,6 +1292,9 @@ class Epub:
             for key in ("publisher", "city", "year", "isbn"):
                 if publish[key]:
                     etree.SubElement(pub, fb(key)).text = publish[key]
+        for name, value in info["extra"]:
+            etree.SubElement(desc, fb("custom-info")).text = value
+            desc[-1].set("info-type", name)
 
         body = etree.SubElement(root, fb("body"))
         if body_title is not None:
@@ -1388,7 +1402,7 @@ def epub_book(src, version="", labels=None, data=None):
     except (KeyError, zipfile.BadZipFile, etree.XMLSyntaxError) as exc:
         raise EpubError(f"{src} is not a valid EPUB book: {exc}") from exc
     strip_unused_ids(root)
-    return root, book.warnings
+    return root, book.warnings + fb2_math.formula_note(book.built_formulas)
 
 
 def drop_empty_rows(table):

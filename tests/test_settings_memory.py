@@ -46,6 +46,7 @@ def test_choices_are_remembered(start, tmp_path):
     app.breaks.set("Each chapter")
     app.no_pictures.set(True)
     app.blue_links.set(True)
+    app.deleted_text.set(True)
     app.font.set("Georgia")
     app.font_size.set("14")
     app.margins.set("Wide (2.5 cm)")
@@ -94,6 +95,7 @@ def test_settings_have_a_main_and_an_advanced_tab(start):
     texts = [w.cget("text") for w in advanced.winfo_children()[0].winfo_children() + advanced.winfo_children()[1]
              .winfo_children() if isinstance(w, (tk.ttk.Label, tk.ttk.Checkbutton))]
     assert "Encoding of text files:" in texts and "Make PDF files with:" in texts
+    assert "Keep text deleted with Track Changes, struck out (Word, RTF and ODT files)" in texts
     tabs.select(1)
     app.usual_settings()  # the window is made again, on the same tab
     assert app.settings_window.tabs.index("current") == 1
@@ -227,3 +229,12 @@ def test_tick_boxes_are_white_on_every_computer(start):
     middle = box.height() // 2
     assert tuple(box.get(middle, middle)) == (255, 255, 255)  # white inside
     assert tuple(box.get(0, middle)) == (0x33, 0x33, 0x33)  # a dark border
+
+
+def test_drop_down_boxes_are_white_on_linux(start):
+    app = start()
+    fb2_gui.white_fields(app.root)
+    style = fb2_gui.ttk.Style(app.root)
+    assert style.lookup("TCombobox", "fieldbackground", ["readonly"]) == "#ffffff"
+    assert style.lookup("TCombobox", "fieldbackground", ["readonly", "disabled"]) != "#ffffff"
+    assert style.lookup("TEntry", "fieldbackground") == "#ffffff"

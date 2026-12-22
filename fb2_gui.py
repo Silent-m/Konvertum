@@ -127,7 +127,7 @@ NAME_EXAMPLES = {
 # later version still finds its choice.
 REMEMBERED = {
     "toc_levels": TOC_CHOICES, "breaks": BREAK_CHOICES, "no_pictures": None, "no_title_page": None,
-    "blue_links": None, "info_page": None, "cover_thumbnail": None, "font": FONT_CHOICES,
+    "blue_links": None, "info_page": None, "cover_thumbnail": None, "deleted_text": None, "font": FONT_CHOICES,
     "font_size": SIZE_CHOICES, "margins": MARGIN_CHOICES, "paper": PAPER_CHOICES, "encoding": ENCODING_CHOICES,
     "epub_maker": EPUB_CHOICES, "epub_spacing": SPACING_CHOICES, "pdf_maker": EPUB_CHOICES,
     "rtf_maker": EPUB_CHOICES, "folder_kinds": FOLDER_CHOICES, "names": NAME_CHOICES,
@@ -214,6 +214,7 @@ class App:
         self.blue_links = tk.BooleanVar(value=False)
         self.info_page = tk.BooleanVar(value=False)
         self.cover_thumbnail = tk.BooleanVar(value=False)
+        self.deleted_text = tk.BooleanVar(value=False)
         self.font = tk.StringVar(value=next(iter(FONT_CHOICES)))
         self.font_size = tk.StringVar(value=str(DEFAULT_FONT_SIZE))
         self.margins = tk.StringVar(value="Normal (2 cm)")
@@ -512,6 +513,8 @@ class App:
                                    "starts with a byte order mark (BOM) is always read by that mark. This choice is "
                                    "not remembered: at the next start it is Automatic again."),
                   foreground="gray", wraplength=px(520), justify="left").grid(row=1, column=0, columnspan=2, sticky="w")
+        ttk.Checkbutton(reading, text=tr("Keep text deleted with Track Changes, struck out (Word, RTF and ODT files)"),
+                        variable=self.deleted_text).grid(row=2, column=0, columnspan=2, sticky="w", pady=(8, 0))
 
         files = ttk.LabelFrame(advanced, text=tr("Output files"), padding=(10, 5))
         files.grid(row=1, column=0, sticky="ew", pady=(10, 0))
@@ -583,6 +586,7 @@ class App:
             pdf_maker=EPUB_CHOICES[self.pdf_maker.get()],
             rtf_maker=EPUB_CHOICES[self.rtf_maker.get()],
             input_encoding=INPUT_ENCODING_CHOICES[self.input_encoding.get()],
+            deleted_text=self.deleted_text.get(),
         )
 
     def chosen(self):
@@ -808,7 +812,8 @@ class App:
                     raise ValueError(tr("Only FB2 books were found there, and they are FB2 files already."))
                 raise ValueError(tr("No files that this program reads were found there." if every_kind
                                     else "No .fb2 or .zip files were found there."))
-            self.result = ("plan", plan_batch(books, out_dir, fmt, pattern, options.input_encoding), options)
+            self.result = ("plan", plan_batch(books, out_dir, fmt, pattern, options.input_encoding,
+                                               options.deleted_text), options)
         except Cancelled:
             self.result = ("cancelled", None, None)
         except Exception as exc:
@@ -1015,6 +1020,16 @@ def white_tick_boxes(root):
             ("Checkbutton.label", {"sticky": "nswe"})]})]})])
 
 
+def white_fields(root):
+    """White drop-down boxes and text fields, as on Windows: the usual look of Tk on Linux draws the
+    drop-down boxes grey. A box that cannot be used stays grey."""
+    style = ttk.Style(root)
+    style.configure("TEntry", fieldbackground="#ffffff")
+    style.map("TCombobox", fieldbackground=[("disabled", style.lookup("TFrame", "background")),
+                                            ("readonly", "#ffffff")])
+    root.option_add("*TCombobox*Listbox.background", "#ffffff")
+
+
 def main():
     global SCALE
     sharp_on_windows()
@@ -1036,6 +1051,8 @@ def main():
         white_tick_boxes(root)
     except tk.TclError:
         pass  # the usual tick boxes of the system stay
+    if sys.platform not in ("win32", "darwin"):
+        white_fields(root)
     fb2_i18n.load_language()
     App(root)
     root.mainloop()

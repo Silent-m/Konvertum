@@ -23,7 +23,9 @@ from lxml import html as lxml_html
 
 import fb2_cancel
 import fb2_encoding
+import fb2_math
 import zip_limits
+from docx_to_fb2 import comments_note
 from zip_limits import TooManyElements, ZipTooLarge, check_elements, open_zip, too_many
 
 XHTML = "http://www.w3.org/1999/xhtml"
@@ -36,7 +38,7 @@ KEPT_ATTRIBUTES = {"id", "href", "src", "alt", "title", "class", "style", "colsp
                    "lang"}
 DROPPED = {"script", "style", "noscript", "template", "iframe", "frame", "frameset", "form", "button", "input",
            "select", "textarea", "option", "svg", "canvas", "object", "embed", "video", "audio", "map", "head",
-           "link", "meta", "title", "dialog", "menu", "source", "track", "math"}
+           "link", "meta", "title", "dialog", "menu", "source", "track"}
 HEADINGS = ("h1", "h2", "h3", "h4", "h5", "h6")
 TOC_TITLES = {"contents", "table of contents", "содержание", "оглавление", "зміст", "змест", "inhalt",
               "inhaltsverzeichnis", "table des matières", "sommaire", "índice", "indice", "spis treści", "obsah"}
@@ -188,6 +190,9 @@ class Pictures:
         self.web = 0  # pictures on the internet, which are not fetched
         self.missing = []
         self.outside = []  # pictures that a document links to outside itself, which are not read
+        self.formulas = 0  # formulas with fractions, roots and the like, written in one line
+        self.lost_formulas = 0
+        self.comments = 0  # comments in the margin, which are left out
         self.other = 0
 
     def add(self, data, label=""):
@@ -271,7 +276,9 @@ class Pictures:
         if self.other:
             out.append(f"{self.other} picture(s) are in a format that cannot be converted (such as SVG), "
                        f"so they were left out.")
-        return out
+        if self.lost_formulas:
+            out.append(f"{self.lost_formulas} formula(s) could not be read and were left out.")
+        return out + comments_note(self.comments) + fb2_math.formula_note(self.formulas)
 
 
 # ---------- the page and the book ----------
@@ -542,6 +549,7 @@ def leading_picture(body):
 def tidy(body, info, pictures, stem=""):
     """Prepare the body of a web page or Markdown text: leave out what is not text, find the title,
     authors and cover, and fetch the pictures."""
+    pictures.formulas += fb2_math.write_out(body)
     # First what is left out by its kind alone, all at once: taking many thousands of scripts out
     # one by one takes time that grows with the square of their number.
     etree.strip_elements(body, *DROPPED, with_tail=False)

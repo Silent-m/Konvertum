@@ -458,6 +458,27 @@ class EpubWriter:
             seed = self.details["title"] + "|" + "|".join(map(full_name, self.details["authors"]))
         return "urn:uuid:" + str(uuid.UUID(hashlib.sha1(seed.encode("utf-8")).hexdigest()[:32]))
 
+    def extra_details(self):
+        """The subtitle, editors, illustrators and rights, which epub_to_fb2 keeps as custom-info."""
+        meta, counts = [], {}
+        desc = find(self.root, "description")
+        for el in (e for e in (desc if desc is not None else ()) if local(e.tag) == "custom-info"):
+            kind, value = el.get("info-type", ""), plain_text(el)
+            if not value or kind not in ("subtitle", "editor", "illustrator", "rights"):
+                continue
+            counts[kind] = counts.get(kind, 0) + 1
+            name = f"{kind}{counts[kind]}"
+            if kind == "rights":
+                meta.append(f"<dc:rights>{escape(value)}</dc:rights>")
+            elif kind == "subtitle":
+                meta.append(f'<dc:title id="{name}">{escape(value)}</dc:title>'
+                            f'<meta refines="#{name}" property="title-type">subtitle</meta>')
+            else:
+                role = {"editor": "edt", "illustrator": "ill"}[kind]
+                meta.append(f'<dc:contributor id="{name}">{escape(value)}</dc:contributor>'
+                            f'<meta refines="#{name}" property="role" scheme="marc:relators">{role}</meta>')
+        return meta
+
     def opf(self, identifier):
         d = self.details
         meta = [f'<dc:identifier id="bookid">{escape(identifier)}</dc:identifier>',
@@ -469,6 +490,7 @@ class EpubWriter:
         for n, translator in enumerate(d["translators"], 1):
             meta.append(f'<dc:contributor id="translator{n}">{escape(translator)}</dc:contributor>'
                         f'<meta refines="#translator{n}" property="role" scheme="marc:relators">trl</meta>')
+        meta += self.extra_details()
         if d["annotation"] is not None:
             text = " ".join(plain_text(p) for p in d["annotation"].iter() if local(p.tag) in ("p", "v"))
             meta.append(f"<dc:description>{escape(text[:4000])}</dc:description>")
@@ -479,6 +501,10 @@ class EpubWriter:
             code = plain_text(genre)
             if code and code != "unrecognised":
                 meta.append(f"<dc:subject>{escape(code)}</dc:subject>")
+        keywords = find(info, "keywords")
+        for word in re.split(r"[,;]", plain_text(keywords)) if keywords is not None else ():
+            if word.strip():
+                meta.append(f"<dc:subject>{escape(word.strip())}</dc:subject>")
         date_el = find(info, "date")
         if date_el is not None:
             date = (date_el.get("value") or plain_text(date_el)).strip()

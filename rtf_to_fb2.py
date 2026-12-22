@@ -17,6 +17,7 @@ from pathlib import Path
 from lxml import etree
 from lxml import html as lxml_html
 
+import fb2_changes
 import fb2_encoding
 from zip_limits import ElementBudget
 from html_to_fb2 import (
@@ -126,7 +127,8 @@ class Reader:
     def new_state():
         return {"dest": "text", "skip": False, "b": False, "i": False, "u": False, "s": False, "sup": False,
                 "sub": False, "font": None, "uc": 1, "field": None, "discard": False, "link": None,
-                "star": False, "pict": None}
+                "star": False, "pict": None,
+                "deleted": False, "moved": False}
 
     @staticmethod
     def new_para():
@@ -257,6 +259,10 @@ class Reader:
         dest = state["dest"]
         star = state["star"]
         state["star"] = False
+        if word == "annotation":
+            self.pictures.comments += 1
+        elif word.lower() == "momath":  # a formula made in Word
+            self.pictures.lost_formulas += 1
         if word in SKIPPED or star and word not in ("shppict", "bkmkstart", "fldinst", "footnote"):
             state["skip"] = True
             return
@@ -303,12 +309,14 @@ class Reader:
     def format(self, word, arg):
         state, para = self.state, self.para
         on = arg is None or arg != 0
+        if self.left_out() and word in ("par", "line") or self.left_out() and word in SYMBOLS:
+            return  # a deleted end of a paragraph joins it with the next one
         if word == "par":
             self.end_paragraph()
         elif word == "pard":
             self.para = self.new_para()
         elif word == "plain":
-            state.update(b=False, i=False, u=False, s=False, sup=False, sub=False)
+            state.update(b=False, i=False, u=False, s=False, sup=False, sub=False, deleted=False, moved=False)
         elif word == "b":
             state["b"] = on
         elif word == "i":
@@ -319,6 +327,10 @@ class Reader:
             state["u"] = False
         elif word in ("strike", "striked"):
             state["s"] = on
+        elif word == "deleted":  # with Track Changes
+            state["deleted"] = on
+        elif word == "mvf":  # moved away from here
+            state["moved"] = on
         elif word == "super":
             state.update(sup=on, sub=False)
         elif word == "sub":
@@ -414,6 +426,9 @@ class Reader:
         self.state["dest"] = "info"
 
     def dest_footnote(self, arg):
+        if self.left_out():
+            self.state["skip"] = True
+            return
         self.state["dest"] = "footnote"
         self.state.update(b=False, i=False, u=False, s=False, sup=False, sub=False)
         number = len(self.notes) + 1
@@ -428,6 +443,9 @@ class Reader:
         self.segments, self.para = [], self.new_para()
 
     def dest_pict(self, arg):
+        if self.left_out():
+            self.state["skip"] = True
+            return
         self.state["dest"] = "pict"
         self.state["pict"] = {"kind": None, "hex": [], "bin": None}
 
@@ -491,6 +509,10 @@ class Reader:
             self.segments.append(("img", name))
 
     # ---------- text ----------
+    def left_out(self):
+        """True inside deleted text that is not kept, or text moved to another place."""
+        return self.state["moved"] or self.state["deleted"] and not fb2_changes.kept()
+
     def add_text(self, text):
         state = self.state
         dest = state["dest"]
@@ -512,9 +534,11 @@ class Reader:
             if self.style_now is not None:
                 self.style_now["name"].append(text)
         elif dest in ("text", "footnote"):
-            if state["discard"]:
+            if state["discard"] or self.left_out():
                 return
             fmt = frozenset(k for k in ("b", "i", "u", "s", "sup", "sub") if state[k])
+            if state["deleted"]:
+                fmt |= {"s"}
             self.segments.append(("text", text, fmt, state["link"]))
 
     # ---------- paragraphs, tables ----------

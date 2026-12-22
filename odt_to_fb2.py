@@ -7,6 +7,7 @@ kept. The title, authors, language, description and keywords come from the docum
 A table of contents made by the word processor is left out, because the converted book makes its
 own. The page is built as for a web page and read in the same way (see html_to_fb2).
 """
+import copy
 import io
 import posixpath
 import re
@@ -17,6 +18,7 @@ from lxml import etree
 from lxml import html as lxml_html
 
 import fb2_cancel
+import fb2_changes
 
 from html_to_fb2 import EPUB_NS, MAX_PICTURE_SIZE, DocumentError, Pictures, looks_like_names, page_book, split_names, tidy
 from zip_limits import OFFICE_MARKS, ElementBudget, ZipTooLarge, check_elements, is_number, open_zip
@@ -46,6 +48,7 @@ SKIPPED = {"table-of-content", "alphabetical-index", "illustration-index", "tabl
            "tracked-changes", "soft-page-break", "bookmark-end", "reference-mark-end", "annotation",
            "annotation-end", "change", "change-start", "change-end", "toc-mark", "alphabetical-index-mark",
            "page-number", "page-count", "forms", "dde-connection-decls", "note-citation"}
+MATHML = "http://www.w3.org/1998/Math/MathML"
 MAX_DEPTH = 200
 MAX_STYLE_CHAIN = 50  # styles based on each other that are followed for one paragraph
 MAX_SPACES = 100_000  # spaces written as a number (text:c) in one file, all together
@@ -78,6 +81,8 @@ class Reader:
         self.styles = {}  # (family, name) -> Style
         self.list_styles = {}  # name -> {level: True for numbers, False for bullets}
         self.notes = []  # (number, [paragraph elements])
+        self.deleted = {}  # change id -> the text deleted with Track Changes, if it is to be kept
+        self.struck = False  # inside such text
         self.other_pictures = 0
         self.depth = 0
         self.lang_counts = {}
@@ -286,6 +291,11 @@ class Reader:
             if tag == q(TEXT, "hidden-text"):
                 return
             self.inline(child, dst, formats)  # a field: its text as shown
+        elif tag == q(TEXT, "change"):  # the place of deleted text
+            for n, p in enumerate(self.deleted.pop(child.get(q(TEXT, "change-id")), ())):
+                if n:
+                    dst.append(lxml_html.Element("br"))
+                self.inline(p, self.wrap(dst, {"s"} - formats), formats | {"s"})
         elif tag.rsplit("}", 1)[-1] in SKIPPED:
             return
 
@@ -312,6 +322,10 @@ class Reader:
     def frame(self, frame, dst, formats):
         image = frame.find(q(DRAW, "image"))
         box = frame.find(q(DRAW, "text-box"))
+        formula = self.formula(frame.find(q(DRAW, "object")))
+        if formula is not None:
+            dst.append(formula)
+            return
         if image is not None:
             href = (image.get(q(XLINK, "href")) or "").lstrip("./")
             name = self.picture(href)
@@ -339,6 +353,25 @@ class Reader:
                     self.inline(p, dst, formats)
                 elif p.tag == q(DRAW, "frame"):
                     self.frame(p, dst, formats)
+
+    def formula(self, obj):
+        """The MathML of a formula, which LibreOffice stores as an object of its own, or None."""
+        if obj is None:
+            return None
+        found = obj.find("{%s}math" % MATHML)
+        if found is None:
+            href = (obj.get(q(XLINK, "href")) or "").removeprefix("./").strip("/")
+            try:
+                found = xml(self.zf, href + "/content.xml", "The formula") if href else None
+            except (etree.XMLSyntaxError, DocumentError, zipfile.BadZipFile):
+                return None
+        if found is None or found.tag != "{%s}math" % MATHML:
+            return None
+        for el in found.iter():
+            self.budget.spend()
+        found = copy.deepcopy(found)
+        found.tail = None
+        return found
 
     def picture(self, href):
         if not href or re.match(r"^[a-z][a-z0-9+.-]*:", href, re.I):
@@ -371,6 +404,8 @@ class Reader:
             own -= {"b", "i"}  # bold or in italics by the heading's look
         if kind[0] == "quote" or kind == ("verse", True):
             own -= {"i"}  # a quote is in italics by its look
+        if self.struck:
+            own = own | {"s"}
         inner = self.wrap(out, own)
         self.inline(el, inner, own)
         align = self.prop("paragraph", name, "align")
@@ -440,6 +475,10 @@ class Reader:
                 flush_titles()
                 poem = None
                 self.nested_blocks(el, out, in_note)
+            elif tag == q(TEXT, "change"):  # whole paragraphs deleted between two others
+                before, self.struck = self.struck, True
+                self.nested_blocks(self.deleted.pop(el.get(q(TEXT, "change-id")), ()), out, in_note)
+                self.struck = before
             elif tag.rsplit("}", 1)[-1] in SKIPPED:
                 continue
             elif tag == q(DRAW, "frame"):  # a picture anchored to the page or the paragraph
@@ -588,6 +627,12 @@ class Reader:
         text = root.find(f"{q(OFFICE, 'body')}/{q(OFFICE, 'text')}")
         if text is None:
             raise DocumentError(f"{src} has no text to convert.")
+        if fb2_changes.kept():
+            for region in text.iterfind(f"{q(TEXT, 'tracked-changes')}/{q(TEXT, 'changed-region')}"):
+                found = region.find(q(TEXT, "deletion"))
+                if found is not None:
+                    name = region.get(q(TEXT, "id")) or region.get("{http://www.w3.org/XML/1998/namespace}id")
+                    self.deleted[name] = [el for el in found if el.tag != q(OFFICE, "change-info")]
         self.blocks(text, body)
         for number, paragraphs in self.notes:
             aside = lxml_html.Element("aside", id=f"odtnote{number}")
@@ -740,6 +785,7 @@ def odt_book(src, version="", labels=None, data=None):
             if not info["authors"]:
                 info["authors"] = split_names(" ".join(nxt.text_content().split()))
             body.remove(nxt)
+    pictures.comments = sum(1 for _ in content.iter(q(OFFICE, "annotation")))
     tidy(body, info, pictures, Path(src).stem)
     for el in body.iter("h1"):
         el.attrib.pop("class", None)

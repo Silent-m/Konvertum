@@ -4,7 +4,8 @@ The pages look like the Word document the program makes: the same page size, mar
 font size and headings. Notes become footnotes at the bottom of the page, the table of
 contents gets page numbers and clickable entries, and the chapters appear in the PDF reader's
 bookmarks. Fonts are taken from the computer (on Windows, Word's Calibri and Cambria) and
-embedded in the file, so the PDF looks the same everywhere.
+embedded in the file, so the PDF looks the same everywhere. Characters that these fonts do not
+have, such as Chinese ones, are taken from other fonts of the computer.
 """
 import base64
 import io
@@ -14,6 +15,7 @@ import shutil
 import struct
 import sys
 import tempfile
+import unicodedata
 from xml.sax.saxutils import escape
 
 from reportlab.lib import colors
@@ -50,6 +52,19 @@ BODY_FONTS = ("Calibri", "Carlito", "Segoe UI", "Arial", "Liberation Sans", "Dej
 HEADING_FONTS = ("Cambria", "Caladea", "Times New Roman", "Liberation Serif", "DejaVu Serif", "Noto Serif",
                  "Georgia")
 MONO_FONTS = ("Courier New", "Consolas", "Liberation Mono", "DejaVu Sans Mono", "Noto Sans Mono")
+# Fonts for the characters that the fonts above do not have: first signs and symbols, then Chinese,
+# Japanese and Korean, then other scripts. The names are those of Windows, macOS and Linux fonts.
+SIGN_FONTS = ("Cambria Math", "Segoe UI", "Segoe UI Symbol", "Arial Unicode MS", "Apple Symbols", "DejaVu Sans",
+              "FreeSans", "FreeSerif", "Noto Sans Symbols", "Noto Sans Symbols2", "Noto Sans Math", "Symbola",
+              "OpenSymbol")
+CHINESE_FONTS = ("Microsoft YaHei", "SimSun", "SimHei", "Microsoft JhengHei", "PMingLiU", "STHeiti", "Songti SC",
+                 "WenQuanYi Zen Hei", "WenQuanYi Micro Hei", "Noto Sans SC", "AR PL UMing CN", "Droid Sans Fallback")
+TAIWAN_FONTS = ("Microsoft JhengHei", "PMingLiU", "MingLiU", "Noto Sans TC", "AR PL UMing TW")
+JAPANESE_FONTS = ("Yu Gothic", "MS Gothic", "Meiryo", "MS Mincho", "Noto Sans JP", "IPAGothic", "IPAexGothic",
+                  "TakaoGothic", "VL Gothic")
+KOREAN_FONTS = ("Malgun Gothic", "Gulim", "Batang", "AppleGothic", "NanumGothic", "Noto Sans KR", "UnDotum")
+OTHER_FONTS = ("SimSun-ExtB", "MingLiU-ExtB", "Nirmala UI", "Leelawadee UI", "Sylfaen", "Ebrima", "Gadugi",
+               "Segoe UI Historic", "Segoe UI Emoji", "Times New Roman", "Noto Sans", "Unifont")
 # Word's default template: (size in points at 11-point body text, colour, bold, italic, space before)
 HEADING_LOOK = {0: (26, "#17365D", False, False, 0), 1: (14, "#365F91", True, False, 24),
                 2: (13, "#4F81BD", True, False, 10), 3: (11, "#4F81BD", True, False, 10)}
@@ -211,6 +226,40 @@ def first_family(alias, families, chars=()):
     return None
 
 
+def known_chars(alias):
+    """The characters (as numbers) that the font registered as alias has."""
+    return pdfmetrics.getFont(alias).face.charToGlyph
+
+
+def needs_glyph(char):
+    """False for spaces, invisible marks and codes that no font has a picture for."""
+    return ord(char) > 32 and char != "\u00ad" and unicodedata.category(char) not in ("Cc", "Cf", "Cn", "Co", "Cs")
+
+
+def is_ideograph(char):
+    """True for Chinese characters and Japanese letters, which are written without spaces between words."""
+    code = ord(char)
+    return 0x3000 <= code <= 0x31FF or 0x3400 <= code <= 0x9FFF or 0xF900 <= code <= 0xFAFF \
+        or 0xFF00 <= code <= 0xFFEF or 0x20000 <= code <= 0x3FFFF
+
+
+def extra_families(chars, lang):
+    """The fonts to try for chars that the main fonts do not have, in order. The same Chinese character
+    is drawn a little differently in China, Taiwan and Japan, so the language of the book counts."""
+    asian = [CHINESE_FONTS, TAIWAN_FONTS, JAPANESE_FONTS, KOREAN_FONTS]
+    if lang.startswith("ja") or any("\u3040" <= c <= "\u30ff" for c in chars):
+        first = JAPANESE_FONTS
+    elif lang.startswith("ko"):
+        first = KOREAN_FONTS
+    elif re.match(r"zh[-_](tw|hk|mo|hant)", lang):
+        first = TAIWAN_FONTS
+    else:
+        first = CHINESE_FONTS
+    asian.remove(first)
+    names = [name for group in (first, *asian) for name in group]
+    return list(dict.fromkeys(names)), list(dict.fromkeys(SIGN_FONTS + BODY_FONTS + OTHER_FONTS))
+
+
 # ---------- page layout with footnotes ----------
 class Note:
     """A footnote: its number and the flowables of its text."""
@@ -356,7 +405,7 @@ class BookDoc(BaseDocTemplate):
             self.canv.addOutlineEntry(text, key, level=outline_level, closed=outline_level >= 1)
             self.last_level = outline_level
             if in_toc:
-                self.notify("TOCEntry", (level - 1, escape(text), self.page, key))
+                self.notify("TOCEntry", (level - 1, self.writer.with_fonts(escape(text), "FbBody"), self.page, key))
 
     def handle_documentBegin(self):
         self.last_level = -1
@@ -443,6 +492,92 @@ class PdfWriter:
             self.fonts = (body, head)
         if not first_family("FbMono", MONO_FONTS, self.book_chars):
             register_family("FbMono", self.fonts[0])
+        self.setup_extra_fonts()
+
+    def setup_extra_fonts(self):
+        """Register more fonts for the characters that the main fonts do not have (Chinese, rare signs)."""
+        self.known = {alias: known_chars(alias) for alias in ("FbBody", "FbHead", "FbMono")}
+        self.extra = {}  # character: the alias of the font that has it
+        self.asian_styles = {}
+        missing = {c for c in self.all_chars
+                   if needs_glyph(c) and any(ord(c) not in known for known in self.known.values())}
+        if not missing:
+            return
+        asian, others = extra_families(missing, self.lang)
+        ideographs = {c for c in missing if is_ideograph(c)}
+        count = 0
+        for wanted, families in ((ideographs, asian), (missing - ideographs, others + asian),
+                                 (ideographs, others)):
+            wanted = {c for c in wanted if c not in self.extra}
+            for family in families:
+                if not wanted:
+                    break
+                if coverage(family, wanted) <= 0:
+                    continue
+                alias = f"FbMore{count}"
+                if not register_family(alias, family):
+                    continue
+                count += 1
+                known = known_chars(alias)
+                self.extra.update((c, alias) for c in wanted if ord(c) in known)
+                wanted = {c for c in wanted if ord(c) not in known}
+
+    def with_fonts(self, markup, font):
+        """The markup with every character that font (such as "FbBody" or "FbHead-B") does not have
+        put into a font that has it. Text that font has in full comes back as it is."""
+        if not self.extra or not any(c in self.extra for c in markup):
+            return markup
+        family, _, style = font.partition("-")
+        bold, italic = int("B" in style), int("I" in style)
+        fonts = [family]
+        out = []
+        for token in TAG.split(markup):
+            if token.startswith("<"):
+                if token == "</font>":
+                    if len(fonts) > 1:
+                        fonts.pop()
+                elif token.startswith("<font "):
+                    name = re.search(r'(?:face|name)="([^"]*)"', token)
+                    fonts.append(name.group(1) if name else fonts[-1])
+                elif token in ("<b>", "</b>"):
+                    bold += 1 if token == "<b>" else -1
+                elif token in ("<i>", "</i>"):
+                    italic += 1 if token == "<i>" else -1
+                out.append(token)
+                continue
+            known = self.known.get(fonts[-1])
+            if known is None or not token:  # already in one of the added fonts
+                out.append(token)
+                continue
+            suffix = ("B" if bold > 0 else "") + ("I" if italic > 0 else "")
+            out.append(self.token_with_fonts(token, known, "-" + suffix if suffix else ""))
+        return "".join(out)
+
+    def token_with_fonts(self, token, known, suffix):
+        runs = []  # [font or None, text]
+        for char in token:
+            font = self.extra.get(char) if ord(char) not in known else None
+            if font and unicodedata.combining(char) and runs and runs[-1][0] is None:
+                # A mark over a letter sits right only when both are from one font.
+                letter = runs[-1][1][-1]
+                if letter.isalpha() and ord(letter) in known_chars(font):
+                    runs[-1][1] = runs[-1][1][:-1]
+                    runs.append([font, letter])
+            if runs and runs[-1][0] == font:
+                runs[-1][1] += char
+            else:
+                runs.append([font, char])
+        return "".join(f'<font face="{font}{suffix}">{text}</font>' if font else text for font, text in runs)
+
+    def paragraph(self, markup, style):
+        """A paragraph with a font for each character, and with line breaks between Chinese characters."""
+        if not self.extra:
+            return Paragraph(markup, style)
+        text = TAG.sub("", markup)
+        ideographs = sum(map(is_ideograph, text))
+        if ideographs and (ideographs * 3 > len(text) or LONG_RUN.search(text)):
+            style = self.asian_styles.setdefault(id(style), ParagraphStyle(style.name, parent=style, wordWrap="CJK"))
+        return Paragraph(self.with_fonts(markup, style.fontName), style)
 
     def styles(self):
         s, k = self.size, self.size / 11
@@ -596,12 +731,12 @@ class PdfWriter:
         flows = self.blocks(sec, 2, note=True)
         self.pending = saved
         self.in_cell -= 1
-        flows = [f for f in flatten(flows) if isinstance(f, Paragraph)] or [Paragraph("", self.st["note"])]
+        flows = [f for f in flatten(flows) if isinstance(f, Paragraph)] or [self.paragraph("", self.st["note"])]
         mark = f'<a name="fbfn{number}"/><super><a href="#fbref{number}">{number}</a></super> '
         if sec.get("id") in self.ids:  # links to the note from other notes and from tables lead here
             mark = f'<a name="{self.ids[sec.get("id")]}"/>' + mark
         first = flows[0]
-        flows[0] = Paragraph(mark + first.text, self.st["note"])
+        flows[0] = self.paragraph(mark + first.text, self.st["note"])
         return flows
 
     def para(self, el, style="p", prefix="", suffix=""):
@@ -618,14 +753,14 @@ class PdfWriter:
             if len(parts) > 1:
                 inner = ParagraphStyle(style.name + "-part", parent=style, spaceBefore=0, spaceAfter=0)
                 last = ParagraphStyle(style.name + "-end", parent=style, spaceBefore=0)
-                flows = [Paragraph(parts[0], ParagraphStyle(style.name + "-start", parent=style, spaceAfter=0))]
-                flows += [Paragraph(x, inner) for x in parts[1:-1]] + [Paragraph(parts[-1], last)]
+                flows = [self.paragraph(parts[0], ParagraphStyle(style.name + "-start", parent=style, spaceAfter=0))]
+                flows += [self.paragraph(x, inner) for x in parts[1:-1]] + [self.paragraph(parts[-1], last)]
                 if self.pending and not self.in_cell:
                     notes, self.pending = self.pending, []
                     by_part = [[n for n in notes if f'"#fbfn{n.number}"' in x] for x in parts]
                     flows = [WithNotes(f, ns, self.doc) if ns else f for f, ns in zip(flows, by_part)]
                 return Parts(flows)
-        p = Paragraph(markup or "&nbsp;", style)
+        p = self.paragraph(markup or "&nbsp;", style)
         if self.pending and not self.in_cell:
             notes, self.pending = self.pending, []
             return WithNotes(p, notes, self.doc)
@@ -725,7 +860,7 @@ class PdfWriter:
             markup = self.inline(cell_el).strip()
             if local(cell_el.tag) == "th":
                 markup = f"<b>{markup}</b>"
-            grid[r][c] = Paragraph(markup or "&nbsp;", self.st["cell"])
+            grid[r][c] = self.paragraph(markup or "&nbsp;", self.st["cell"])
             if rowspan > 1 or colspan > 1:
                 commands.append(("SPAN", (c, r), (c + colspan - 1, r + rowspan - 1)))
         self.in_cell -= 1
@@ -761,7 +896,7 @@ class PdfWriter:
             lines.append(("ISBN", publish["isbn"]))
         if not lines and details["annotation"] is None:
             return []
-        out = [Paragraph(f"<b>{self.text(k)}:</b> {self.text(v)}", self.st["left"]) for k, v in lines]
+        out = [self.paragraph(f"<b>{self.text(k)}:</b> {self.text(v)}", self.st["left"]) for k, v in lines]
         if details["annotation"] is not None:
             out.append(Spacer(1, self.size))
             out.extend(self.blocks(details["annotation"], 0))
@@ -796,7 +931,7 @@ class PdfWriter:
                                              textColor=colors.HexColor(color)))
             toc.levelStyles = levels
             toc.tableStyle = TableStyle(list(toc.tableStyle.getCommands()) + [("FONTNAME", (0, 0), (-1, -1), "FbBody")])
-            self.toc_flow = [Paragraph(escape(label), self.st["toc_head"]), toc]
+            self.toc_flow = [self.paragraph(escape(label), self.st["toc_head"]), toc]
             self.toc_object = toc
         else:
             self.toc_flow = None
@@ -807,10 +942,10 @@ class PdfWriter:
                 self.main_body = True
                 if find(body, "title") is None and self.options.title_page:
                     if self.details["title"]:
-                        out.append(Paragraph(self.text(self.details["title"]), self.st["h0"]))
+                        out.append(self.paragraph(self.text(self.details["title"]), self.st["h0"]))
                     authors = ", ".join(n for n in map(full_name, self.details["authors"]) if n)
                     if authors:
-                        out.append(Paragraph(self.text(authors), self.st["center"]))
+                        out.append(self.paragraph(self.text(authors), self.st["center"]))
                 out.extend(self.blocks(body, 0))
                 self.main_body = False
                 continue
@@ -820,7 +955,7 @@ class PdfWriter:
             if find(body, "title") is None and body.get("name") == "notes":
                 title = NOTE_HEADINGS.get(self.short_lang, "Notes")
                 key = self.new_key()
-                para = Paragraph(f'<a name="{key}"/>' + escape(title), self.st["h1"])
+                para = self.paragraph(f'<a name="{key}"/>' + escape(title), self.st["h1"])
                 para.toc_entry = (1, title, key, False)
                 out.append(para)
             out.extend(self.end_notes(body))
@@ -848,7 +983,7 @@ class PdfWriter:
                     head = (f'<a name="{anchor}"/>' if anchor else "") + f"<b>{mark}</b>"
                     inner = [p for p in inner if not (isinstance(p, Paragraph) and p.style.name == "center"
                                                       and plain_from(p.text) == label)]
-                    out.append(Paragraph(head, self.st["left"]))
+                    out.append(self.paragraph(head, self.st["left"]))
                 elif anchor:
                     out.append(AnchorFlowable(anchor))
                 out.extend(inner)
@@ -871,7 +1006,8 @@ class PdfWriter:
             known = face.charToGlyph
         except Exception:
             return
-        missing = sorted(c for c in self.chars if ord(c) > 32 and ord(c) not in known and c not in "\u00ad")
+        missing = sorted(c for c in self.chars if ord(c) > 32 and ord(c) not in known and c not in "\u00ad"
+                         and c not in self.extra)
         if missing:
             sample = "".join(missing[:10])
             self.warnings.append(f"{len(missing)} different characters are not in the font {self.fonts[0]}, so "
@@ -883,7 +1019,11 @@ class PdfWriter:
             if el is not None:
                 for text in el.itertext():
                     letters.update(text)
-        self.book_chars = {c for c in letters if c.isalpha()}
+        # The main fonts are chosen by the ordinary letters: a few Chinese characters or signs such as
+        # \u211d come from other fonts and do not change the look of the whole book.
+        self.book_chars = {c for c in letters if c.isalpha() and c < "\u2000"}
+        publish = find(self.root, "description", "publish-info")
+        self.all_chars = letters.union(*publish.itertext()) if publish is not None else letters
         self.setup_fonts()
         self.styles()
         self.plan_ids()
@@ -917,6 +1057,7 @@ class PdfWriter:
 
 CHUNK = 4000  # characters of markup in one part of a huge paragraph
 TAG = re.compile(r"(<[^>]*>)")
+LONG_RUN = re.compile("[\u3000-\u31ff\u3400-\u9fff\uf900-\ufaff\uff00-\uffef\U00020000-\U0003ffff]{12}")
 
 
 def split_markup(markup):

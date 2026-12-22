@@ -49,12 +49,13 @@ from docx.text.paragraph import Paragraph
 
 import fb2_cancel
 from fb2_update import outside_environment
+import fb2_changes
 import fb2_encoding
 from fb2_cancel import Cancelled  # noqa: F401 (the window takes it from here)
 from fb2_lang import XML_LANG, passages
 from zip_limits import TooManyElements, check_elements, check_tree, open_zip
 
-__version__ = "0.23.1"
+__version__ = "0.24.0"
 __date__ = "2026-12-22"  # the release date of this version, shown in the About window and by --version
 MONTHS = ("January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
           "November", "December")
@@ -391,6 +392,7 @@ class Options:
     epub_spacing: str = "standard"  # line spacing of the program's own EPUB: a name in EPUB_SPACINGS
     rtf_maker: str = "builtin"  # this program's own RTF maker; "libreoffice" uses LibreOffice
     input_encoding: str = ""  # encoding of text, Markdown, web page and FB2 files read; "" finds it itself
+    deleted_text: bool = False  # keep text deleted with Track Changes in Word, RTF and ODT files, struck out
 
     def __post_init__(self):
         self.font = (self.font or "").strip()
@@ -2020,7 +2022,7 @@ def convert_file(src, out, footnotes=True, toc=True, report=None, options=None, 
     part_files = part.with_name(part.stem + "_files")  # the pictures of a Markdown file
     IN_PROGRESS.add(part)
     try:
-        with fb2_encoding.using(options.input_encoding):
+        with fb2_encoding.using(options.input_encoding), fb2_changes.using(options.deleted_text):
             write_result(src, part, options, report, root, final=out)
         while True:
             try:
@@ -2419,12 +2421,12 @@ def needs_details(pattern):
         return True
 
 
-def plan_batch(books, out_dir, fmt, pattern="{file}", input_encoding=""):
+def plan_batch(books, out_dir, fmt, pattern="{file}", input_encoding="", deleted_text=False):
     """[(src, out, error)] for each book; names that clash get " (2)", " (3)"...
     Without out_dir, each result goes next to its book. Books are read here only if the pattern uses
     their details, and read again when converted, so a big folder does not fill the memory.
-    input_encoding is the encoding chosen for text files ("" finds it)."""
-    with fb2_encoding.using(input_encoding):
+    input_encoding is the encoding chosen for text files ("" finds it); deleted_text is as in Options."""
+    with fb2_encoding.using(input_encoding), fb2_changes.using(deleted_text):
         return plan_of(books, out_dir, fmt, pattern)
 
 
@@ -2557,6 +2559,9 @@ def main():
     ap.add_argument("--input-encoding", choices=[c for c in fb2_encoding.INPUT_ENCODINGS if c], default="",
                     help="character encoding of the text, Markdown, web page and FB2 files read, if the "
                          "program cannot find it itself (default: found automatically)")
+    ap.add_argument("--deleted-text", action="store_true",
+                    help="keep text that was deleted with Track Changes in Word, RTF and ODT files, struck out "
+                         "(default: left out)")
     ap.add_argument("--epub-maker", choices=EPUB_MAKERS, default="builtin",
                     help="make EPUB files with this program's own writer (builtin, the default), which "
                          "needs no LibreOffice, or with LibreOffice")
@@ -2579,7 +2584,8 @@ def main():
             font=args.font, font_size=args.font_size, margins=args.margins, paper=args.paper,
             info_page=args.info_page, cover_thumbnail=args.cover_thumbnail,
             text_encoding=args.encoding, epub_maker=args.epub_maker, pdf_maker=args.pdf_maker,
-            epub_spacing=args.epub_spacing, rtf_maker=args.rtf_maker, input_encoding=args.input_encoding)
+            epub_spacing=args.epub_spacing, rtf_maker=args.rtf_maker, input_encoding=args.input_encoding,
+            deleted_text=args.deleted_text)
     except ValueError as exc:
         ap.error(str(exc))
     inputs = args.input
@@ -2608,7 +2614,8 @@ def main():
             sys.exit("Error: only FB2 books were found, and they are FB2 files already.")
         sys.exit("Error: no files that this program reads were found." if args.all_kinds
                  else "Error: no .fb2 or .zip files found.")
-    plan = plan_batch(books, args.out_dir, args.format, args.names, args.input_encoding)
+    plan = plan_batch(books, args.out_dir, args.format, args.names, args.input_encoding,
+                      args.deleted_text)
     done, skipped, failed = convert_many(
         plan, options, replace=not args.skip_existing,
         progress=lambda i, n, src: print(f"[{i + 1}/{n}] {src}", file=sys.stderr))
