@@ -16,7 +16,9 @@ from pathlib import Path
 from lxml import etree
 
 import fb2_cancel
-from zip_limits import OFFICE_MARKS, ZipTooLarge, check_elements, check_ratio, check_zip, open_zip
+from zip_limits import (
+    MAX_ELEMENTS, OFFICE_MARKS, TooManyElements, ZipTooLarge, check_elements, check_ratio, check_zip, is_number, open_zip,
+    too_many)
 
 FB = "http://www.gribuser.ru/xml/fictionbook/2.0"
 XLINK = "http://www.w3.org/1999/xlink"
@@ -29,6 +31,9 @@ M = "http://schemas.openxmlformats.org/officeDocument/2006/math"
 RT_FOOTNOTES = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes"
 RT_ENDNOTES = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/endnotes"
 RT_NUMBERING = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering"
+CT_WITH_MACROS = "application/vnd.ms-word.document.macroEnabled.main+xml"  # the text of a .docm file
+MACRO_PART = "vbaproject.bin"  # the part of a Word file that holds its macros
+MACROS_MESSAGE = "This document contains macros (small programs). They were left out."
 HREF = "{%s}href" % XLINK
 MAX_DOCX_SIZE = 512 * 1024 * 1024  # for the file itself and for all its parts together, unpacked
 WEB_LINK = re.compile(r"^(https?|ftp|mailto|tel):", re.I)  # the only links carried into the FB2 book
@@ -90,6 +95,11 @@ def safe_parser():
     return etree.XMLParser(resolve_entities=False, no_network=True)
 
 
+PICTURE_ENDINGS = (".jpg", ".jpeg", ".png", ".gif", ".bmp", ".tif", ".tiff", ".emf", ".wmf", ".webp")
+PARAGRAPH_TAG = re.compile(rb"<(?:[A-Za-z][\w.-]*:)?p[\s/>]")
+MAX_PART_ENTRIES = 200_000  # links and pictures that the parts name; each takes far more memory than a paragraph
+
+
 def unpacked_size(src):
     """The size of all parts of the Word file src together, unpacked: a small file can hold gigabytes
     of packed zeros (a "zip bomb"). 0 if src is not a zip archive, which the Word reader then reports.
@@ -103,10 +113,20 @@ def unpacked_size(src):
                 return total
             for info in infos:
                 check_ratio(info, src)
-            marks = 0
+            marks = paragraphs = entries = 0
             for info in infos:
-                if info.filename.lower().endswith(".xml"):
-                    marks = check_elements(zf.read(info), src, marks, per_element=OFFICE_MARKS)
+                name = info.filename.lower()
+                if name.endswith(PICTURE_ENDINGS):
+                    continue
+                # Every other part is measured, whatever its name ends with: the list of contents can say that
+                # a part of any name holds the text.
+                data = zf.read(info)
+                marks = check_elements(data, src, marks, per_element=OFFICE_MARKS)
+                paragraphs += len(PARAGRAPH_TAG.findall(data))
+                if name.endswith(".rels") or name == "[content_types].xml":
+                    entries += data.count(b"<")
+                if paragraphs > MAX_ELEMENTS or entries > MAX_PART_ENTRIES:
+                    raise TooManyElements(too_many(src))
             return total
     except ZipTooLarge:
         raise
@@ -126,6 +146,27 @@ def is_strict(src):
 def strict_message(src):
     return (f"{src} is saved as \"Strict Open XML\", which cannot be read. Open it in Word "
             f"and save it as an ordinary Word document (.docx) first.")
+
+
+def has_macros(src):
+    """True if the Word file src holds macros. They are only looked for by name, never read or run."""
+    with open_zip(src) as zf:
+        return any(posixpath.basename(name).lower() == MACRO_PART for name in zf.namelist())
+
+
+def open_word(src):
+    """The Word document src (a path or a file object). python-docx refuses a document with macros (.docm),
+    although its text is kept in the same way as in a .docx file."""
+    from docx.opc.constants import CONTENT_TYPE as CT
+    from docx.opc.part import PartFactory
+    from docx.package import Package
+    from docx.parts.document import DocumentPart
+
+    PartFactory.part_type_for[CT_WITH_MACROS] = DocumentPart
+    part = Package.open(src).main_document_part
+    if part.content_type not in (CT.WML_DOCUMENT_MAIN, CT_WITH_MACROS):
+        raise ValueError(f"file '{src}' is not a Word file, content type is '{part.content_type}'")
+    return part.document
 
 
 def without_missing_parts(src):
@@ -165,7 +206,6 @@ class Book:
     def __init__(self, src, version="", labels=None):
         self.version = version
         self.labels = labels or {}
-        from docx import Document
         from docx.opc.exceptions import PackageNotFoundError
 
         src = Path(src)
@@ -183,14 +223,14 @@ class Book:
             if src.stat().st_size > MAX_DOCX_SIZE or unpacked > MAX_DOCX_SIZE:
                 raise DocxError(f"{src} is too large to convert")
             try:
-                self.doc = Document(str(src))
+                self.doc = open_word(str(src))
             except KeyError:  # a part that the file names is not in it, such as a picture
                 if is_strict(src):
                     raise
                 data = without_missing_parts(src)
                 if data is None:
                     raise
-                self.doc = Document(data)
+                self.doc = open_word(data)
             self.doc.element.body  # a "Strict Open XML" file can open, but without a body
         except (PackageNotFoundError, zipfile.BadZipFile, KeyError, ValueError, AttributeError,
                 etree.XMLSyntaxError) as exc:
@@ -200,6 +240,8 @@ class Book:
         self.src = src
         self.part = self.doc.part
         self.warnings = []  # a missing picture is named when the reader comes to it
+        if has_macros(src):
+            self.warnings.append(MACROS_MESSAGE)
         self.styles = {}  # style id -> lower-case style name
         self.style_levels = {}  # style id -> outline level from the style
         self.style_numbering = {}  # style id -> its list numbering, as in "List Bullet"
@@ -211,7 +253,7 @@ class Book:
             if num is not None:
                 self.style_numbering[sid] = num
             lvl = style.find(f"{w('pPr')}/{w('outlineLvl')}")
-            if lvl is not None and lvl.get(w("val"), "").isdigit():
+            if lvl is not None and is_number(lvl.get(w("val"))):
                 self.style_levels[sid] = int(lvl.get(w("val"))) + 1
         self.binaries = {}  # picture part name -> (binary id, content type, bytes)
         self.notes = []  # (note number, [paragraph elements])
@@ -222,7 +264,7 @@ class Book:
                            "endnote": self.note_parts(RT_ENDNOTES, "endnote")}
         self.pending = []  # paragraphs of text boxes, placed after the paragraph that holds them
         self.numbering = self.read_numbering()
-        self.counters = {}
+        self.counters = {}  # list -> {level: the number reached}
         self.in_toc = False  # inside Word's table of contents field
         body = self.doc.element.body
         # Bookmarks that links point to; Word's own table of contents marks (_Toc...) are left out.
@@ -274,7 +316,7 @@ class Book:
         if m:
             return int(m.group(1))
         lvl = p.find(f"{w('pPr')}/{w('outlineLvl')}")
-        if lvl is not None and lvl.get(w("val"), "").isdigit() and int(lvl.get(w("val"))) < 9:
+        if lvl is not None and is_number(lvl.get(w("val"))) and int(lvl.get(w("val"))) < 9:
             return int(lvl.get(w("val"))) + 1
         return self.style_levels.get(sid) if sid and self.style_levels.get(sid, 10) < 10 else None
 
@@ -294,10 +336,11 @@ class Book:
         if not num_id or num_id == "0":
             return ""
         fmt = self.numbering.get((num_id, ilvl), "decimal")
-        level = int(ilvl) if ilvl.isdigit() else 0
-        for key in [k for k in self.counters if k[0] == num_id and k[1] > level]:
-            del self.counters[key]  # a higher item starts the deeper levels again
-        n = self.counters[(num_id, level)] = self.counters.get((num_id, level), 0) + 1
+        level = int(ilvl) if is_number(ilvl) else 0
+        counters = self.counters.setdefault(num_id, {})
+        for deeper in [k for k in counters if k > level]:
+            del counters[deeper]  # a higher item starts the deeper levels again
+        n = counters[level] = counters.get(level, 0) + 1
         indent = " " * 4 * level
         if fmt == "bullet":
             return indent + "• "
@@ -449,6 +492,7 @@ class Book:
         self.run_content(list(r), fmt, out)
 
     def run_content(self, children, fmt, out):
+        fb2_cancel.check()
         for child in children:
             tag = local(child.tag)
             if child.tag == w("fldChar"):
@@ -583,13 +627,13 @@ class Book:
             header = on(tr.find(f"{w('trPr')}/{w('tblHeader')}"))
             col = 0
             grid_before = tr.find(f"{w('trPr')}/{w('gridBefore')}")
-            if grid_before is not None and grid_before.get(w("val"), "").isdigit():
+            if grid_before is not None and is_number(grid_before.get(w("val"))):
                 col += int(grid_before.get(w("val")))
             continued = []  # cells of earlier rows that this row continues
             for tc in tr.iterfind(w("tc")):
                 pr = tc.find(w("tcPr"))
                 span = pr.find(w("gridSpan")) if pr is not None else None
-                span = int(span.get(w("val"))) if span is not None and span.get(w("val"), "").isdigit() else 1
+                span = int(span.get(w("val"))) if span is not None and is_number(span.get(w("val"))) else 1
                 merge = pr.find(w("vMerge")) if pr is not None else None
                 if merge is not None and merge.get(w("val"), "continue") == "continue" and col in spans:
                     spans[col][1] += 1
@@ -682,7 +726,7 @@ class Book:
         series = info.get("series") or [m.groups() for m in [SERIES_SUBJECT.match((core.subject or "").strip())] if m]
         for name, number in series:
             seq = etree.SubElement(title_info, fb("sequence"), name=name)
-            if number.isdigit():
+            if is_number(number):
                 seq.set("number", number)
         doc_info = etree.SubElement(desc, fb("document-info"))
         etree.SubElement(etree.SubElement(doc_info, fb("author")), fb("nickname")).text = "Konvertum"
@@ -834,8 +878,8 @@ class Book:
                 for bid in item[1]:
                     etree.SubElement(sec, fb("image"), {HREF: "#" + bid})
             elif kind == "poem" and len(item) > 2 and item[2]:  # a poem in a quote or an epigraph
-                last = [c for c in sec if local(c.tag) != "empty-line"]
-                if last and local(last[-1].tag) in ("cite", "epigraph") and last[-1].find(fb("text-author")) is None:
+                last = last_block(sec)
+                if last is not None and local(last.tag) in ("cite", "epigraph") and last.find(fb("text-author")) is None:
                     while local(sec[-1].tag) == "empty-line":
                         sec.remove(sec[-1])
                     sec[-1].append(item[1])
@@ -849,10 +893,10 @@ class Book:
             elif kind == "cite":
                 tag = "text-author" if item[2] in ("right", "end") else "p"
                 if cite is None:  # a quote directly above is continued
-                    last = [c for c in sec if local(c.tag) != "empty-line"]
-                    if last and local(last[-1].tag) in ("cite", "epigraph") and (
-                            tag == "text-author" or last[-1].find(fb("text-author")) is None):
-                        cite = last[-1]
+                    last = last_block(sec)
+                    if last is not None and local(last.tag) in ("cite", "epigraph") and (
+                            tag == "text-author" or last.find(fb("text-author")) is None):
+                        cite = last
                         while local(sec[-1].tag) == "empty-line":
                             sec.remove(sec[-1])
                 if cite is not None and cite.find(fb("text-author")) is not None and tag == "p":
@@ -993,13 +1037,22 @@ def fix_section(sec):
         sec.getparent().remove(sec)
 
 
+def last_block(sec):
+    """The last child of sec that is not an empty line, or None."""
+    return next((c for c in reversed(sec) if local(c.tag) != "empty-line"), None)
+
+
+MAX_INSTRUCTION = 20_000  # characters of a field's instruction (a link's address, say) that are kept
+
+
 class Inline:
     """Collects the text of one paragraph as FB2 lines with formatting."""
 
     def __init__(self, book, target=None):
         self.book = book
         self.cell = target is not None
-        self.line_els = [target if target is not None else etree.Element(fb("p"))]
+        self.lines_made = [target if target is not None else etree.Element(fb("p"))]
+        self.waiting = []  # text that goes on where the last text ended, put there all at once by flush()
         self.leaf = None  # (format, element) of the last text written
         self.link = None  # the <a> being written
         self.anchors = []
@@ -1013,10 +1066,23 @@ class Inline:
         self.has_inline_image = False
 
     @property
+    def line_els(self):
+        self.flush()
+        return self.lines_made
+
+    def flush(self):
+        """Put the waiting text in its place. A paragraph can come in many thousands of pieces of the same
+        format, and adding each to the text already there takes time that grows with the square of their number."""
+        if self.waiting:
+            text, self.waiting = "".join(self.waiting), []
+            add_text(self.leaf[1], text)
+
+    @property
     def current(self):
         return self.line_els[-1]
 
     def container(self):
+        self.flush()
         return self.link if self.link is not None else self.current
 
     def text(self, text, fmt=frozenset()):
@@ -1025,14 +1091,12 @@ class Inline:
         if self.field_skip or self.in_toc_field:
             return
         fmt = frozenset(fmt)
-        parent = self.container()
+        parent = self.link if self.link is not None else self.lines_made[-1]
         if self.leaf is not None and self.leaf[0] == fmt and self.leaf[2] is parent:
-            el = self.leaf[1]
-            if el is parent:
-                add_text(parent, text)
-            else:
-                add_text(el, text)
+            fb2_cancel.check()
+            self.waiting.append(text)
             return
+        self.flush()
         if not fmt:
             add_text(parent, text)
             self.leaf = (fmt, parent, parent)
@@ -1060,6 +1124,7 @@ class Inline:
         self.leaf = None
 
     def close_link(self):
+        self.flush()
         if self.link is not None and not has_content(self.link):
             parent = self.link.getparent()
             add_text(parent, self.link.tail or "")
@@ -1113,7 +1178,8 @@ class Inline:
             self.in_instr = bool(self.field_stack) and self.field_stack[-1][1] == "instr"
 
     def field_instr(self, text):
-        if self.field_stack and self.field_stack[-1][1] == "instr":
+        if self.field_stack and self.field_stack[-1][1] == "instr" and \
+                len(self.field_stack[-1][0]) < MAX_INSTRUCTION:
             self.field_stack[-1][0] += text
 
     # ---------- results ----------

@@ -4,6 +4,31 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses [Semantic Versioning](https://semver.org/).
 
+## [0.23.1] - 2026-12-22
+
+### Added
+- **Formats shown** in Settings (Main tab, Program window): the formats never used can be hidden from the main window. All are shown at first; at least two stay.
+- From 25 December to 7 January the ISM globe in the About window wears a Santa Claus hat.
+- A message when a Word file (`.docx`, `.docm` or old `.doc`) holds macros: they are never run, and are left out of the result. Word files with macros (`.docm`) are read.
+
+### Changed
+- Tick boxes are white on every computer.
+- The Linux program is named `Konvertum`, with a capital K, like the Windows one.
+- ReportLab 5.1.3; the build tool PyInstaller has an exact version (6.22.3).
+- The Linux program is built with Python 3.14.11.
+- Labels modified.
+- Readme updated.
+
+### Fixed
+- Kindle books made to fill the memory or take minutes (a packing dictionary whose phrases share the same bytes, endless numbers in an index, entries that overlap, very many book details) are read with little memory or refused at once.
+- Old Word files whose list of table sectors repeats the same sector are refused at once with little memory.
+- A Markdown pictures folder that is a Windows junction (a link to another folder) is recognised with every Python version.
+- When the result is open in another program and is the same file as another one on the disk (a hard link), it is not written into, so the book itself can never be overwritten.
+- Files made to freeze the window or fill the memory are read quickly or refused with a message: FB2 books and web pages with a broken first line or an unsuitable encoding, broken style sheets, Kindle books with tags that never end or parts that repeat the same text, Word, old Word, ODT and EPUB files with endless lists or repeated rows.
+- An EPUB book, web page or comic with an unusual sign or a very large number where a plain number belongs is read; so are RTF files with an unknown code page and old Word files without a list of styles.
+- Large tables with joined cells, Word files with very many quotations, paragraphs with very many links and folders with thousands of books of the same name are converted quickly.
+- On Linux, "Check for updates" uses the system's own libraries.
+
 ## [0.22.0] - 2026-12-21
 
 ### Added

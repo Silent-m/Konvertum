@@ -64,6 +64,19 @@ CURL_ERRORS = {22: REFUSED, 5: NO_CONNECTION, 6: NO_CONNECTION, 7: NO_CONNECTION
                77: NOT_SECURE, 83: NOT_SECURE, 90: NOT_SECURE, 91: NOT_SECURE}
 
 
+def outside_environment():
+    """The environment for a program outside this one. A PyInstaller build on Linux points LD_LIBRARY_PATH at
+    its own libraries, which can crash other programs; they get the value from before."""
+    env = os.environ.copy()
+    if getattr(sys, "frozen", False) and "LD_LIBRARY_PATH" in env:
+        orig = env.pop("LD_LIBRARY_PATH_ORIG", None)
+        if orig:
+            env["LD_LIBRARY_PATH"] = orig
+        else:
+            del env["LD_LIBRARY_PATH"]
+    return env
+
+
 def latest_version(timeout=15):
     """The number of the newest version published on GitHub, such as "0.21.0". UpdateError says, in plain
     words, why GitHub could not be asked."""
@@ -76,6 +89,7 @@ def latest_version(timeout=15):
                "--header", "Accept: application/vnd.github+json", LATEST_API]
     try:
         with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+                              env=outside_environment(),
                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as process:
             answer = process.stdout.read(MAX_ANSWER + 1)  # never more than this is kept
             if len(answer) > MAX_ANSWER:

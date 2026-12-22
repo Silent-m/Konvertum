@@ -201,3 +201,16 @@ def test_help_menu_has_check_for_updates(app):
                 end = child.index("end")
                 labels += [child.entrycget(i, "label") for i in range(end + 1) if child.type(i) == "command"]
     assert "Check for updates…" in labels
+
+
+@pytest.mark.parametrize("day, santa", [((2026, 12, 24), False), ((2026, 12, 25), True), ((2026, 12, 31), True),
+                                        ((2027, 1, 1), True), ((2027, 1, 7), True), ((2027, 1, 8), False),
+                                        ((2027, 7, 1), False)])
+def test_the_globe_wears_a_santa_hat_from_christmas_to_the_seventh_of_january(day, santa):
+    from datetime import date
+
+    pytest.importorskip("tkinter")
+    import fb2_gui
+    name = fb2_gui.logo_name(date(*day))
+    assert name == ("ism_logo_santa.png" if santa else "ism_logo.png")
+    assert (Path(fb2_gui.__file__).parent / name).exists()

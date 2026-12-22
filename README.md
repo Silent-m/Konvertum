@@ -7,7 +7,7 @@ Konvertum is a free e-book and document converter for Windows and Linux. It work
 | FB2 e-books (`.fb2`, `.fb2.zip`) | yes | yes |
 | EPUB e-books (`.epub`) | yes | yes |
 | Kindle e-books (`.mobi`, `.prc`, `.azw`, `.azw3`) | yes | — |
-| Word (`.docx`) | yes | yes |
+| Word (`.docx`; `.docm` is read too) | yes | yes |
 | Old Word (`.doc`, Word 97 to 2003) | yes | — |
 | OpenDocument text (`.odt`, LibreOffice) | yes | yes |
 | RTF (`.rtf`) | yes | yes |
@@ -24,7 +24,7 @@ Every format can become every other one it writes. Inside, everything goes throu
 Ready-to-run programs that need no Python are on the [Releases](https://github.com/Silent-m/Konvertum/releases) page, under **Assets**:
 
 - **Windows:** `Konvertum.exe`. It is not code-signed, so Windows SmartScreen may show "Windows protected your PC". Click **More info**, then **Run anyway**.
-- **Linux:** `konvertum`. Make it executable once with `chmod +x konvertum`, then start it.
+- **Linux:** `Konvertum`. Make it executable once with `chmod +x Konvertum`, then start it.
 
 No other program is needed: this program makes DOCX, ODT, RTF, PDF, EPUB, TXT, HTML and Markdown files itself. [LibreOffice](https://www.libreoffice.org/) is needed only if you choose it in Settings to make RTF, PDF or EPUB files.
 
@@ -33,7 +33,7 @@ No other program is needed: this program makes DOCX, ODT, RTF, PDF, EPUB, TXT, H
 - Python 3.11 or newer
 - [python-docx](https://python-docx.readthedocs.io/) 1.1 or newer
 - [Pillow](https://python-pillow.org/) 10.3 or newer, for pictures in formats Word cannot show directly (such as WebP) and for pictures that are cut off. Without it, such pictures are left out.
-- [ReportLab](https://www.reportlab.com/opensource/) 4.0 or newer (below 5), for PDF files made by this program itself (the default)
+- [ReportLab](https://www.reportlab.com/opensource/) 5.1 or newer, for PDF files made by this program itself (the default)
 - [rl_accel](https://pypi.org/project/rl-accel/) 0.9 or newer, ReportLab's own speed-up (optional: without it PDF files are exactly the same, only slower to make)
 - [Markdown](https://python-markdown.github.io/) 3.4 or newer, for reading Markdown (`.md`) files
 - [LibreOffice](https://www.libreoffice.org/), only if `--rtf-maker libreoffice`, `--pdf-maker libreoffice` or `--epub-maker libreoffice` is chosen
@@ -123,7 +123,7 @@ Markdown (`.md`) is plain text with simple marks that many programs show formatt
 
 #### Word to FB2
 
-A Word file (`.docx`) is converted the other way, to an FB2 book named like the Word file, unless another format is chosen: RTF, PDF, EPUB, TXT, HTML or Markdown (on the command line, give an output name such as `story.pdf`, or `-f pdf`). For those formats the Word file is first read into an FB2 book, which is then converted with all the settings. For FB2 itself the settings do not apply.
+A Word file (`.docx`, or `.docm` with macros) is converted the other way, to an FB2 book named like the Word file, unless another format is chosen: RTF, PDF, EPUB, TXT, HTML or Markdown (on the command line, give an output name such as `story.pdf`, or `-f pdf`). For those formats the Word file is first read into an FB2 book, which is then converted with all the settings. For FB2 itself the settings do not apply.
 
 - Headings (Word's Heading 1, Heading 2 and so on) become the book's chapters and sections, nested by level. Text before the first heading becomes an untitled first section.
 - Bold, italic, struck-out, raised and lowered text, monospaced text, web links and links inside the document are kept.
@@ -186,7 +186,7 @@ The pattern fields are `{title}`, `{author}` (last and first name of the first a
 python fb2_gui.py
 ```
 
-Choose the input file and the output format (DOCX, ODT, RTF, PDF, EPUB, TXT, HTML or MD, which is Markdown). Then pick where to save the result, or keep the suggested path, and click **Convert**. Every other kind of file can be chosen too: a Word file (`.docx` or old `.doc`), an ODT file (`.odt`), an EPUB book (`.epub`), a Kindle book (`.mobi`, `.prc`, `.azw`, `.azw3`), a web page (`.html`, `.htm`), a Markdown file (`.md`), a text file (`.txt`), an RTF file (`.rtf`) or a comic book (`.cbz`). The FB2 button is then chosen for you, and you can pick any other format instead, except the file's own (for an EPUB book, EPUB cannot be picked either). The line under the buttons says what the chosen file can become. The FB2 button can be chosen for every file except FB2 books.
+Choose the input file and the output format (DOCX, ODT, RTF, PDF, EPUB, TXT, HTML or MD, which is Markdown). Then pick where to save the result, or keep the suggested path, and click **Convert**. Every other kind of file can be chosen too: a Word file (`.docx`, `.docm` or old `.doc`), an ODT file (`.odt`), an EPUB book (`.epub`), a Kindle book (`.mobi`, `.prc`, `.azw`, `.azw3`), a web page (`.html`, `.htm`), a Markdown file (`.md`), a text file (`.txt`), an RTF file (`.rtf`) or a comic book (`.cbz`). The FB2 button is then chosen for you, and you can pick any other format instead, except the file's own (for an EPUB book, EPUB cannot be picked either). The line under the buttons says what the chosen file can become. The FB2 button can be chosen for every file except FB2 books.
 
 To convert many books at once, choose several files with **Files…**, or a whole folder with **Folder…**, then choose the output folder. A folder is searched for FB2 books only, not for the other kinds of file, so that earlier results are not converted back. To convert every kind of file in a folder, choose **Every kind of file this program reads** in Settings, under **What to look for in a folder**; FB2 books then become the chosen format, and every other file an FB2 book, or the chosen format if it can. FB2 can then be chosen as the format too: every file except the FB2 books becomes an FB2 book, and the FB2 books are left as they are. Several files of other kinds can also be chosen with **Files…**. If some results already exist, the program asks whether to replace them or keep them.
 
@@ -194,13 +194,13 @@ While a conversion runs, the **Convert** button becomes **Cancel**. Pressing it 
 
 The **Settings** menu, next to **Help**, holds the choices described above, on two tabs. The **Main** tab sets how many heading levels the table of contents lists, which headings start a new page, leaving out pictures or the cover and title page, blue underlined contents links and the information page; under **Page and text**, the font, the font size, the margins, the paper size and the line spacing of EPUB files made by this program. The **Advanced** tab sets the encoding of the text files read (**Automatic**, the default; this choice is not remembered, so that an encoding chosen for one odd file does not apply to later ones), who makes RTF, PDF and EPUB files (**Konvertum**, the default, or LibreOffice), the encoding of TXT files and the cover thumbnail. The **Main** tab also sets what to look for in a folder (FB2 books only, the default, or every kind of file this program reads) and how the output files are named when many files are converted at once: the same base name as the input file (the default), a folder for each author with the titles inside, "Author - Title", or a folder for each series. Except for who makes RTF, PDF and EPUB files, all settings start the same as version 0.5.0. Every other setting is remembered for the next start; **Restore default settings**, at the bottom of the Settings window, puts them all back to how they are the first time (the window language stays as it is).
 
-Under **Program window**, at the bottom of the **Main** tab, Settings also has **Language**: English (the default) or Russian. The window changes at once, and the program remembers the choice for the next start, in `%APPDATA%\Konvertum\settings.json` on Windows or `~/.config/Konvertum/settings.json` on Linux. Settings saved by the program under its old name, FB2 Converter (in the `FB2Converter` folder), are taken over by themselves the first time; the old folder is left as it is. The same file keeps the format and the folders of the last successful conversion: at the next start that format is already chosen, **Files…** and **Folder…** open in the folder of the last books, and **Save as…** opens where the last result was saved. The first time, and until a conversion succeeds, everything is as before: DOCX is chosen and the dialogs open in their usual place. The same file keeps the other Settings choices. Nothing is written to that file until you change a setting or the language, or a conversion succeeds. In Russian, **Help > Readme** shows the Russian version of this Readme (`README.ru.md`). The book itself is not translated.
+Under **Program window**, at the bottom of the **Main** tab, Settings also has **Formats shown**: untick the formats you never use, and their buttons are hidden in the main window (all are shown at first; at least two stay). It also has **Language**: English (the default) or Russian. The window changes at once, and the program remembers the choice for the next start, in `%APPDATA%\Konvertum\settings.json` on Windows or `~/.config/Konvertum/settings.json` on Linux. Settings saved by the program under its old name, FB2 Converter (in the `FB2Converter` folder), are taken over by themselves the first time; the old folder is left as it is. The same file keeps the format and the folders of the last successful conversion: at the next start that format is already chosen, **Files…** and **Folder…** open in the folder of the last books, and **Save as…** opens where the last result was saved. The first time, and until a conversion succeeds, everything is as before: DOCX is chosen and the dialogs open in their usual place. The same file keeps the other Settings choices. Nothing is written to that file until you change a setting or the language, or a conversion succeeds. In Russian, **Help > Readme** shows the Russian version of this Readme (`README.ru.md`). The book itself is not translated.
 
 LibreOffice is looked for in its usual folders, then where Windows records its installation (so an installation in another folder is found too), then in the folders of the PATH. If LibreOffice is chosen in Settings for RTF, PDF or EPUB files but is not installed, the window offers to make them with this program itself instead, or else to open the LibreOffice download page.
 
 If some pictures could not be shown, a message lists each one and says why, for example that it is missing from the book file.
 
-The **Help** menu opens this Readme, **Check for updates…** and an About window. About has two tabs: **Konvertum**, with the program version, its release date (on the command line: `fb2_to_docx.py --version`), a short description and the GitHub address; and **ISM**, with the logo. **Check for updates…** asks GitHub for the number of the latest version and offers to open the download page when a newer one is out, or when GitHub cannot be reached. The program goes on the internet only then, using the `curl` program that comes with Windows 10 and later and with almost every Linux: over HTTPS only, with the certificate checked and no redirects followed, and it sends nothing about the computer or you. Nothing is downloaded or installed by the program. The Settings, Readme and About windows open over the middle of the main window. On a screen set to more than 100% in the Windows display settings (for example 125%), the window is drawn sharp at that size rather than stretched. The window icon and the About logo are drawn by `make_icon.py` and `make_logo.py`, which need Pillow.
+The **Help** menu opens this Readme, **Check for updates…** and an About window. About has two tabs: **Konvertum**, with the program version, its release date (on the command line: `fb2_to_docx.py --version`), a short description and the GitHub address; and **ISM**, with the logo (from 25 December to 7 January the globe wears a Santa Claus hat). **Check for updates…** asks GitHub for the number of the latest version and offers to open the download page when a newer one is out, or when GitHub cannot be reached. The program goes on the internet only then, using the `curl` program that comes with Windows 10 and later and with almost every Linux: over HTTPS only, with the certificate checked and no redirects followed, and it sends nothing about the computer or you. Nothing is downloaded or installed by the program. The Settings, Readme and About windows open over the middle of the main window. On a screen set to more than 100% in the Windows display settings (for example 125%), the window is drawn sharp at that size rather than stretched. The window icon and the About logo are drawn by `make_icon.py` and `make_logo.py`, which need Pillow.
 
 ### Windows executable
 
@@ -214,13 +214,13 @@ It installs PyInstaller and Pillow, draws the icon and the logo, and writes `dis
 
 ### Linux executable
 
-To build a single-file `dist/konvertum`, run this on Linux or WSL:
+To build a single-file `dist/Konvertum`, run this on Linux or WSL:
 
 ```
 sh build_linux.sh
 ```
 
-It needs the `python3-venv` and `python3-tk` packages, and it installs the build tools into `.venv`. It also writes `dist/konvertum.desktop`. Copy that file to `~/.local/share/applications/` to add the program to the applications menu. The entry points at the `dist` folder, so rebuild if you move the project.
+It needs the `python3-venv` and `python3-tk` packages, and it installs the build tools into `.venv`. It also writes `dist/Konvertum.desktop`. Copy that file to `~/.local/share/applications/` to add the program to the applications menu. The entry points at the `dist` folder, so rebuild if you move the project.
 
 The executable runs on Linux systems as new as the one it was built on, or newer. Build on the oldest system you want to support.
 
@@ -279,7 +279,7 @@ The styles for verse, poem titles, authors and subtitles look like ordinary text
 - ODT files made by this program show the table of contents without page numbers until it is updated in LibreOffice (**Tools > Update > Update All**). The cover picture for Windows Explorer is for DOCX files only.
 - TXT files have no pictures, and bold or italic text becomes plain text.
 - HTML and Markdown files have no pages, so the paper size and margins do not apply. In Markdown, a link to a place the file cannot mark (such as one line of a heading) becomes plain text, a link whose address has spaces keeps only its words, the font settings do not apply, and raised, lowered and monospaced text is written with small HTML marks (`<sup>`, `<sub>`, `<code>`), which most Markdown programs show correctly. Table of contents links in Markdown use the heading anchors of GitHub, VS Code and Pandoc; some programs, such as Obsidian, do not follow them.
-- Word to FB2: Word drawings (shapes, charts, SmartArt) and EMF or WMF pictures are left out, and the converter says so. Comments, headers, footers, page layout, fonts, colours and underlining are not kept. Files saved as "Strict Open XML" cannot be read; save them in Word as an ordinary `.docx` first. The book's genre is set to "unrecognised"; change it in an FB2 editor if you like.
+- Word to FB2: Word drawings (shapes, charts, SmartArt) and EMF or WMF pictures are left out, and the converter says so. Macros (small programs inside a Word file) are never run; they are left out, and the converter says so, also for old `.doc` files. Comments, headers, footers, page layout, fonts, colours and underlining are not kept. Files saved as "Strict Open XML" cannot be read; save them in Word as an ordinary `.docx` first. The book's genre is set to "unrecognised"; change it in an FB2 editor if you like.
 - ODT: drawings, comments, headers, footers, fonts, colours and page layout are not kept; lists keep their bullets and numbers as text, and the text of a text box stays in its paragraph. Flat OpenDocument files (`.fodt`) are not read.
 - EPUB books: copy-protected (DRM) books, such as many bought in online shops, cannot be read, and the converter says so. SVG drawings are left out. Fonts, colours, page layout and pictures that are only page backgrounds are not kept. EPUB books made by LibreOffice do not mark verse and epigraphs, so these become ordinary text. The book's genre is set to "unrecognised".
 - Kindle books: copy-protected (DRM) books, such as most bought in the Kindle shop, cannot be read, and the converter says so; nor can the old Topaz books. Fonts, colours and page layout are not kept. In older Mobipocket books, a note that has several paragraphs keeps only its first one as the note, and the rest stays in the text. The book's genre is set to "unrecognised".

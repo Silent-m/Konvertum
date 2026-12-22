@@ -374,7 +374,8 @@ def decode_html(raw, chosen="", notes=None):
         if codec in ("windows-1252", "iso-8859-1", "latin1", "us-ascii", "ascii"):
             codec = "cp1252"  # what browsers do
         try:
-            return raw.decode(codec)
+            if fb2_encoding.is_for_books(codec):
+                return raw.decode(codec)
         except (LookupError, UnicodeDecodeError):
             pass
     text, _, more = decode_text(raw)
@@ -394,7 +395,7 @@ TOO_DEEP = ("The page is nested more than 2,048 levels deep, which no reader of 
 def parse_html(text, notes=None):
     """The HTML text, parsed leniently. Problems that lose text are added to the list notes, if given."""
     text = re.sub(r"^\s*<\?xml[^>]*\?>", "", text)  # lxml refuses a declaration in a str
-    parser = lxml_html.HTMLParser(huge_tree=True)
+    parser = lxml_html.HTMLParser(remove_comments=True, remove_pis=True, huge_tree=True)
     try:
         root = lxml_html.document_fromstring(text or "<p></p>", parser=parser)
     except (etree.ParserError, ValueError):
@@ -541,7 +542,16 @@ def leading_picture(body):
 def tidy(body, info, pictures, stem=""):
     """Prepare the body of a web page or Markdown text: leave out what is not text, find the title,
     authors and cover, and fetch the pictures."""
+    # First what is left out by its kind alone, all at once: taking many thousands of scripts out
+    # one by one takes time that grows with the square of their number.
+    etree.strip_elements(body, *DROPPED, with_tail=False)
+    for el in body.iter():  # the texts around what was taken out become one text, which is read much more quickly
+        if el.text:
+            el.text = el.text
+        if el.tail:
+            el.tail = el.tail
     for el in list(body.iter()):
+        fb2_cancel.check()
         if not isinstance(el.tag, str):
             if el.getparent() is not None:
                 remove(el)
@@ -698,7 +708,9 @@ def html_book(src, version="", labels=None, data=None):
     raw = read_document(src, data)
     check_elements(raw, src)
     notes = []
-    root = parse_html(decode_html(raw, fb2_encoding.chosen(), notes), notes)
+    text = decode_html(raw, fb2_encoding.chosen(), notes)
+    check_elements(text, src)  # once more: some encodings write "<" as another byte
+    root = parse_html(text, notes)
     info = html_details(root, src)
     body = root.find("body")
     if body is None:
@@ -878,7 +890,11 @@ def markdown_book(src, version="", labels=None, data=None):
 # ---------- comic books ----------
 def natural_key(name):
     """Sort key that puts page2.jpg before page10.jpg."""
-    return [int(part) if part.isdigit() else part.lower() for part in re.split(r"(\d+)", name)]
+    parts = re.split(r"(\d+)", name)
+    parts[::2] = [part.lower() for part in parts[::2]]
+    # A number as (how many digits, the digits), which sorts like the number itself, however long it is.
+    parts[1::2] = [(len(part.lstrip("0")), part.lstrip("0")) for part in parts[1::2]]
+    return parts
 
 
 def comic_details(xml):

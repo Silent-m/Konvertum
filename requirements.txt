@@ -4,6 +4,6 @@
 python-docx==1.2.0
 lxml==6.2.1  # used directly, not only through python-docx
 Pillow==13.0.0  # needs Python 3.11 or newer
-reportlab==4.5.1
+reportlab==5.1.3
 Markdown==3.11.4
 rl_accel==0.9.3  # speed-up for ReportLab; PDF files are the same without it, only slower to make

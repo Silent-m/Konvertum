@@ -122,9 +122,16 @@ RU = {
     "Author folder, then the title": "Папка автора, внутри название книги",
     "Author - Title": "Автор - Название",
     "Series folder, then number and title": "Папка серии, внутри номер и название книги",
-    "war_and_peace.fb2 becomes war_and_peace.docx": "voyna_i_mir.fb2 станет voyna_i_mir.docx",
+    "my_book.fb2 becomes my_book.docx": "my_book.fb2 станет my_book.docx",
+    "Smith John\\My book.docx": "Иванов Иван\\Моя книга.docx",
+    "Smith John - My book.docx": "Иванов Иван - Моя книга.docx",
+    "My series\\1 My book.docx": "Моя серия\\1 Моя книга.docx",
     "For example: {example}": "Например: {example}",
     "Language:": "Язык:",
+    "Formats shown:": "Показывать форматы:",
+    "Untick the formats you never use to hide them in the main window. At least two stay.":
+        "Снимите галочки с форматов, которыми вы не пользуетесь, чтобы скрыть их в главном окне. Хотя бы два "
+        "остаются.",
     "Program window": "Окно программы",
     "These settings apply to the next conversion and are remembered, except the encoding of text files.":
         "Настройки применяются при следующем конвертировании и сохраняются, кроме кодировки текстовых файлов.",
@@ -317,6 +324,8 @@ ERRORS = [
      r"программа сама создаст файл \1: \3 (в окне: «Настройки»)."),
     (r"(.+) output needs LibreOffice, which was not found\. It is free: (\S+)",
      r"Для формата \1 нужна программа LibreOffice, а она не найдена. Она бесплатная: \2"),
+    (r"This document contains macros \(small programs\)\. They were left out\.",
+     "Документ содержит макросы (небольшие программы). Они пропущены."),
     (r"the names of the files inside are damaged", "имена файлов внутри повреждены"),
     (r"The page is nested more than 2,048 levels deep, which no reader of web pages can follow, so the text after "
      r"that point is missing\.",
@@ -358,6 +367,10 @@ ERRORS = [
     (r"(.+) is open in another program \(for example Word\)\. Close it there and convert again\.",
      r"Файл \1 открыт в другой программе (например, в Word). Закройте его там и конвертируйте снова."),
     (r"(.+) could not be saved: (.*)", lambda m: f"Не удалось сохранить {m.group(1)}: {FILE_PROBLEMS.get(m.group(2), m.group(2))}"),
+    (r"(.+) is the same file as another one on the disk \(a hard link\) and could not be replaced, so the result "
+     r"was not saved\.",
+     r"\1 — тот же файл, что и другой файл на диске (жёсткая ссылка), и заменить его не удалось, поэтому результат "
+     r"не сохранён."),
     (r"(.+) is a link to another file and could not be replaced, so the result was not saved\.",
      r"\1 — ссылка на другой файл, и заменить её не удалось, поэтому результат не сохранён."),
     (r"The output file must not be the input file\.", "Результат не может быть тем же файлом, что и книга."),

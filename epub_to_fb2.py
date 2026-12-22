@@ -19,7 +19,7 @@ from urllib.parse import unquote, urlsplit
 from lxml import etree
 
 import fb2_cancel
-from zip_limits import ZipTooLarge, check_elements, open_zip
+from zip_limits import ZipTooLarge, check_elements, is_number, open_zip
 from docx_to_fb2 import (
     FB, HREF, KEPT_PICTURES, NOTES_TITLES, XLINK, Book, Inline, fb, fix_section, local, strip_unused_ids)
 
@@ -212,7 +212,7 @@ class Epub:
         if "META-INF/encryption.xml" not in self.names:
             return
         try:
-            enc = etree.fromstring(self.zip.read("META-INF/encryption.xml"), self.parser())
+            enc = self.xml("META-INF/encryption.xml")
         except (etree.XMLSyntaxError, KeyError, ValueError):
             enc = None
         protected = enc is None
@@ -483,8 +483,12 @@ class Epub:
                 text = self.read(name).decode("utf-8", "replace")
             except (KeyError, ZipTooLarge):
                 continue
-            text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
-            for selectors, body in re.findall(r"([^{}@]+)\{([^{}]*)\}", text):
+            text = re.sub(r"/\*.*?(?:\*/|\Z)", "", text, flags=re.S)  # an unclosed comment goes on to the end
+            for rule in text.split("}")[:-1]:
+                head, brace, body = rule.rpartition("{")
+                selectors = re.split("[{@]", head)[-1]
+                if not brace or not selectors:
+                    continue
                 decls = {}
                 for decl in body.split(";"):
                     prop, _, value = decl.partition(":")
@@ -579,6 +583,7 @@ class Epub:
         self.by_id = by_id
         self.note_of_link = {}  # <a> element -> note element
         self.targets = set()
+        self.text_lengths = {}  # element -> what lengths() found
         self.backlinks = set()
         candidates = []
         for name, root in pages.items():
@@ -604,6 +609,14 @@ class Epub:
             else:
                 self.targets.add(target)
 
+    def lengths(self, el):
+        """(characters of el's text, the same with its spaces joined), counted once for each element: a page can
+        have thousands of links into one long paragraph."""
+        if el not in self.text_lengths:
+            text = "".join(el.itertext())
+            self.text_lengths[el] = (len(text), len(" ".join(text.split())))
+        return self.text_lengths[el]
+
     def note_target(self, a, target):
         """The element holding the note that the link a points to, or None if a is no note link."""
         if target is None:
@@ -626,7 +639,7 @@ class Epub:
                 break
             node = node.getparent()
         if not explicit:
-            if not NOTE_LABEL.match(label) or len("".join(holder.itertext())) < 2:
+            if not NOTE_LABEL.match(label) or self.lengths(holder)[0] < 2:
                 return None
             if tag(holder) in ("section", "body", "article", "main"):
                 return None
@@ -635,7 +648,7 @@ class Epub:
         if tag(holder) == "p" and tag(target) not in ("p",) and not is_note_block(holder):
             # A note label in its own paragraph, followed by the note's text: take both.
             following = holder.getnext()
-            if following is not None and len(" ".join("".join(holder.itertext()).split())) <= 6 and \
+            if following is not None and self.lengths(holder)[1] <= 6 and \
                     tag(following) == "p" and following.get("id") is None:
                 holder = (holder, following)
         return holder
@@ -1012,7 +1025,7 @@ class Epub:
 
     def list_items(self, el, page, ctx):
         items = []
-        number = int(el.get("start")) if (el.get("start") or "").lstrip("-").isdigit() else 1
+        number = int(el.get("start")) if is_number((el.get("start") or "").removeprefix("-")) else 1
         kind = el.get("type") or ""
         for li in el:
             if tag(li) != "li":
@@ -1021,7 +1034,7 @@ class Epub:
                 continue
             if li in self.consumed:
                 continue
-            if (li.get("value") or "").isdigit():
+            if is_number(li.get("value")):
                 number = int(li.get("value"))
             prefix = "• " if tag(el) == "ul" else f"{self.list_label(number, kind)} "
             number += 1
@@ -1066,7 +1079,7 @@ class Epub:
                     continue
                 cell = etree.SubElement(row, fb(tag(td)))
                 for key in ("colspan", "rowspan"):
-                    if (td.get(key) or "").isdigit() and int(td.get(key)) > 1:
+                    if is_number(td.get(key)) and int(td.get(key)) > 1:
                         cell.set(key, td.get(key))
                 align = self.alignment(td)
                 if align in ("left", "right", "center"):
@@ -1249,7 +1262,7 @@ class Epub:
             self.person(title_info, "translator", name)
         for name, number in info["series"] or found.get("series", []):
             seq = etree.SubElement(title_info, fb("sequence"), name=name)
-            if number.isdigit():
+            if is_number(number):
                 seq.set("number", number)
         doc_info = etree.SubElement(desc, fb("document-info"))
         etree.SubElement(etree.SubElement(doc_info, fb("author")), fb("nickname")).text = "Konvertum"
@@ -1388,7 +1401,7 @@ def drop_empty_rows(table):
     for i, row in enumerate(rows):
         for cell in row:
             span = cell.get("rowspan", "1")
-            span = int(span) if span.isdigit() else 1
+            span = int(span) if is_number(span) else 1
             gone = sum(1 for j in empty if i < j < i + span)
             if gone:
                 if span - gone > 1:

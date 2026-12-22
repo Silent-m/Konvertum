@@ -159,3 +159,71 @@ def test_fb2_can_be_chosen_for_a_folder_of_every_kind(start, tmp_path):
     app.folder_kinds.set("Every kind of file this program reads")
     assert "fb2" in app.allowed_formats()
     assert dict(app.format_buttons)["fb2"].instate(["!disabled"])
+
+
+def shown_buttons(app):
+    return [fmt for fmt, button in app.format_buttons if button.winfo_manager()]
+
+
+def test_every_format_is_shown_at_first(start):
+    app = start()
+    assert shown_buttons(app) == ["docx", "odt", "rtf", "pdf", "epub", "txt", "html", "md", "fb2"]
+
+
+def test_formats_never_used_can_be_hidden_and_this_is_remembered(start, tmp_path):
+    app = start()
+    for fmt in ("odt", "rtf", "txt", "html", "md"):
+        app.shown[fmt].set(False)
+    assert shown_buttons(app) == ["docx", "pdf", "epub", "fb2"]
+    saved = json.loads((tmp_path / "Konvertum" / "settings.json").read_text(encoding="utf-8"))["settings"]
+    assert saved["formats"] == ["docx", "pdf", "epub", "fb2"]
+    again = start()
+    assert shown_buttons(again) == ["docx", "pdf", "epub", "fb2"]
+    assert again.options() == Options()  # hiding buttons changes nothing in the books themselves
+
+
+def test_a_hidden_format_is_no_longer_chosen(start, tmp_path):
+    app = start()
+    app.fmt.set("rtf")
+    app.shown["rtf"].set(False)
+    assert app.fmt.get() == "docx"
+
+
+def test_at_least_two_formats_stay_shown(start):
+    app = start()
+    for fmt in list(app.shown):
+        app.shown[fmt].set(False)
+    assert len(shown_buttons(app)) == 2
+
+
+def test_a_file_can_always_become_a_shown_format(start, tmp_path):
+    app = start()
+    for fmt in ("docx", "odt", "rtf", "pdf", "txt", "html", "md"):
+        app.shown[fmt].set(False)  # EPUB and FB2 are left
+    book = tmp_path / "book.epub"
+    book.write_bytes(b"")
+    app.set_sources([book])
+    assert app.fmt.get() == "fb2"  # an EPUB book cannot become EPUB, so FB2 it is
+    fb2 = tmp_path / "book.fb2"
+    fb2.write_bytes(b"")
+    app.set_sources([fb2])
+    assert app.fmt.get() == "epub"
+
+
+def test_restore_default_settings_shows_every_format_again(start):
+    app = start()
+    app.show_settings()
+    app.shown["md"].set(False)
+    app.usual_settings()
+    assert "md" in shown_buttons(app)
+    app.settings_window.destroy()
+
+
+def test_tick_boxes_are_white_on_every_computer(start):
+    app = start()
+    fb2_gui.white_tick_boxes(app.root)
+    assert "White.indicator" in str(fb2_gui.ttk.Style(app.root).layout("TCheckbutton"))
+    box = app.root.tick_images["normal"]
+    middle = box.height() // 2
+    assert tuple(box.get(middle, middle)) == (255, 255, 255)  # white inside
+    assert tuple(box.get(0, middle)) == (0x33, 0x33, 0x33)  # a dark border

@@ -14,6 +14,7 @@ import re
 import struct
 import tempfile
 import zipfile
+from bisect import bisect_left
 from html import escape
 from pathlib import Path
 
@@ -29,6 +30,9 @@ MAX_TEXT_SIZE = 256 * 1024 * 1024  # the unpacked text of a book
 MAX_KINDLE_SIZE = 512 * 1024 * 1024  # the book file itself, as for a book inside a zip archive; its pictures
 # are parts of the file, so this limit holds them too
 MAX_RECORDS = 65535
+MAX_CDIC_PHRASES = 1 << 20  # phrases of a HUFF/CDIC dictionary, all records together (real books: tens of thousands)
+MAX_EXTH = 10_000  # details (EXTH entries) of a book; real books have a few dozen
+MAX_VARINT = 5  # bytes of one number in an index: 5 hold 35 bits, more than any value in a book
 MAX_CDIC_BITS = 16  # a dictionary record holds at most 2**bits phrases; its offsets are 16 bits, so more cannot fit
 NO_INDEX = 0xFFFFFFFF
 XHTML = "http://www.w3.org/1999/xhtml"
@@ -113,7 +117,7 @@ class HuffCdic:
                 raise MobiError("its packed text cannot be read")
             count, bits = struct.unpack_from(">LL", cdic, 8)
             remaining = count - len(self.phrases)
-            if bits > MAX_CDIC_BITS or remaining <= 0:
+            if bits > MAX_CDIC_BITS or remaining <= 0 or count > MAX_CDIC_PHRASES:
                 raise MobiError("its packed text cannot be read")
             n = min(1 << bits, remaining)
             if 16 + 2 * n > len(cdic):  # more phrases than the record can hold
@@ -125,8 +129,9 @@ class HuffCdic:
                 end = 18 + offset + (blen & 0x7FFF)
                 if end > len(cdic):
                     raise MobiError("its packed text cannot be read")
-                self.phrases.append([cdic[18 + offset:end], bool(blen & 0x8000)])
-        self.unpacked = 0  # bytes of the phrases unpacked so far
+                # Only where the phrase is, not a copy: many phrases may point to the same bytes.
+                self.phrases.append((cdic, 18 + offset, end, bool(blen & 0x8000)))
+        self.unpacked = 0  # bytes of the phrases taken out of their records so far
 
     def unpack(self, data, depth=0):
         if depth > 32:
@@ -154,14 +159,17 @@ class HuffCdic:
             r = (maxcode - code) >> (32 - length)
             if r >= len(self.phrases):
                 raise MobiError("it is damaged")
-            phrase, done = self.phrases[r]
-            if not done:
-                phrase = self.unpack(phrase, depth + 1)
-                self.phrases[r] = [phrase, True]
+            source, start, end, done = self.phrases[r]
+            if start or end != len(source) or not done:  # first use: take the phrase out of its record, once
+                phrase = source[start:end]
+                if not done:
+                    phrase = self.unpack(phrase, depth + 1)
+                self.phrases[r] = (phrase, 0, len(phrase), True)
                 self.unpacked += len(phrase)  # phrases made of phrases could otherwise fill the memory
                 if self.unpacked > MAX_TEXT_SIZE:
                     raise TooLarge("it is too large to convert")
-            out += phrase
+                source = phrase
+            out += source
             if len(out) > MAX_TEXT_SIZE:
                 raise TooLarge("it is too large to convert")
         return bytes(out)
@@ -192,18 +200,17 @@ def trailing_size(record, flags):
 
 
 # ---------- indexes (table of contents, and the parts of a KF8 book) ----------
-def varint(data, pos):
-    """(value, new position) for a forward variable-width number."""
-    if pos >= len(data):
-        raise ValueError("an index ends too early")
+def varint(data, pos, end=None):
+    """(value, new position) for a forward variable-width number in data[pos:end]: 7 bits a byte, the
+    last byte marked. A number longer than MAX_VARINT bytes, or not ended, is damage."""
+    end = len(data) if end is None else min(end, len(data))
     value = 0
-    while pos < len(data):
+    for pos in range(pos, min(end, pos + MAX_VARINT)):
         byte = data[pos]
-        pos += 1
         value = (value << 7) | (byte & 0x7F)
         if byte & 0x80:
-            break
-    return value, pos
+            return value, pos + 1
+    raise ValueError("an index ends too early or holds a damaged number")
 
 
 def read_index(records, first, encoding):
@@ -238,6 +245,8 @@ def read_index(records, first, encoding):
             continue
         idxt, n = struct.unpack_from(">LL", data, 20)
         positions = [struct.unpack_from(">H", data, idxt + 4 + 2 * j)[0] for j in range(n)] + [idxt]
+        if positions != sorted(positions):  # entries that overlap could read the same bytes over and over
+            raise ValueError("an index is damaged")
         for j in range(n):
             start, end = positions[j], positions[j + 1]
             size = data[start]
@@ -258,7 +267,7 @@ def tag_values(data, start, end, tags, control_bytes):
         if not value:
             continue
         if value == mask and bin(mask).count("1") > 1:
-            size, pos = varint(data, pos)
+            size, pos = varint(data, pos, end)
             found.append((tag, None, size, per_entry))
         else:
             while not mask & 1:
@@ -270,12 +279,12 @@ def tag_values(data, start, end, tags, control_bytes):
         values = []
         if count is not None:
             for _ in range(count * per_entry):
-                v, pos = varint(data, pos)
+                v, pos = varint(data, pos, end)  # each number takes a byte of the entry at least
                 values.append(v)
         else:
-            stop = pos + size
+            stop = min(pos + size, end)
             while pos < stop:
-                v, pos = varint(data, pos)
+                v, pos = varint(data, pos, end)
                 values.append(v)
         result[tag] = values
     return result
@@ -372,7 +381,7 @@ class Mobi:
             return exth
         count, = struct.unpack_from(">L", rec, pos + 8)
         pos += 12
-        for _ in range(count):
+        for _ in range(min(count, MAX_EXTH)):
             if pos + 8 > len(rec):
                 break
             kind, size = struct.unpack_from(">LL", rec, pos)
@@ -516,17 +525,20 @@ SKIPPABLE = re.compile(r"<[^>]*>|\s|&nbsp;|&#160;")  # what may stand before an 
 def insert_anchors(text, positions, offset=0):
     """text (bytes) with an empty anchor <a id="kN"></a> at each byte position N - offset; an anchor that
     would fall inside a tag goes just before the tag. Returns (text, {N: where it was put})."""
-    moved = {}
+    moved, here = {}, {}  # position -> its place; place -> its positions
+    seen, lt, gt = 0, -1, -1  # the last "<" and ">" before seen: each part of the text is searched once
     for pos in sorted(set(positions)):
         at = min(max(pos - offset, 0), len(text))
-        lt, gt = text.rfind(b"<", 0, at), text.rfind(b">", 0, at)
+        lt, gt = max(lt, text.rfind(b"<", seen, at)), max(gt, text.rfind(b">", seen, at))
+        seen = at
         if lt > gt:
             at = lt
         moved[pos] = at
+        here.setdefault(at, []).append(pos)
     pieces, last = [], 0
-    for at in sorted(set(moved.values())):
+    for at in sorted(here):
         pieces.append(text[last:at])
-        pieces.extend((ANCHOR % p).encode() for p, a in sorted(moved.items()) if a == at)
+        pieces.extend((ANCHOR % p).encode() for p in here[at])
         last = at
     pieces.append(text[last:])
     return b"".join(pieces), moved
@@ -554,6 +566,7 @@ def move_anchors(body):
     """Give the id of an empty anchor to the element that follows it, so that a link to a note or a
     chapter points to the paragraph or heading itself, as in an EPUB book."""
     for a in list(body.iter("a")):
+        fb2_cancel.check()
         number = a.get("id", "")
         if not ANCHOR_ID.match(number) or len(a) or (a.text or "").strip() or (a.tail or "").strip():
             continue
@@ -651,7 +664,7 @@ def xhtml_page(body_html, title="", css=(), find_headings=False):
 
 def body_of(page):
     """The HTML inside <body>...</body> of a page (str); the whole text if it has no body tag."""
-    start = re.search(r"<body\b[^>]*>", page, re.I)
+    start = re.search(r"<body\b[^<>]*>", page, re.I)
     page = page[start.end():] if start else re.sub(r"(?is)^.*?</head\s*>", "", page)
     end = page.lower().rfind("</body")
     return page[:end] if end >= 0 else page
@@ -736,23 +749,43 @@ def place_toc(package, toc, anchors):
         package.toc.append((name, "" if at_start else frag, title, depth))
 
 
+def closing_anchors(piece):
+    """Where the anchors that end piece begin, with the spaces before and between them; len(piece) if none do."""
+    found = end = len(piece)
+    while True:
+        while end and piece[end - 1].isspace():
+            end -= 1
+        start = piece.rfind("<a", max(0, end - 40), end)
+        if start < 0 or not ANCHOR_RE.fullmatch(piece, start, end):
+            break
+        end = start
+        while end and piece[end - 1].isspace():
+            end -= 1
+        found = end
+    return found
+
+
 def split_pages(text, cut_points):
     """Split the HTML of a body (str) before each pagebreak tag and before each of the anchors
     cut_points; anchors that end a piece move to the start of the next one."""
     marker = "\x00cut\x00"
     text = re.sub(r"<mbp:pagebreak\s*/?>", marker, text, flags=re.I)
-    for number in cut_points:
-        text = text.replace(ANCHOR % number, marker + ANCHOR % number, 1)
+    waiting = set(cut_points)
+
+    def cut(m):
+        if int(m.group(1)) not in waiting:
+            return m.group(0)
+        waiting.discard(int(m.group(1)))
+        return marker + m.group(0)
+    text = ANCHOR_RE.sub(cut, text)
     pieces = text.split(marker)
     result = []
     carry = ""
     for piece in pieces:
         piece = carry + piece
-        m = re.search(r'(?:\s*<a id="k\d+"></a>)+\s*$', piece)
-        carry = ""
-        if m:
-            carry, piece = piece[m.start():], piece[:m.start()]
-        if re.sub(r"<(?!img\b)[^>]*>|\s|&nbsp;|&#160;", "", piece, flags=re.I):
+        start = closing_anchors(piece)
+        carry, piece = piece[start:], piece[:start]
+        if re.sub(r"<(?!img\b)[^<>]*>|\s|&nbsp;|&#160;", "", piece, flags=re.I):
             result.append(piece)
         elif result:
             result[-1] += piece  # only tags: keep them with what comes before
@@ -766,7 +799,8 @@ def split_pages(text, cut_points):
     return result
 
 
-ANCHOR_BEFORE_ID = re.compile(r'<a id="k(\d+)"></a>(?=(?:\s|<a id="k\d+"></a>)*<[A-Za-z][\w.-]*\s[^>]*?\bid\s*=\s*["\']([^"\']+)["\'])')
+ANCHOR_RUN = re.compile(r'(?:<a id="k\d+"></a>\s*)+')
+ELEMENT_ID = re.compile(r'''<[A-Za-z][\w.-]*\s[^<>]*?\bid\s*=\s*["\']([^"\']+)["\']''')
 
 
 def anchors_of(name, piece, anchors):
@@ -783,9 +817,11 @@ def anchors_of(name, piece, anchors):
         m = SKIPPABLE.match(piece, pos)
     for m in ANCHOR_RE.finditer(piece):
         anchors[int(m.group(1))] = (name, "k" + m.group(1), m.start() in at_start)
-    for m in ANCHOR_BEFORE_ID.finditer(piece):
-        number = int(m.group(1))
-        anchors[number] = (name, m.group(2), anchors[number][2])
+    for run in ANCHOR_RUN.finditer(piece):
+        element = ELEMENT_ID.match(piece, run.end())
+        for a in ANCHOR_RE.finditer(run.group()) if element else ():
+            number = int(a.group(1))
+            anchors[number] = (name, element.group(1), anchors[number][2])
 
 
 def mobi6_pages(book, package, pictures):
@@ -798,16 +834,19 @@ def mobi6_pages(book, package, pictures):
         body = "".join(f"<p>{escape(line.strip())}</p>" for line in text.splitlines() if line.strip())
         package.pages.append(("p0000.xhtml", xhtml_page(body, h["title"])))
         return
-    links = [int(m.group(1)) for m in re.finditer(rb"""filepos\s*=\s*["']?0*(\d+)""", raw, re.I)]
+    links = [int(m.group(1)) for m in re.finditer(rb"""filepos\s*=\s*["']?0*(\d{1,10})""", raw, re.I)]
     toc = book.toc(h["encoding"])
     toc_positions = [place for place, _, _ in toc if isinstance(place, int)]
     raw, _ = insert_anchors(raw, links + toc_positions)
     text, lost = fb2_encoding.decode(raw, h["encoding"])
     book.lost += lost
-    text = re.sub(r"(?is)<guide\b.*?</guide\s*>", "", text)
+    if re.search(r"(?i)</guide\s*>", text):
+        # The part up to the last closing tag only, so that no opening tag is without its end.
+        last = [m.end() for m in re.finditer(r"(?i)</guide\s*>", text)][-1]
+        text = re.sub(r"(?is)<guide\b.*?</guide\s*>", "", text[:last]) + text[last:]
     text = body_of(text)
     # Links point to positions in the text; an anchor now sits at each of them.
-    text = re.sub(r"""\bfilepos\s*=\s*["']?0*(\d+)["']?""", lambda m: f'href="#k{int(m.group(1))}"', text,
+    text = re.sub(r"""\bfilepos\s*=\s*["']?0*(\d{1,10})["']?""", lambda m: f'href="#k{int(m.group(1))}"', text,
                   flags=re.I)
 
     def image(m):
@@ -815,8 +854,8 @@ def mobi6_pages(book, package, pictures):
         if number in pictures:
             return f'{m.group(1)}src="images/{number:05d}.{pictures[number][1]}"'
         return m.group(0)
-    text = re.sub(r"""(<img\b[^>]*?)\b(?:hi|lo)?recindex\s*=\s*["']?0*(\d+)["']?""", image, text, flags=re.I)
-    text = re.sub(r"<mbp:(?!pagebreak)[^>]*>|</mbp:[^>]*>", "", text, flags=re.I)
+    text = re.sub(r"""(<img\b[^<>]*?)\b(?:hi|lo)?recindex\s*=\s*["']?0*(\d{1,9})["']?""", image, text, flags=re.I)
+    text = re.sub(r"<mbp:(?!pagebreak)[^<>]*>|</mbp:[^<>]*>", "", text, flags=re.I)
     top = {place for place, _, depth in toc if isinstance(place, int)}
     pieces = split_pages(text, sorted(top))
     anchors = {}
@@ -844,6 +883,8 @@ def kf8_pages(book, package, pictures):
         flows = [struct.unpack_from(">LL", fdst, 12 + 8 * i) for i in range(count) if 20 + 8 * i <= len(fdst)]
     if not flows:
         flows = [(0, len(raw))]
+    if sum(max(0, min(end, len(raw)) - start) for start, end in flows) > 2 * len(raw):  # parts do not share text
+        raise MobiError(f"{book.src} is not a valid Kindle book: it is damaged.")
     main = raw[flows[0][0]:flows[0][1]]
     base = h["base"]
     skeletons, _ = read_index(book.records, h["skel"] + base if h["skel"] != NO_INDEX else NO_INDEX, "utf-8")
@@ -860,6 +901,7 @@ def kf8_pages(book, package, pictures):
         for _, values in skeletons:
             count = (values.get(1) or [0])[0]
             start, length = (values.get(6) or [pos, 0])[:2]
+            fb2_cancel.check()
             skeleton = main[start:start + length]
             pos = start + length
             for _ in range(count):
@@ -873,6 +915,8 @@ def kf8_pages(book, package, pictures):
                 fi += 1
             parts.append((assembled, skeleton))
             assembled += len(skeleton)
+            if assembled > 2 * len(main):  # pages do not share text
+                raise MobiError(f"{book.src} is not a valid Kindle book: it is damaged.")
     else:
         parts = [(0, main)]
     # Style sheets are the other flows of the text.
@@ -903,10 +947,12 @@ def kf8_pages(book, package, pictures):
             if p is not None:
                 link_places[m.group(0)] = p
     wanted = sorted({p for p, _, _ in toc} | set(link_places.values()))
+    wanted_set = set(wanted)
     pieces = []
     for n, (start, data) in enumerate(parts):
         end = start + len(data)
-        here = [p for p in wanted if start <= p < end or (n == len(parts) - 1 and p == end)]
+        last = len(wanted) if n == len(parts) - 1 and end in wanted_set else bisect_left(wanted, end)
+        here = [p for p in wanted[bisect_left(wanted, start):last] if p <= end]
         data, _ = insert_anchors(data, here, start)
         text, lost = fb2_encoding.decode(data, "utf-8")
         book.lost += lost
@@ -929,7 +975,7 @@ def kf8_pages(book, package, pictures):
 
     for n, text in enumerate(pieces):
         name = f"p{n:04d}.xhtml"
-        title = re.search(r"(?is)<title>(.*?)</title>", text)
+        title = re.search(r"(?i)<title>([^<]*)</title>", text)
         sheets = [css[base32(m.group(1))] for m in re.finditer(r"kindle:flow:([0-9A-Va-v]+)\?mime=text/css", text)
                   if base32(m.group(1)) in css]
         body = body_of(text)

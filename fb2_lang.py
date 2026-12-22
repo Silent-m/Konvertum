@@ -1,4 +1,4 @@
-"""Passages in another language inside a book, such as the French in "War and Peace".
+"""Passages in another language inside a book, such as French passages in a Russian novel.
 
 A book has one language in its description. Word, LibreOffice and e-book readers hyphenate and check
 spelling by the language of each piece of text, so a passage in another language is marked with its

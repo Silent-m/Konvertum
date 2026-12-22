@@ -9,7 +9,9 @@ book makes its own. Text in any of the usual code pages (Russian, Western, Greek
 Unicode is read.
 """
 import binascii
+import codecs
 import re
+from bisect import bisect_right
 from pathlib import Path
 
 from lxml import etree
@@ -79,6 +81,14 @@ def joined_text(segments):
     if run:
         out.append(("text", "".join(piece[1] for piece in run)) + run[0][2:])
     return out
+
+
+def codepage(number):
+    """The Python codec for a Windows code page number; the Western one for a number that does not exist."""
+    try:
+        return codecs.lookup(f"cp{number}").name
+    except LookupError:
+        return "cp1252"
 
 
 class Reader:
@@ -259,7 +269,7 @@ class Reader:
                 if codec:
                     self.fonts[self.font_now] = codec
             elif word == "cpg" and arg and self.font_now is not None:
-                self.fonts[self.font_now] = f"cp{arg}"
+                self.fonts[self.font_now] = codepage(arg)
             return
         if dest == "stylesheet":
             self.style_now = {"num": 0, "kind": "s", "name": [], "outline": None}
@@ -358,7 +368,7 @@ class Reader:
         elif word in SYMBOLS:
             self.add_text(SYMBOLS[word])
         elif word == "ansicpg" and arg:
-            self.codepage = "cp1252" if arg == 1252 else f"cp{arg}"
+            self.codepage = codepage(arg)
         elif word == "deff" and arg is not None:
             self.default_font = arg
         elif word == "lang" and arg in LANGUAGES:
@@ -656,7 +666,7 @@ class Reader:
                 horizontal, vertical, right = flags[n] if n < len(flags) else (False, False, None)
                 span = 1
                 if right is not None and edges:
-                    span = max(1, sum(1 for e in edges if e <= right) - column)
+                    span = max(1, bisect_right(edges, right) - column)
                 if horizontal and last is not None:
                     last.set("colspan", str(int(last.get("colspan", "1")) + span))
                     column += span

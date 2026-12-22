@@ -17,10 +17,15 @@ The page is then built as for a web page and read in the same way (see html_to_f
 import io
 import re
 import struct
+import sys
+from array import array
 from bisect import bisect_right
 from pathlib import Path
 
 from lxml import html as lxml_html
+
+import fb2_cancel
+from docx_to_fb2 import MACROS_MESSAGE
 
 from html_to_fb2 import EPUB_NS, DocumentError, Pictures, looks_like_names, page_book, split_names, tidy
 from rtf_to_fb2 import LANGUAGES, Reader as RtfReader
@@ -28,6 +33,7 @@ from zip_limits import ElementBudget
 
 MAX_DOC_SIZE = 256 * 1024 * 1024
 FREE, END_OF_CHAIN = 0xFFFFFFFF, 0xFFFFFFFE
+MAX_DIRECTORY = 100_000  # entries in the folder list of an OLE file; a Word document has a few dozen
 OLE_SIGNATURE = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
 HEADING_STYLE = re.compile(r"^(?:heading|заголовок|überschrift|titre|título|titolo|nagłówek)\s*(\d)$", re.I)
 TITLE_STYLE = re.compile(r"^(?:title|название|заголовок|titel|titre|título|titolo|tytuł)$", re.I)
@@ -54,6 +60,11 @@ class Compound:
         n_fat, first_dir, _, self.cutoff, first_minifat, n_minifat, first_difat, n_difat = \
             struct.unpack_from("<IIIIIIII", data, 0x2C)
         self.sectors = max(0, (len(data) - self.size) // self.size)
+        # Only as much of the sector table as there are sectors in the file (the last may be cut short):
+        # a damaged file could name the same table sectors over and over and fill the memory.
+        per_sector = self.size // 4
+        needed = -(-max(0, len(data) - self.size) // self.size)
+        n_fat = min(n_fat, -(-needed // per_sector))
         difat = list(struct.unpack_from("<109I", data, 0x4C))
         sector, seen = first_difat, set()
         while sector not in (FREE, END_OF_CHAIN) and len(difat) < n_fat + 109:
@@ -64,16 +75,18 @@ class Compound:
             values = struct.unpack_from(f"<{per + 1}I", data, self.offset(sector))
             difat.extend(values[:per])
             sector = values[per]
-        fat = []
+        fat = array("I")
         for sector in difat[:n_fat]:
             if sector in (FREE, END_OF_CHAIN):
                 continue
             if sector >= self.sectors:
                 raise self.damaged()
-            fat.extend(struct.unpack_from(f"<{self.size // 4}I", data, self.offset(sector)))
+            fat.extend(struct.unpack_from(f"<{per_sector}I", data, self.offset(sector)))
         self.fat = fat
         directory = self.chain(first_dir)
         self.entries = []
+        if len(directory) // 128 > MAX_DIRECTORY:
+            raise self.damaged()
         for i in range(0, len(directory) - 127, 128):
             entry = directory[i:i + 128]
             name_len = struct.unpack_from("<H", entry, 0x40)[0]
@@ -87,7 +100,7 @@ class Compound:
         if not self.entries or self.entries[0][1] != 5:
             raise self.damaged()
         # The streams in the root folder: the tree of entries under the root, not those in sub-folders.
-        self.top, todo, seen = {}, [self.entries[0][6]], set()
+        self.top, self.folders, todo, seen = {}, set(), [self.entries[0][6]], set()
         while todo:
             n = todo.pop()
             if n >= len(self.entries) or n in seen:
@@ -96,11 +109,15 @@ class Compound:
             name, kind, start, size, left, right, _ = self.entries[n]
             if kind == 2:
                 self.top.setdefault(name, (start, size))
+            elif kind == 1:
+                self.folders.add(name)
             todo += [left, right]
         root = self.entries[0]
         self.mini_stream = self.chain(root[2])[:root[3]] if root[3] else b""
         minifat_data = self.chain(first_minifat) if n_minifat else b""
-        self.minifat = list(struct.unpack_from(f"<{len(minifat_data) // 4}I", minifat_data))
+        self.minifat = array("I", minifat_data[:len(minifat_data) // 4 * 4])
+        if sys.byteorder == "big":
+            self.minifat.byteswap()
 
     def damaged(self):
         return DocumentError(f"{self.src} is not a valid Word document: it is damaged.")
@@ -326,7 +343,7 @@ class Document:
         plc = clx[i + 5:i + 5 + lcb]
         n = (len(plc) - 4) // 12
         cps = struct.unpack_from(f"<{n + 1}I", plc)
-        text, fcs = [], []
+        text, fcs, total = [], [], 0
         for k in range(n):
             start, end = cps[k], cps[k + 1]
             if end <= start:
@@ -335,6 +352,9 @@ class Document:
             compressed = bool(fc & 0x40000000)
             fc &= 0x3FFFFFFF
             count = end - start
+            total += min(count, len(self.word))  # pieces do not share text: this many cannot be in the file
+            if total > 2 * len(self.word):
+                raise self.ole.damaged()
             if compressed:
                 fc //= 2
                 raw = self.word[fc:fc + count]
@@ -401,8 +421,7 @@ class Document:
             return []
         pages = struct.unpack_from(f"<{n}I", plc, 4 * (n + 1))
         runs = []
-        for pn in pages:
-            pn &= 0x3FFFFF
+        for pn in dict.fromkeys(pn & 0x3FFFFF for pn in pages):  # each page once
             page = self.word[pn * 512:pn * 512 + 512]
             if len(page) < 512:
                 continue
@@ -433,6 +452,7 @@ class Document:
 
     def read_styles(self):
         self.styles = {}
+        self.style_cache = {}
         data = self.part(1)
         if len(data) < 4:
             return
@@ -476,7 +496,6 @@ class Document:
             if not name:
                 name = {0: "Normal", 62: "Title", 74: "Subtitle"}.get(sti, f"heading {sti}" if 1 <= sti <= 9 else "")
             self.styles[istd] = Style(name, kind, base if base != 0x0FFF else None, papx, chpx)
-        self.style_cache = {}
 
     def style_props(self, istd):
         """(paragraph properties, character properties, names from the style itself to its base)."""
@@ -592,8 +611,13 @@ class Builder:
         main_end = min(doc.ccp["text"], len(doc.text))
         ftn_start = doc.ccp["text"]
         edn_start = ftn_start + doc.ccp["ftn"] + doc.ccp["hdd"] + doc.ccp["mcr"] + doc.ccp["atn"]
+        total = 0
         for ref, start, end in doc.note_ranges(2, 3, ftn_start) + doc.note_ranges(46, 47, edn_start):
-            self.note_at[ref] = (start, min(end, len(doc.text)))
+            end = min(end, len(doc.text))
+            total += max(0, end - start)
+            if total > 2 * len(doc.text):  # notes do not share text
+                raise doc.ole.damaged()
+            self.note_at[ref] = (start, end)
         self.read_range(0, main_end, self.blocks, main=True)
         self.end_table()
 
@@ -636,6 +660,8 @@ class Builder:
         out = []
         for cp in range(start, stop):
             ch = doc.text[cp]
+            if not cp % 1000:
+                fb2_cancel.check()
             props = doc.chars_at(cp, style_chars)
             if ch == "\x13":
                 self.fields.append(["instr", [], None])
@@ -848,7 +874,7 @@ class Builder:
                 for td in tr:
                     left, right = getattr(td, "left", None), getattr(td, "right", None)
                     if left is not None and right is not None:
-                        span = max(1, sum(1 for edge in grid if left < edge <= right))
+                        span = max(1, bisect_right(grid, right) - bisect_right(grid, left))
                         if span > 1:
                             td.set("colspan", str(span))
                         else:
@@ -986,6 +1012,8 @@ def doc_book(src, version="", labels=None, data=None):
         raise DocumentError(f"{src} has no text to convert.")
     pictures.other += builder.other_pictures
     warnings = []
+    if "Macros" in doc.ole.folders:  # where Word keeps them; they are never read or run
+        warnings.append(MACROS_MESSAGE)
     if builder.floating:
         warnings.append(f"{builder.floating} picture(s) or drawing(s) float beside the text in the Word "
                         f"document, so they were left out.")

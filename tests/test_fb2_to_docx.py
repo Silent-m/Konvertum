@@ -453,7 +453,8 @@ def test_russian_window_texts(monkeypatch):
                 texts.add(arg.value)
     texts |= {"All", "Never", "Each chapter", "Chapters and level-2 headings", "Headings of levels 1 to 3",
               "Same base name as the input file", "Author folder, then the title", "Author - Title",
-              "Series folder, then number and title", "war_and_peace.fb2 becomes war_and_peace.docx",
+              "Series folder, then number and title", "my_book.fb2 becomes my_book.docx", "Smith John\\My book.docx",
+              "Smith John - My book.docx", "My series\\1 My book.docx",
               "Font:", "Font size:", "Margins:", "Paper size:", "Standard (Calibri, headings Cambria)",
               "Narrow (1.5 cm)", "Normal (2 cm)", "Wide (2.5 cm)", "Very wide (3 cm)", "A4 (21 × 29.7 cm)",
               "A5 (14.8 × 21 cm)", "B5 (17.6 × 25 cm)", "US Letter (21.6 × 27.9 cm)",

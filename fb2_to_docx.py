@@ -48,13 +48,14 @@ from docx.shared import Cm, Inches, RGBColor
 from docx.text.paragraph import Paragraph
 
 import fb2_cancel
+from fb2_update import outside_environment
 import fb2_encoding
 from fb2_cancel import Cancelled  # noqa: F401 (the window takes it from here)
 from fb2_lang import XML_LANG, passages
 from zip_limits import TooManyElements, check_elements, check_tree, open_zip
 
-__version__ = "0.22.0"
-__date__ = "2026-12-21"  # the release date of this version, shown in the About window and by --version
+__version__ = "0.23.1"
+__date__ = "2026-12-22"  # the release date of this version, shown in the About window and by --version
 MONTHS = ("January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
           "November", "December")
 
@@ -64,6 +65,7 @@ def release_date(months=MONTHS):
     year, month, day = (int(part) for part in __date__.split("-"))
     return f"{day} {months[month - 1]} {year}"
 FORMATS = ("docx", "odt", "rtf", "pdf", "epub", "txt", "html", "md")
+WORD_SUFFIXES = (".docx", ".docm")  # .docm: a Word file with macros, which are left out
 # What an EPUB book can become: an FB2 book (the first choice) or the formats an FB2 book can become.
 EPUB_FORMATS = ("fb2", "docx", "odt", "rtf", "pdf", "txt", "html", "md")
 KINDLE_FORMATS = ("fb2", "docx", "odt", "rtf", "pdf", "epub", "txt", "html", "md")
@@ -496,13 +498,13 @@ class Converter:
         # bookmark, and the link leads to it, as links between chapters do in EPUB books and web pages.
         here = {el.get("id") for body in self.bodies[:1 if footnotes else None] for el in body.iter()
                 if el.get("id") and el.get("id") not in self.notes}
-        targets = []
+        targets = {}  # in the order of the links; a dict, so that a book with many links is read quickly
         for body in self.bodies:
             for a in body.iter():
                 href = get_href(a) if local(a.tag) == "a" else None
                 if href and (a.get("type") != "note" or not footnotes) and href in here and href not in targets \
                         and (get_href_raw(a) or "").startswith("#"):
-                    targets.append(href)
+                    targets[href] = None
         self.anchors = {target: f"_Fb2Link_{n}" for n, target in enumerate(targets, 1)}
         self.links = dict(self.anchors)  # link target: bookmark name; anchors keeps those not yet placed
         self.waiting_anchors = []  # bookmarks for the next paragraph of the book
@@ -951,10 +953,12 @@ class Converter:
                     fmt = frozenset({"bold"}) if local(cell_el.tag) == "th" else frozenset()
                     self.add_runs(cell.paragraphs[0], cell_el, fmt)
             return
+        cells = table._cells  # looked up once: python-docx goes through the whole table for each table.cell()
         for cell_el, r, c, rowspan, colspan in places:  # joined cells, as colspan and rowspan ask
-            cell = table.cell(r, c)
+            fb2_cancel.check()
+            cell = cells[r * cols + c]
             if rowspan > 1 or colspan > 1:
-                cell = cell.merge(table.cell(r + rowspan - 1, c + colspan - 1))
+                cell = cell.merge(cells[(r + rowspan - 1) * cols + c + colspan - 1])
             fmt = frozenset({"bold"}) if local(cell_el.tag) == "th" else frozenset()
             self.add_runs(cell.paragraphs[0], cell_el, fmt)
 
@@ -1290,6 +1294,7 @@ def read_fb2(path):
 
 
 XML_DECLARATION = re.compile(rb"^\s*<\?xml[^>]*?encoding\s*=\s*[\"']([A-Za-z0-9._-]+)[\"'][^>]*\?>")
+MAX_DECLARATION = 1000  # bytes at the start of the file where the declaration is looked for
 ENTITY = re.compile(r"&(#[0-9]+;|#[xX][0-9a-fA-F]+;|[A-Za-z][A-Za-z0-9]*;)?")
 CONTROL_CHARS = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f]")
 XML_ENTITIES = {"amp", "lt", "gt", "quot", "apos"}
@@ -1302,14 +1307,14 @@ def repair_xml(raw):
     &nbsp; and invisible control characters. Structural errors (unclosed tags) are not fixed.
     """
     fixes = []
-    match = XML_DECLARATION.match(raw)
+    match = XML_DECLARATION.match(raw, 0, MAX_DECLARATION)
     declared = match.group(1).decode("ascii") if match else None
     text = None
     for encoding in [declared, "utf-8", "guess"]:
         if encoding == "guess":
             from html_to_fb2 import guess_encoding  # Russian or Western European letters
             encoding = guess_encoding(raw)
-        if not encoding:
+        if not encoding or not fb2_encoding.is_for_books(encoding):
             continue
         try:
             text = raw.decode(encoding)
@@ -1335,7 +1340,8 @@ def repair_xml(raw):
             counts["amp"] += 1
             return "&amp;"
         if name.startswith("#"):
-            code = int(name[2:-1], 16) if name[1] in "xX" else int(name[1:-1])
+            digits = name[2:-1] if name[1] in "xX" else name[1:-1]
+            code = 0 if len(digits) > 20 else int(digits, 16 if name[1] in "xX" else 10)  # 0: no character
             if code in (9, 10, 13) or 0x20 <= code <= 0xD7FF or 0xE000 <= code <= 0xFFFD or 0x10000 <= code <= 0x10FFFF:
                 return m.group(0)
             counts["control"] += 1  # the code of a character that XML forbids, such as &#0;
@@ -1374,7 +1380,7 @@ def parse_fb2(raw, report=None):
     if ENTITY_DECLARATION.search(raw):
         raise ET.ParseError(ENTITIES_REFUSED)
     fixes = []
-    match = XML_DECLARATION.match(raw)
+    match = XML_DECLARATION.match(raw, 0, MAX_DECLARATION)
     if fb2_encoding.chosen():
         return chosen_encoding_fb2(raw, match, report)
     if match and saved_as_utf8(raw, match.group(1).decode("ascii")):
@@ -1458,6 +1464,7 @@ def flatten_cells(root):
             block = next((el for el in cell.iter() if el is not cell and local(el.tag) in CELL_BLOCKS), None)
             if block is None:
                 break
+            fb2_cancel.check()
             unwrap(cell, block)
             changed = True
         if changed:  # no space at the very start or end of the cell
@@ -1615,7 +1622,7 @@ def unwrap(top, el):
 
 def is_word(src):
     """True for a Word file, which is read into an FB2 book."""
-    return Path(src).suffix.lower() == ".docx"
+    return Path(src).suffix.lower() in WORD_SUFFIXES
 
 
 def is_epub(src):
@@ -1722,7 +1729,7 @@ def default_output(src, fmt=None):
     src = Path(src)
     fmt = output_format(src, fmt)
     return src.with_name(re.sub(r"(\.fb2|\.epub|\.mobi|\.prc|\.azw3?|\.html?|\.xhtml|\.md|\.markdown|\.txt|\.rtf|\.cbz|\.odt)?"
-                                r"(\.zip)?$|\.docx?$", "", src.name,
+                                r"(\.zip)?$|\.doc[xm]?$", "", src.name,
                                 count=1, flags=re.I)
                          + "." + fmt)
 
@@ -2063,20 +2070,23 @@ def leftover_notes(folder):
     return notes
 
 
-def is_junction(path):
-    """True for a Windows directory junction (a kind of link); Python 3.12 and newer can tell."""
-    check = getattr(os.path, "isjunction", None)
-    return bool(check and check(path))
+LINK_TAGS = (0xA0000003, 0xA000000C)  # Windows reparse tags of a junction (mount point) and of a symbolic link
 
 
 def is_link(path):
-    """True for a link of any kind (on Windows also a junction or another reparse point)."""
+    """True for a link to another place: a symbolic link, or on Windows also a junction, which every
+    Python version can tell here (os.path.isjunction exists only from Python 3.12). Other marks of the
+    same kind, such as those of OneDrive files kept only online, do not make a file a link."""
     try:
         info = os.lstat(path)
     except OSError:
         return False
-    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0)
-                                              & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0))
+    if stat.S_ISLNK(info.st_mode):
+        return True
+    if not getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400):
+        return False
+    tag = getattr(info, "st_reparse_tag", None)
+    return tag is None or tag in LINK_TAGS
 
 
 def put_in_place(part, out, part_files):
@@ -2091,7 +2101,7 @@ def put_in_place(part, out, part_files):
     old = part.with_name("earlier_files")
     try:
         if part_files.is_dir():
-            if target.is_symlink() or is_junction(target) or (target.exists() and not target.is_dir()):
+            if is_link(target) or (target.exists() and not target.is_dir()):
                 raise ConversionError(f"{target} is not an ordinary folder (it may be a link to another "
                                       f"place), so the pictures were not put there.")
             target.mkdir(exist_ok=True)
@@ -2157,6 +2167,9 @@ def copy_over(part, out):
     except PermissionError:
         raise ConversionError(f"{out} is open in another program (for example Word). Close it there and "
                               f"convert again.") from None
+    if os.stat(out).st_nlink > 1:  # the same file under another name too (a hard link), maybe the book itself
+        raise ConversionError(f"{out} is the same file as another one on the disk (a hard link) and could not be "
+                              f"replaced, so the result was not saved.")
     backup = part.with_name(f"earlier{out.suffix}")  # in the result's own temporary folder
     shutil.copyfile(out, backup)  # should this fail, out is still untouched
     try:
@@ -2286,16 +2299,8 @@ def write_result(src, out, options, report, root, final=None):
             f"-env:UserInstallation={(Path(tmp) / 'profile').as_uri()}",  # works even if LibreOffice is open
             "--headless", "--convert-to", fmt, "--outdir", tmp, str(tmp_docx),
         ]
-        env = os.environ.copy()
-        if getattr(sys, "frozen", False) and "LD_LIBRARY_PATH" in env:
-            # A PyInstaller build on Linux points this at its own libraries, which can crash LibreOffice.
-            orig = env.pop("LD_LIBRARY_PATH_ORIG", None)
-            if orig:
-                env["LD_LIBRARY_PATH"] = orig
-            else:
-                del env["LD_LIBRARY_PATH"]
         try:
-            result = run_stoppable(cmd, env, timeout=300)
+            result = run_stoppable(cmd, outside_environment(), timeout=300)
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise ConversionError(f"LibreOffice failed: {exc}") from exc
         produced = Path(tmp) / f"book.{fmt}"
@@ -2321,7 +2326,7 @@ MAX_NAME_PART = 100
 
 
 # Every kind of file the program reads, for searching folders when every kind is asked for.
-READABLE_SUFFIXES = BOOK_SUFFIXES + (".docx", ".epub") + KINDLE_SUFFIXES + tuple(DOCUMENT_KINDS)
+READABLE_SUFFIXES = BOOK_SUFFIXES + WORD_SUFFIXES + (".epub",) + KINDLE_SUFFIXES + tuple(DOCUMENT_KINDS)
 TEMPORARY_NAME = re.compile(r"^~\$|^~[0-9a-f]{8}\.part\.")  # Word's lock files, unfinished results of 0.18.0
 
 
@@ -2425,6 +2430,7 @@ def plan_batch(books, out_dir, fmt, pattern="{file}", input_encoding=""):
 
 def plan_of(books, out_dir, fmt, pattern):
     plan = []
+    next_number = {}  # name of a result -> the number to try next, when many books have the same name
     # The books themselves are never written over, even if a result would get the same name.
     taken = {str(Path(book).resolve()).lower() for book in books}
     for src in map(Path, books):
@@ -2443,10 +2449,12 @@ def plan_of(books, out_dir, fmt, pattern):
             plan.append((src, None, exc))
             continue
         out = base / rel.with_name(rel.name + "." + fmt_here)
-        n = 2
+        same = str(out).lower()
+        n = next_number.get(same, 2)
         while str(out).lower() in taken or str(out.resolve()).lower() in taken:
             out = base / rel.with_name(f"{rel.name} ({n}).{fmt_here}")
             n += 1
+        next_number[same] = n
         taken.add(str(out).lower())
         taken.add(str(out.resolve()).lower())
         plan.append((src, out, None))
@@ -2504,7 +2512,7 @@ def main():
                "or folders, and optionally -o FOLDER and --names PATTERN.")
     ap.add_argument("--version", action="version", version=f"Konvertum {__version__} ({release_date()})")
     ap.add_argument("input", nargs="+",
-                    help="input .fb2 or .fb2.zip file(s) or folder(s), Word (.docx) file(s), .epub book(s), "
+                    help="input .fb2 or .fb2.zip file(s) or folder(s), Word (.docx, .docm) file(s), .epub book(s), "
                          "Kindle book(s) (.mobi, .prc, .azw, .azw3), ODT (.odt) files, web pages (.html, .htm), "
                          "Markdown (.md), plain text (.txt), RTF (.rtf) or comic book (.cbz) files; "
                          "for one book, an output file may follow, whose extension (.docx, .odt, .rtf, .pdf, .epub, "

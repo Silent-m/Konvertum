@@ -74,6 +74,20 @@ def looks_like_utf8(text):
     return not rare
 
 
+# Encodings that no book uses but that a file could name to do harm: decoding punycode takes time that grows
+# with the square of the text, and the others write "<" in ways that would hide the number of tags.
+NOT_FOR_BOOKS = {"punycode", "idna", "utf-7", "unicode-escape", "raw-unicode-escape", "undefined"}
+
+
+def is_for_books(name):
+    """True if name is an encoding of text that a file may ask for."""
+    try:
+        info = codecs.lookup(name)
+    except (LookupError, ValueError):
+        return False
+    return info.name.replace("_", "-") not in NOT_FOR_BOOKS
+
+
 def decode(raw, codec):
     """(text, number of characters that could not be read and became the sign U+FFFD)."""
     text = raw.decode(codec, errors="replace")

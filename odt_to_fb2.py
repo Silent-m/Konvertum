@@ -16,8 +16,10 @@ from pathlib import Path
 from lxml import etree
 from lxml import html as lxml_html
 
+import fb2_cancel
+
 from html_to_fb2 import EPUB_NS, MAX_PICTURE_SIZE, DocumentError, Pictures, looks_like_names, page_book, split_names, tidy
-from zip_limits import OFFICE_MARKS, ZipTooLarge, check_elements, open_zip
+from zip_limits import OFFICE_MARKS, ElementBudget, ZipTooLarge, check_elements, is_number, open_zip
 
 MAX_PART_SIZE = 256 * 1024 * 1024  # content.xml, styles.xml or one picture, unpacked
 MAX_TOTAL_SIZE = 1024 * 1024 * 1024  # everything in the file, unpacked
@@ -45,6 +47,8 @@ SKIPPED = {"table-of-content", "alphabetical-index", "illustration-index", "tabl
            "annotation-end", "change", "change-start", "change-end", "toc-mark", "alphabetical-index-mark",
            "page-number", "page-count", "forms", "dde-connection-decls", "note-citation"}
 MAX_DEPTH = 200
+MAX_STYLE_CHAIN = 50  # styles based on each other that are followed for one paragraph
+MAX_SPACES = 100_000  # spaces written as a number (text:c) in one file, all together
 
 
 def q(ns, name):
@@ -53,7 +57,8 @@ def q(ns, name):
 
 def decode_name(name):
     """A style name as LibreOffice writes it ("Heading_20_1") as people see it ("Heading 1")."""
-    return re.sub(r"_([0-9a-fA-F]{1,6})_", lambda m: chr(int(m.group(1), 16)), name or "")
+    return re.sub(r"_([0-9a-fA-F]{1,6})_", lambda m: chr(int(m.group(1), 16)) if int(m.group(1), 16) < 0x110000 else m.group(),
+                  name or "")
 
 
 class Style:
@@ -65,9 +70,11 @@ class Style:
 
 
 class Reader:
-    def __init__(self, zf, pictures):
+    def __init__(self, zf, pictures, budget):
         self.zf = zf
         self.pictures = pictures
+        self.budget = budget  # an ElementBudget, charged for what is made
+        self.spaces = 0  # spaces written as a number so far
         self.styles = {}  # (family, name) -> Style
         self.list_styles = {}  # name -> {level: True for numbers, False for bullets}
         self.notes = []  # (number, [paragraph elements])
@@ -97,7 +104,7 @@ class Reader:
                     if text is not None:
                         weight = text.get(q(FO, "font-weight"))
                         if weight:
-                            style.props["b"] = weight == "bold" or weight.isdigit() and int(weight) >= 600
+                            style.props["b"] = weight == "bold" or is_number(weight) and int(weight) >= 600
                         slant = text.get(q(FO, "font-style"))
                         if slant:
                             style.props["i"] = slant in ("italic", "oblique")
@@ -138,7 +145,7 @@ class Reader:
     def prop(self, family, name, key):
         """A property of a style, from the style itself or the styles it is based on."""
         seen = set()
-        while name and (family, name) not in seen:
+        while name and (family, name) not in seen and len(seen) < MAX_STYLE_CHAIN:
             seen.add((family, name))
             style = self.styles.get((family, name))
             if style is None:
@@ -151,7 +158,7 @@ class Reader:
     def names(self, family, name):
         """The names people see of a style and the styles it is based on, nearest first."""
         out, seen = [], set()
-        while name and (family, name) not in seen:
+        while name and (family, name) not in seen and len(seen) < MAX_STYLE_CHAIN:
             seen.add((family, name))
             style = self.styles.get((family, name))
             out.append(style.name if style else decode_name(name))
@@ -184,7 +191,7 @@ class Reader:
             if QUOTE_STYLE.search(n):
                 return ("quote",)
         outline = self.prop("paragraph", name, "outline")
-        if outline and str(outline).isdigit() and 1 <= int(outline) <= 10:
+        if is_number(str(outline or "")) and 1 <= int(outline) <= 10:
             return ("h", min(int(outline), 6))
         return ("p",)
 
@@ -220,12 +227,16 @@ class Reader:
             self.depth -= 1
 
     def inline_child(self, child, dst, formats):
+        fb2_cancel.check()
+        self.budget.spend()  # a row that the file repeats is read again each time, so what is made is counted
         tag = child.tag
         if tag == q(TEXT, "s"):
             try:
                 n = max(1, min(int(child.get(q(TEXT, "c"), "1")), 1000))
             except ValueError:
                 n = 1
+            n = min(n, max(1, MAX_SPACES - self.spaces))
+            self.spaces += n
             self.add_text(dst, " " * n)
         elif tag == q(TEXT, "tab"):
             self.add_text(dst, " ")
@@ -348,6 +359,7 @@ class Reader:
 
     # ---------- blocks ----------
     def paragraph(self, el):
+        self.budget.spend()
         kind = self.kind(el)
         name = el.get(q(TEXT, "style-name"))
         tag = {"h": f"h{kind[1]}" if kind[0] == "h" else "p", "title": "h1"}.get(kind[0], "p")
@@ -546,6 +558,8 @@ class Reader:
             except ValueError:
                 repeat = 1
             for _ in range(repeat):
+                fb2_cancel.check()
+                self.budget.spend(1 + len(row))
                 tr = lxml_html.Element("tr")
                 for cell in row:
                     if cell.tag != q(TABLE, "table-cell"):
@@ -553,7 +567,7 @@ class Reader:
                     td = lxml_html.Element("td")
                     for key, attr in (("number-columns-spanned", "colspan"), ("number-rows-spanned", "rowspan")):
                         value = cell.get(q(TABLE, key))
-                        if value and value.isdigit() and int(value) > 1:
+                        if is_number(value) and int(value) > 1:
                             td.set(attr, str(min(int(value), 63)))
                     content = []
                     self.nested_blocks(cell, content, in_note=True)
@@ -706,7 +720,7 @@ def odt_book(src, version="", labels=None, data=None):
         if content is None:
             raise DocumentError(f"{src} is not a valid ODT file: it has no text part.")
         pictures = Pictures()
-        reader = Reader(zf, pictures)
+        reader = Reader(zf, pictures, ElementBudget(src))
         if styles is not None:
             reader.read_styles(styles)
         reader.read_styles(content)

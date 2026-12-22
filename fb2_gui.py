@@ -9,6 +9,7 @@ import sys
 import threading
 import tkinter as tk
 import webbrowser
+from datetime import date
 from pathlib import Path
 from tkinter import filedialog, scrolledtext, ttk
 
@@ -114,10 +115,10 @@ NAME_CHOICES = {  # how the results are named when many books are converted at o
     "Series folder, then number and title": r"{series}\{number} {title}",
 }
 NAME_EXAMPLES = {
-    "Same base name as the input file": "war_and_peace.fb2 becomes war_and_peace.docx",
-    "Author folder, then the title": "Толстой Лев\\Война и мир.docx",
-    "Author - Title": "Толстой Лев - Война и мир.docx",
-    "Series folder, then number and title": "Эпопея\\1 Война и мир.docx",
+    "Same base name as the input file": "my_book.fb2 becomes my_book.docx",
+    "Author folder, then the title": "Smith John\\My book.docx",
+    "Author - Title": "Smith John - My book.docx",
+    "Series folder, then number and title": "My series\\1 My book.docx",
 }
 
 
@@ -131,6 +132,10 @@ REMEMBERED = {
     "epub_maker": EPUB_CHOICES, "epub_spacing": SPACING_CHOICES, "pdf_maker": EPUB_CHOICES,
     "rtf_maker": EPUB_CHOICES, "folder_kinds": FOLDER_CHOICES, "names": NAME_CHOICES,
 }
+
+
+SHOWN_FORMATS = FORMATS + ("fb2",)  # in the order of the buttons of the main window
+MIN_SHOWN = 2  # so that every file has a format it can become: a book cannot become its own format
 
 
 def saved_choice(saved, name, default):
@@ -147,6 +152,13 @@ def saved_choice(saved, name, default):
 def resource(name):
     """Path to a bundled file: next to this script, or unpacked by PyInstaller."""
     return Path(getattr(sys, "_MEIPASS", Path(__file__).parent)) / name
+
+
+def logo_name(today=None):
+    """The ISM logo for the day: the globe wears a Santa Claus hat from 25 December to 7 January."""
+    today = today or date.today()
+    festive = (today.month == 12 and today.day >= 25) or (today.month == 1 and today.day <= 7)
+    return "ism_logo_santa.png" if festive else "ism_logo.png"
 
 
 def center(win, parent):
@@ -213,6 +225,8 @@ class App:
         self.rtf_maker = tk.StringVar(value=next(iter(EPUB_CHOICES)))
         # Not remembered: an encoding chosen for one odd file must not apply to the files of next month.
         self.input_encoding = tk.StringVar(value=next(iter(INPUT_ENCODING_CHOICES)))
+        # The format buttons shown in the main window: all of them unless some are unticked in Settings.
+        self.shown = {fmt: tk.BooleanVar(value=True) for fmt in SHOWN_FORMATS}
         self.restore_settings(saved.get("settings"))
         self.status = tk.StringVar(value="")  # progress and results; empty until something happens
         self.sources = []  # files or folders chosen with the buttons
@@ -237,11 +251,19 @@ class App:
             var = getattr(self, name)
             var.set(saved_choice(saved, name, var.get()))
             var.trace_add("write", lambda *_: self.save_choices())
+        shown = saved.get("formats")
+        if isinstance(shown, list) and len({f for f in shown if f in self.shown}) >= MIN_SHOWN:
+            for fmt, var in self.shown.items():
+                var.set(fmt in shown)
+        for var in self.shown.values():
+            var.trace_add("write", lambda *_: self.shown_changed())
 
     def usual_settings(self):
         """Put every Settings choice back to how the program starts the first time."""
         for name, value in self.usual.items():
             getattr(self, name).set(value)
+        for var in self.shown.values():
+            var.set(True)
         self.input_encoding.set(next(iter(INPUT_ENCODING_CHOICES)))
         self.settings_tab = self.settings_window.tabs.index("current")
         self.settings_window.destroy()
@@ -253,7 +275,20 @@ class App:
         for name, choices in REMEMBERED.items():
             value = getattr(self, name).get()
             values[name] = bool(value) if choices is None else choices[value]
+        values["formats"] = [fmt for fmt, var in self.shown.items() if var.get()]
         fb2_i18n.save_settings(settings=values)
+
+    def shown_changed(self):
+        """A format was ticked or unticked in Settings: at least MIN_SHOWN stay, the rest is remembered
+        and the main window shows only the ticked formats."""
+        ticked = [fmt for fmt, var in self.shown.items() if var.get()]
+        if len(ticked) < MIN_SHOWN:
+            for fmt, var in self.shown.items():  # the format just unticked comes back
+                if not var.get() and fmt not in ticked:
+                    var.set(True)
+                    return
+        self.save_choices()
+        self.update_mode()
 
     def build(self):
         """Create the menus and the main window's contents in the chosen language."""
@@ -290,8 +325,7 @@ class App:
         for fmt in FORMATS + ("fb2",):  # FB2 can be chosen for every file that is not an FB2 book
             button = ttk.Radiobutton(formats, text=fmt.upper(), value=fmt, variable=self.fmt,
                                      command=self.format_changed)
-            button.pack(side="left", padx=(0, 10))
-            self.format_buttons.append((fmt, button))
+            self.format_buttons.append((fmt, button))  # shown by update_mode
 
         self.out_label = ttk.Label(frame, text=tr("Output file:"))
         self.out_label.grid(row=3, column=0, sticky="w")
@@ -356,11 +390,13 @@ class App:
         link.pack(anchor="w", pady=(10, 0))
         link.bind("<Button-1>", lambda event: webbrowser.open(PROJECT_URL))
 
-        try:
-            win.logo = sized(tk.PhotoImage(file=str(resource("ism_logo.png"))))  # kept so it is not garbage-collected
+        for name in (logo_name(), "ism_logo.png"):
+            try:
+                win.logo = sized(tk.PhotoImage(file=str(resource(name))))  # kept so it is not garbage-collected
+            except tk.TclError:
+                continue  # logo not generated yet
             ttk.Label(maker, image=win.logo).pack(pady=(10, 10))
-        except tk.TclError:
-            pass  # logo not generated yet
+            break
         ttk.Label(maker, text="International Stupid Machines").pack()
         ttk.Label(maker, text=tr("All the rights belong to their owners")).pack(pady=(8, 0))
 
@@ -498,6 +534,14 @@ class App:
         language.current(codes.index(fb2_i18n.language))
         language.bind("<<ComboboxSelected>>", lambda event: self.set_language(codes[language.current()]))
         language.grid(row=0, column=1, sticky="w", padx=5, pady=3)
+        ttk.Label(window, text=tr("Formats shown:")).grid(row=1, column=0, sticky="w")
+        ticks = ttk.Frame(window)
+        ticks.grid(row=1, column=1, sticky="w", padx=5, pady=3)
+        for fmt, var in self.shown.items():
+            ttk.Checkbutton(ticks, text=fmt.upper(), variable=var, takefocus=False).pack(side="left", padx=(0, 6))
+        ttk.Label(window, text=tr("Untick the formats you never use to hide them in the main window. At least two "
+                                  "stay."), foreground="gray", wraplength=px(520), justify="left").grid(
+            row=2, column=0, columnspan=2, sticky="w")
 
         ttk.Label(frame, text=tr("These settings apply to the next conversion and are remembered, except the "
                                  "encoding of text files."),
@@ -577,9 +621,16 @@ class App:
         self.out_label.config(text=tr("Output folder:") if batch else tr("Output file:"))
         self.out_button.config(text=tr("Choose…") if batch else tr("Save as…"))
         allowed = self.allowed_formats()
-        if self.fmt.get() not in allowed:
-            self.fmt.set(self.book_fmt if self.book_fmt in allowed else allowed[0])
+        visible = [fmt for fmt, _ in self.format_buttons if self.shown[fmt].get()]
+        if not any(fmt in allowed for fmt in visible):  # cannot happen with two formats shown; just in case
+            visible = [fmt for fmt, _ in self.format_buttons]
+        usable = [fmt for fmt in allowed if fmt in visible]
+        if self.fmt.get() not in usable:
+            self.fmt.set(self.book_fmt if self.book_fmt in usable else usable[0])
         for fmt, button in self.format_buttons:
+            button.pack_forget()
+            if fmt in visible:
+                button.pack(side="left", padx=(0, 10))
             button.state(["!disabled"] if fmt in allowed else ["disabled"])
 
     def set_sources(self, sources):
@@ -606,10 +657,10 @@ class App:
         paths = filedialog.askopenfilenames(
             title=tr("Choose one or more books or documents"), parent=self.root, initialdir=self.start_dir(self.input_dir),
             filetypes=[(tr("All books and documents"),
-                        "*.fb2 *.zip *.docx *.doc *.odt *.epub *.mobi *.prc *.azw *.azw3 *.html *.htm *.xhtml *.md "
+                        "*.fb2 *.zip *.docx *.docm *.doc *.odt *.epub *.mobi *.prc *.azw *.azw3 *.html *.htm *.xhtml *.md "
                         "*.markdown *.txt *.rtf *.cbz"),
                        (tr("FictionBook files"), "*.fb2 *.zip"),
-                       (tr("Word files"), "*.docx *.doc"),
+                       (tr("Word files"), "*.docx *.docm *.doc"),
                        (tr("ODT files"), "*.odt"),
                        (tr("EPUB books"), "*.epub"),
                        (tr("Kindle books"), "*.mobi *.prc *.azw *.azw3"),
@@ -921,6 +972,49 @@ def sharp_on_windows():
             pass
 
 
+def tick_box(size, border, fill, tick=None, gap=0):
+    """A tick box picture: a square with a border of one point, and a tick in it if a colour is given;
+    gap pixels on its right are left empty (see-through), as space before the label."""
+    image = tk.PhotoImage(width=size + gap, height=size)
+    line = max(1, round(size / 13))
+    image.put(border, to=(0, 0, size, size))
+    image.put(fill, to=(line, line, size - line, size - line))
+    if tick:
+        width = max(2, round(size / 7))
+        points = [(round(size * 0.22), round(size * 0.50)), (round(size * 0.42), round(size * 0.70)),
+                  (round(size * 0.78), round(size * 0.28))]
+        for (x0, y0), (x1, y1) in zip(points, points[1:]):
+            steps = max(abs(x1 - x0), abs(y1 - y0))
+            for k in range(steps + 1):
+                x, y = x0 + (x1 - x0) * k // steps, y0 + (y1 - y0) * k // steps
+                image.put(tick, to=(x, y - width // 2, x + 1, y - width // 2 + width))
+    return image
+
+
+def white_tick_boxes(root):
+    """Tick boxes drawn by the program itself, white with a dark tick, so that they look the same on
+    every computer: Windows with Python 3.14 (Tk 9) draws them grey."""
+    size, gap = px(13), px(5)
+    images = {
+        "normal": tick_box(size, "#333333", "#ffffff", gap=gap),
+        "hot": tick_box(size, "#0067c0", "#ffffff", gap=gap),
+        "selected": tick_box(size, "#333333", "#ffffff", "#000000", gap),
+        "selected hot": tick_box(size, "#0067c0", "#ffffff", "#000000", gap),
+        "disabled": tick_box(size, "#a0a0a0", "#f0f0f0", gap=gap),
+        "selected disabled": tick_box(size, "#a0a0a0", "#f0f0f0", "#a0a0a0", gap),
+    }
+    root.tick_images = images  # kept so they are not garbage-collected
+    style = ttk.Style(root)
+    style.element_create("White.indicator", "image", images["normal"],
+                         ("disabled", "selected", images["selected disabled"]), ("disabled", images["disabled"]),
+                         ("active", "selected", images["selected hot"]), ("selected", images["selected"]),
+                         ("active", images["hot"]), sticky="")
+    style.layout("TCheckbutton", [("Checkbutton.padding", {"sticky": "nswe", "children": [
+        ("White.indicator", {"side": "left", "sticky": ""}),
+        ("Checkbutton.focus", {"side": "left", "sticky": "w", "children": [
+            ("Checkbutton.label", {"sticky": "nswe"})]})]})])
+
+
 def main():
     global SCALE
     sharp_on_windows()
@@ -938,6 +1032,10 @@ def main():
             root.iconphoto(True, root.icon)
         except tk.TclError:
             pass  # icons not generated yet
+    try:
+        white_tick_boxes(root)
+    except tk.TclError:
+        pass  # the usual tick boxes of the system stay
     fb2_i18n.load_language()
     App(root)
     root.mainloop()

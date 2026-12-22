@@ -21,7 +21,7 @@ ZIP64_LOCATOR = b"PK\x06\x07"
 ZIP64_END_RECORD = b"PK\x06\x06"
 MAX_RATIO = 200  # unpacked size over packed size of one file inside: ordinary books stay far below
 RATIO_FROM = 1024 * 1024  # files smaller than this unpacked are never refused for their ratio
-MAX_ELEMENTS = 1_000_000  # elements (paragraphs, words in italics, ...) in one book: about 70 times "War and Peace"
+MAX_ELEMENTS = 1_000_000  # elements (paragraphs, words in italics, ...) in one book: about 70 times a long novel
 OFFICE_MARKS = 10  # markup signs per element of the book in Word and OpenDocument files, which describe each paragraph in detail
 
 
@@ -194,6 +194,12 @@ def check_tree(root, label):
     """Raise TooManyElements if the tree root, already read, has more than MAX_ELEMENTS elements."""
     if sum(1 for _ in root.iter()) > MAX_ELEMENTS:
         raise TooManyElements(too_many(label))
+
+
+def is_number(value):
+    """True if int(value) gives a number of ordinary size. str.isdigit() alone is not enough: it also accepts signs
+    such as "²", which int() refuses, and int() refuses thousands of digits."""
+    return bool(value) and value.isdecimal() and len(value) <= 9
 
 
 class ElementBudget:
