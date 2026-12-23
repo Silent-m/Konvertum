@@ -25,7 +25,7 @@ import fb2_math
 from zip_limits import TooManyElements, ZipTooLarge, check_attributes, check_elements, is_number, open_zip
 from office_math import from_text
 from docx_to_fb2 import (
-    FB, HREF, KEPT_PICTURES, NOTES_TITLES, XLINK, Book, Inline, fb, fix_section, local, strip_unused_ids)
+    FB, HREF, KEPT_PICTURES, NOTES_TITLES, XLINK, Book, Inline, fb, fix_section, has_content, local, strip_unused_ids)
 
 MAX_STYLES = 4 * 1024 * 1024  # bytes of the book's style sheets that are read, all together
 MAX_EPUB_SIZE = 512 * 1024 * 1024  # all files of the book together, unpacked
@@ -36,8 +36,13 @@ HEADINGS = {"h1": 1, "h2": 2, "h3": 3, "h4": 4, "h5": 5, "h6": 6}
 BLOCKS = {"p", "div", "section", "article", "main", "aside", "header", "footer", "nav", "blockquote",
           "ul", "ol", "li", "dl", "dt", "dd", "table", "figure", "figcaption", "pre", "hr", "address",
           "center", "body", "hgroup", "details", "summary", "form", "fieldset", "caption"} | set(HEADINGS)
+WRAPPERS = {"span", "font", "a", "b", "strong", "i", "em", "u", "big", "small", "s", "del", "ins"}  # see find_wrappers
+WRAPPED = set(HEADINGS) | {"table", "ul", "ol", "pre"}
 SKIPPED = {"script", "style", "head", "title", "meta", "link", "noscript", "template", "rt", "rp",
            "object", "embed", "iframe", "video", "audio", "math", "button", "input", "select", "textarea"}
+BOLD = ("bold", "bolder", "600", "700", "800", "900")  # values of font-weight
+OWN_LOOK = {"subtitle", "subheading", "subhead", "cite", "quote", "blockquote", "epigraph", "poem", "stanza", "verse",
+            "author", "signature", "text-author", "date", "sign"}  # classes of parts that have a look of their own
 MARK = "data-konvertum-mark"  # attribute: the place of a comment, in pages that the readers of ODT and RTF make
 ITEM = "data-konvertum-item"  # attribute: the place of a paragraph in a list, in pages of the same kind
 FONT_SIZES = {"1": 7.5, "2": 10, "3": 12, "4": 13.5, "5": 18, "6": 24, "7": 36}  # <font size="4">
@@ -76,6 +81,17 @@ def is_plain_html(data):
     start = data[:4096].lstrip(b"\xef\xbb\xbf \t\r\n")
     return (start[:5].lower() == b"<html" or start[:9].lower() == b"<!doctype") \
         and not start.startswith(b"<?xml") and b"http://www.w3.org/1999/xhtml" not in start
+
+
+MAX_TITLE = 300  # characters of a paragraph that can be the title of a chapter
+
+
+def plain_title(out):
+    """Take the bold letters off the lines of a title that are bold as a whole: headings are bold by their look."""
+    for line in out.line_els:
+        if len(line) == 1 and local(line[0].tag) == "strong" and not (line.text or "").strip() \
+                and not (line[0].tail or "").strip():
+            etree.strip_tags(line, fb("strong"))
 
 
 class EpubError(Exception):
@@ -218,6 +234,10 @@ class Epub:
         self.note_numbers = {}  # note element -> number
         self.consumed = set()  # note elements, which are left out of the text
         self.pending_anchors = []
+        self.wrappers = set()  # see find_wrappers
+        self.around_blocks = set()  # the elements that wrap() has met
+        self.chapters = {}  # see find_chapters
+        self.block_styles = {}  # element -> what block_style() found
         self.in_note = False
 
     # ---------- reading the package ----------
@@ -613,6 +633,29 @@ class Epub:
             self.ids[key] = f"b{len(self.ids) + 1}"
         return self.ids[key]
 
+    def find_wrappers(self, pages):
+        """Note the inline elements, such as <span>, that hold headings, tables, lists or poems: they are read as
+        blocks, so that a heading in them stays a heading."""
+        for root in pages.values():
+            for el in root.iter():
+                name = tag(el)
+                if name in WRAPPED or name in BLOCKS and "poem" in roles(el.get("class")):
+                    self.wrap(el)
+
+    def wrap(self, el):
+        """Have the inline elements around el read as blocks."""
+        around = el.getparent()
+        while around is not None and around not in self.around_blocks:
+            if tag(around) == "a" and around.get("href") or tag(around) == "table":
+                break
+            self.around_blocks.add(around)
+            if tag(around) in WRAPPERS:
+                self.wrappers.add(around)
+            around = around.getparent()
+
+    def is_block(self, el):
+        return tag(el) in BLOCKS or el in self.wrappers
+
     def find_notes(self, pages):
         """Decide which links are note references, and which elements hold the notes."""
         by_id = {}
@@ -785,14 +828,7 @@ class Epub:
         if name == "pre":
             self.pre_lines(el, out, fmt)
             return
-        new = set(fmt)
-        cls = words(el.get("class"))
-        if name in ("b", "strong") or self.style(el, "font-weight") in ("bold", "bolder", "600", "700", "800", "900") \
-                or cls & {"bold", "strong"}:
-            new.add("strong")
-        if name in ("i", "em", "cite", "var", "dfn") or self.style(el, "font-style") in ("italic", "oblique") \
-                or cls & {"italic", "emphasis", "italics"}:
-            new.add("emphasis")
+        new = self.styled(el, fmt)
         if name in ("s", "strike", "del") or "line-through" in self.style(el, "text-decoration"):
             new.add("strikethrough")
         if name == "sup" or self.style(el, "vertical-align") == "super":
@@ -888,10 +924,46 @@ class Epub:
         if re.search(r"pt|px|cm|mm|in$", size) and 6 <= (extras.points(size) or 0) <= 72:
             self.base_size, self.found_size = extras.points(size), True
 
+    def styled(self, el, fmt):
+        """fmt with the bold and italic letters that el turns on or off for the text in it."""
+        cls = words(el.get("class"))
+        name = tag(el)
+        weight, slant = self.style(el, "font-weight"), self.style(el, "font-style")
+        fmt = set(fmt)
+        if name in ("b", "strong") or weight in BOLD or cls & {"bold", "strong"}:
+            fmt.add("strong")
+        elif weight in ("normal", "400"):
+            fmt.discard("strong")
+        if name in ("i", "em", "cite", "var", "dfn") or slant in ("italic", "oblique") \
+                or cls & {"italic", "emphasis", "italics"}:
+            fmt.add("emphasis")
+        elif slant == "normal":
+            fmt.discard("emphasis")
+        return fmt
+
+    def block_style(self, el):
+        """The bold and italic letters that el and what is around it on the page give all of its text. Those of a
+        quote, a subtitle and the like are left out: these have a look of their own in every format."""
+        if el in self.block_styles:
+            return self.block_styles[el]
+        chain = []
+        node = el
+        while node is not None and tag(node) not in ("body", "html", "") and node not in self.block_styles:
+            chain.append(node)
+            node = node.getparent()
+        fmt = self.block_styles.get(node, frozenset())
+        for node in reversed(chain):
+            cls = words(node.get("class"))
+            if not (roles(node.get("class")) or cls & OWN_LOOK or tag(node) in HEADINGS or tag(node) == "th"):
+                fmt = frozenset(self.styled(node, fmt))
+            self.block_styles[node] = fmt
+        return fmt
+
     def block_format(self, el):
         """The formats that the paragraph el and the blocks around it give all of its text."""
+        style = self.block_style(el)
         if not extras.wanted():
-            return frozenset()
+            return style
         chain = [el]
         if extras.look_wanted():
             while chain[-1].getparent() is not None and tag(chain[-1].getparent()) not in ("html", ""):
@@ -900,7 +972,7 @@ class Epub:
         for block in reversed(chain):
             look = self.text_look(block, fmt)
             fmt = {look} if look else set()
-        return frozenset(fmt)
+        return style | fmt
 
     def par_look(self, el, page):
         """The look of the paragraph el: its alignment, and how far it is set in."""
@@ -1021,9 +1093,10 @@ class Epub:
                 items.extend(self.paragraph_item(run, ctx, ""))
                 run = None
 
+        fmt = self.block_style(el)
         if (el.text or "").strip():
             run = self.new_inline()
-            run.text(self.clean(el.text))
+            run.text(self.clean(el.text), fmt)
         verses = self.verse_runs(el) if not ctx.get("cite") else {}
         for child in el:
             name = tag(child)
@@ -1035,17 +1108,17 @@ class Epub:
                 if poem is not None:
                     items.append(("poem", poem))
                 self.consumed.update(verses[child])
-            elif name in BLOCKS or name in ("img", "svg") and self.standalone(child):
+            elif self.is_block(child) or name in ("img", "svg") and self.standalone(child):
                 flush()
                 items += self.block(child, page, ctx)
             elif name and name not in SKIPPED:
                 if run is None:
                     run = self.new_inline()
-                self.inline_child(child, run, page, frozenset())
+                self.inline_child(child, run, page, fmt)
             if (child.tail or "").strip():
                 if run is None:
                     run = self.new_inline()
-                run.text(self.clean(child.tail))
+                run.text(self.clean(child.tail), fmt)
         flush()
         return items
 
@@ -1097,8 +1170,12 @@ class Epub:
 
     def block(self, el, page, ctx):
         name = tag(el)
+        if el in self.chapters:
+            return self.chapter(el, page)
         if el.get("id") and (page, el.get("id")) in self.targets:
             self.pending_anchors.append(self.fb2_id((page, el.get("id"))))
+        if el in self.wrappers:
+            return self.blocks(el, page, ctx)
         cls = words(el.get("class")) | words(attr(el, "type")) | roles(el.get("class"))
         if words(attr(el, "type")) & DAISY_POEMS:
             cls.add("poem")  # epub:type="z3998:poem" and the like, as Standard Ebooks and others mark poems
@@ -1150,14 +1227,14 @@ class Epub:
             if poem is not None:
                 return [("poem", poem, bool(ctx.get("cite")))]  # a poem in a quote stays in the quote
         if name in ("blockquote",) or cls & {"epigraph", "cite", "quote", "blockquote", "poem", "stanza", "verse"}:
-            if name in ("p",) and not any(tag(c) in BLOCKS for c in el):
+            if name in ("p",) and not any(self.is_block(c) for c in el):
                 out = self.new_inline()
                 self.inline(el, out, page, self.block_format(el))
                 return self.paragraph_item(out, {**ctx, "cite": True}, self.alignment(el))
             return self.blocks(el, page, {**ctx, "cite": True})
         if name in ("section", "article", "main", "body", "div", "aside", "header", "footer", "nav", "figure",
                     "li", "dd", "dt", "center", "address", "details", "summary", "hgroup", "fieldset", "form",
-                    "dl", "figcaption", "caption", "p") and any(tag(c) in BLOCKS or tag(c) == "svg" for c in el):
+                    "dl", "figcaption", "caption", "p") and any(self.is_block(c) or tag(c) == "svg" for c in el):
             if self.only_notes(el):
                 return []
             return self.blocks(el, page, ctx)
@@ -1178,10 +1255,42 @@ class Epub:
         given, are left out."""
         title, stanzas, authors, date = [], [], [], None
         loose = None
+        blocks = {c for c in el if tag(c) and self.is_block(c)}
+        single = isinstance(el, list)  # lines that a page gives one by one: what stands between them is not theirs
+        # Lines that stand in the block itself, each ended by <br/> or by a block. Without either, every inline
+        # element is a line of its own.
+        own_lines = not single and (bool((el.text or "").strip()) or any(
+            (c.tail or "").strip() or tag(c) == "br" for c in el))
+        run = None
+
+        def write():
+            """End the lines that stand in the block itself; an empty one begins a new stanza."""
+            nonlocal run, loose
+            if run is None:
+                return
+            self.finish(run)
+            if len(run.line_els) > 1 or has_content(run.line_els[0]):
+                loose = None
+            if not run.lines():
+                self.pending_anchors = run.anchors + self.pending_anchors
+            stanza = None
+            for line in list(run.line_els):
+                if not has_content(line):
+                    stanza = None
+                    continue
+                if stanza is None:
+                    stanza = etree.Element(fb("stanza"))
+                    stanzas.append(stanza)
+                line.tag = fb("v")
+                stanza.append(line)
+            run = None
 
         def lines_of(node):
             out = self.new_inline()
-            self.inline(node, out, page)
+            if self.is_block(node):
+                self.inline(node, out, page)
+            else:
+                self.inline_child(node, out, page, frozenset())  # with its own italics and the like
             self.finish(out)
             return out.lines()
 
@@ -1190,23 +1299,44 @@ class Epub:
                 line.tag = fb("v")
                 stanza.append(line)
 
+        at_end = set()  # what stands on the right after the last line: the author
+        for child in reversed(el):
+            if not single and (child.tail or "").strip() or "".join(child.itertext()).strip() and self.alignment(child) != "right":
+                break
+            at_end.add(child)
+        if own_lines:
+            run = self.new_inline()
+            run.text(self.clean(el.text))
+        before = None
         for child in el:
+            if own_lines and before is not None and (before.tail or "").strip():
+                run = run or self.new_inline()
+                run.text(self.clean(before.tail))
+            before = child
             name = tag(child)
             cls = words(child.get("class")) | roles(child.get("class"))
             if not name or name in SKIPPED or child in skip:
                 continue
+            marked = cls & {"poem-title", "title", "text-author", "author", "signature", "date"} or \
+                any("title" in c for c in cls)
+            if own_lines and child not in blocks and not marked:
+                run = run or self.new_inline()
+                self.inline_child(child, run, page, frozenset())
+                continue
+            write()
             if name in HEADINGS or cls & {"poem-title", "title"} or any("title" in c for c in cls):
                 title += lines_of(child)
                 loose = None
-            elif cls & {"text-author", "author", "signature"} or self.alignment(child) == "right":
+            elif cls & {"text-author", "author", "signature"} or self.alignment(child) == "right" and child in at_end:
                 authors += lines_of(child)
             elif cls & {"date"}:
                 date = " ".join("".join(child.itertext()).split())
             elif name in ("div", "section", "blockquote") or cls & {"stanza"}:
                 stanza = etree.Element(fb("stanza"))
-                for sub in child:
-                    if tag(sub) and tag(sub) not in SKIPPED:
-                        add_lines(stanza, sub)
+                if not (child.text or "").strip() and not any((sub.tail or "").strip() for sub in child):
+                    for sub in child:
+                        if tag(sub) and tag(sub) not in SKIPPED:
+                            add_lines(stanza, sub)
                 if not len(stanza):
                     add_lines(stanza, child)
                 if len(stanza):
@@ -1225,6 +1355,10 @@ class Epub:
                     loose = etree.Element(fb("stanza"))
                     stanzas.append(loose)
                 add_lines(loose, child)
+        if own_lines and before is not None and (before.tail or "").strip():
+            run = run or self.new_inline()
+            run.text(self.clean(before.tail))
+        write()
         stanzas = [s for s in stanzas if len(s)]
         if not stanzas:
             return None
@@ -1281,7 +1415,7 @@ class Epub:
             number += 1
             if li.get("id") and (page, li.get("id")) in self.targets:
                 self.pending_anchors.append(self.fb2_id((page, li.get("id"))))
-            if any(tag(c) in BLOCKS for c in li):
+            if any(self.is_block(c) for c in li):
                 sub = self.blocks(li, page, inside)
                 labelled = False
                 for block in sub:
@@ -1340,7 +1474,7 @@ class Epub:
                 if align in ("left", "right", "center"):
                     cell.set("align", align)
                 out = Inline(self, cell)
-                self.inline(td, out, page, look)
+                self.inline(td, out, page, look | self.block_style(td))
                 out.finish_cell()
                 rstrip_line(cell)
         drop_empty_rows(table)
@@ -1416,6 +1550,109 @@ class Epub:
             return None
         return pictures[0]
 
+    # ---------- chapters that only the table of contents names ----------
+    def find_chapters(self, pages, toc_titles):
+        """Find the paragraphs that the book's table of contents names as chapters, where the page itself has no
+        heading: {paragraph: (heading level, all paragraphs of the title)} in self.chapters. An entry that points to
+        the start of a page without headings goes to toc_titles, like one that points to the page as a whole."""
+        found, levels = [], {}
+        leaves, places, order = {}, {}, {}
+        for name, frag, title, depth in self.toc:
+            fb2_cancel.check()
+            if name not in pages or not title:
+                continue
+            if name not in leaves:
+                leaves[name], places[name], order[name] = self.leaves(pages[name])
+            target = self.by_id.get((name, frag)) if frag else pages[name]
+            if target is None:
+                continue
+            at = bisect_left(places[name], order[name].get(target, 0))
+            around = target
+            while around is not None and tag(around) not in BLOCKS:
+                around = around.getparent()
+            if at and leaves[name][at - 1] is around:  # a mark inside a paragraph
+                at -= 1
+            leaf = leaves[name][at] if at < len(leaves[name]) else None
+            if leaf is None:
+                continue
+            heading = next((HEADINGS[tag(a)] for a in (leaf, *leaf.iterancestors()) if tag(a) in HEADINGS), None)
+            if heading:
+                levels.setdefault(depth, []).append(heading)
+                continue
+            found.append((name, at, title, depth))
+        usual = {depth: max(set(those), key=those.count) for depth, those in levels.items()}
+
+        def level(depth):
+            """The heading level for an entry at this depth, in step with the headings that the pages have."""
+            if not usual:
+                return depth
+            near = min(usual, key=lambda d: (abs(d - depth), d))
+            return max(1, usual[near] + depth - near)
+
+        def letters(text):
+            return "".join(c for c in text.lower() if c.isalnum())
+        for name, at, title, depth in found:
+            wanted, text, parts = letters(title), "", []
+            for leaf in leaves[name][at:at + 4]:
+                if not self.may_be_title(leaf):
+                    break
+                parts.append(leaf)
+                text += letters("".join(leaf.itertext()))
+                if text == wanted or not wanted.startswith(text):
+                    break
+            if wanted and text == wanted:
+                if parts[0] not in self.chapters:
+                    self.chapters[parts[0]] = (level(depth), parts)
+                    for part in parts:
+                        self.wrap(part)
+            elif at == 0 and not levels:
+                toc_titles.setdefault(name, (title, depth))
+
+    @staticmethod
+    def leaves(root):
+        """(the paragraphs of the page root that have text, their places, {element: its place})."""
+        found, places, order = [], [], {}
+        parents = set()  # everything around a block
+        for el in root.iter():
+            around = el.getparent() if tag(el) in BLOCKS else None
+            while around is not None and around not in parents:
+                parents.add(around)
+                around = around.getparent()
+        for n, el in enumerate(root.iter()):
+            order[el] = n
+            if tag(el) in BLOCKS and el not in parents and "".join(el.itertext()).strip():
+                found.append(el)
+                places.append(n)
+        return found, places, order
+
+    def may_be_title(self, el):
+        """True if the paragraph el can become a heading: it is short, and in no table, list, quote or note."""
+        if tag(el) not in ("p", "div", "center") or self.lengths(el)[0] > MAX_TITLE:
+            return False
+        for around in (el, *el.iterancestors()):
+            if around in self.consumed or tag(around) in ("table", "ul", "ol", "dl", "blockquote") or \
+                    is_note_block(around) or roles(around.get("class")) & {"poem", "stanza", "v", "epigraph", "cite"}:
+                return False
+        return True
+
+    def chapter(self, el, page):
+        """The heading made from the paragraph el and those that go on with its title."""
+        level, parts = self.chapters[el]
+        out = self.new_inline()
+        out.heading = True
+        for n, part in enumerate(parts):
+            for inner in part.iter():
+                if isinstance(inner.tag, str) and inner.get("id") and (page, inner.get("id")) in self.targets \
+                        and (inner is part or tag(inner) in BLOCKS):
+                    out.anchors.append(self.fb2_id((page, inner.get("id"))))
+            if n:
+                out.line_break()
+            self.inline(part, out, page)
+        self.finish(out)
+        plain_title(out)
+        self.consumed.update(parts[1:])
+        return [("heading", level, out)]
+
     # ---------- the book ----------
     def build(self):
         info = self.details()
@@ -1437,12 +1674,14 @@ class Epub:
             except (KeyError, ValueError, etree.ParserError) as exc:
                 self.warnings.append(f'Page "{posixpath.basename(name)}" could not be read ({exc}), '
                                      f'so it was left out.')
+        self.find_wrappers(pages)
         self.find_notes(pages)
         self.read_base()
         toc_titles = {}
         for name, frag, title, depth in self.toc:
             if not frag and name not in toc_titles and title:
                 toc_titles[name] = (title, depth)
+        self.find_chapters(pages, toc_titles)
         headed = {name for name, root in pages.items() if any(tag(el) in HEADINGS for el in root.iter())}
 
         items = []
@@ -1477,7 +1716,9 @@ class Epub:
             if name not in headed and name in toc_titles and any(i[0] != "empty" for i in page_items):
                 title, depth = toc_titles[name]
                 first = next((n for n, i in enumerate(page_items) if i[0] != "empty"), None)
-                if page_items[first][0] in ("p", "subtitle") and \
+                if page_items[first][0] == "heading":
+                    pass  # made from the entry of the table of contents
+                elif page_items[first][0] in ("p", "subtitle") and \
                         " ".join(page_items[first][1].plain().split()) == title:
                     page_items[first] = ("heading", depth, page_items[first][1])  # the title, styled by hand
                 else:
@@ -1511,7 +1752,8 @@ class Epub:
         if items and items[0][0] == "heading":
             text = items[0][2].plain().lower()
             following = next((n for n, i in enumerate(items[1:], 1) if i[0] not in ("cite", "empty", "image")), None)
-            if title.lower() in text and following is not None and items[following][0] == "heading":
+            named = re.search(rf"(?<!\w){re.escape(title.lower())}(?!\w)", text)  # as whole words
+            if named and following is not None and items[following][0] == "heading":
                 body_title = items.pop(0)[2]
         if body_title is None and title_page is not None and title_page.has_text():
             body_title = title_page

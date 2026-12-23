@@ -692,6 +692,7 @@ class Builder:
         self.fields = []  # [kind, instruction characters, link, in a table of contents], link and the last with those around it
         self.other_pictures = 0
         self.floating = 0
+        self.lines = ()  # places of drawings that are only a line
         self.lang_counts = {}
         self.table = None  # rows of cells of paragraphs
         self.row = []
@@ -756,6 +757,7 @@ class Builder:
                          + (["font-variant: small-caps"] if props.get("small") else []))
 
     def run(self):
+        self.lines = drawn_lines(self.doc)
         doc = self.doc
         main_end = min(doc.ccp["text"], len(doc.text))
         ftn_start = doc.ccp["text"]
@@ -879,7 +881,8 @@ class Builder:
                     out.append(("img", name, self.picture_size(props.get("pic")), ""))
                 continue
             if ch == "\x08" and props.get("spec"):
-                self.floating += 1
+                if cp not in self.lines:
+                    self.floating += 1
                 continue
             if ch == "\x0b":
                 out.append(("br",))
@@ -927,6 +930,9 @@ class Builder:
             return None
         found = find_blip(data, offset + cb_header, offset + lcb)
         if found is None:
+            for shape in shapes(data, offset + cb_header, offset + lcb):
+                if shape.get(PSEUDO_INLINE, 0) & 0x10001 == 0x10001 or shape.get(GROUP_FLAGS, 0) & 0x8000800 == 0x8000800:
+                    return None  # it stands for a drawing in the text, counted there, or it is a dividing line
             self.other_pictures += 1
             return None
         return self.pictures.add(found, "picture")  # None for a format it cannot take, which it counts
@@ -1162,6 +1168,62 @@ def find_blip(data, start, end, depth=0):
             skip = 17 + (16 if inst in (0x46B, 0x6E1, 0x6E3, 0x6E5) else 0)
             return data[body + skip:i]
     return None
+
+
+# Properties of a drawn shape: its text, its picture, whether it stands in the line, and flags such as "dividing line".
+SHAPE_TEXT, SHAPE_PICTURE, PSEUDO_INLINE, GROUP_FLAGS = 0x80, 0x104, 0x53F, 0x3BF
+MAX_LINE = 90  # a shape without text or picture and no higher than this is a line (twentieths of a point)
+
+
+def shapes(data, start, end, depth=0):
+    """The properties of each shape in the OfficeArt records from start to end; "id" is its number."""
+    i = start
+    while i + 8 <= end and depth < 10:
+        ver_inst, rtype, length = struct.unpack_from("<HHI", data, i)
+        body, i = i + 8, i + 8 + length
+        if i > end:
+            break
+        if rtype == 0xF004:
+            found = {}
+            at = body
+            while at + 8 <= i:
+                inst, kind, size = struct.unpack_from("<HHI", data, at)
+                at += 8
+                if at + size > i:
+                    break
+                if kind == 0xF00A and size >= 4:
+                    found["id"] = struct.unpack_from("<I", data, at)[0]
+                elif kind in (0xF00B, 0xF121, 0xF122):
+                    for k in range(min(inst >> 4, size // 6)):
+                        name, value = struct.unpack_from("<HI", data, at + k * 6)
+                        found[name & 0x3FFF] = value
+                at += size
+            yield found
+        elif ver_inst & 0x0F == 0x0F:
+            yield from shapes(data, body, i, depth + 1)
+
+
+def drawn_lines(doc):
+    """The places in the text of the drawings that are only a horizontal line."""
+    places = doc.part(40)
+    count = max(0, (len(places) - 4) // 30)
+    thin = {}
+    for k in range(count):
+        number, left, top, right, bottom = struct.unpack_from("<I4i", places, (count + 1) * 4 + k * 26)
+        if 0 <= bottom - top <= MAX_LINE < right - left:
+            thin[number] = struct.unpack_from("<I", places, k * 4)[0]
+    art = doc.part(50)
+    if not thin or len(art) < 8:
+        return set()
+    found = set()
+    at = 8 + struct.unpack_from("<I", art, 4)[0]
+    while at + 9 <= len(art):  # one byte, then the drawings of the text or of the page headers
+        end = at + 9 + struct.unpack_from("<I", art, at + 5)[0]
+        for shape in shapes(art, at + 1, min(end, len(art))):
+            if shape.get("id") in thin and not shape.get(SHAPE_TEXT) and not shape.get(SHAPE_PICTURE):
+                found.add(thin[shape["id"]])
+        at = end
+    return found
 
 
 def doc_book(src, version="", labels=None, data=None):

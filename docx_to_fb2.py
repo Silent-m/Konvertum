@@ -791,21 +791,30 @@ class Book:
     def run(self, r, out):
         props = r.find(w("rPr"))
         fmt = {"strikethrough"} if self.struck else set()
-        if props is not None:
-            if on(props.find(w("b"))):
+        style = props.find(w("rStyle")) if props is not None else None
+        sid = style.get(w("val")) if style is not None else None
+        own = {local(prop.tag): prop for prop in props} if props is not None else {}
+        if sid or out.style_fmt or own:
+            named = self.of_style(sid, "rPr") if sid else {}
+
+            def shown(prop):
+                """True if the run has prop, from its own mark or else from its styles. Word turns such a mark off
+                again where the styles of the paragraph and of the letters both have it."""
+                return on(own[prop]) if prop in own else on(named.get(prop)) != (prop in out.style_fmt)
+            if shown("b"):
                 fmt.add("strong")
-            if on(props.find(w("i"))):
+            if shown("i"):
                 fmt.add("emphasis")
-            if on(props.find(w("strike"))) or on(props.find(w("dstrike"))):
+            if shown("strike") or shown("dstrike"):
                 fmt.add("strikethrough")
-            va = props.find(w("vertAlign"))
+            va = own.get("vertAlign", named.get("vertAlign", out.style_look.get("vertAlign")))
             if va is not None and va.get(w("val")) in ("superscript", "subscript"):
                 fmt.add("sup" if va.get(w("val")) == "superscript" else "sub")
+        if props is not None:
             fonts = props.find(w("rFonts"))
             if fonts is not None and MONOSPACE.search(fonts.get(w("ascii")) or fonts.get(w("hAnsi")) or ""):
                 fmt.add("code")
-            style = props.find(w("rStyle"))
-            name = self.styles.get(style.get(w("val")), "") if style is not None else ""
+            name = self.styles.get(sid, "")
             if name in ("strong",) or name.endswith(" strong"):
                 fmt.add("strong")
             if name in ("emphasis",) or name.endswith(" emphasis"):
@@ -954,6 +963,8 @@ class Book:
     def start_look(self, p, out, sid, prefix="", item=None, heading=False):
         """Give out the look of the paragraph p and write the bullet or number of a list item."""
         out.heading = heading
+        if not heading and not self.own_look(self.styles.get(sid, "")):
+            out.style_fmt = self.style_format(sid)
         if extras.wanted():
             out.style_look = self.of_style(sid or self.normal, "rPr")
             layout = self.layout(p)
@@ -961,6 +972,20 @@ class Book:
                 layout.get("left"), layout.get("first"))))
         if prefix:
             out.label(prefix, item)
+
+    @staticmethod
+    def own_look(name):
+        """True if paragraphs of the style called name become a part of the book with a look of its own."""
+        return name in ("title", "subtitle", "section subtitle", "verse", "verse quote", "poem title", "text author",
+                        "block text") or "quote" in name or "epigraph" in name
+
+    def style_format(self, sid):
+        """The marks, such as {"b", "i"}, that the paragraph style sid gives its text and ordinary text has not."""
+        if not sid or sid == self.normal:
+            return frozenset()
+        props, usual = self.of_style(sid, "rPr"), self.of_style(self.normal, "rPr")
+        return frozenset(prop for prop in ("b", "i", "strike", "dstrike")
+                         if on(props.get(prop)) and not on(usual.get(prop)))
 
     def cell_content(self, tc, out):
         """Write the paragraphs of the table cell tc, and the tables in it, into out."""
@@ -1460,6 +1485,7 @@ class Inline:
         self.look = ""  # the look of the paragraph (see book_extras)
         self.item = None  # its place in a list
         self.style_look = {}  # the look that the paragraph's style gives its text
+        self.style_fmt = frozenset()  # the bold and the like that it gives (see Book.style_format)
         self.heading = False
         self.in_formula = None
         self.in_list_cell = False

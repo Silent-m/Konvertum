@@ -58,7 +58,7 @@ from fb2_cancel import Cancelled  # noqa: F401 (the window takes it from here)
 from fb2_lang import XML_LANG, passages
 from zip_limits import TooManyElements, check_elements, check_tree, open_zip
 
-__version__ = "0.25.1"
+__version__ = "0.25.2"
 __date__ = "2026-12-23"  # the release date of this version, shown in the About window and by --version
 MONTHS = ("January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
           "November", "December")
@@ -1974,6 +1974,9 @@ def load_book(src, report=None):
             RuntimeError) as exc:  # RuntimeError: encrypted zip; zlib.error, EOFError: damaged zip
         raise ConversionError(f"Cannot read {src}: {read_problem(exc, src)}") from exc
     except (ET.ParseError, LookupError, ValueError) as exc:  # the last two: an encoding that cannot be read
+        kind = Path(src).suffix.lower()
+        if kind and kind not in (".fb2", ".zip", ".xml"):
+            raise ConversionError(f"{src} is a file of a kind that cannot be converted ({kind}).") from exc
         raise ConversionError(f"{src} is not a valid FB2 file: {exc}") from exc
 
 

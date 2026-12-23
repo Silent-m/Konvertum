@@ -413,6 +413,8 @@ ERRORS = [
     (r"(.+) is not a valid FB2 file: the file declares XML entities, which FB2 books never use; "
      r"refused for safety",
      r"\1 отклонён из соображений безопасности: в файле объявлены сущности XML, которых в книгах FB2 не бывает"),
+    (r"(.+) is a file of a kind that cannot be converted \((.+)\)\.",
+     r"\1 — файл такого вида (\2) конвертировать нельзя."),
     (r"(.+) is not a valid FB2 file: (.*)", r"\1 — повреждённый файл FB2: \2"),
     (r"(.+) is nested too deeply to convert\.", r"\1: слишком глубокая вложенность, конвертировать нельзя."),
     (r"(.+) has a paragraph with too many marks such as \* or \[ \(more than ([\d,]+)\), so it was refused for safety\.",

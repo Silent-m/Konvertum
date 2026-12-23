@@ -4,6 +4,16 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses [Semantic Versioning](https://semver.org/).
 
+## [0.25.2] - 2026-12-23
+
+### Fixed
+- EPUB: lines of verse that stand directly in a poem block are kept, and italics and bold that the style sheet sets for a whole paragraph too.
+- EPUB and Kindle: chapters that only the book's table of contents names become chapters, and headings inside other marks, such as the scenes of a play, stay headings. A heading is no longer taken for the title of a book with a very short title.
+- Kindle: old `.prc` books that hold a web page are read with their headings, italics and pictures. Verse that is only set in from the margin no longer comes out in italics.
+- Word files: italics, bold, strikethrough and raised or lowered letters that come from a style are kept.
+- Old Word files (`.doc`): dividing lines no longer cause a message about pictures left out.
+- For a kind of file that cannot be read, such as `.pdb`, the message says so.
+
 ## [0.25.1] - 2026-12-23
 
 ### Fixed

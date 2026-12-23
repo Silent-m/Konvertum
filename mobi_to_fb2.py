@@ -10,6 +10,7 @@ text books are read too. Copy-protected (DRM) books cannot be read.
 """
 import io
 import posixpath
+import html
 import re
 import struct
 import tempfile
@@ -46,6 +47,8 @@ PICTURE_TYPES = (  # (start of the file, extension, media type)
     (b"GIF89a", "gif", "image/gif"),
     (b"BM", "bmp", "image/bmp"),
 )
+OLD_PAGE = re.compile(rb"\s*(?:<!doctype\s+html|<html|<head|<body)[\s>]", re.I)
+OLD_DETAIL = re.compile(r"<dc:(title|creator|publisher)\b[^<>]*>([^<>]*)</dc:", re.I)
 LANGUAGES = {  # Windows language numbers that old Mobipocket books give instead of a language code
     0x01: "ar", 0x02: "bg", 0x03: "ca", 0x04: "zh", 0x05: "cs", 0x06: "da", 0x07: "de", 0x08: "el",
     0x09: "en", 0x0A: "es", 0x0B: "fi", 0x0C: "fr", 0x0D: "he", 0x0E: "hu", 0x0F: "is", 0x10: "it",
@@ -340,11 +343,34 @@ class Mobi:
         self.plain = data[60:68] == b"TEXtREAd"
         self.title = data[:32].split(b"\0")[0].decode("cp1252", "replace").replace("_", " ")
         self.header = self.first_header = self.read_header(0)
+        self.old_details = {}  # what the first Mobipocket books say about themselves in the text
+        if self.plain and self.is_page():
+            self.plain = False
+            self.header["first_image"] = self.header["text_records"] + 1  # the pictures come after the text
         if self.header["kf8"] is not None:  # a book with both kinds: the newer one keeps more
             try:
                 self.header = self.read_header(self.header["kf8"])
             except MobiError:
                 pass
+
+    def is_page(self):
+        """True for a book of the first Mobipocket programs, which is marked as plain text but holds a web page.
+        Its title, authors and publisher are noted."""
+        if self.header["compression"] == 17480 or not self.header["text_records"]:
+            return False
+        start = self.record(1)
+        try:
+            start = palmdoc_unpack(start) if self.header["compression"] == 2 else start
+        except MobiError:
+            return False
+        if not OLD_PAGE.match(start):
+            return False
+        text, _ = fb2_encoding.decode(start, "cp1252")
+        for name, value in OLD_DETAIL.findall(text):
+            value = " ".join(html.unescape(value).split())
+            if value:
+                self.old_details.setdefault(name.lower(), []).append(value[:MAX_HEADING])
+        return True
 
     def read_header(self, base):
         """The facts of record base (0, or the first record of the KF8 half of a book)."""
@@ -494,10 +520,11 @@ class Mobi:
         if cover == NO_INDEX + 1:
             cover = None
         language = (self.exth_text(524) or [self.header["language"]])[0]
+        old = self.old_details
         return {
-            "title": title,
-            "authors": self.exth_text(100),
-            "publisher": (self.exth_text(101) or [""])[0],
+            "title": old.get("title", [title])[0],
+            "authors": self.exth_text(100) or old.get("creator", []),
+            "publisher": (self.exth_text(101) or old.get("publisher", [""]))[0],
             "description": (self.exth_text(103) or [""])[0],
             "isbn": (self.exth_text(104) or [""])[0],
             "subjects": self.exth_text(105),
@@ -620,6 +647,7 @@ ANCHOR_ID = re.compile(r"^k\d+$")
 
 FONT_LEVELS = {"7": 1, "6": 1, "+4": 1, "+3": 1, "5": 2, "+2": 2, "4": 3, "+1": 3}
 MAX_HEADING = 200  # characters
+MOSTLY_QUOTES = 0.4  # the share of a book's text in <blockquote> above which the tag cannot mean a quote
 
 
 def font_level(el, p):
@@ -851,6 +879,26 @@ def anchors_of(name, piece, anchors):
             anchors[number] = (name, element.group(1), anchors[number][2])
 
 
+QUOTE_TAG = re.compile(r"<(/?)blockquote\b([^<>]*)>", re.I)
+
+
+def unindented(text):
+    """text (the HTML of a book) with its <blockquote> tags made into plain blocks, if much of the book stands in them:
+    old Kindle books use this tag to set lines in, such as those of a play in verse, and not only for quotes."""
+    inside = letters = depth = last = 0
+    for m in re.finditer(r"<[^<>]*>", text):
+        size = len(text[last:m.start()].strip())
+        letters += size
+        inside += size if depth else 0
+        last = m.end()
+        tag = QUOTE_TAG.fullmatch(m.group())
+        if tag:
+            depth = max(0, depth - 1) if tag.group(1) else depth + 1
+    if inside <= MOSTLY_QUOTES * (letters + len(text[last:].strip())):
+        return text
+    return QUOTE_TAG.sub(lambda m: f"<{m.group(1)}div{m.group(2)}>", text)
+
+
 def mobi6_pages(book, package, pictures):
     """Pages of the older Mobipocket kind of book (or a plain text book)."""
     h = book.header
@@ -881,8 +929,11 @@ def mobi6_pages(book, package, pictures):
         if number in pictures:
             return f'{m.group(1)}src="images/{number:05d}.{pictures[number][1]}"'
         return m.group(0)
+    text = re.sub(r"<img\b[^<>]*\brecindex\b[^<>]*>",
+                  lambda m: re.sub(r"""\ssrc\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)""", "", m.group(), flags=re.I), text, flags=re.I)
     text = re.sub(r"""(<img\b[^<>]*?)\b(?:hi|lo)?recindex\s*=\s*["']?0*(\d{1,9})["']?""", image, text, flags=re.I)
     text = re.sub(r"<mbp:(?!pagebreak)[^<>]*>|</mbp:[^<>]*>", "", text, flags=re.I)
+    text = unindented(text)
     top = {place for place, _, depth in toc if isinstance(place, int)}
     pieces = split_pages(text, sorted(top))
     anchors = {}
