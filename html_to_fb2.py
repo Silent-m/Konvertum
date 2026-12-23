@@ -33,6 +33,7 @@ XHTML = "http://www.w3.org/1999/xhtml"
 EPUB_NS = "http://www.idpf.org/2007/ops"
 MAX_DOCUMENT_SIZE = 256 * 1024 * 1024  # an HTML, Markdown, text or RTF file
 MAX_STYLES = 1024 * 1024  # characters of style sheets inside a web page
+MAX_LOOK = 50_000  # characters of one style or class attribute: each is searched again for every tag inside
 MAX_PICTURE_SIZE = 64 * 1024 * 1024  # one picture next to a web page or inside it
 MAX_PICTURES_TOTAL = 512 * 1024 * 1024
 NAME = re.compile(r"^[a-z][a-z0-9]*$")
@@ -412,10 +413,11 @@ TOO_DEEP = ("The page is nested more than 2,048 levels deep, which no reader of 
             "text after that point is missing.")
 
 
-def parse_html(text, notes=None, label="The page"):
-    """The HTML text, parsed leniently. Problems that lose text are added to the list notes, if given."""
+def parse_html(text, notes=None, label="The page", counter=None):
+    """The HTML text, parsed leniently. Problems that lose text are added to the list notes, if given. counter: see
+    check_attributes."""
     text = re.sub(r"^\s*<\?xml[^>]*\?>", "", text)  # lxml refuses a declaration in a str
-    check_attributes(text, label)
+    check_attributes(text, label, counter)
     parser = lxml_html.HTMLParser(remove_comments=True, remove_pis=True, huge_tree=True)
     try:
         root = lxml_html.document_fromstring(text or "<p></p>", parser=parser)
@@ -427,10 +429,20 @@ def parse_html(text, notes=None, label="The page"):
     return root
 
 
+def shorten_looks(root):
+    """Cut style and class attributes of a senseless length."""
+    for el in root.iter(etree.Element):
+        for name in ("style", "class"):
+            value = el.get(name)
+            if value and len(value) > MAX_LOOK:
+                el.set(name, value[:MAX_LOOK])
+
+
 def flatten_deep(root, limit=MAX_DEPTH):
     """Take away the tags nested more than limit levels deep, keeping their text and pictures in place:
     the reading and writing of a book go down level by level, and books are never that deep on purpose.
     Returns the number of tags taken away."""
+    shorten_looks(root)
     deep = {}  # depth -> {parent: None}, the parents of the tags to take away at that depth, in order
     count = 0
     stack = [(root, 0)]

@@ -284,7 +284,7 @@ def test_pdf_shows_them(source, tmp_path):
     report = []
     m.convert_file(source, tmp_path / "x.pdf", options=m.Options(text_look=True), report=report)
     assert (tmp_path / "x.pdf").stat().st_size > 5000
-    assert any("comment" in line for line in report) and any("formula" in line for line in report)
+    assert any("comment" in line for line in report) and not any("formula" in line for line in report)
 
 
 def test_fb2_file_cannot_bring_additions(tmp_path):

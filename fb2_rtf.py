@@ -613,7 +613,7 @@ class RtfWriter:
             return ""
         rid = blip.get(R + "embed")
         try:
-            data = self.part.related_parts[rid].blob
+            data = self.links_part.related_parts[rid].blob
         except KeyError:
             return ""
         size = png_size(data)

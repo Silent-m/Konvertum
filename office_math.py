@@ -396,6 +396,8 @@ def one(el):
         variant = el.get("mathvariant")
         script = variant if variant in SCRIPTS else None
         style = {"normal": "p", "bold": "b", "bold-italic": "bi"}.get(variant)
+        if name == "mo" and style is None and re.fullmatch(r"[^\W\d_]{2,}", text):  # lim, max
+            style = "p"
         if name == "mi" and style is None and script is None and len(re.sub("[\u0300-\u036f\u20d0-\u20ff′]", "", text)) > 1:
             style = "p"
         return run(text, style, script=script)

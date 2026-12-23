@@ -20,6 +20,7 @@ import fb2_cancel
 import fb2_changes
 import fb2_math
 import office_math
+import symbol_fonts
 from zip_limits import (
     MAX_ELEMENTS, OFFICE_MARKS, TooManyElements, ZipTooLarge, check_elements, check_ratio, check_zip, is_number, open_zip,
     too_many)
@@ -328,6 +329,7 @@ class Book:
             raise DocxError(f"{src} is not a valid Word file: {exc}") from exc
         self.src = src
         self.part = self.doc.part
+        self.unknown_signs = 0
         self.warnings = []  # a missing picture is named when the reader comes to it
         if has_macros(src):
             self.warnings.append(MACROS_MESSAGE)
@@ -515,7 +517,7 @@ class Book:
         if back is None and "shd" in found:
             back = extras.color("#" + found["shd"].get(w("fill"), ""))
         font, size = self.font_size(found)
-        return extras.text_look(under, extras.color("#" + fore), back, font if font != self.base[0] else None,
+        return extras.text_look(under, extras.color("#" + fore), back, font if font != self.base[0] and not symbol_fonts.is_one(font) else None,
                                 size if size != self.base[1] else None, on(found.get("smallCaps")))
 
     def font_size(self, props):
@@ -826,9 +828,12 @@ class Book:
         look = self.look(props, out)
         if look:
             fmt.add(look)
-        self.run_content(list(r), fmt, out)
+        fonts = props.find(w("rFonts")) if props is not None else None
+        name = fonts.get(w("ascii")) if fonts is not None and fonts.get(w("ascii")) == fonts.get(w("hAnsi")) else None
+        self.run_content(list(r), fmt, out, name if symbol_fonts.is_one(name) else None)
 
-    def run_content(self, children, fmt, out):
+    def run_content(self, children, fmt, out, signs=None):
+        """signs: the font of the text, if it is one with signs in the places of letters, such as Wingdings."""
         fb2_cancel.check()
         for child in children:
             tag = local(child.tag)
@@ -839,7 +844,9 @@ class Book:
             elif out.field_skip or out.in_instr:
                 continue
             elif child.tag == w("t") or child.tag == w("delText") and self.struck:
-                out.text(child.text or "", fmt)
+                out.text(symbol_fonts.text(signs, child.text or ""), fmt)
+            elif child.tag == w("sym"):  # Word's Insert Symbol
+                out.text(self.sign(child), fmt)
             elif tag in ("tab", "ptab"):
                 out.text(" ", fmt)
             elif tag in ("br", "cr"):
@@ -866,7 +873,19 @@ class Book:
                 if choice is None:
                     choice = child.find("{%s}Fallback" % MC)
                 if choice is not None:
-                    self.run_content(list(choice), fmt, out)
+                    self.run_content(list(choice), fmt, out, signs)
+
+    def sign(self, el):
+        """The character that Word's <w:sym> stands for."""
+        try:
+            code = int(el.get(w("char")) or "", 16)
+        except ValueError:
+            return ""
+        found = symbol_fonts.sign(el.get(w("font")), code)
+        if found is None:  # a font this program does not know: the character itself, or a mark that one is missing
+            found = chr(code) if 32 <= code < 0xD800 else "\ufffd"
+            self.unknown_signs += found == "\ufffd"
+        return found
 
     def note(self, kind, word_id):
         key = (kind, word_id)
@@ -1781,6 +1800,8 @@ def docx_book(src, version="", labels=None):
     except RecursionError as exc:
         raise DocxError(f"{src} is nested too deeply to convert.") from exc
     strip_unused_ids(root)
+    if book.unknown_signs:
+        book.warnings.append(f"{book.unknown_signs} sign(s) from a font with signs of its own are not known, so they show as \ufffd.")
     return root, book.warnings + comments_note(book.comments()) + fb2_math.formula_note(book.built_formulas)
 
 

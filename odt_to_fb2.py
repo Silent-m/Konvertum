@@ -20,6 +20,7 @@ from lxml import html as lxml_html
 import book_extras as extras
 import fb2_cancel
 import fb2_changes
+import symbol_fonts
 from epub_to_fb2 import ITEM, MARK
 
 from html_to_fb2 import EPUB_NS, MAX_PICTURE_SIZE, DocumentError, Pictures, looks_like_names, page_book, split_names, tidy
@@ -100,6 +101,7 @@ class Reader:
         self.ended_comments = set()  # names of the comments whose text has an end of its own
         self.comment_numbers = {}
         self.in_cell = False
+        self.boxes = []  # text boxes with lists or tables, waiting for the end of the paragraph they are in
 
     # ---------- styles ----------
     def read_styles(self, root):
@@ -138,6 +140,9 @@ class Reader:
                             style.props["pos"] = text_position(position)
                         if text.get(q(TEXT, "display")) == "none":
                             style.props["hidden"] = True
+                        font = (text.get(q(FO, "font-family")) or self.fonts.get(text.get(q(STYLE, "font-name")), "")).strip("'\" ")
+                        if symbol_fonts.is_one(font):
+                            style.props["signs"] = font
                         lang = text.get(q(FO, "language"))
                         if lang and lang not in ("zxx", "none"):
                             style.props["lang"] = lang.lower()
@@ -328,6 +333,8 @@ class Reader:
         pos = self.prop(family, name, "pos")
         if pos:
             out.add(pos)
+        if self.prop(family, name, "signs"):  # a font with signs in the places of letters
+            out.add(("signs", self.prop(family, name, "signs")))
         if self.prop(family, name, "hidden"):
             out.add("hidden")
         lang = self.prop(family, name, "lang")
@@ -342,11 +349,12 @@ class Reader:
         if self.depth > MAX_DEPTH:
             self.depth -= 1
             raise RecursionError
+        signs = next((entry[1] for entry in formats if isinstance(entry, tuple)), None)
         try:
-            self.add_text(dst, src.text)
+            self.add_text(dst, with_signs(src.text, signs))
             for child in src:
                 self.inline_child(child, dst, formats)
-                self.add_text(dst, child.tail)
+                self.add_text(dst, with_signs(child.tail, signs))
         finally:
             self.depth -= 1
 
@@ -375,6 +383,8 @@ class Reader:
             if look:
                 into.append(lxml_html.Element("span", style=look))
                 into = into[-1]
+            if any(isinstance(entry, tuple) for entry in own):
+                formats = {entry for entry in formats if not isinstance(entry, tuple)}
             self.inline(child, into, formats | own)
         elif tag == q(TEXT, "a"):
             href = child.get(q(XLINK, "href")) or ""
@@ -479,6 +489,8 @@ class Reader:
                 self.pictures.outside.append(posixpath.basename(href.replace("\\", "/")) or href)
             elif href:  # in the file, but in a format that cannot be converted
                 self.other_pictures += 1
+        elif box is not None and any(p.tag in (q(TEXT, "list"), q(TABLE, "table"), q(TEXT, "section")) for p in box):
+            self.boxes.append(box)  # after the paragraph, as no paragraph can hold a list or a table
         elif box is not None:  # a text box: its text, in the paragraph
             for p in box:
                 if p.tag in (q(TEXT, "p"), q(TEXT, "h")):
@@ -554,6 +566,13 @@ class Reader:
 
     def blocks(self, container, out, in_note=False, quote=None):
         """Read the paragraphs, headings, lists and tables in container into the list out."""
+        around, self.boxes = self.boxes, []
+        try:
+            self.read_blocks(container, out, in_note, quote)
+        finally:
+            self.boxes = around
+
+    def read_blocks(self, container, out, in_note, quote):
         poem = None  # the poem being read: [its <div class="poem">, the stanza, quoted, ended by its author]
         titles = []  # "Poem Title" paragraphs waiting for the lines of their poem
 
@@ -566,7 +585,18 @@ class Reader:
                 out.extend(titles)
                 titles.clear()
 
+        def put_boxes():
+            """The text boxes with lists and tables, after the paragraph that they are in."""
+            nonlocal poem, quote
+            if self.boxes:
+                boxes, self.boxes = self.boxes, []
+                flush_titles()
+                poem = quote = None
+                for box in boxes:
+                    self.nested_blocks(box, out, in_note)
+
         for el in container:
+            put_boxes()
             tag = el.tag
             if tag in (q(TEXT, "p"), q(TEXT, "h")):
                 kind, p = self.paragraph(el)
@@ -629,6 +659,7 @@ class Reader:
                 if text_or_picture(p):
                     out.append(p)
 
+        put_boxes()
         flush_titles()
 
     @staticmethod
@@ -810,7 +841,26 @@ class Reader:
                 aside.append(lxml_html.Element("p"))
                 aside[0].text = " "
             body.append(aside)
+        self.place_formulas(body)
         return body
+
+    @staticmethod
+    def place_formulas(body):
+        """LibreOffice says of every formula that it stands on a line of its own, also of one within a sentence."""
+        seen = {}
+        for math in body.iter("{%s}math" % MATHML):
+            around = next((el for el in math.iterancestors() if el.tag in ("p", "li", "td", "th") or HEADING.match(str(el.tag))), None)
+            if around is None:
+                continue
+            if around not in seen:
+                inside = sum(len("".join(m.itertext()).strip()) for m in around.iter(math.tag))
+                seen[around] = sum(1 for _ in around.iter(math.tag)) == 1 and \
+                    len("".join(around.itertext()).strip()) <= inside
+            if not seen[around] and math.get("display"):
+                math.set("display", "inline")
+
+
+HEADING = re.compile(r"^h[1-6]$")
 
 
 def text_position(value):
@@ -823,6 +873,14 @@ def text_position(value):
     except ValueError:
         return None
     return "sup" if shift > 0 else "sub" if shift < 0 else None
+
+
+def with_signs(text, font):
+    """text with the signs of a font such as Wingdings, which LibreOffice keeps as characters of its own, as Unicode
+    has them."""
+    if not text or not font:
+        return text
+    return "".join((symbol_fonts.sign(font, ord(c)) or c) if "\uf020" <= c <= "\uf0ff" else c for c in text)
 
 
 def bookmark_id(name):

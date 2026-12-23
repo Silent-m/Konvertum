@@ -27,7 +27,9 @@ import fb2_i18n  # noqa: E402
 import fb2_markdown  # noqa: E402
 import fb2_to_docx as m  # noqa: E402
 import mobi_to_fb2 as mobi  # noqa: E402
+import rtf_to_fb2  # noqa: E402
 import txt_to_fb2  # noqa: E402
+import zip_limits  # noqa: E402
 from test_fb2_to_docx import fb2  # noqa: E402
 from test_hostile_books import convert, epub  # noqa: E402
 from test_kindle import kindle_file  # noqa: E402
@@ -124,6 +126,8 @@ def test_style_sheets_are_read_up_to_a_limit(tmp_path, monkeypatch):
     book = epub('<p>a <span class="i">word</span> b</p>', ".i { font-style: italic }")
     assert "<emphasis>" in convert(tmp_path, "a.epub", book, "fb2").read_text(encoding="utf-8")
     monkeypatch.setattr(epub_to_fb2, "MAX_STYLES", 10)
+    read = epub_to_fb2.Epub.read
+    monkeypatch.setattr(epub_to_fb2.Epub, "read", lambda self, name: read(self, name) if name != "s.css" else pytest.fail("unpacked"))
     assert "<emphasis>" not in convert(tmp_path, "a.epub", book, "fb2").read_text(encoding="utf-8")
 
 
@@ -297,3 +301,77 @@ def test_rtf_note_inside_a_note(tmp_path):
     out = convert(tmp_path, "n.rtf", rb"{\rtf1 one{\footnote note{\footnote inner} rest} two\par three\par}")
     text = " ".join(out.read_text(encoding="utf-8-sig").split())
     assert "one[1] two three" in text and "[1] note inner rest" in text
+
+
+# ---------- tables and lists of a damaged or crafted file that ask for far more memory than the file has ----------
+def old_document(parts, text="a" * 100, word=b""):
+    doc = object.__new__(doc_to_fb2.Document)
+    doc.part = lambda index: parts.get(index, b"")
+    doc.text, doc.word, doc.ccp = text, word, {"text": 10, "ftn": 0, "hdd": 0, "mcr": 0, "atn": 90, "edn": 0}
+    doc.ole = SimpleNamespace(src="book.doc", damaged=lambda: doc_to_fb2.DocumentError("damaged"))
+    return doc
+
+
+def test_tables_of_old_word_documents_are_not_read_whole(monkeypatch):
+    many = doc_to_fb2.MAX_RUNS + 10
+    with pytest.raises(doc_to_fb2.TooManyElements):
+        old_document({12: bytes(8 * many + 4)}).read_bte(12, chp=True)
+    with pytest.raises(doc_to_fb2.TooManyElements):
+        old_document({2: bytes(6 * many + 4), 3: bytes(4 * many + 4)}).note_ranges(2, 3, 0)
+    count = 100_000
+    texts = struct.pack("<5I", 0, 5, 10, 15, 20) + struct.pack("<I", 20) * count
+    monkeypatch.setattr(doc_to_fb2.extras, "MAX_COMMENTS", 4)
+    found = old_document({4: struct.pack(f"<{count + 1}I", *range(count + 1)) + bytes(30 * count), 5: texts}).comments()
+    assert found == {n: ("", 10 + 5 * n, 15 + 5 * n) for n in range(4)}
+
+
+def test_comments_that_share_their_text_are_refused():
+    count = 1000
+    refs = struct.pack(f"<{count + 1}I", *range(count + 1)) + bytes(30 * count)
+    texts = struct.pack("<2I", 0, 80) * (count // 2 + 1)
+    with pytest.raises(doc_to_fb2.DocumentError):
+        old_document({4: refs, 5: texts}).comments()
+
+
+def test_lines_are_not_looked_for_among_too_many_drawings(monkeypatch):
+    monkeypatch.setattr(doc_to_fb2, "shapes", lambda *args: pytest.fail("looked for"))
+    places = bytes(30 * (doc_to_fb2.MAX_NOTES + 1) + 4)
+    assert doc_to_fb2.drawn_lines(old_document({40: places, 50: bytes(100)})) == set()
+    assert doc_to_fb2.drawn_lines(old_document({40: bytes(34)})) == set()
+
+
+def test_endless_fields_and_line_breaks_of_old_word_documents_are_refused(monkeypatch):
+    monkeypatch.setattr(doc_to_fb2, "MAX_FIELDS", 100)
+    doc = old_document({}, "\x13" * 200)
+    doc.chars_at, doc.comments = lambda cp, style: {}, dict
+    with pytest.raises(doc_to_fb2.DocumentError):
+        doc_to_fb2.Builder(doc, None).segments(0, 200, {})
+    monkeypatch.setattr(doc_to_fb2, "MAX_ELEMENTS", 100)
+    doc.text = "\x0b" * 200
+    with pytest.raises(doc_to_fb2.TooManyElements):
+        doc_to_fb2.Builder(doc, None).segments(0, 200, {})
+
+
+def test_attributes_of_a_whole_page_are_limited(tmp_path, monkeypatch):
+    page = "<html><body>" + "<p class='a' id='b'>word</p>" * 60 + "</body></html>"
+    convert(tmp_path, "page.html", page.encode())
+    monkeypatch.setattr(zip_limits, "MAX_ALL_ATTRIBUTES", 100)
+    with pytest.raises(m.ConversionError, match="more than 100 attributes in its tags"):
+        convert(tmp_path, "page.html", page.encode())
+
+
+def test_very_long_style_attributes(tmp_path):
+    page = f'<html><body><div style="{";  " * 500_000}">' + "<p>word</p>" * 500 + "</div></body></html>"
+    start = time.monotonic()
+    convert(tmp_path, "page.html", page.encode())
+    assert time.monotonic() - start < 15
+
+
+def test_colours_and_lines_of_rtf_files_are_limited(tmp_path, monkeypatch):
+    monkeypatch.setattr(rtf_to_fb2, "MAX_PIECES", 100)
+    with pytest.raises(m.ConversionError, match="too many elements"):
+        convert(tmp_path, "a.rtf", rb"{\rtf1 x" + rb"\line" * 200 + rb"\par}")
+    reader = rtf_to_fb2.Reader(r"{\rtf1{\colortbl" + ";" * 200_000 + r"}x\par}", None)
+    reader.wanted = reader.looks = True
+    reader.run()
+    assert len(reader.colors) == rtf_to_fb2.MAX_ENTRIES

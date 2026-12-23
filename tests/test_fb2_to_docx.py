@@ -226,13 +226,17 @@ def test_cut_off_picture_is_partly_shown(tmp_path):
     assert len(report) == 1 and "cut off" in report[0]
 
 
-def test_picture_in_a_note_is_reported(tmp_path):
+def test_picture_in_a_note_is_kept(tmp_path):
     data = base64.b64encode(png(4, 4)).decode()
     body = '<section><p>x<a l:href="#n1" type="note">1</a></p></section>'
     notes = '<section id="n1"><p>See <image l:href="#pic"/></p></section>'
     extra = f'<binary id="pic" content-type="image/png">{data}</binary>'
-    _, report = convert_report(tmp_path, fb2(body, notes, extra=extra))
-    assert len(report) == 1 and "inside a note" in report[0]
+    doc, report = convert_report(tmp_path, fb2(body, notes, extra=extra))
+    assert not report
+    part = next(p for p in doc.part.package.iter_parts() if str(p.partname) == "/word/footnotes.xml")
+    assert b"<pic:pic" in part.blob and [rel.reltype.rsplit("/", 1)[1] for rel in part.rels.values()] == ["image"]
+    numbers = re.findall(r'<wp:docPr id="(\d+)"', doc.element.xml + part.blob.decode("utf-8"))
+    assert len(numbers) == len(set(numbers))
 
 
 def test_book_without_encoding_line_in_cp1251_is_read(tmp_path):

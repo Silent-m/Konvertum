@@ -584,7 +584,7 @@ class OdtWriter(RtfWriter):
             return ""
         rid = blip.get(R + "embed")
         try:
-            part = self.part.related_parts[rid]
+            part = self.links_part.related_parts[rid]
         except KeyError:
             return ""
         key = str(part.partname)

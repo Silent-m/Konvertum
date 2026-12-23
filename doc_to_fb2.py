@@ -14,6 +14,7 @@ Word 6 and Word 95 files and password-protected files cannot be read.
 The page is then built as for a web page and read in the same way (see html_to_fb2).
 """
 import io
+import itertools
 import re
 import struct
 import sys
@@ -26,15 +27,19 @@ from lxml import html as lxml_html
 import book_extras as extras
 import fb2_cancel
 import fb2_changes
+import symbol_fonts
 from docx_to_fb2 import MACROS_MESSAGE
 
 from html_to_fb2 import EPUB_NS, DocumentError, Pictures, looks_like_names, page_book, split_names, tidy
 from rtf_to_fb2 import LANGUAGES, Reader as RtfReader
-from zip_limits import ElementBudget, TooManyElements, too_many
+from zip_limits import MAX_ELEMENTS, ElementBudget, TooManyElements, too_many
 
 MAX_DOC_SIZE = 256 * 1024 * 1024
 FREE, END_OF_CHAIN = 0xFFFFFFFF, 0xFFFFFFFE
 MAX_RUNS = 1_000_000  # pieces of text, and stretches of one format; a long novel has some tens of thousands
+MAX_NOTES = 200_000  # notes, header stories, drawings or lists; a document has a few thousand at most
+MAX_FIELDS = 100_000  # fields inside each other
+MAX_INSTRUCTION = 20_000  # characters of a field's instruction (a link's address, say) that are kept
 MAX_DIRECTORY = 100_000  # entries in the folder list of an OLE file; a Word document has a few dozen
 OLE_SIGNATURE = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
 HEADING_STYLE = re.compile(r"^(?:heading|заголовок|überschrift|titre|título|titolo|nagłówek)\s*(\d)$", re.I)
@@ -220,6 +225,8 @@ def char_props(grpprl, base=None):
             props["pos"] = "sup" if shift > 0 else "sub" if shift < 0 else None
         elif sprm == 0x6A03 and len(op) == 4:
             props["pic"] = struct.unpack("<I", op)[0]
+        elif sprm == 0x6A09 and len(op) == 4:  # a sign put in with Insert Symbol: its font and its number there
+            props["sign"] = struct.unpack("<HH", op)
         elif sprm == 0x0806 and op:
             props["data"] = bool(op[0])
         elif sprm == 0x080A and op:
@@ -437,7 +444,7 @@ class Document:
         fc, lcb = self.fclcb[74]
         if lcb >= 4 and fc + lcb <= len(table):
             count = struct.unpack_from("<i", table, fc)[0]
-            for k in range(max(0, min(count, (lcb - 4) // 16))):
+            for k in range(max(0, min(count, (lcb - 4) // 16, MAX_NOTES))):
                 self.list_of[k + 1] = struct.unpack_from("<i", table, fc + 4 + 16 * k)[0]
 
     def fonts(self):
@@ -453,12 +460,13 @@ class Document:
     def head_stories(self):
         """[(kind, page, first character, end)] of the headers and footers of the first part that has any."""
         plc = self.part(11)
-        cps = struct.unpack_from(f"<{len(plc) // 4}I", plc)
         start = self.ccp["text"] + self.ccp["ftn"]
         dop, plcfsed = self.part(31), self.part(6)
         both = bool(dop) and bool(dop[0] & 1)  # even pages have their own
         sections = (len(plcfsed) - 4) // 16
-        for n in range(max(0, min(sections, (len(cps) - 7) // 6))):
+        for n in range(max(0, min(sections, (len(plc) // 4 - 7) // 6, MAX_NOTES))):
+            fb2_cancel.check()
+            cps = struct.unpack_from("<7I", plc, 4 * (6 + 6 * n))
             fc = struct.unpack_from("<I", plcfsed, 4 * (sections + 1) + 12 * n + 2)[0]
             first = False
             if fc + 2 <= len(self.word):
@@ -467,7 +475,7 @@ class Document:
             found = []
             for k, (kind, page) in enumerate((("header", "even"), ("header", "default"), ("footer", "even"),
                                               ("footer", "default"), ("header", "first"), ("footer", "first"))):
-                here, end = cps[6 + 6 * n + k], cps[7 + 6 * n + k]
+                here, end = cps[k], cps[k + 1]
                 if page == "even" and not both or page == "first" and not first:
                     continue
                 found.append((kind, page, start + here, min(start + end, len(self.text))))
@@ -482,12 +490,16 @@ class Document:
         texts = self.part(5)
         if n <= 0 or len(texts) < 4 * (n + 1):
             return {}
-        places, cps = struct.unpack_from(f"<{n}I", refs), struct.unpack_from(f"<{n + 1}I", texts)
+        count = min(n, extras.MAX_COMMENTS)
+        places, cps = struct.unpack_from(f"<{count}I", refs), struct.unpack_from(f"<{count + 1}I", texts)
         start = self.ccp["text"] + self.ccp["ftn"] + self.ccp["hdd"] + self.ccp["mcr"]
         owners = self.owners()
-        found = {}
-        for k in range(min(n, extras.MAX_COMMENTS)):
-            raw = refs[4 * (n + 1) + 30 * k:][:30]
+        found, total = {}, 0
+        for k in range(count):
+            raw = refs[4 * (n + 1) + 30 * k:4 * (n + 1) + 30 * (k + 1)]
+            total += max(0, min(start + cps[k + 1], len(self.text)) - start - cps[k])
+            if total > 2 * len(self.text):  # comments do not share text
+                raise self.ole.damaged()
             letters = min(struct.unpack_from("<H", raw)[0], 9)
             owner = struct.unpack_from("<H", raw, 20)[0]
             name = owners[owner] if owner < len(owners) else raw[2:2 + 2 * letters].decode("utf-16-le", "replace")
@@ -509,6 +521,8 @@ class Document:
         n = (len(plc) - 4) // 8
         if n <= 0:
             return []
+        if n > MAX_RUNS:
+            raise TooManyElements(too_many(self.ole.src))
         pages = struct.unpack_from(f"<{n}I", plc, 4 * (n + 1))
         runs = []
         for pn in dict.fromkeys(pn & 0x3FFFFF for pn in pages):  # each page once
@@ -639,9 +653,12 @@ class Document:
         m = len(texts) // 4 - 1
         if n <= 0 or m <= 0:
             return []
-        ref_cps = struct.unpack_from(f"<{n}I", refs)
-        txt_cps = struct.unpack_from(f"<{m + 1}I", texts)
-        return [(ref_cps[k], first_cp + txt_cps[k], first_cp + txt_cps[k + 1]) for k in range(min(n, m))]
+        count = min(n, m)
+        if count > MAX_NOTES:
+            raise TooManyElements(too_many(self.ole.src))
+        ref_cps = struct.unpack_from(f"<{count}I", refs)
+        txt_cps = struct.unpack_from(f"<{count + 1}I", texts)
+        return [(ref_cps[k], first_cp + txt_cps[k], first_cp + txt_cps[k + 1]) for k in range(count)]
 
     def metadata(self):
         """Title, authors, subject, keywords and comments from the SummaryInformation stream."""
@@ -700,6 +717,7 @@ class Builder:
         self.cell_fills = {}  # (row, cell) -> its background
         self.row_cells = []  # for each row of the table: its cells' edges and joins, or None
         self.counters = {}  # list id -> the numbers reached at each level
+        self.all_fonts = None  # read when a character asks for its font
         self.font_names = doc.fonts() if extras.look_wanted() else []
         self.comments = doc.comments() if extras.holds("comments") else {}  # place -> (author, start, end)
         self.look_counts = {}  # font and size as a style sheet says it -> letters
@@ -708,6 +726,7 @@ class Builder:
         """The paragraphs of a comment, a header or a footer as [(alignment, [pieces])] (see Extras.head)."""
         doc, lines, cp = self.doc, [], start
         while cp < end:
+            fb2_cancel.check()
             stop = self.paragraph_end(cp, end)
             pieces, instr, state = [], "", None
             for ch in doc.text[cp:stop + (doc.text[stop] not in "\r\x07\x0c")]:
@@ -723,11 +742,8 @@ class Builder:
                 elif state is None:
                     pieces.append("\t" if ch == "\t" else ch if ch >= " " else "")
             joined = []
-            for piece in pieces:
-                if isinstance(piece, str) and joined and isinstance(joined[-1], str):
-                    joined[-1] += piece
-                else:
-                    joined.append(piece)
+            for is_text, group in itertools.groupby(pieces, lambda piece: isinstance(piece, str)):
+                joined += ["".join(group)] if is_text else group
             lines.append((doc.paragraph_at(stop)[0].get("align") or "", joined))
             cp = stop + 1
         return lines
@@ -746,9 +762,15 @@ class Builder:
         lines = ["".join(p for p in pieces if isinstance(p, str)).strip() for _, pieces in self.plain_lines(start, end)]
         return self.pictures.extras.comment(author, "", lines)
 
+    def font(self, number):
+        if self.all_fonts is None:
+            self.all_fonts = self.doc.fonts()
+        return self.all_fonts[number] if number < len(self.all_fonts) else ""
+
     def look(self, props):
         """The look of a character as a style sheet says it."""
         name = extras.family(self.font_names[props.get("font", 0)]) if props.get("font", 0) < len(self.font_names) else None
+        name = None if symbol_fonts.is_one(name) else name
         base = "; ".join(([f"font-family: '{name}'"] if name else []) + [f"font-size: {props.get('size', 10):g}pt"])
         self.look_counts[base] = self.look_counts.get(base, 0) + 1
         back = props.get("marker") or props.get("back")
@@ -834,6 +856,8 @@ class Builder:
                 fb2_cancel.check()
             props = doc.chars_at(cp, style_chars)
             if ch == "\x13":
+                if len(self.fields) >= MAX_FIELDS:
+                    raise doc.ole.damaged()
                 around = self.fields[-1] if self.fields else (None, None, None, False)
                 self.fields.append(["instr", [], around[2], around[3]])
                 continue
@@ -852,7 +876,8 @@ class Builder:
                 self.fields.pop()
                 continue
             if self.fields and self.fields[-1][0] == "instr":
-                self.fields[-1][1].append(ch)
+                if len(self.fields[-1][1]) < MAX_INSTRUCTION:
+                    self.fields[-1][1].append(ch)
                 continue
             if self.fields and self.fields[-1][3]:
                 continue
@@ -884,8 +909,15 @@ class Builder:
                 if cp not in self.lines:
                     self.floating += 1
                 continue
+            if ch == "(" and props.get("spec") and props.get("sign"):
+                font, code = props["sign"]
+                ch = symbol_fonts.sign(self.font(font), code) or (chr(code) if 32 <= code < 0xD800 else "\ufffd")
+            elif "\uf020" <= ch <= "\uf0ff":
+                ch = symbol_fonts.sign(self.font(props.get("font", 0)), ord(ch)) or ch
             if ch == "\x0b":
                 out.append(("br",))
+                if len(out) > MAX_ELEMENTS:
+                    raise TooManyElements(too_many(doc.ole.src))
                 continue
             if ch == "\x1e":
                 ch = "\u2011"
@@ -896,10 +928,12 @@ class Builder:
             elif ch < " ":
                 continue
             if out and out[-1][0] == "text" and out[-1][2] == fmt and out[-1][3] == link:
-                out[-1] = ("text", out[-1][1] + ch, fmt, link)
+                out[-1][1].append(ch)
             else:
-                out.append(("text", ch, fmt, link))
-        return out
+                out.append(("text", [ch], fmt, link))
+            if len(out) > MAX_ELEMENTS:
+                raise TooManyElements(too_many(doc.ole.src))
+        return [("text", "".join(part[1]), *part[2:]) if part[0] == "text" else part for part in out]
 
     def note(self, ref):
         number = len(self.notes) + 1
@@ -986,6 +1020,8 @@ class Builder:
         target.append((kind, p))
 
     def end_cell(self):
+        if self.budget is not None:
+            self.budget.spend()
         self.row.append(self.cell)
         self.cell = []
 
@@ -1183,6 +1219,7 @@ def shapes(data, start, end, depth=0):
         body, i = i + 8, i + 8 + length
         if i > end:
             break
+        fb2_cancel.check()
         if rtype == 0xF004:
             found = {}
             at = body
@@ -1205,15 +1242,16 @@ def shapes(data, start, end, depth=0):
 
 def drawn_lines(doc):
     """The places in the text of the drawings that are only a horizontal line."""
-    places = doc.part(40)
+    places, art = doc.part(40), doc.part(50)
     count = max(0, (len(places) - 4) // 30)
+    if len(art) < 8 or count > MAX_NOTES:  # without this, lines count as drawings in the message about them
+        return set()
     thin = {}
     for k in range(count):
         number, left, top, right, bottom = struct.unpack_from("<I4i", places, (count + 1) * 4 + k * 26)
         if 0 <= bottom - top <= MAX_LINE < right - left:
             thin[number] = struct.unpack_from("<I", places, k * 4)[0]
-    art = doc.part(50)
-    if not thin or len(art) < 8:
+    if not thin:
         return set()
     found = set()
     at = 8 + struct.unpack_from("<I", art, 4)[0]

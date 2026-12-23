@@ -22,7 +22,7 @@ from lxml import etree
 import book_extras as extras
 import fb2_cancel
 import fb2_math
-from zip_limits import TooManyElements, ZipTooLarge, check_attributes, check_elements, is_number, open_zip
+from zip_limits import AttributeCount, TooManyElements, ZipTooLarge, check_attributes, check_elements, is_number, open_zip
 from office_math import from_text
 from docx_to_fb2 import (
     FB, HREF, KEPT_PICTURES, NOTES_TITLES, XLINK, Book, Inline, fb, fix_section, has_content, local, strip_unused_ids)
@@ -198,6 +198,7 @@ class Epub:
         self.lists = 0  # the lists met so far
         self.base_font, self.base_size, self.found_size = None, 11, False  # of ordinary text, in points
         self.marks = 0  # markup signs in the parts read so far, for check_elements
+        self.attributes = AttributeCount(src)  # of the pages read as web pages
         try:
             self.zip = open_zip(self.src if data is None else data, self.src)
             infos = self.zip.infolist()
@@ -294,7 +295,7 @@ class Epub:
         if is_plain_html(data):  # an old web page: unclosed tags, its encoding only in a <meta> tag
             from html_to_fb2 import decode_html, parse_html
             notes = []
-            root = parse_html(decode_html(data), notes, self.src)
+            root = parse_html(decode_html(data), notes, self.src, self.attributes)
             self.warnings += [f'Page "{posixpath.basename(name)}": {note}' for note in notes]
             return root
         for huge in (False, True):  # huge: deeper than 256 levels, or a paragraph over 10 MB (size checked above)
@@ -315,7 +316,7 @@ class Epub:
             pass
         if root is None or not any(tag(el) == "body" for el in root.iter()):
             from lxml import html
-            check_attributes(data, self.src)
+            check_attributes(data, self.src, self.attributes)
             root = html.fromstring(data)
         else:
             body = next((el for el in root if tag(el) == "body"), None)
@@ -531,10 +532,11 @@ class Epub:
             if media != "text/css" or name not in self.names:
                 continue
             try:
+                found = self.found(name)
+                if self.zip.getinfo(self.real.get(found, found)).file_size > room:  # before it is unpacked
+                    break  # the text is read all the same, without the looks given further on
                 data = self.read(name)
                 room -= len(data)
-                if room < 0:
-                    break  # the text is read all the same, without the looks given further on
                 text = data.decode("utf-8", "replace")
             except (KeyError, ZipTooLarge):
                 continue

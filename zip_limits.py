@@ -22,6 +22,7 @@ ZIP64_END_RECORD = b"PK\x06\x06"
 MAX_RATIO = 200  # unpacked size over packed size of one file inside: ordinary books stay far below
 RATIO_FROM = 1024 * 1024  # files smaller than this unpacked are never refused for their ratio
 MAX_ELEMENTS = 1_000_000  # elements (paragraphs, words in italics, ...) in one book: about 70 times a long novel
+MAX_ALL_ATTRIBUTES = 3 * MAX_ELEMENTS  # attributes of all tags of a web page together
 MAX_ATTRIBUTES = 1000  # attributes of one tag of a web page: real pages have a few dozen at most
 OFFICE_MARKS = 10  # markup signs per element of the book in Word and OpenDocument files, which describe each paragraph in detail
 
@@ -196,8 +197,13 @@ class AttributeCount:
 
     def __init__(self, label):
         self.label = label
+        self.found = 0
 
     def start(self, name, attributes):
+        self.found += len(attributes)
+        if self.found > MAX_ALL_ATTRIBUTES:
+            raise TooManyElements(f"{self.label} has more than {MAX_ALL_ATTRIBUTES:,} attributes in its tags, "
+                                  f"so it was refused for safety.")
         if len(attributes) > MAX_ATTRIBUTES:
             raise TooManyElements(f"{self.label} has a tag with more than {MAX_ATTRIBUTES:,} attributes, "
                                   f"so it was refused for safety.")
@@ -212,11 +218,12 @@ class AttributeCount:
         pass
 
 
-def check_attributes(page, label):
-    """Raise TooManyElements if a tag of the web page (text or bytes) has more than MAX_ATTRIBUTES attributes. The
-    time in which a page is built grows with the square of their number, and it cannot be cancelled."""
+def check_attributes(page, label, counter=None):
+    """Raise TooManyElements if a tag of the web page (text or bytes) has more than MAX_ATTRIBUTES attributes, or all
+    of them together more than MAX_ALL_ATTRIBUTES. counter: an AttributeCount that goes on through the pages of a book.
+    The time in which a page is built grows with the square of their number, and it cannot be cancelled."""
     from lxml import etree
-    parser = etree.HTMLParser(target=AttributeCount(label), huge_tree=True)
+    parser = etree.HTMLParser(target=counter or AttributeCount(label), huge_tree=True)
     try:
         etree.fromstring(page, parser)
     except (etree.ParserError, etree.XMLSyntaxError, ValueError):

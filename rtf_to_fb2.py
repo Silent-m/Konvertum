@@ -21,8 +21,9 @@ import book_extras as extras
 import fb2_cancel
 import fb2_changes
 import fb2_encoding
+import symbol_fonts
 from epub_to_fb2 import ITEM, MARK
-from zip_limits import ElementBudget
+from zip_limits import MAX_ELEMENTS, ElementBudget, TooManyElements, too_many
 from html_to_fb2 import (
     EPUB_NS, DocumentError, Pictures, looks_like_names, page_book, read_document, split_names, tidy)
 
@@ -34,14 +35,14 @@ SYMBOLS = {"emdash": "—", "endash": "–", "lquote": "‘", "rquote": "’", "
            "ltrmark": "", "rtlmark": "", "zwbo": "", "zwnbo": ""}
 SKIPPED = {"colortbl", "header", "footer", "headerl", "headerr", "headerf", "footerl", "footerr", "footerf",
            "ftnsep", "ftnsepc", "ftncn", "aftnsep", "aftnsepc", "aftncn", "xe", "tc", "rxe", "txe", "nonshppict",
-           "pn", "pntxta", "pntxtb", "shpinst", "objdata", "objclass", "themedata", "colorschememapping",
+           "pn", "pntxta", "pntxtb", "shprslt", "objdata", "objclass", "themedata", "colorschememapping",
            "latentstyles", "datastore", "listtable", "listoverridetable", "rsidtbl", "generator", "mmathPr",
            "xmlnstbl", "pgdsctbl", "revtbl", "filetbl", "userprops", "docvar", "annotation", "atnid",
            "atnauthor", "atrfstart", "atrfend", "bkmkend", "fldtype", "operator", "company", "category",
            "manager", "hlinkbase", "comment", "printim", "buptim", "revtim", "creatim", "version", "vern",
            "edmin", "nofpages", "nofwords", "nofchars", "nofcharsws", "id", "passwordhash", "pgptbl",
            "protusertbl", "wgrffmtfilter", "fchars", "lchars", "template", "nesttableprops", "listpicture",
-           "panose", "falt", "fname", "fontemb", "fontfile", "background", "shp", "do", "mhtmltag", "htmltag",
+           "panose", "falt", "fname", "fontemb", "fontfile", "background", "mhtmltag", "htmltag",
            "oldcprops", "oldpprops", "oldsprops", "oldtprops", "ud"}
 INFO_FIELDS = {"title", "author", "subject", "keywords", "doccomm"}
 LANGUAGES = {1049: "ru", 1058: "uk", 1059: "be", 1033: "en", 2057: "en", 1031: "de", 1036: "fr", 3082: "es",
@@ -57,6 +58,8 @@ TOC_STYLE = re.compile(r"^(?:toc\s*\d*|toc heading|оглавление\s*\d*|з
 QUOTE_STYLE = re.compile(r"quote|epigraph|цитата|эпиграф|zitat|citation", re.I)
 SUBTITLE_STYLE = re.compile(r"^(?:subtitle|подзаголовок|untertitel|sous-titre)$", re.I)
 MAX_CELLS = 1000  # cells of a table row that are described; Word allows 63
+MAX_ENTRIES = 100_000  # fonts, colours or styles in one file
+MAX_PIECES = 5_000_000  # pieces of text in one paragraph, some of them single letters
 MAX_GROUP_DEPTH = 300
 HEADS = {"header": ("header", "default"), "headerr": ("header", "default"), "headerl": ("header", "even"),
          "headerf": ("header", "first"), "footer": ("footer", "default"), "footerr": ("footer", "default"),
@@ -125,6 +128,8 @@ class Reader:
         self.row = None
         self.cell = None
         self.cells_def = []  # merge flags of the cells of the current row: (horizontal, vertical)
+        self.boxes = []  # paragraphs of text boxes, which follow the paragraph that they are anchored to
+        self.around = []  # what was being read when a text box began
         self.bytes = bytearray()  # \'hh bytes waiting to be decoded together
         self.skip_chars = 0
         self.other_pictures = 0
@@ -149,7 +154,7 @@ class Reader:
         return {"dest": "text", "skip": False, "b": False, "i": False, "u": False, "s": False, "sup": False,
                 "sub": False, "font": None, "uc": 1, "field": None, "discard": False, "link": None,
                 "star": False, "pict": None,
-                "deleted": False, "moved": False, "label": False, **NO_LOOK}
+                "deleted": False, "moved": False, "label": False, "list": False, "shape": None, "box": False, **NO_LOOK}
 
     @staticmethod
     def new_para():
@@ -211,11 +216,25 @@ class Reader:
     def raw_text(self, text):
         if self.state["skip"]:
             return
-        if not text.isascii():  # bytes written as they are, not as \'hh
+        font = self.signs_font()
+        if font:
+            text = symbol_fonts.text(font, text)
+        elif not text.isascii():  # bytes written as they are, not as \'hh
             text = self.decode(text.encode("latin-1"))
         self.add_text(text)
 
+    def signs_font(self):
+        """The name of the font of the text, if it is one with signs in the places of letters; or ""."""
+        state = self.state
+        if state["dest"] not in ("text", "footnote") or state["list"]:
+            return ""
+        name = self.font_names.get(state["font"] if state["font"] is not None else self.default_font, "").strip().rstrip(";")
+        return name if symbol_fonts.is_one(name) else ""
+
     def decode(self, raw):
+        font = self.signs_font()
+        if font:
+            return symbol_fonts.text(font, raw.decode("latin-1"))
         text, lost = fb2_encoding.decode(raw, self.font_codec())
         self.lost += lost
         return text
@@ -237,7 +256,9 @@ class Reader:
         dest = closing["dest"]
         if closing["skip"] and not self.state["skip"]:
             return
-        if dest == "footnote" and self.state["dest"] != "footnote":
+        if closing["box"] and self.state["dest"] == "shape":
+            self.end_box()
+        elif dest == "footnote" and self.state["dest"] != "footnote":
             self.end_paragraph()
             self.target = self.saved_target
             self.segments, self.para = self.saved_segments, self.saved_para
@@ -255,7 +276,8 @@ class Reader:
             style = self.style_now
             if style and style["kind"] == "s":
                 name = "".join(style["name"]).strip().rstrip(";").strip()
-                self.styles[style["num"]] = (name, style["outline"])
+                if len(self.styles) < MAX_ENTRIES:
+                    self.styles[style["num"]] = (name, style["outline"])
         elif dest == "bookmark" and self.state["dest"] != "bookmark":
             name = "".join(closing["bookmark"]).strip()
             if name and not self.state["discard"]:
@@ -277,7 +299,8 @@ class Reader:
                         code = 0x10000 + ((high - 0xD800) << 10) + (code - 0xDC00)
                     elif high is not None:
                         self.add_text("\ufffd")
-                    self.add_text(chr(code) if code < 0x110000 and not 0xD800 <= code < 0xE000 else "\ufffd")
+                    sign = symbol_fonts.sign(self.signs_font(), code)
+                    self.add_text(sign if sign else chr(code) if code < 0x110000 and not 0xD800 <= code < 0xE000 else "\ufffd")
             self.skip_chars = state["uc"]
             return
         if self.skip_chars:  # a control word standing in for a Unicode letter already read
@@ -290,6 +313,11 @@ class Reader:
         state["star"] = False
         if self.wanted and self.beyond(word, arg, dest):
             return
+        if word in ("shp", "do", "shpinst") or dest == "shape":
+            self.shape(word)
+            return
+        if word in ("listtext", "pntext"):
+            state["list"] = True
         if word == "annotation":
             self.pictures.comments += 1
         elif word.lower() == "momath":  # a formula made in Word
@@ -299,7 +327,7 @@ class Reader:
             return
         if dest == "fonttbl" or dest == "fonttbl-entry":
             if word == "f" and arg is not None:
-                self.font_now = arg
+                self.font_now = arg if len(self.fonts) + len(self.font_names) < 2 * MAX_ENTRIES else 0
                 state["dest"] = "fonttbl-entry"
             elif word == "fcharset" and arg is not None and self.font_now is not None:
                 codec = CHARSETS.get(arg)
@@ -422,6 +450,7 @@ class Reader:
             self.pending_flags = None
         elif word == "line":
             self.segments.append(("br",))
+            self.count_pieces()
         elif word in SYMBOLS:
             self.add_text(SYMBOLS[word])
         elif word in ("ls", "ilvl") and arg is not None:
@@ -464,6 +493,7 @@ class Reader:
             lines = state["lines"]
             if word == "par":
                 lines.append(["", []])
+                self.spend()
             elif word in ("pard", "ql", "qj", "qc", "qr"):
                 lines[-1][0] = {"qc": "center", "qr": "right"}.get(word, "")
             elif word == "chpgn":
@@ -484,6 +514,7 @@ class Reader:
                 state["part"] = word
             elif word in ("par", "line"):
                 comment["lines"].append("")
+                self.spend()
             elif word in ("pict", "footnote", "field"):
                 state["skip"] = word != "field"
             else:
@@ -533,7 +564,7 @@ class Reader:
             else:
                 state.update(dest="atrf", at=word.removeprefix("atrf"), ref=[])
         elif word in ("listtext", "pntext"):
-            state["label"] = True
+            state["label"] = state["list"] = True
         elif word == "nesttableprops" and self.nests():
             state["outer_cells"] = self.cells_def
             self.cells_def, self.pending_flags = [], None
@@ -560,7 +591,7 @@ class Reader:
         elif dest == "atnauthor":
             self.comment_author.append(text)
         elif dest == "colortbl":
-            for _ in range(text.count(";")):
+            for _ in range(min(text.count(";"), MAX_ENTRIES - len(self.colors))):
                 self.colors.append("#%02x%02x%02x" % tuple(self.color_now) if self.color_now else None)
                 self.color_now = None
         elif dest == "picprop":
@@ -610,6 +641,7 @@ class Reader:
         face = state["face"] if state["face"] is not None else self.default_font
         size = state["size"] or 12
         name = extras.family(self.font_names.get(face, "").strip().rstrip(";"))
+        name = None if symbol_fonts.is_one(name) else name
         if name:
             found.append(f"font-family: '{name}'")
         found.append(f"font-size: {size:g}pt")
@@ -681,6 +713,39 @@ class Reader:
             self.format("par", None)
         elif ch == "\t":
             self.add_text(" ")
+
+    # ---------- drawings ----------
+    def shape(self, word):
+        """Read the control word of a drawing: its text and its picture are kept."""
+        state = self.state
+        if state["dest"] != "shape":
+            if state["dest"] not in ("text", "footnote") or self.left_out() or state["discard"]:
+                state["skip"] = True
+                return
+            state.update(dest="shape", shape={"name": "", "part": ""})
+        elif word == "sp":  # one of its properties: a name and a value
+            state["shape"] = {"name": "", "part": ""}
+        elif word in ("sn", "sv"):
+            state["shape"]["part"] = word
+        elif word == "pict" and state["shape"]["name"] == "pib":  # the picture that it shows
+            self.dest_pict(None)
+        elif word in ("shptxt", "dptxbxtext"):
+            self.around.append((self.target, self.segments, self.para, self.table, self.row, self.cell, self.inner,
+                                self.cells_def, self.pending_flags, self.boxes))
+            self.target, self.segments, self.para, self.boxes = [], [], self.new_para(), []
+            self.table = self.row = self.cell = self.pending_flags = None
+            self.inner, self.cells_def = [], []
+            state.update(dest="footnote", box=True, b=False, i=False, u=False, s=False, sup=False, sub=False, **NO_LOOK)
+        elif word in SKIPPED or word in ("pict", "footnote", "fonttbl", "stylesheet", "info"):
+            state["skip"] = True
+
+    def end_box(self):
+        """The text of a text box is read: put it aside until the paragraph around the box ends."""
+        self.end_paragraph()
+        found = self.target
+        (self.target, self.segments, self.para, self.table, self.row, self.cell, self.inner, self.cells_def,
+         self.pending_flags, self.boxes) = self.around.pop()
+        self.boxes += found
 
     # ---------- destinations ----------
     def dest_fonttbl(self, arg):
@@ -806,6 +871,12 @@ class Reader:
         elif dest == "info":
             if state.get("info"):
                 self.info[state["info"]].append(text)
+        elif dest == "shape":
+            if state["shape"]["part"] == "sn" and len(state["shape"]["name"]) < 100:
+                state["shape"]["name"] += text.strip()
+        elif dest == "fonttbl-entry":
+            if len(self.font_names.get(self.font_now, "")) < 100:
+                self.font_names[self.font_now] = self.font_names.get(self.font_now, "") + text
         elif dest == "bookmark":
             state["bookmark"].append(text)
         elif dest == "stylesheet-entry":
@@ -823,12 +894,40 @@ class Reader:
                 base = "; ".join(look.split("; ")[:2 if look.startswith("font-family") else 1])
                 self.look_counts[base] = self.look_counts.get(base, 0) + len(text)
             self.segments.append(("text", text, fmt, state["link"]))
+            self.count_pieces()
+
+    def spend(self):
+        if self.budget is not None:
+            self.budget.spend()
+
+    def count_pieces(self):
+        if len(self.segments) > MAX_PIECES:
+            raise TooManyElements(too_many("The document"))
 
     # ---------- paragraphs, tables ----------
     def style_of(self):
         return self.styles.get(self.para["style"], ("", None))
 
     def end_paragraph(self):
+        boxes, self.boxes = self.boxes, []
+        self.finish_paragraph()
+        for el in boxes:
+            if self.para["intbl"] and self.target is self.blocks:
+                self.put_in_cell(el)
+            elif self.target is self.blocks:
+                self.end_table()
+                self.target.append(("p", el))
+            else:
+                self.target.append(el)
+
+    def put_in_cell(self, el):
+        if self.table is None:
+            self.table, self.row, self.cell = [], [], []
+        if self.wanted:
+            self.at_depth(self.para["itap"])
+        (self.inner[-1][2] if self.inner else self.cell).append(el)
+
+    def finish_paragraph(self):
         segments, para = self.segments, self.para
         self.segments = []
         if self.state["discard"]:
@@ -845,11 +944,7 @@ class Reader:
         if self.wanted and self.par_look():
             el.set("style", self.par_look())
         if para["intbl"] and self.target is self.blocks:
-            if self.table is None:
-                self.table, self.row, self.cell = [], [], []
-            if self.wanted:
-                self.at_depth(para["itap"])
-            (self.inner[-1][2] if self.inner else self.cell).append(el)
+            self.put_in_cell(el)
             return
         if self.target is self.blocks:
             self.end_table()
@@ -922,7 +1017,11 @@ class Reader:
             p.append(mark)
         elif label:
             append_text(label)
-        for seg in joined_text(segments):
+        pieces = joined_text(segments)
+        if len(pieces) > MAX_ELEMENTS:
+            raise TooManyElements(too_many("The document"))
+        for seg in pieces:
+            fb2_cancel.check()
             kind = seg[0]
             if kind == "text":
                 if not seg[1]:

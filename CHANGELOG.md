@@ -4,6 +4,19 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses [Semantic Versioning](https://semver.org/).
 
+## [0.26.0] - 2026-12-23
+
+### New
+- Formulas in PDF files are drawn as formulas; numbers of equations that the source marks stand at the right margin. A formula that cannot be drawn is still written in one line of text, and a message says so.
+
+### Fixed
+- Pictures in footnotes are kept in Word, ODT, RTF and PDF files, and tables in footnotes in PDF files.
+- Special signs put in with Word's **Insert > Symbol**, and letters in the fonts Symbol, Wingdings and Webdings, are kept.
+- RTF files: text boxes and floating pictures are read.
+- ODT files: lists and tables in text boxes are read.
+- In Word files that Konvertum makes, formulas on their own lines are stored correctly.
+- Old Word, RTF, web page and EPUB files made to freeze the program or fill the memory are read quickly or refused.
+
 ## [0.25.2] - 2026-12-23
 
 ### Fixed

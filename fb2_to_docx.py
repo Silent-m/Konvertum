@@ -41,9 +41,11 @@ from docx import Document
 from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_BREAK
 from docx.opc.constants import CONTENT_TYPE as CT, RELATIONSHIP_TYPE as RT
 from docx.opc.packuri import PackURI
-from docx.opc.part import Part, XmlPart
+from docx.opc.part import Part
 from docx.oxml import OxmlElement, parse_xml
 from docx.oxml.ns import nsdecls, qn
+from docx.parts.story import StoryPart
+from docx.shape import InlineShape
 from docx.shared import Cm, Inches, Pt, RGBColor
 from docx.text.paragraph import Paragraph
 
@@ -58,7 +60,7 @@ from fb2_cancel import Cancelled  # noqa: F401 (the window takes it from here)
 from fb2_lang import XML_LANG, passages
 from zip_limits import TooManyElements, check_elements, check_tree, open_zip
 
-__version__ = "0.25.2"
+__version__ = "0.26.0"
 __date__ = "2026-12-23"  # the release date of this version, shown in the About window and by --version
 MONTHS = ("January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
           "November", "December")
@@ -221,6 +223,16 @@ def footnote_mark_run(mark):
     run.append(rpr)
     run.append(OxmlElement(f"w:{mark}"))
     return run
+
+
+class NotesPart(StoryPart):
+    """The footnotes of a Word document, which can hold pictures."""
+    last_id = 0
+
+    @property
+    def next_id(self):
+        self.last_id += 1
+        return self.last_id
 
 
 MAX_IMAGE_PIXELS = 40_000_000  # Pillow refuses pictures over twice this (decompression bombs)
@@ -553,13 +565,18 @@ class Converter:
             scale = min(1, self.max_image_width / Pt(width), self.max_image_height / Pt(height))
             size = {"width": int(Pt(width) * scale), "height": int(Pt(height) * scale)}
         href = get_href(el) or "(no name)"
-        if self.target is not None:
-            self.warn(href, "is inside a note, and pictures in footnotes are not supported, so it was left out.")
-            return None
         shape = self.picture_shape(run, href, size)
         if shape is not None and el.get("alt"):
             shape._inline.docPr.set("descr", clean(el.get("alt")))
         return shape
+
+    def shape(self, run, data, size):
+        """The picture data put into run, in the text or in a footnote."""
+        if self.target is None:
+            return run.add_picture(io.BytesIO(data), **size)
+        inline = self.footnotes_part.new_pic_inline(io.BytesIO(data), **size)  # footnotes have a list of pictures of their own
+        run._r.add_drawing(inline)
+        return InlineShape(inline)
 
     def picture_shape(self, run, href, size):
         text = self.binary_text(href)
@@ -575,13 +592,13 @@ class Converter:
             return None
         if data.startswith(b"\xff\xd8") or loads_fully(data):  # Word shows a cut-off JPEG as far as it goes
             try:
-                return run.add_picture(io.BytesIO(data), **size)
+                return self.shape(run, data, size)
             except Exception:
                 pass  # a format Word cannot take: try to convert it
         png, problem = to_png(data)
         if png is not None:
             try:
-                shape = run.add_picture(io.BytesIO(png), **size)
+                shape = self.shape(run, png, size)
             except Exception:
                 problem = "is damaged or in an unknown format, so it was left out."
             else:
@@ -766,7 +783,7 @@ class Converter:
     # ---------- footnotes ----------
     def footnotes_element(self):
         if self.footnotes is None:
-            part = XmlPart(PackURI("/word/footnotes.xml"), CT.WML_FOOTNOTES,
+            part = NotesPart(PackURI("/word/footnotes.xml"), CT.WML_FOOTNOTES,
                            parse_xml(FOOTNOTES_XML), self.doc.part.package)
             self.doc.part.relate_to(part, RT.FOOTNOTES)
             for xml in FOOTNOTE_STYLES_XML:
@@ -935,7 +952,7 @@ class Converter:
             return False
         if math.get("display") == "block" and not (el.tail or "").strip() and el.getprevious() is None and \
                 el.getnext() is None and local(el.getparent().tag) == "p" and not (el.getparent().text or "").strip():
-            made = office_math.m("oMathPara", made)  # alone in its paragraph: large, in the middle of the page
+            made = office_math.o("oMathPara", made)  # alone in its paragraph: large, in the middle of the page
         par._p.append(made)
         return True
 
@@ -1015,7 +1032,8 @@ class Converter:
         elif width and pic.width:
             pic.width, pic.height = Pt(width), int(pic.height * Pt(width) / pic.width)
         if pic.width and pic.height:
-            scale = min(1, self.max_image_width / pic.width, self.max_image_height / pic.height)
+            most = self.max_image_height * (0.3 if self.target is not None else 1)  # a footnote shares its page
+            scale = min(1, self.max_image_width / pic.width, most / pic.height)
             if scale < 1:
                 pic.width, pic.height = int(pic.width * scale), int(pic.height * scale)
         par.alignment = WD_ALIGN_PARAGRAPH.CENTER

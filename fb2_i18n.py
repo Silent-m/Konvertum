@@ -312,8 +312,6 @@ RU = {
 
 # Messages from the converter, as (pattern, Russian replacement).
 PICTURE_PROBLEMS = {
-    "is inside a note, and pictures in footnotes are not supported, so it was left out.":
-        "находится в примечании, а рисунки в сносках не поддерживаются, поэтому он пропущен.",
     "is missing from the book file, so it was left out.":
         "отсутствует в файле книги, поэтому он пропущен.",
     "is damaged or in an unknown format, so it was left out.":
@@ -405,6 +403,9 @@ ERRORS = [
      r"so it was refused for safety\.",
      lambda m: f"{m.group(1)} содержит слишком много элементов (абзацев, выделений, сносок и т. п.: больше "
                f"{ru_number(m.group(2))}), поэтому он отклонён из соображений безопасности."),
+    (r"(.+) has more than ([\d,]+) attributes in its tags, so it was refused for safety\.",
+     lambda m: f"{m.group(1)} содержит в тегах больше {ru_number(m.group(2))} атрибутов, поэтому он отклонён "
+               f"из соображений безопасности."),
     (r"(.+) has a tag with more than ([\d,]+) attributes, so it was refused for safety\.",
      lambda m: f"{m.group(1)} содержит тег, у которого больше {ru_number(m.group(2))} атрибутов, поэтому он отклонён "
                f"из соображений безопасности."),
@@ -494,6 +495,8 @@ ERRORS = [
     (r"(.+) is protected with a password, so it cannot be read\.", r"\1 защищён паролем, поэтому его нельзя прочитать."),
     (r"(.+) is a new Word document \(\.docx\) with the wrong name\. Rename it to \.docx and convert it again\.",
      r"\1 — это новый документ Word (.docx) с неверным расширением. Переименуйте его в .docx и конвертируйте снова."),
+    (r"(\d+) sign\(s\) from a font with signs of its own are not known, so they show as \ufffd\.",
+     "Неизвестных знаков из специальных шрифтов: \\1; вместо них показан знак \ufffd."),
     (r"(\d+) picture\(s\) or drawing\(s\) float beside the text in the Word document, so they were left out\.",
      r"Рисунков или фигур рядом с текстом в документе Word: \1; они пропущены."),
     (r"Old Word \.doc files cannot be read\. Open the file in Word and save it as \.docx first\.",

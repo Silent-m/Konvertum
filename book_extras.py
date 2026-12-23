@@ -26,7 +26,7 @@ FONT, SIZE = "{%s}font" % K, "{%s}size" % K  # attributes of the root: the font 
 
 HOLDS = {  # what each kind of result can hold beyond underlining, alignment, lists and the like
     "docx": {"math", "comments", "heads"}, "odt": {"math", "comments", "heads"}, "rtf": {"comments", "heads"},
-    "epub": {"math"}, "html": {"math"}, "pdf": set(), "libreoffice": {"heads"},
+    "epub": {"math"}, "html": {"math"}, "pdf": {"math"}, "libreoffice": {"heads"},
 }
 MAX_LEVEL = 8  # list levels are counted from 0, as in Word
 MAX_NESTED = 8  # tables inside each other; deeper ones become text

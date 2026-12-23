@@ -20,6 +20,7 @@ import tempfile
 import unicodedata
 from xml.sax.saxutils import escape
 
+from lxml import etree
 from reportlab.lib import colors
 from reportlab.lib.enums import TA_CENTER, TA_JUSTIFY, TA_LEFT, TA_RIGHT
 from reportlab.lib.styles import ParagraphStyle
@@ -30,17 +31,23 @@ from reportlab import rl_config
 # Pictures and pages are stored in the PDF file as they are, not also written out as ASCII85 text, which
 # made every picture a quarter larger in the file. PDF readers have read binary data since PDF 1.0.
 rl_config.useA85 = 0
+from reportlab.lib.abag import ABag
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.platypus import (
     BaseDocTemplate, Flowable, Frame, Image, PageBreak, PageTemplate, Paragraph, Spacer, Table,
     TableStyle)
 from reportlab.platypus.doctemplate import LayoutError
+from reportlab.pdfgen.canvas import Canvas
 from reportlab.platypus.flowables import PageBreakIfNotEmpty
+from reportlab.platypus.paragraph import FragLine, ParaLines
 from reportlab.platypus.tableofcontents import TableOfContents
 
 import book_extras as extras
 import fb2_cancel
+import fb2_formula
+import fb2_math
+import office_math
 from fb2_to_docx import (
     ConversionError, INFO_LABELS, PAPER_SIZES, TOC_LABELS, book_info, clean, find, full_name, get_href, local,
     TOO_MANY_PIXELS, WEB_LINK, loads_fully, plain_text, table_layout, to_png, too_many_pixels)
@@ -60,6 +67,9 @@ MONO_FONTS = ("Courier New", "Consolas", "Liberation Mono", "DejaVu Sans Mono", 
 SIGN_FONTS = ("Cambria Math", "Segoe UI", "Segoe UI Symbol", "Arial Unicode MS", "Apple Symbols", "DejaVu Sans",
               "FreeSans", "FreeSerif", "Noto Sans Symbols", "Noto Sans Symbols2", "Noto Sans Math", "Symbola",
               "OpenSymbol")
+# The fonts of formulas: serif ones, whose slanted letters are told apart easily. Their signs come from SIGN_FONTS.
+FORMULA_FONTS = ("Cambria", "Times New Roman", "Liberation Serif", "FreeSerif", "DejaVu Serif", "Noto Serif",
+                 "Caladea", "Georgia")
 CHINESE_FONTS = ("Microsoft YaHei", "SimSun", "SimHei", "Microsoft JhengHei", "PMingLiU", "STHeiti", "Songti SC",
                  "WenQuanYi Zen Hei", "WenQuanYi Micro Hei", "Noto Sans SC", "AR PL UMing CN", "Droid Sans Fallback")
 TAIWAN_FONTS = ("Microsoft JhengHei", "PMingLiU", "MingLiU", "Noto Sans TC", "AR PL UMing TW")
@@ -73,6 +83,7 @@ HEADING_LOOK = {0: (26, "#17365D", False, False, 0), 1: (14, "#365F91", True, Fa
                 2: (13, "#4F81BD", True, False, 10), 3: (11, "#4F81BD", True, False, 10)}
 DEEP_HEADING = (11, "#4F81BD", True, True, 10)
 LINK_COLOR = "#0563C1"
+FORMULA = '<onDraw name="formula"'  # the place of a formula in the markup of a paragraph
 MAX_NOTE_SHARE = 0.4  # a footnote taller than this part of the page goes to the notes at the end
 SEPARATOR = 10  # points above the footnotes, with a short line
 
@@ -261,6 +272,213 @@ def extra_families(chars, lang):
     asian.remove(first)
     names = [name for group in (first, *asian) for name in group]
     return list(dict.fromkeys(names)), list(dict.fromkeys(SIGN_FONTS + BODY_FONTS + OTHER_FONTS))
+
+
+# ---------- formulas in the text ----------
+class Piece:
+    """A part of a formula between two places where a line can be broken, as a paragraph holds it."""
+
+    def __init__(self, frag, lead, box, size, first, whole):
+        self.frag = frag  # the settings of the text around it
+        self.lead = lead * size  # the space before it, unless it starts a line
+        self.box, self.size = box, size
+        self.first = first  # the first piece of its formula
+        self.whole = whole * size  # the width of the whole formula; a short one stays in one piece
+
+
+class BookCanvas(Canvas):
+    """A canvas that draws formulas among the words of a paragraph, where paragraphs otherwise have pictures."""
+    current_text = None
+
+    def beginText(self, *args, **kw):
+        self.current_text = super().beginText(*args, **kw)
+        return self.current_text
+
+    def drawImage(self, image, x, y, *args, **kw):
+        if not isinstance(image, Piece):
+            return super().drawImage(image, x, y, *args, **kw)
+        text = self.current_text
+        size = image.size * image.scale
+        fb2_formula.draw(self, text, image.box, x + image.before, y + image.box.d * size, size, image.frag.textColor)
+        text._code.append("1 0 0 1 %.4f %.4f Tm" % (text._x0, text.XtraState.cur_y))
+        return image.box.w, image.box.h
+
+
+BLANK = re.compile("([ \t\n\r\f\v\u1680\u2000-\u200b\u2028\u2029\u202f\u205f\u3000]+)")
+
+
+class FormulaParagraph(Paragraph):
+    """A paragraph with formulas. It finds its line breaks itself: ReportLab would let a line start with the comma
+    after a formula, and could not break a long formula. self.frags becomes a list of the parts of the text:
+    (kind, frag, text or Piece), where kind is "text", "space", "formula", "mark" (such as an anchor) or "break"."""
+
+    formulas = ()  # the formulas of the book, set by the writer
+    number = ""  # the number of the equation, for the right margin
+    lone = False  # it is a formula on a line of its own
+
+    def draw(self):
+        super().draw()
+        lines = getattr(self.blPara, "lines", None)
+        if self.number and lines:
+            self.canv.setFont(self.style.fontName, self.style.fontSize)
+            self.canv.setFillColor(self.style.textColor)
+            self.canv.drawRightString(self.width - self.style.rightIndent, self.height - lines[0].fontSize, self.number)
+
+    def parts(self):
+        found = []
+        for frag in self.frags:
+            if isinstance(frag, tuple):
+                return self.frags
+            defn = getattr(frag, "cbDefn", None)
+            if hasattr(frag, "lineBreak"):
+                found.append(("break", frag, ""))
+            elif defn is not None and defn.kind == "onDraw" and defn.name == "formula":
+                formula = self.formulas[int(defn.label)]
+                for n, (lead, box) in enumerate(formula.pieces):
+                    found.append(("formula", frag, Piece(frag, lead, box, frag.fontSize, n == 0, formula.width)))
+            elif defn is not None:
+                found.append(("picture" if getattr(defn, "width", 0) else "mark", frag, ""))
+            else:
+                for n, text in enumerate(BLANK.split(frag.text)):
+                    if n % 2:
+                        if found and found[-1][0] not in ("space", "break"):
+                            found.append(("space", frag, " "))
+                    elif text:
+                        found.append(("text", frag, text))
+        while found and found[-1][0] == "space":
+            found.pop()
+        return found
+
+    def words(self, room):
+        """The parts in groups that stay on one line: [(space before, [part], width)]."""
+        words, current, size, space = [], [], 0.0, None
+
+        def finish():
+            nonlocal current, size, space
+            if current:
+                words.append((space, current, size))
+                current, size, space = [], 0.0, None
+
+        def add(part, width):
+            nonlocal size
+            if current and size + width > room and width:  # longer than a line: broken anywhere
+                finish()
+            current.append(part)
+            size += width
+        for part in self.frags:
+            kind, frag, content = part
+            if kind == "space":
+                finish()
+                space = part
+            elif kind == "break":
+                finish()
+                words.append((None, [part], 0))
+                space = None
+            elif kind == "formula":
+                if not content.first and content.whole > room * 0.4:
+                    finish()
+                width = content.box.w * content.size
+                content.scale = min(1, room / max(width, 1e-6))
+                add(part, width * content.scale + (0 if content.first else content.lead))
+            elif kind == "text":
+                width = pdfmetrics.stringWidth(content, frag.fontName, frag.fontSize)
+                if len(content) > 1 and (width > room or any(map(is_ideograph, content))):
+                    for char in content:
+                        if is_ideograph(char) and unicodedata.category(char)[0] == "L":
+                            finish()
+                        add(("text", frag, char), pdfmetrics.stringWidth(char, frag.fontName, frag.fontSize))
+                else:
+                    add(part, width)
+            else:
+                add(part, getattr(frag.cbDefn, "width", 0))
+        finish()
+        return words
+
+    def breakLines(self, width):
+        widths = list(width) if isinstance(width, (list, tuple)) else [width]
+        if self.bulletText:  # as ReportLab does: a wide bullet pushes the first line
+            from reportlab.platypus.paragraph import _handleBulletWidth
+            _handleBulletWidth(self.bulletText, self.style, widths)
+        self.frags = self.parts()
+        lines, line, used, ended = [], [], 0.0, []
+        self._width_max = 0
+
+        def room():
+            return max(widths[min(len(lines), len(widths) - 1)], 1)
+
+        def finish(forced=False):
+            nonlocal line, used
+            lines.append(self.line(line, room(), used, forced))
+            self._width_max = max(self._width_max, used)
+            ended.extend(line)
+            self.starts.append(len(ended))
+            line, used = [], 0.0
+        self.starts = [0]
+        for space, word, size in self.words(min(widths)):
+            if word[0][0] == "break":
+                line.append(word[0])
+                finish(True)
+                continue
+            gap = pdfmetrics.stringWidth(" ", space[1].fontName, space[1].fontSize) if space and line else 0
+            if line and used + gap + size > room() + 1e-6:
+                if space:
+                    ended.append(space)
+                finish()
+                gap = 0
+            if space and line:
+                line.append(space)
+            first = word[0]
+            if first[0] == "formula" and not line:
+                size -= 0 if first[2].first else first[2].lead
+            line += word
+            used += gap + size
+        if line:
+            finish()
+        self.ended = ended
+        return ParaLines(kind=1, lines=lines)
+
+    def line(self, parts, room, used, forced):
+        """The FragLine for the parts of a line."""
+        high, deep = self.style.leading * 5 / 6, self.style.leading / 6
+        words, spaces = [], 0
+        started = False
+        for kind, frag, content in parts:
+            if kind == "formula":
+                new = frag.clone(text="")
+                size = content.size * content.scale
+                piece = copy.copy(content)
+                piece.before = content.lead if started and not content.first else 0
+                new.cbDefn = ABag(kind="img", image=piece, width=piece.before + content.box.w * size, valign=-content.box.d * size,
+                                  height=(content.box.h + content.box.d) * size)
+                rise = getattr(frag, "rise", 0)
+                new.cbDefn.valign += rise
+                high = max(high, content.box.h * size + rise + 1)
+                deep = max(deep, content.box.d * size - rise + 1)
+                words.append(new)
+            elif kind in ("text", "space"):
+                ascent, descent = pdfmetrics.getAscentDescent(frag.fontName, frag.fontSize)
+                if self.style.autoLeading == "max":
+                    high, deep = max(high, ascent), max(deep, -descent)
+                spaces += content.count(" ")
+                if words and words[-1].source is frag:
+                    words[-1].text += content
+                else:
+                    words.append(frag.clone(text=content))
+            else:
+                words.append(frag.clone(text=""))
+                if kind == "picture":
+                    defn = frag.cbDefn
+                    low = {"middle": frag.fontSize - (1.2 * frag.fontSize + defn.height) / 2}.get(defn.valign, 0)
+                    high, deep = max(high, low + defn.height), max(deep, -low)
+            words[-1].source = frag if kind in ("text", "space") else None
+            started = started or kind != "mark"
+        return FragLine(extraSpace=room - used, wordCount=spaces + 1, lineBreak=forced, words=words,
+                        fontSize=high - self.style.leading * 5 / 6 + self.style.fontSize, ascent=high, descent=-deep, maxWidth=room, sFW=0)
+
+    def _get_split_blParaFunc(self):
+        def part(lines, start, stop):
+            return self.ended[self.starts[start]:self.starts[stop]]
+        return part
 
 
 # ---------- page layout with footnotes ----------
@@ -459,6 +677,13 @@ class PdfWriter:
         self.look_styles = {}  # (style, look) -> the style with that look
         self.text_size = self.size  # of the text being written
         self.small_caps = False
+        self.formulas = {}  # MathML of a formula -> its number in self.shown, or None if it cannot be drawn
+        self.shown = []  # the formulas as fb2_formula lays them out
+        self.flat = {}  # MathML of a formula written in one line -> its element
+        self.formula_chars = set()
+        self.formula_fonts = None
+        self.in_link = 0
+        self.room = None  # the width of the table cell being written
 
     # ---------- helpers ----------
     def warn(self, href, problem):
@@ -499,6 +724,8 @@ class PdfWriter:
             self.fonts = (body, head)
         if not first_family("FbMono", MONO_FONTS, self.book_chars):
             register_family("FbMono", self.fonts[0])
+        if self.formula_chars:
+            first_family("FbMath", FORMULA_FONTS, {c for c in self.formula_chars if c.isalpha() and c < "\u2000"})
         self.setup_extra_fonts()
 
     def setup_extra_fonts(self):
@@ -583,6 +810,10 @@ class PdfWriter:
         if '<font size="' in markup:  # lines as high as their largest letters
             style = self.look_styles.setdefault((id(style), "size"), ParagraphStyle(style.name, parent=style,
                                                                                     autoLeading="max"))
+        if FORMULA in markup:
+            style = self.look_styles.setdefault((id(style), "formula"), ParagraphStyle(
+                style.name, parent=style, autoLeading="max", allowOrphans=1))
+            return self.formula_paragraph(self.with_fonts(markup, style.fontName), style)
         if not self.extra:
             return Paragraph(self.with_fonts(markup, style.fontName), style)
         text = TAG.sub("", markup)
@@ -677,6 +908,15 @@ class PdfWriter:
         img.spaceAfter = self.size * 10 / 11
         return img
 
+    def note_picture(self, img):
+        """The picture img as a line of a footnote, not too high for the bottom of a page."""
+        scale = min(1, self.text_h * 0.25 / img.drawHeight)
+        height = img.drawHeight * scale
+        return self.paragraph(f'<img src="{escape(img.filename)}" width="{img.drawWidth * scale:.1f}" '
+                              f'height="{height:.1f}" valign="0"/>',
+                              ParagraphStyle("note-picture", parent=self.st["note"], alignment=TA_CENTER, autoLeading="off",
+                                             fontSize=height, leading=height + 4))  # stands on the line, all of it below the last one
+
     def inline_image(self, el):
         pic = self.picture(el)
         if pic is None:
@@ -715,6 +955,39 @@ class PdfWriter:
                 text = f'<font {name}="{value}">{text}</font>'
         return f"<u>{text}</u>" if "text-decoration" in look else text
 
+    def formula(self, el):
+        """The formula el: a mark that FormulaParagraph takes the drawing for, or its text in one line."""
+        source = el.get("mathml") or ""
+        if source not in self.formulas:
+            self.formulas[source] = self.lay_out(source)
+        number = self.formulas[source]
+        if number is not None and not self.in_link:
+            shown = self.shown[number]
+            size = self.text_size
+            room = (self.room or self.text_w) / size
+            if shown.widest <= room * 1.6 and shown.high + shown.deep <= self.text_h * 0.8 / size:
+                return f'{FORMULA} label="{number}"/>'
+        if source not in self.flat:
+            self.flat[source] = el
+        return self.inline(el)
+
+    def lay_out(self, source):
+        """The number of the formula with the MathML source in self.shown, or None if it cannot be drawn."""
+        math = office_math.from_text(source)
+        if math is None or self.formula_fonts is None:
+            return None
+        try:
+            made = fb2_formula.lay_out(math, self.formula_fonts, math.get("display") == "block")
+        except fb2_formula.Unable:
+            return None
+        self.shown.append(made)
+        return len(self.shown) - 1
+
+    def formula_paragraph(self, markup, style):
+        made = FormulaParagraph(markup, style)
+        made.formulas = self.shown
+        return made
+
     def look_font(self, name):
         """The alias of the font called name, or None if this computer does not have it."""
         if name and name not in self.look_fonts and len(self.look_fonts) < 30:
@@ -737,6 +1010,8 @@ class PdfWriter:
                 out.append(start + self.inline(child) + end)
             elif child.tag == extras.LOOK:
                 out.append(self.look(child))
+            elif child.tag == extras.MATH:
+                out.append(self.formula(child))
             else:
                 out.append(self.inline(child))
             out.append(self.text(child.tail or ""))
@@ -747,7 +1022,7 @@ class PdfWriter:
         target = href if href and not WEB_LINK.match(href) else None
         is_note = el.get("type") == "note" or (target in self.notes)
         if (is_note and target in self.notes and target not in self.footnoted and target not in self.long_notes
-                and not self.in_cell):
+                and not self.in_cell and not self.has_table(target)):
             sec = self.notes[target]
             number = len(self.footnoted) + 1
             flows = self.note_flows(sec, number)
@@ -757,7 +1032,9 @@ class PdfWriter:
                 self.pending.append(Note(number, flows))
                 return (f'<a name="fbref{number}"/><super><a href="#fbfn{number}">{number}</a></super>')
             self.long_notes.add(target)
+        self.in_link += 1  # a drawing could not be clicked on
         text = self.inline(el)
+        self.in_link -= 1
         if target is not None and target in self.ids:
             if target in self.footnoted:
                 n = self.footnoted[target]
@@ -772,6 +1049,12 @@ class PdfWriter:
             return f'<a href="{escape(href, QUOTES)}">{text}</a>'
         return f"<super>{text}</super>" if is_note else text
 
+    def has_table(self, target):
+        """Is there a table in the note? It has no room at the bottom of a page, so the note goes to the end."""
+        if any(local(el.tag) == "table" for el in self.notes[target].iter()):
+            self.long_notes.add(target)
+        return target in self.long_notes
+
     def note_flows(self, sec, number):
         """The footnote text for a note section: the number, then its paragraphs."""
         self.in_cell += 1
@@ -784,9 +1067,69 @@ class PdfWriter:
         mark = f'<a name="fbfn{number}"/><super><a href="#fbref{number}">{number}</a></super> '
         if sec.get("id") in self.ids:  # links to the note from other notes and from tables lead here
             mark = f'<a name="{self.ids[sec.get("id")]}"/>' + mark
-        first = flows[0]
-        flows[0] = self.paragraph(mark + first.text, self.st["note"])
+        if flows[0].style.name == "note-picture":
+            flows.insert(0, self.paragraph("", self.st["note"]))
+        flows[0] = self.paragraph(mark + flows[0].text, self.st["note"])
         return flows
+
+    def with_formulas(self, el, style):
+        """The paragraphs of el, in which formulas for a line of their own get one; None if it has no such formula."""
+        lone = [child for child in el if child.tag == extras.MATH and 'display="block"' in (child.get("mathml") or "")]
+        if not lone or self.in_cell:
+            return None
+        flows = []
+        holder = None
+
+        def fresh(text):
+            nonlocal holder
+            holder = el.makeelement("p", {})
+            if not flows and el.get("id"):
+                holder.set("id", el.get("id"))
+            if el.get(extras.STYLE):
+                holder.set(extras.STYLE, el.get(extras.STYLE))
+            holder.text = text
+
+        def finish(place):
+            if len(holder) or (holder.text or "").strip():
+                flows.append(self.para(holder, place))
+        fresh(el.text)
+        for child in el:
+            new = copy.deepcopy(child)
+            if child not in lone or self.formula(child).find(FORMULA) != 0:
+                holder.append(new)
+                continue
+            finish(style)
+            # What ends the sentence, or the number of the formula, stays beside it.
+            beside = child is el[-1] and LINE_END.match(child.tail or "") or \
+                re.match(r"(?:\s*[.,;:](?=\s|$))?", child.tail or "")
+            new.tail = beside.group(0)
+            number = "" if new.tail.strip() else self.take_number(new)
+            fresh("")
+            holder.append(new)
+            finish("center")
+            if isinstance(flows[-1], FormulaParagraph):
+                flows[-1].lone, flows[-1].number = True, number
+            fresh((child.tail or "")[len(new.tail):].lstrip())
+        finish(style)
+        return Parts(flows)
+
+    def take_number(self, el):
+        """Take the number of an equation out of the formula el, if its source marks one and the line has room for it."""
+        math = office_math.from_text(el.get("mathml"))
+        number = fb2_formula.take_number(math) if math is not None else ""
+        if not number:
+            return ""
+        source = etree.tostring(math, encoding="unicode")
+        if source not in self.formulas:
+            self.formulas[source] = self.lay_out(source)
+        style = self.st["center"]
+        aside = pdfmetrics.stringWidth(number, style.fontName, style.fontSize) + self.size
+        if self.formulas[source] is None or \
+                self.shown[self.formulas[source]].width * self.text_size + 2 * aside > (self.room or self.text_w):
+            return ""
+        el.set("mathml", source)
+        self.chars.update(number)
+        return number
 
     def para(self, el, style="p", prefix="", suffix=""):
         markup = self.inline(el).strip()
@@ -901,7 +1244,7 @@ class PdfWriter:
                 out.append(self.list_item(child, st, extras.list_item(child.get(extras.LIST)), not follows,
                                           child.get(extras.STYLE)))
             elif tag == "p":
-                out.append(self.para(child, st))
+                out.append(self.with_formulas(child, st) or self.para(child, st))
             elif tag == "v":
                 out.append(self.para(child, "v" if not note else "note"))
             elif tag == "subtitle":
@@ -912,6 +1255,8 @@ class PdfWriter:
                 img = self.image(child)
                 if img is not None and not note:
                     out.append(img)
+                elif img is not None:
+                    out.append(self.note_picture(img))
             elif tag in ("epigraph", "cite"):
                 out.extend(self.blocks(child, depth, self.quote_style(note), note))
             elif tag in ("poem", "annotation"):
@@ -944,6 +1289,7 @@ class PdfWriter:
         commands = [("GRID", (0, 0), (-1, -1), 0.5, colors.black), ("VALIGN", (0, 0), (-1, -1), "TOP"),
                     ("FONTNAME", (0, 0), (-1, -1), "FbBody")]
         self.in_cell += 1
+        outer = self.room
         col_w = (room or self.text_w) / cols
         for cell_el, r, c, rowspan, colspan in places:
             fill = cell_el.get(extras.FILL) or ""
@@ -951,6 +1297,7 @@ class PdfWriter:
                 commands.append(("BACKGROUND", (c, r), (c + colspan - 1, r + rowspan - 1), colors.HexColor(fill)))
             if rowspan > 1 or colspan > 1:
                 commands.append(("SPAN", (c, r), (c + colspan - 1, r + rowspan - 1)))
+            self.room = max(col_w * colspan - 12, 1)
             parts = self.cell(cell_el, col_w * colspan - 12) if extras.has_parts(cell_el) and col_w >= 24 else None
             if parts:
                 grid[r][c] = parts
@@ -960,6 +1307,7 @@ class PdfWriter:
                 markup = f"<b>{markup}</b>"
             grid[r][c] = self.paragraph(markup or "&nbsp;", self.st["cell"])
         self.in_cell -= 1
+        self.room = outer
         if col_w < 24:  # very many columns: the usual 6 pt padding would leave no room for the text
             pad = max(0.5, col_w / 10)
             commands += [(side, (0, 0), (-1, -1), pad) for side in ("LEFTPADDING", "RIGHTPADDING")]
@@ -977,6 +1325,7 @@ class PdfWriter:
             item = extras.list_item(more[1]) if more else None
             if kind == "table":
                 inner = self.table(part, room)
+                self.room = room
                 flows += [inner] if inner is not None else []
             elif item is not None:
                 flows.append(self.list_item(part, "cell", item, False, more[0], wrap))
@@ -1127,6 +1476,11 @@ class PdfWriter:
             self.warnings.append(f"{len(missing)} different characters are not in the font {self.fonts[0]}, so "
                                  f"they show as empty boxes (for example: {sample}).")
 
+    @staticmethod
+    def is_built(el):
+        math = office_math.from_text(el.get("mathml"))
+        return math is None or any(local(e.tag) in fb2_math.MATHML_BUILT for e in math.iter())
+
     def write(self, out):
         letters = set()
         for el in [find(self.root, "description", "title-info")] + self.bodies:
@@ -1138,7 +1492,16 @@ class PdfWriter:
         self.book_chars = {c for c in letters if c.isalpha() and c < "\u2000"}
         publish = find(self.root, "description", "publish-info")
         self.all_chars = letters.union(*publish.itertext()) if publish is not None else letters
+        formulas = {el.get("mathml") for body in self.bodies for el in body.iter(extras.MATH)}
+        for source in formulas:
+            math = office_math.from_text(source)
+            if math is not None:
+                self.formula_chars |= fb2_formula.characters(math)
+        self.all_chars = self.all_chars | self.formula_chars
         self.setup_fonts()
+        if self.formula_chars:
+            names = [name for name in ("FbMath", "FbHead", "FbBody") if name in pdfmetrics.getRegisteredFontNames()]
+            self.formula_fonts = fb2_formula.Fonts(names, self.extra)
         self.styles()
         self.plan_ids()
         authors = ", ".join(n for n in map(full_name, self.details["authors"]) if n)
@@ -1155,12 +1518,17 @@ class PdfWriter:
         try:
             self.doc = BookDoc(str(out), self, **kw)
             story = flatten(self.story())
+            for line, formula in zip(story, story[1:]):  # a line such as "It follows that:" stays with its formula
+                if getattr(formula, "lone", False) and isinstance(line, Paragraph) and not getattr(line, "lone", False) \
+                        and len(plain_from(line.text)) <= 200:
+                    line.keepWithNext = 1
             self.check_glyphs()
+            self.warnings += fb2_math.formula_note(sum(map(self.is_built, self.flat.values())))
             try:
                 if self.toc_flow is not None and self.toc_placed:
-                    self.doc.multiBuild(story)
+                    self.doc.multiBuild(story, canvasmaker=BookCanvas)
                 else:
-                    self.doc.build(story)
+                    self.doc.build(story, canvasmaker=BookCanvas)
             except (LayoutError, ValueError) as exc:  # ValueError: something narrower than its padding
                 raise ConversionError(TOO_LARGE) from exc
         finally:
@@ -1178,6 +1546,7 @@ def small_capitals(value, size):
     return "".join(out)
 
 
+LINE_END = re.compile(r"\s*[.,;:]?\s*(?:[(\[][\w.\u2032'*-]{1,12}[)\]])?\s*[.,;:]?\s*$")
 CHUNK = 4000  # characters of markup in one part of a huge paragraph
 TAG = re.compile(r"(<[^>]*>)")
 LONG_RUN = re.compile("[\u3000-\u31ff\u3400-\u9fff\uf900-\ufaff\uff00-\uffef\U00020000-\U0003ffff]{12}")
@@ -1223,7 +1592,7 @@ def split_markup(markup):
         size += len(token)
     if current:
         parts.append("".join(current))
-    return [p for p in parts if TAG.sub("", p).strip() or "<img" in p] or [markup]
+    return [p for p in parts if TAG.sub("", p).strip() or "<img" in p or FORMULA in p] or [markup]
 
 
 class Parts(list):
