@@ -357,6 +357,8 @@ FILE_PROBLEMS = {
     "the disk is full.": "диск заполнен.",
     "access was refused (the folder may be read-only or protected, or the file may be open in another program).":
         "доступ запрещён (папка может быть только для чтения или защищена, либо файл открыт в другой программе).",
+    "the finished file disappeared before it got its name. An antivirus program may have removed it.":
+        "готовый файл исчез, прежде чем получил своё имя. Возможно, его удалила антивирусная программа.",
     "the disk or folder can only be read, not written.": "на диск или в папку можно только читать, но не записывать.",
 }
 
@@ -403,6 +405,9 @@ ERRORS = [
      r"so it was refused for safety\.",
      lambda m: f"{m.group(1)} содержит слишком много элементов (абзацев, выделений, сносок и т. п.: больше "
                f"{ru_number(m.group(2))}), поэтому он отклонён из соображений безопасности."),
+    (r"(.+) has a tag with more than ([\d,]+) attributes, so it was refused for safety\.",
+     lambda m: f"{m.group(1)} содержит тег, у которого больше {ru_number(m.group(2))} атрибутов, поэтому он отклонён "
+               f"из соображений безопасности."),
     (r"(.+) inside (.+) unpacks to far more than its size, so it was refused for safety\.",
      r"\1 внутри \2 при распаковке во много раз больше своего размера, поэтому он отклонён из соображений безопасности."),
     (r"(.+) is not a valid FB2 file: the file declares XML entities, which FB2 books never use; "

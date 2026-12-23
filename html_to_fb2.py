@@ -27,7 +27,7 @@ import fb2_math
 import zip_limits
 from book_extras import Extras, wanted
 from docx_to_fb2 import comments_note
-from zip_limits import TooManyElements, ZipTooLarge, check_elements, open_zip, too_many
+from zip_limits import TooManyElements, ZipTooLarge, check_attributes, check_elements, open_zip, too_many
 
 XHTML = "http://www.w3.org/1999/xhtml"
 EPUB_NS = "http://www.idpf.org/2007/ops"
@@ -320,8 +320,9 @@ def xhtml_copy(el, parent=None):
 
     def add_text(dst, value):
         if value:
-            if len(dst):
-                dst[-1].tail = (dst[-1].tail or "") + value
+            last = next(reversed(dst), None)  # not len(dst): lxml counts the children one by one
+            if last is not None:
+                last.tail = (last.tail or "") + value
             else:
                 dst.text = (dst.text or "") + value
 
@@ -411,9 +412,10 @@ TOO_DEEP = ("The page is nested more than 2,048 levels deep, which no reader of 
             "text after that point is missing.")
 
 
-def parse_html(text, notes=None):
+def parse_html(text, notes=None, label="The page"):
     """The HTML text, parsed leniently. Problems that lose text are added to the list notes, if given."""
     text = re.sub(r"^\s*<\?xml[^>]*\?>", "", text)  # lxml refuses a declaration in a str
+    check_attributes(text, label)
     parser = lxml_html.HTMLParser(remove_comments=True, remove_pis=True, huge_tree=True)
     try:
         root = lxml_html.document_fromstring(text or "<p></p>", parser=parser)
@@ -586,7 +588,7 @@ def tidy(body, info, pictures, stem=""):
     if part is not None:
         for el in list(body):
             if el is not part:
-                remove(el)
+                body.remove(el)  # with the text behind it
         if part.getparent() is not body:
             body.append(part)
         part.tail = None
@@ -730,7 +732,7 @@ def html_book(src, version="", labels=None, data=None):
     notes = []
     text = decode_html(raw, fb2_encoding.chosen(), notes)
     check_elements(text, src)  # once more: some encodings write "<" as another byte
-    root = parse_html(text, notes)
+    root = parse_html(text, notes, src)
     info = html_details(root, src)
     body = root.find("body")
     if body is None:
@@ -895,7 +897,7 @@ def markdown_book(src, version="", labels=None, data=None):
     text = text.replace("\r\n", "\n")
     info, text = front_matter(text)
     check_markdown_size(text, src)
-    root = parse_html(f"<html><body>{markdown_html(text)}</body></html>", notes)
+    root = parse_html(f"<html><body>{markdown_html(text)}</body></html>", notes, src)
     body = root.find("body")
     pictures = Pictures(None if data is not None else Path(src).parent)
     found = {}

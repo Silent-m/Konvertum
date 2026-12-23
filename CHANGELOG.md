@@ -4,6 +4,16 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses [Semantic Versioning](https://semver.org/).
 
+## [0.25.1] - 2026-12-23
+
+### Fixed
+- Word files: a picture inside a text box appears once, all text boxes of a grouped drawing are kept, and web links keep the part after "#".
+- RTF files: the text of a note inside another note is kept.
+- Comics with hundreds of pages, books with thousands of web links or of chapters with the same name, plain text files without empty lines, and paragraphs with thousands of bold or italic pieces are converted faster.
+- With **Include subfolders**, Windows links to other folders (junctions) are not followed, so no book is counted twice.
+- If another program, such as an antivirus, removes the finished file, a message says so. If it holds the safety copy of the earlier file, the new result is still saved.
+- Web pages, Kindle, EPUB and old Word files made to freeze the program or fill the memory are read quickly or refused.
+
 ## [0.25.0] - 2026-12-23
 
 ### New

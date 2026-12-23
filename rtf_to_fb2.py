@@ -18,6 +18,7 @@ from lxml import etree
 from lxml import html as lxml_html
 
 import book_extras as extras
+import fb2_cancel
 import fb2_changes
 import fb2_encoding
 from epub_to_fb2 import ITEM, MARK
@@ -55,6 +56,7 @@ TOC_STYLE = re.compile(r"^(?:toc\s*\d*|toc heading|оглавление\s*\d*|з
                        r"inhaltsverzeichnis\s*\d*|table des matières\s*\d*|contents\s*\d*)$", re.I)
 QUOTE_STYLE = re.compile(r"quote|epigraph|цитата|эпиграф|zitat|citation", re.I)
 SUBTITLE_STYLE = re.compile(r"^(?:subtitle|подзаголовок|untertitel|sous-titre)$", re.I)
+MAX_CELLS = 1000  # cells of a table row that are described; Word allows 63
 MAX_GROUP_DEPTH = 300
 HEADS = {"header": ("header", "default"), "headerr": ("header", "default"), "headerl": ("header", "even"),
          "headerf": ("header", "first"), "footer": ("footer", "default"), "footerr": ("footer", "default"),
@@ -158,6 +160,7 @@ class Reader:
         data = self.data
         pos, end = 0, len(data)
         while pos < end:
+            fb2_cancel.check()
             m = TOKEN.match(data, pos)
             if m is None:
                 pos += 1
@@ -414,7 +417,8 @@ class Reader:
             self.cell_flags()[1] = True
         elif word == "cellx":
             horizontal, vertical, color = self.cell_flags()
-            self.cells_def.append([horizontal, vertical, arg or 0, color])
+            if len(self.cells_def) < MAX_CELLS:
+                self.cells_def.append([horizontal, vertical, arg or 0, color])
             self.pending_flags = None
         elif word == "line":
             self.segments.append(("br",))
@@ -692,6 +696,9 @@ class Reader:
         if self.left_out():
             self.state["skip"] = True
             return
+        if self.state["dest"] == "footnote":
+            self.add_text(" ")
+            return  # a note inside a note, which Word does not have: its text stays in the note around it
         self.state["dest"] = "footnote"
         self.state.update(b=False, i=False, u=False, s=False, sup=False, sub=False, **NO_LOOK)
         number = len(self.notes) + 1
@@ -879,8 +886,9 @@ class Reader:
 
         def append_text(text):
             el = node_stack[-1][0]
-            if len(el):
-                el[-1].tail = (el[-1].tail or "") + text
+            last = next(reversed(el), None)  # not len(el): lxml counts the children one by one
+            if last is not None:
+                last.tail = (last.tail or "") + text
             else:
                 el.text = (el.text or "") + text
 
@@ -962,6 +970,8 @@ class Reader:
         if self.table is None:
             self.table, self.row, self.cell = [], [], []
         self.at_depth(1)
+        if self.budget is not None:
+            self.budget.spend()
         self.row.append(self.cell)
         self.cell = []
 
@@ -970,6 +980,8 @@ class Reader:
             return
         if self.cell:
             self.row.append(self.cell)
+        if self.budget is not None:
+            self.budget.spend()
         self.table.append((self.row, list(self.cells_def)))
         self.row, self.cell = [], []
 

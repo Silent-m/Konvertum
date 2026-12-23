@@ -5,9 +5,12 @@ from pathlib import Path
 
 import docx
 from docx.enum.text import WD_ALIGN_PARAGRAPH
+from docx.opc.constants import RELATIONSHIP_TYPE as RT
+from docx.opc.packuri import PackURI
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.parts.comments import CommentsPart
+from docx.package import ImageParts
 from docx.parts.hdrftr import FooterPart, HeaderPart
 from docx.shared import Pt, RGBColor
 
@@ -32,6 +35,53 @@ def template(name):
 CommentsPart._default_comments_xml = template("default-comments.xml")
 HeaderPart._default_header_xml = template("default-header.xml")
 FooterPart._default_footer_xml = template("default-footer.xml")
+
+
+class PictureParts(ImageParts):
+    """The pictures of a Word document, found by their check code. python-docx itself reads all the pictures again
+    for each new one, which takes minutes for a book of comics."""
+
+    def __init__(self, pictures=()):
+        super().__init__()
+        self.by_code, self.numbers, self.free = {}, set(), 1
+        for picture in pictures:
+            self.append(picture)
+
+    def append(self, item):
+        super().append(item)
+        self.by_code.setdefault(item.sha1, item)
+        self.numbers.add(item.partname.idx)
+
+    def _get_by_sha1(self, sha1):
+        return self.by_code.get(sha1)
+
+    def _next_image_partname(self, ext):
+        while self.free in self.numbers:
+            self.free += 1
+        return PackURI(f"/word/media/image{self.free}.{ext}")
+
+
+def quick_pictures(doc):
+    package = doc.part.package
+    package.__dict__["image_parts"] = PictureParts(package.image_parts)  # where python-docx keeps them
+
+
+class WebAddresses:
+    """The web addresses that a part of a Word document links to, each with its number. python-docx looks through all
+    of them for each new one."""
+
+    def __init__(self, part):
+        self.rels = part.rels
+        self.known = {}
+        self.free = 1
+
+    def number(self, address):
+        if address not in self.known:
+            while f"rId{self.free}" in self.rels:
+                self.free += 1
+            self.known[address] = f"rId{self.free}"
+            self.rels.add_relationship(RT.HYPERLINK, address, self.known[address], is_external=True)
+        return self.known[address]
 
 
 def element(name, **values):

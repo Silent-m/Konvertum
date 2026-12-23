@@ -12,6 +12,7 @@ import posixpath
 import re
 import uuid
 import zipfile
+from bisect import bisect_left, bisect_right
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import unquote, urlsplit
@@ -21,11 +22,12 @@ from lxml import etree
 import book_extras as extras
 import fb2_cancel
 import fb2_math
-from zip_limits import ZipTooLarge, check_elements, is_number, open_zip
+from zip_limits import TooManyElements, ZipTooLarge, check_attributes, check_elements, is_number, open_zip
 from office_math import from_text
 from docx_to_fb2 import (
     FB, HREF, KEPT_PICTURES, NOTES_TITLES, XLINK, Book, Inline, fb, fix_section, local, strip_unused_ids)
 
+MAX_STYLES = 4 * 1024 * 1024  # bytes of the book's style sheets that are read, all together
 MAX_EPUB_SIZE = 512 * 1024 * 1024  # all files of the book together, unpacked
 CONVERTIBLE_PICTURES = {"gif", "bmp", "tiff", "webp"}
 FONT_OBFUSCATION = ("http://www.idpf.org/2008/embedding", "http://ns.adobe.com/pdf/enc#RC")
@@ -272,7 +274,7 @@ class Epub:
         if is_plain_html(data):  # an old web page: unclosed tags, its encoding only in a <meta> tag
             from html_to_fb2 import decode_html, parse_html
             notes = []
-            root = parse_html(decode_html(data), notes)
+            root = parse_html(decode_html(data), notes, self.src)
             self.warnings += [f'Page "{posixpath.basename(name)}": {note}' for note in notes]
             return root
         for huge in (False, True):  # huge: deeper than 256 levels, or a paragraph over 10 MB (size checked above)
@@ -293,6 +295,7 @@ class Epub:
             pass
         if root is None or not any(tag(el) == "body" for el in root.iter()):
             from lxml import html
+            check_attributes(data, self.src)
             root = html.fromstring(data)
         else:
             body = next((el for el in root if tag(el) == "body"), None)
@@ -479,6 +482,7 @@ class Epub:
         if "<" in value:
             try:
                 from lxml import html
+                check_attributes(value, "The description")
                 frag = html.fragment_fromstring(value, create_parent="div")
                 lines = []
                 for el in frag.iter():
@@ -488,7 +492,7 @@ class Epub:
                         if own.strip():
                             lines.append(" ".join(own.split()))
                 return "\n".join(lines)
-            except (etree.ParserError, ValueError):
+            except (etree.ParserError, ValueError, TooManyElements):
                 value = re.sub(r"<[^>]+>", " ", value)
         return "\n".join(" ".join(line.split()) for line in value.splitlines() if line.strip())
 
@@ -502,18 +506,26 @@ class Epub:
             known += ("margin", "margin-left", "text-indent", "width", "height")
         if extras.look_wanted():
             known += ("color", "background", "background-color", "font-family", "font-size", "font-variant")
+        room = MAX_STYLES
         for name, media, _ in self.manifest.values():
             if media != "text/css" or name not in self.names:
                 continue
             try:
-                text = self.read(name).decode("utf-8", "replace")
+                data = self.read(name)
+                room -= len(data)
+                if room < 0:
+                    break  # the text is read all the same, without the looks given further on
+                text = data.decode("utf-8", "replace")
             except (KeyError, ZipTooLarge):
                 continue
             text = re.sub(r"/\*.*?(?:\*/|\Z)", "", text, flags=re.S)  # an unclosed comment goes on to the end
             for rule in text.split("}")[:-1]:
                 head, brace, body = rule.rpartition("{")
+                if not brace:
+                    continue
+                fb2_cancel.check()
                 selectors = re.split("[{@]", head)[-1]
-                if not brace or not selectors:
+                if not selectors:
                     continue
                 decls = {}
                 for decl in body.split(";"):
@@ -1674,7 +1686,7 @@ def drop_empty_rows(table):
         for cell in row:
             span = cell.get("rowspan", "1")
             span = int(span) if is_number(span) else 1
-            gone = sum(1 for j in empty if i < j < i + span)
+            gone = bisect_left(empty, i + span) - bisect_right(empty, i)
             if gone:
                 if span - gone > 1:
                     cell.set("rowspan", str(span - gone))

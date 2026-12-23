@@ -13,6 +13,7 @@ from pathlib import Path
 
 from lxml import html as lxml_html
 
+import fb2_cancel
 import fb2_encoding
 from html_to_fb2 import (
     EPUB_NS, NOTE_TITLES, DocumentError, Pictures, decode_text, looks_like_names, page_book, read_document,
@@ -164,17 +165,7 @@ class TextBook:
             if line.text.lower().strip(":") in NOTE_TITLES and line.blank_before:
                 rest = self.lines[i + 1:]
                 if rest and NOTE_LINE.match(rest[0].text):
-                    current = None
-                    for note in rest:
-                        m = NOTE_LINE.match(note.text)
-                        if m:
-                            current = self.notes.setdefault(m.group(1), [])
-                            current.append(m.group(2))
-                        elif current is not None:
-                            if note.blank_before or note.indent >= 2:
-                                current.append(note.text)
-                            else:
-                                current[-1] += " " + note.text
+                    self.read_notes(rest, indents=True)
                     del self.lines[i:]
                 return
         # Notes at the very end without a heading, as [1] ..., [2] ...: only if the text refers to them.
@@ -191,19 +182,27 @@ class TextBook:
         numbers = [m.group(1) for m in (NOTE_LINE.match(line.text) for line in self.lines[first:]) if m]
         if numbers != [str(n) for n in range(1, len(numbers) + 1)]:
             return
-        text = " ".join(line.text for line in self.lines[:first])
-        if not all(f"[{n}]" in text for n in numbers):
+        marks = {number for line in self.lines[:first] for number in NOTE_MARK.findall(line.text)}
+        if not marks.issuperset(numbers):
             return
-        current = None
-        for note in self.lines[first:]:
-            m = NOTE_LINE.match(note.text)
-            if m:
-                current = self.notes.setdefault(m.group(1), [m.group(2)])
-            elif note.blank_before:
-                current.append(note.text)
-            else:
-                current[-1] += " " + note.text
+        self.read_notes(self.lines[first:])
         del self.lines[first:]
+
+    def read_notes(self, lines, indents=False):
+        """Fill self.notes from lines, of which the first starts a note. A new paragraph in a note follows an empty
+        line or, with indents, is set in."""
+        notes, current = {}, None  # number -> paragraphs, each a list of lines
+        for line in lines:
+            fb2_cancel.check()
+            m = NOTE_LINE.match(line.text)
+            if m:
+                current = notes.setdefault(m.group(1), [])
+                current.append([m.group(2)])
+            elif line.blank_before or indents and line.indent >= 2:
+                current.append([line.text])
+            else:
+                current[-1].append(line.text)
+        self.notes = {number: [" ".join(p) for p in paragraphs] for number, paragraphs in notes.items()}
 
     def own_headings(self):
         """Headings as this program's own text files write them: two empty lines before and one after."""
@@ -225,11 +224,12 @@ class TextBook:
         def level_of(kind):
             return 2 if kind == 2 and has_parts else 1
 
-        items = []
+        items = []  # the text of "p" and "quote" as a list of pieces until the end
         current = None
         quote_indent = 4 if style == "line" else 99
         i = start
         while i < len(self.lines):
+            fb2_cancel.check()
             line = self.lines[i]
             kind = kinds[i]
             if i in own and line.blank_before >= 2:
@@ -270,23 +270,24 @@ class TextBook:
                     starts = True
             if style == "line" and line.indent >= quote_indent:
                 if current is not None and current[0] == "quote" and line.blank_before == 0:
-                    items[-1] = ("quote", items[-1][1] + "\n" + line.text)
+                    current[1].append("\n" + line.text)
                 else:
-                    items.append(("quote", line.text))
+                    items.append(("quote", [line.text]))
                 current = items[-1]
                 i += 1
                 continue
             if starts:
-                items.append(("p", line.text))
+                items.append(("p", [line.text]))
             else:
-                prev_text = items[-1][1]
-                if prev_text.endswith("-") and not prev_text.endswith(" -") and line.text[:1].islower():
-                    items[-1] = (items[-1][0], prev_text[:-1] + line.text)  # a word broken at the line end
+                pieces = items[-1][1]
+                if pieces[-1].endswith("-") and not pieces[-1].endswith(" -") and line.text[:1].islower():
+                    pieces[-1] = pieces[-1][:-1]  # a word broken at the line end
+                    pieces.append(line.text)
                 else:
-                    items[-1] = (items[-1][0], prev_text + " " + line.text)
+                    pieces.append(" " + line.text)
             current = items[-1]
             i += 1
-        return items
+        return [(item[0], "".join(item[1])) if item[0] in ("p", "quote") else item for item in items]
 
     def body(self):
         start = self.title_lines()

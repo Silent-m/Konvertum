@@ -86,6 +86,7 @@ class OdtWriter(RtfWriter):
         super().__init__(doc)
         self.named = {}  # Word paragraph style id -> ODF style name, for the styles that are used
         self.auto = {}  # (family, parent, properties) -> automatic style name
+        self.auto_count = {}  # family -> how many of them there are
         self.auto_xml = []
         self.font_faces = {}  # font name -> family kind
         self.pictures = {}  # part name -> name in the ODT file
@@ -241,7 +242,8 @@ class OdtWriter(RtfWriter):
         if key not in self.auto:
             prefix = {"paragraph": "P", "text": "T", "table": "Tb", "table-column": "Tc",
                       "table-cell": "Td", "graphic": "fr"}[family]
-            name = f"{self.prefix}{prefix}{sum(1 for k in self.auto if k[0] == family) + 1}"
+            self.auto_count[family] = self.auto_count.get(family, 0) + 1
+            name = f"{self.prefix}{prefix}{self.auto_count[family]}"
             self.auto[key] = name
             parent_attr = f' style:parent-style-name="{parent}"' if parent else ""
             self.auto_xml.append(f'<style:style style:name="{name}" style:family="{family}"{parent_attr}>'
@@ -411,8 +413,8 @@ class OdtWriter(RtfWriter):
         settings = self.doc.settings.element.find(W + "evenAndOddHeaders")
         title = sect.find(W + "titlePg") if sect is not None else None
         shown = {"default": True, "even": settings is not None and on(settings), "first": title is not None and on(title)}
-        saved = self.auto, self.auto_xml, self.prefix
-        self.auto, self.auto_xml, self.prefix = {}, [], "M"
+        saved = self.auto, self.auto_count, self.auto_xml, self.prefix
+        self.auto, self.auto_count, self.auto_xml, self.prefix = {}, {}, [], "M"
         layout, content = "", []
         for kind in ("header", "footer"):
             for page, tag in (("default", kind), ("even", f"{kind}-left"), ("first", f"{kind}-first")):
@@ -429,7 +431,7 @@ class OdtWriter(RtfWriter):
                                f'{"bottom" if kind == "header" else "top"}="0cm" style:dynamic-spacing="true"/>'
                                f"</style:{kind}-style>")
         styles = "".join(self.auto_xml)
-        self.auto, self.auto_xml, self.prefix = saved
+        self.auto, self.auto_count, self.auto_xml, self.prefix = saved
         return styles, layout, "".join(content)
 
     def head_room(self, kind):

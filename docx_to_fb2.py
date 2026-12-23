@@ -126,10 +126,42 @@ def add_text(el, text):
     """Append text at the end of el, after its last child if it has one."""
     if not text:
         return
-    if len(el):
-        el[-1].tail = (el[-1].tail or "") + text
+    last = next(reversed(el), None)  # not len(el): lxml counts the children one by one
+    if last is not None:
+        last.tail = (last.tail or "") + text
     else:
         el.text = (el.text or "") + text
+
+
+def drawing_parts(el):
+    """(the elements of a drawing, its text boxes) in their order, without what is inside the text boxes: that is
+    read as text of its own. Word stores a drawing twice, for old and new versions; one of them is taken."""
+    own, boxes, todo = [], [], [el]
+    while todo:
+        part = todo.pop()
+        name = local(part.tag)
+        if name == "txbxContent":
+            boxes.append(part)
+            continue
+        own.append(part)
+        children = list(part)
+        if part.tag == "{%s}AlternateContent" % MC and any(c.tag == "{%s}Choice" % MC for c in children):
+            children = [next(c for c in children if c.tag == "{%s}Choice" % MC)]
+        todo += reversed(children)
+    return own, boxes
+
+
+def with_part(address, part):
+    """The address of a web page with the place in it that a link leads to: Word keeps the two apart."""
+    return f"{address}#{part}" if part and address and "#" not in address else address
+
+
+def field_link(instr, found, book):
+    """Where a HYPERLINK field leads; found is the match of its first address."""
+    if "\\l" in instr.split('"')[0]:
+        return "#" + book.fb2_id(found.group(1))
+    part = re.search(r'\\l\s+"([^"]+)"', instr[found.end():])
+    return with_part(found.group(1), part and part.group(1))
 
 
 def has_content(el):
@@ -674,20 +706,20 @@ class Book:
     def drawing_pictures(self, el):
         """Binary ids of the pictures in a <w:drawing> or <w:pict>."""
         ids = []
-        blips = [b.get("{%s}embed" % R) or b.get("{%s}link" % R) for b in el.iter("{%s}blip" % A)]
-        blips += [d.get("{%s}id" % R) for d in el.iter("{%s}imagedata" % V)]
-        docs = [d for d in el.iter() if local(d.tag) == "docPr"]
+        own, boxes = drawing_parts(el)
+        blips = [b.get("{%s}embed" % R) or b.get("{%s}link" % R) for b in own if b.tag == "{%s}blip" % A]
+        blips += [d.get("{%s}id" % R) for d in own if d.tag == "{%s}imagedata" % V]
+        docs = [d for d in own if local(d.tag) == "docPr"]
         names = [d.get("name") or d.get("descr") for d in docs]
-        sizes = [d for d in el.iter() if local(d.tag) == "extent"]
+        sizes = [d for d in own if local(d.tag) == "extent"]
         for i, rid in enumerate(r for r in blips if r):
             bid = self.picture(rid, names[i] if i < len(names) and names[i] else f"picture {rid}")
             if bid:
                 ids.append(extras.Picture(bid, docs[i].get("descr") if i < len(docs) else "",
                                           *(is_number(sizes[i].get(side)) and int(sizes[i].get(side)) / 12700
                                             for side in ("cx", "cy")) if i < len(sizes) else ()))
-        boxes = [t for t in el.iter() if local(t.tag) == "txbxContent"]
         if boxes:
-            self.pending.append(boxes[0])  # Word stores a text box twice, for old and new versions
+            self.pending += boxes
         elif not blips:
             self.warnings.append("A chart or shape drawn in Word cannot be converted, so it was left out.")
         return ids
@@ -706,7 +738,7 @@ class Book:
                 rid = child.get("{%s}id" % R)
                 rels = self.rel_part.rels
                 if rid and rid in rels and rels[rid].is_external:
-                    target = rels[rid].target_ref
+                    target = with_part(rels[rid].target_ref, child.get(w("anchor")))
                 elif child.get(w("anchor")):
                     target = "#" + self.fb2_id(child.get(w("anchor")))
                 if target and not out.link:
@@ -728,8 +760,7 @@ class Book:
                 instr = (child.get(w("instr")) or "").strip()
                 m = re.match(r'HYPERLINK\s+(?:\\l\s+)?"([^"]+)"', instr)
                 if m and not out.link:
-                    url = m.group(1)
-                    out.open_link(url if "\\l" not in instr else "#" + self.fb2_id(url))
+                    out.open_link(field_link(instr, m, self))
                     self.runs(child, out)
                     out.close_link()
                 elif not instr.upper().startswith(("PAGE", "NUMPAGES")):
@@ -1365,7 +1396,7 @@ def fix_section(sec):
     or text but not both, no empty-line at the ends, and no picture before the first text."""
     children = list(sec)
     head = [c for c in children if local(c.tag) in ("title", "epigraph")]
-    rest = [c for c in children if c not in head]
+    rest = [c for c in children if local(c.tag) not in ("title", "epigraph")]
     subs = [c for c in rest if local(c.tag) == "section"]
     content = [c for c in rest if local(c.tag) != "section"]
     if subs and content:
@@ -1382,15 +1413,14 @@ def fix_section(sec):
         return
     if subs:
         return
-    while content and local(content[0].tag) == "empty-line":
-        sec.remove(content.pop(0))
     while content and local(content[-1].tag) == "empty-line":
         sec.remove(content.pop())
-    previous = None
-    for c in list(content):
+    found, content, previous = content, [], "empty-line"  # so those at the start go too
+    for c in found:
         if local(c.tag) == "empty-line" and previous == "empty-line":
             sec.remove(c)
-            content.remove(c)
+        else:
+            content.append(c)
         previous = local(c.tag)
     if content and local(content[0].tag) == "image":
         first = content.pop(0)  # one picture may stand at the top, after the title
@@ -1608,8 +1638,7 @@ class Inline:
                 field[3] = True
             m = re.match(r'HYPERLINK\s+(?:\\l\s+)?"([^"]+)"', instr)
             if m and self.link is None and not self.in_toc_field:
-                url = m.group(1)
-                self.open_link("#" + book.fb2_id(url) if "\\l" in instr.split('"')[0] else url)
+                self.open_link(field_link(instr, m, book))
                 field[2] = True
         elif kind == "end":
             if self.field_stack:
@@ -1696,18 +1725,26 @@ def core_texts(core):
 def strip_unused_ids(root):
     """Remove link targets that nothing links to, and links to targets that do not exist."""
     ids = {el.get("id") for el in root.iter() if el.get("id")}
-    for a in list(root.iter(fb("a"))):
-        href = a.get(HREF, "")
-        if href.startswith("#") and href[1:] not in ids:
-            parent = a.getparent()
-            text = "".join(a.itertext())
-            idx = list(parent).index(a)
-            if idx == 0:
-                parent.text = (parent.text or "") + text + (a.tail or "")
-            else:
-                prev = parent[idx - 1]
-                prev.tail = (prev.tail or "") + text + (a.tail or "")
-            parent.remove(a)
+    dead = {a: None for a in root.iter(fb("a")) if a.get(HREF, "").startswith("#") and a.get(HREF)[1:] not in ids}
+    for parent in {a.getparent(): None for a in dead}:  # one pass over each parent, however many it holds
+        fb2_cancel.check()
+        last, texts = None, [parent.text or ""]
+        for child in list(parent):
+            if child in dead:
+                texts += [*child.itertext(), child.tail or ""]
+                parent.remove(child)
+                continue
+            set_text_after(parent, last, texts)
+            last, texts = child, [child.tail or ""]
+        set_text_after(parent, last, texts)
+
+
+def set_text_after(parent, last, texts):
+    """Make texts the text of parent after its child last, or before its children if last is None."""
+    if last is None:
+        parent.text = "".join(texts) or None
+    else:
+        last.tail = "".join(texts) or None
 
 
 def docx_book(src, version="", labels=None):

@@ -58,7 +58,7 @@ from fb2_cancel import Cancelled  # noqa: F401 (the window takes it from here)
 from fb2_lang import XML_LANG, passages
 from zip_limits import TooManyElements, check_elements, check_tree, open_zip
 
-__version__ = "0.25.0"
+__version__ = "0.25.1"
 __date__ = "2026-12-23"  # the release date of this version, shown in the About window and by --version
 MONTHS = ("January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
           "November", "December")
@@ -474,6 +474,8 @@ class Converter:
         footnotes, toc = options.footnotes, options.toc
         self.root = root
         self.doc = Document()
+        docx_extras.quick_pictures(self.doc)
+        self.web_addresses = {}  # part of the document -> its WebAddresses
         self.sect_pr = self.doc.element.body.sectPr
         self.style_ids = {}  # name of a style -> the name for it in the file, None for the usual one
         self.styles = {}
@@ -946,13 +948,13 @@ class Converter:
     def web_link(self, par, el, fmt, anchor=None):
         """A clickable link to a web page, e-mail address or phone number; or, with anchor, to the
         bookmark of that name in the book."""
-        start = len(par._p)
+        before = next(reversed(par._p), None)
         self.in_link = True
         try:
             self.add_runs(par, el, fmt | {"link"})
         finally:
             self.in_link = False
-        added = list(par._p)[start:]
+        added = list(par._p if before is None else before.itersiblings())
         if not added:
             return
         if anchor:
@@ -960,7 +962,9 @@ class Converter:
             link.set(qn("w:anchor"), anchor)
         else:
             part = self.footnotes_part if self.target is not None else self.doc.part
-            rid = part.relate_to(web_address(get_href(el)), RT.HYPERLINK, is_external=True)
+            if part not in self.web_addresses:
+                self.web_addresses[part] = docx_extras.WebAddresses(part)
+            rid = self.web_addresses[part].number(web_address(get_href(el)))
             # The footnotes part does not name the "r:" prefix at its top, so a link there names it itself.
             prefixes = {"w": qn("w:p")[1:].split("}")[0], "r": qn("r:id")[1:].split("}")[0]}
             link = OxmlElement("w:hyperlink", nsdecls=prefixes if self.target is not None else None)
@@ -1336,8 +1340,7 @@ def table_layout(rows):
                 while (r, c) in taken:
                     c += 1
             if c >= MAX_COLUMNS and places:  # no room left in the row: the text goes into its last cell
-                last = max((i for i, place in enumerate(places) if place[1] == r), default=len(places) - 1)
-                places[last] = (with_cell(places[last][0], cell_el),) + places[last][1:]
+                places[-1] = (with_cell(places[-1][0], cell_el),) + places[-1][1:]
                 continue
             taken.update((r + i, c + j) for i in range(rowspan) for j in range(colspan))
             places.append((cell_el, r, c, rowspan, colspan))
@@ -2137,6 +2140,9 @@ def convert_file(src, out, footnotes=True, toc=True, report=None, options=None, 
     try:
         with fb2_encoding.using(options.input_encoding), fb2_changes.using(options.deleted_text):
             write_result(src, part, options, report, root, final=out)
+        if not part.is_file():
+            raise ConversionError(f"{out} could not be saved: the finished file disappeared before it got its name. "
+                                  f"An antivirus program may have removed it.")
         while True:
             try:
                 put_in_place(part, out, part_files)
@@ -2310,9 +2316,18 @@ def copy_over(part, out):
         except OSError:
             raise ConversionError(f"{out} could not be replaced, and its earlier contents could not be put back; "
                                   f"they are kept in {backup}") from None
-        backup.unlink()
+        remove_backup(backup)
         raise
-    backup.unlink()
+    remove_backup(backup)
+
+
+def remove_backup(backup):
+    """Remove the copy of the earlier contents. If that is refused (a virus scanner may be reading it), the
+    result is saved all the same; the copy then goes with its folder, or stays there."""
+    try:
+        backup.unlink()
+    except OSError:
+        pass
 
 
 def remove_part(part):
@@ -2496,14 +2511,15 @@ class TooManyFiles(Exception):
 
 def files_in(folder, subfolders, unread):
     """Every file in folder, and in its subfolders if asked for, one by one, so that the search can stop at any
-    moment. Links to other folders are not followed, and the program's own unfinished folders are passed over.
+    moment. Links to other folders (Windows junctions too) are not followed, and the program's own unfinished folders are passed over.
     Folders that cannot be opened are added to unread, as in find_books."""
     def refused(exc):
         unread.append((Path(exc.filename), file_problem(exc)))
 
     for place, inner, names in os.walk(folder, onerror=refused):
         fb2_cancel.check()
-        inner[:] = [d for d in inner if not d.startswith(WORK_PREFIX)] if subfolders else []
+        inner[:] = [d for d in inner if not d.startswith(WORK_PREFIX)
+                    and not is_link(os.path.join(place, d))] if subfolders else []
         for name in names:
             yield Path(place, name)
 

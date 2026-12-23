@@ -442,8 +442,9 @@ class Reader:
         if not value:
             return
         value = re.sub(r"[\r\n\t]+", " ", value)  # line breaks in the XML file itself are no text
-        if len(dst):
-            dst[-1].tail = (dst[-1].tail or "") + value
+        last = next(reversed(dst), None)  # not len(dst): lxml counts the children one by one
+        if last is not None:
+            last.tail = (last.tail or "") + value
         else:
             dst.text = (dst.text or "") + value
 

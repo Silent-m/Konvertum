@@ -1,0 +1,299 @@
+"""Books with very many links, notes, lines or pieces in one place; results that another program takes away or holds
+open; folders that lead back to themselves; and text boxes, links and notes of Word and RTF files.
+Run with: python -m pytest"""
+import io
+import os
+import struct
+import sys
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import docx
+import pytest
+from docx.opc.constants import RELATIONSHIP_TYPE as RT
+from docx.oxml import parse_xml
+from docx.oxml.ns import nsdecls
+from lxml import etree
+from lxml import html as lxml_html
+from PIL import Image
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import doc_to_fb2  # noqa: E402
+import docx_extras  # noqa: E402
+import docx_to_fb2  # noqa: E402
+import epub_to_fb2  # noqa: E402
+import fb2_i18n  # noqa: E402
+import fb2_markdown  # noqa: E402
+import fb2_to_docx as m  # noqa: E402
+import mobi_to_fb2 as mobi  # noqa: E402
+import txt_to_fb2  # noqa: E402
+from test_fb2_to_docx import fb2  # noqa: E402
+from test_hostile_books import convert, epub  # noqa: E402
+from test_kindle import kindle_file  # noqa: E402
+
+LIMIT = 15  # seconds, far more than any of these needs
+
+
+@pytest.fixture(autouse=True)
+def quick():
+    start = time.monotonic()
+    yield
+    assert time.monotonic() - start < LIMIT
+
+
+def png(color="red"):
+    out = io.BytesIO()
+    Image.new("RGB", (40, 30), color).save(out, "PNG")
+    out.seek(0)
+    return out
+
+
+# ---------- files and folders ----------
+def test_junctions_in_folders_are_not_followed(tmp_path, monkeypatch):
+    (tmp_path / "books" / "again").mkdir(parents=True)
+    (tmp_path / "books" / "inner").mkdir()
+    for name in ("a.fb2", "again/a.fb2", "inner/b.fb2"):
+        (tmp_path / "books" / name).write_text(fb2("<section><p>x</p></section>"), encoding="utf-8")
+    real = os.lstat
+
+    def junction(path, *args, **kwargs):
+        info = real(path, *args, **kwargs)
+        if Path(path).name == "again":  # what Windows says about a junction, here one back to the same folder
+            return SimpleNamespace(st_mode=info.st_mode, st_file_attributes=0x410, st_reparse_tag=0xA0000003)
+        return info
+
+    monkeypatch.setattr(m.os, "lstat", junction)
+    found = m.find_books([tmp_path / "books"])
+    assert sorted(Path(path).name for path in found) == ["a.fb2", "b.fb2"]
+
+
+def test_result_that_disappears_is_not_reported_as_saved(tmp_path, monkeypatch):
+    src, out = tmp_path / "book.fb2", tmp_path / "book.md"
+    src.write_text(fb2("<section><p>Hello</p></section>"), encoding="utf-8")
+    out.write_text("earlier", encoding="utf-8")
+    real = m.write_result
+
+    def taken_away(source, part, *args, **kwargs):
+        real(source, part, *args, **kwargs)
+        part.unlink()
+
+    monkeypatch.setattr(m, "write_result", taken_away)
+    with pytest.raises(m.ConversionError, match="disappeared") as caught:
+        m.convert_file(src, out)
+    assert out.read_text(encoding="utf-8") == "earlier"
+    assert not list(tmp_path.glob(m.WORK_PREFIX + "*"))
+    monkeypatch.setattr(fb2_i18n, "language", "ru")
+    assert "антивирусная" in fb2_i18n.message(str(caught.value))
+
+
+def test_earlier_copy_that_cannot_be_removed_does_not_undo_the_result(tmp_path, monkeypatch):
+    part, out = tmp_path / "part.txt", tmp_path / "book.txt"
+    part.write_text("new", encoding="utf-8")
+    out.write_text("old", encoding="utf-8")
+
+    def held(self, missing_ok=False):
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(m.Path, "unlink", held)
+    m.copy_over(part, out)
+    assert out.read_text(encoding="utf-8") == "new"
+
+
+# ---------- limits ----------
+def many_attributes(count):
+    return "<p>x</p><p " + " ".join(f"a{n}=1" for n in range(count)) + ">y</p>"
+
+
+def test_tag_with_very_many_attributes_is_refused(tmp_path, monkeypatch):
+    page = f"<html><body>{many_attributes(60000)}</body></html>".encode()
+    with pytest.raises(m.ConversionError, match="more than 1,000 attributes") as caught:
+        convert(tmp_path, "page.html", page)
+    monkeypatch.setattr(fb2_i18n, "language", "ru")
+    assert "атрибутов" in fb2_i18n.message(str(caught.value))
+    with pytest.raises(m.ConversionError, match="more than 1,000 attributes"):
+        convert(tmp_path, "book.mobi", kindle_file(page))
+    assert "y" in convert(tmp_path, "few.html", many_attributes(500).encode()).read_text(encoding="utf-8-sig")
+
+
+def test_description_with_very_many_attributes():
+    assert epub_to_fb2.Epub.description_text(many_attributes(60000)).split() == ["x", "y"]
+
+
+def test_style_sheets_are_read_up_to_a_limit(tmp_path, monkeypatch):
+    book = epub('<p>a <span class="i">word</span> b</p>', ".i { font-style: italic }")
+    assert "<emphasis>" in convert(tmp_path, "a.epub", book, "fb2").read_text(encoding="utf-8")
+    monkeypatch.setattr(epub_to_fb2, "MAX_STYLES", 10)
+    assert "<emphasis>" not in convert(tmp_path, "a.epub", book, "fb2").read_text(encoding="utf-8")
+
+
+def test_index_values_are_limited():
+    tags = [(1, 1, 3, 0), (0, 0, 0, 1)]
+    data = b"\x03" + bytes([0x80 | 49]) + b"\x81" * 49
+    assert mobi.tag_values(data, 0, len(data), tags, 1) == {1: [1] * 49}
+    with pytest.raises(ValueError):
+        mobi.tag_values(data, 0, len(data), tags, 1, room=48)
+
+
+def test_pieces_of_old_word_documents_are_limited():
+    count = doc_to_fb2.MAX_RUNS + 1
+    table = b"\x02" + struct.pack("<I", 12 * count + 4) + bytes(12 * count + 4)
+    doc = SimpleNamespace(part=lambda index: table, ole=SimpleNamespace(src="book.doc"), word=b"")
+    with pytest.raises(doc_to_fb2.TooManyElements):
+        doc_to_fb2.Document.read_pieces(doc)
+
+
+def test_formatted_stretches_of_old_word_documents_are_limited(tmp_path, monkeypatch):
+    book = (Path(__file__).parent / "word97.doc").read_bytes()
+    convert(tmp_path, "book.doc", book)
+    monkeypatch.setattr(doc_to_fb2, "MAX_RUNS", 3)
+    with pytest.raises(m.ConversionError, match="too many elements"):
+        convert(tmp_path, "book.doc", book)
+
+
+# ---------- very many of one kind in one place ----------
+def segments(text):
+    doc = SimpleNamespace(text=text, chars_at=lambda cp, style: {}, fonts=lambda: [], comments=lambda: {})
+    return doc_to_fb2.Builder(doc, None).segments(0, len(text), {})
+
+
+def test_fields_inside_fields_of_old_word_documents():
+    deep = 20000
+    link = '\x13HYPERLINK "http://a.org"\x14'
+    assert segments(link + "\x13DATE\x14" * deep + "word" * 1000 + "\x15" * deep + "end\x15 after") == [
+        ("text", "word" * 1000 + "end", frozenset(), "http://a.org"), ("text", " after", frozenset(), None)]
+    assert segments('\x13TOC\x14one\x13PAGEREF\x14two\x15\x15three') == [("text", "three", frozenset(), None)]
+
+
+def test_rows_of_kindle_anchors():
+    count = 20000
+    body = lxml_html.fragment_fromstring(
+        "".join(f'<a id="k{n}"></a>' for n in range(count)) + '<p>one</p> <a id="k77777"></a><h2>two</h2>',
+        create_parent="body")
+    mobi.move_anchors(body)
+    assert [el.get("id") for el in body if el.tag != "a"] == ["k0", "k77777"]
+    assert len(body.findall("a")) == count - 1  # the others stay before the paragraph
+
+
+def test_very_many_links_that_lead_nowhere():
+    root = etree.fromstring(f'<body xmlns="{docx_to_fb2.FB}" xmlns:l="http://www.w3.org/1999/xlink"><p id="here">a'
+                            + '<a l:href="#gone">b<strong>c</strong>d</a>e' * 20000
+                            + '<a l:href="#here">f</a>g<a l:href="#gone">h</a>i</p></body>')
+    docx_to_fb2.strip_unused_ids(root)
+    p = root[0]
+    assert len(p) == 1 and p.text == "a" + "bcde" * 20000 and p[0].text == "f" and p[0].tail == "ghi"
+
+
+def test_very_many_web_links_in_one_paragraph(tmp_path):
+    count = 5000
+    page = "<p>" + "".join(f'<a href="http://a.org/{n % (count - 1)}">x</a>' for n in range(count)) + "</p>"
+    doc = docx.Document(str(convert(tmp_path, "links.html", page.encode(), "docx")))
+    addresses = [link.address for p in doc.paragraphs for link in p.hyperlinks]
+    assert addresses == [f"http://a.org/{n % (count - 1)}" for n in range(count)]
+    external = [rel for rel in doc.part.rels.values() if rel.is_external]
+    assert len(external) == count - 1  # the same address is stored once
+
+
+def test_pictures_are_found_again_without_reading_all_of_them():
+    doc = docx.Document()
+    docx_extras.quick_pictures(doc)
+    reads = []
+
+    class Counted(docx_extras.PictureParts):
+        def __iter__(self):
+            reads.append(1)
+            return super().__iter__()
+
+    doc.part.package.__dict__["image_parts"] = Counted()
+    for n in range(30):
+        doc.add_paragraph().add_run().add_picture(png((n % 20, 0, 0)))
+    names = sorted(str(part.partname) for part in doc.part.package.image_parts)
+    assert len(names) == 20 and len(set(names)) == 20 and "/word/media/image20.png" in names
+    assert len(reads) == 1  # only for the line above
+
+
+def test_text_of_lines_without_empty_lines_between_them():
+    line = "слово " * 11 + "конец"
+    book = txt_to_fb2.TextBook("\n".join([line] * 30000), "a")
+    items = book.paragraphs(0)
+    assert items == [("p", " ".join([line] * 30000))]
+
+
+def test_words_broken_at_the_line_end_are_joined():
+    wide = "word " * 13
+    text = "\n\n".join("\n".join([wide + "bro-", "ken " + wide + "x", wide + "as -", "it " + wide + "y"]) for _ in range(3))
+    kind, joined = txt_to_fb2.TextBook(text, "a").paragraphs(0)[0]
+    assert kind == "p" and "broken" in joined and "as - it" in joined
+
+
+def test_notes_at_the_end_of_a_text_keep_their_paragraphs():
+    book = txt_to_fb2.TextBook("Text one[1] and two[2].\n\nMore.\n\nNotes\n\n[1] first\ngoes on\n\nsecond paragraph\n"
+                               "[2] other\n", "a")
+    book.find_notes()
+    assert book.notes == {"1": ["first goes on", "second paragraph"], "2": ["other"]}
+
+
+def test_many_headings_of_the_same_name():
+    used = {}
+    names = [fb2_markdown.slug(text, used) for text in ["Part"] * 3 + ["Part-1", "Part"]]
+    assert names == ["part", "part-1", "part-2", "part-1-1", "part-3"]
+    for _ in range(20000):
+        fb2_markdown.slug("Part", used)
+
+
+# ---------- Word and RTF ----------
+def run_with(content):
+    names = 'xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" ' \
+            'xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape" xmlns:v="urn:schemas-microsoft-com:vml"'
+    return parse_xml(f'<w:r {nsdecls("w", "r")} {names}>{content}</w:r>')
+
+
+def boxes(*contents):
+    return "<w:drawing>" + "".join(f"<wps:wsp><wps:txbx><w:txbxContent>{content}</w:txbxContent></wps:txbx></wps:wsp>"
+                                   for content in contents) + "</w:drawing>"
+
+
+def text_par(text):
+    return f"<w:p><w:r><w:t>{text}</w:t></w:r></w:p>"
+
+
+def word_to_fb2(tmp_path, doc):
+    doc.save(str(tmp_path / "a.docx"))
+    m.convert_file(tmp_path / "a.docx", tmp_path / "a.fb2")
+    return etree.parse(str(tmp_path / "a.fb2")).getroot()
+
+
+def test_text_boxes_of_a_word_document(tmp_path):
+    doc = docx.Document()
+    par = doc.add_paragraph()
+    par.add_run().add_picture(png())
+    picture = etree.tostring(par._p).decode()
+    par._p.getparent().remove(par._p)
+    old = f'<w:pict><v:textbox><w:txbxContent>{text_par("caption")}</w:txbxContent></v:textbox></w:pict>'
+    doc.add_paragraph("one")._p.append(run_with(
+        f'<mc:AlternateContent><mc:Choice Requires="wps">{boxes(picture + text_par("caption"))}</mc:Choice>'
+        f"<mc:Fallback>{old}</mc:Fallback></mc:AlternateContent>"))
+    doc.add_paragraph("two")._p.append(run_with(boxes(text_par("first box"), text_par("second box"))))
+    body = word_to_fb2(tmp_path, doc).find("{*}body")
+    assert [t.strip() for t in body.itertext() if t.strip()] == ["one", "caption", "two", "first box", "second box"]
+    assert len(body.findall(".//{*}image")) == 1
+
+
+def test_web_links_keep_the_place_in_the_page(tmp_path):
+    doc = docx.Document()
+    par = doc.add_paragraph("links ")
+    for address in ("https://a.org/page", "https://a.org/page#own"):
+        number = doc.part.relate_to(address, RT.HYPERLINK, is_external=True)
+        par._p.append(parse_xml(f'<w:hyperlink {nsdecls("w", "r")} r:id="{number}" w:anchor="part2"><w:r><w:t>L</w:t></w:r>'
+                                f"</w:hyperlink>"))
+    par._p.append(parse_xml(f'<w:fldSimple {nsdecls("w")} w:instr=\' HYPERLINK "https://b.org" \\l "place" \'><w:r><w:t>F</w:t>'
+                            f"</w:r></w:fldSimple>"))
+    root = word_to_fb2(tmp_path, doc)
+    assert [a.get(docx_to_fb2.HREF) for a in root.iter("{*}a")] == [
+        "https://a.org/page#part2", "https://a.org/page#own", "https://b.org#place"]
+
+
+def test_rtf_note_inside_a_note(tmp_path):
+    out = convert(tmp_path, "n.rtf", rb"{\rtf1 one{\footnote note{\footnote inner} rest} two\par three\par}")
+    text = " ".join(out.read_text(encoding="utf-8-sig").split())
+    assert "one[1] two three" in text and "[1] note inner rest" in text

@@ -23,7 +23,7 @@ from lxml import etree, html as lxml_html
 import fb2_cancel
 import fb2_encoding
 from epub_to_fb2 import EpubError, epub_book
-from zip_limits import check_elements
+from zip_limits import check_attributes, check_elements
 
 KINDLE_SUFFIXES = (".mobi", ".prc", ".azw", ".azw3")
 MAX_TEXT_SIZE = 256 * 1024 * 1024  # the unpacked text of a book
@@ -34,6 +34,7 @@ MAX_CDIC_PHRASES = 1 << 20  # phrases of a HUFF/CDIC dictionary, all records tog
 MAX_EXTH = 10_000  # details (EXTH entries) of a book; real books have a few dozen
 MAX_VARINT = 5  # bytes of one number in an index: 5 hold 35 bits, more than any value in a book
 MAX_INDEX_ENTRIES = 200_000  # entries or labels of one index; real books have a few thousand
+MAX_INDEX_VALUES = 2_000_000  # numbers in one index, all its entries together; real books have a few for each entry
 MAX_INDEX_TAGS = 100  # kinds of values in one index; real books have about ten
 MAX_CDIC_BITS = 16  # a dictionary record holds at most 2**bits phrases; its offsets are 16 bits, so more cannot fit
 NO_INDEX = 0xFFFFFFFF
@@ -245,7 +246,7 @@ def read_index(records, first, encoding):
             if len(labels) > MAX_INDEX_ENTRIES:
                 raise ValueError("an index is damaged")
         fb2_cancel.check()
-    entries = []
+    entries, room = [], MAX_INDEX_VALUES
     for i in range(first + 1, min(first + 1 + count, len(records))):
         data = records[i]
         if data[:4] != b"INDX":
@@ -265,11 +266,14 @@ def read_index(records, first, encoding):
             if start + 1 + size > end:
                 raise ValueError("an index is damaged")
             name = data[start + 1:start + 1 + size]
-            entries.append((name, tag_values(data, start + 1 + size, end, tags, control_bytes)))
+            values = tag_values(data, start + 1 + size, end, tags, control_bytes, room)
+            room -= sum(map(len, values.values()))
+            entries.append((name, values))
     return entries, labels
 
 
-def tag_values(data, start, end, tags, control_bytes):
+def tag_values(data, start, end, tags, control_bytes, room=MAX_INDEX_VALUES):
+    """{tag: [values]} of the index entry in data[start:end]; more than room values are damage."""
     found = []
     control = 0
     pos = start + control_bytes
@@ -297,9 +301,13 @@ def tag_values(data, start, end, tags, control_bytes):
                 values.append(v)
         else:
             stop = min(pos + size, end)
-            while pos < stop:
+            while pos < stop and len(values) <= room:
                 v, pos = varint(data, pos, end)
                 values.append(v)
+        room -= len(values)
+        if room < 0:
+            raise ValueError("an index is damaged")
+        fb2_cancel.check()
         result[tag] = values
     return result
 
@@ -579,15 +587,19 @@ def clean_tree(root):
 def move_anchors(body):
     """Give the id of an empty anchor to the element that follows it, so that a link to a note or a
     chapter points to the paragraph or heading itself, as in an EPUB book."""
+    following = {}  # an anchor that was passed over -> the element after its row of anchors
     for a in list(body.iter("a")):
         fb2_cancel.check()
         number = a.get("id", "")
         if not ANCHOR_ID.match(number) or len(a) or (a.text or "").strip() or (a.tail or "").strip():
             continue
-        target = a.getnext()
+        passed = []
+        target = following[a] if a in following else a.getnext()
         while target is not None and target.tag == "a" and ANCHOR_ID.match(target.get("id", "")) \
                 and not len(target) and not (target.text or "").strip():
+            passed.append(target)
             target = target.getnext()  # several anchors in a row: all go to the same element
+        following.update(dict.fromkeys(passed, target))
         if target is None or not isinstance(target.tag, str) or target.get("id"):
             continue
         if target.tag in ("img", "br", "hr"):
@@ -652,8 +664,9 @@ def font_headings(body):
         body.remove(block)
 
 
-def xhtml_page(body_html, title="", css=(), find_headings=False):
-    """A whole XHTML page (bytes) around the HTML of a body."""
+def xhtml_page(body_html, title="", css=(), find_headings=False, label="The page"):
+    """A whole XHTML page (bytes) around the HTML of a body; label names the book in messages."""
+    check_attributes(body_html, label)
     try:
         body = lxml_html.fragment_fromstring(body_html or " ", create_parent="body")
     except etree.ParserError:
@@ -880,7 +893,7 @@ def mobi6_pages(book, package, pictures):
         name = f"p{n:04d}.xhtml"
         piece = re.sub(r'href="#k(\d+)"', lambda m: 'href="%s#%s"' % anchors.get(int(m.group(1)),
                                                                                 (name, "k" + m.group(1)))[:2], piece)
-        package.pages.append((name, xhtml_page(piece, h["title"], find_headings=True)))
+        package.pages.append((name, xhtml_page(piece, h["title"], find_headings=True, label=book.src)))
     place_toc(package, toc, anchors)
 
 
@@ -998,7 +1011,8 @@ def kf8_pages(book, package, pictures):
         body = re.sub(r"kindle:flow:[0-9A-Va-v]+\?mime=[\w/+.-]+", "", body)
         # An empty href left from a link that could not be followed would point to the page itself.
         package.pages.append((name, xhtml_page(body, lxml_html.fromstring(title.group(1)).text_content()
-                                               if title and title.group(1).strip() else "", sheets)))
+                                               if title and title.group(1).strip() else "", sheets,
+                                               label=book.src)))
     place_toc(package, toc, anchors)
 
 

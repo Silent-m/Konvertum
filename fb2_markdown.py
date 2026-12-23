@@ -35,13 +35,15 @@ def escape_start(line):
 
 def slug(text, used):
     """The anchor GitHub, VS Code and Pandoc give a heading: lower case, punctuation dropped,
-    spaces as hyphens, and -1, -2 for a repeated heading."""
+    spaces as hyphens, and -1, -2 for a repeated heading. used is a dict: each anchor given so far -> the last
+    number put behind it."""
     base = re.sub(r"[^\w\- ]", "", text.strip().lower()).replace(" ", "-")
-    name, n = base, 0
+    name, n = base, used.get(base, 0)
     while name in used:
         n += 1
         name = f"{base}-{n}"
-    used.add(name)
+    used[base] = n
+    used.setdefault(name, 0)
     return name
 
 
@@ -60,7 +62,7 @@ class MarkdownWriter:
         self.lang = ""
         self.notes = {}  # FB2 id of a note: its footnote label
         self.toc = []  # (level, text, anchor)
-        self.slugs = set()
+        self.slugs = {}
         self.targets = {}  # FB2 id that a link inside the book leads to: its anchor in the Markdown file
         self.placed = set()
 
@@ -373,10 +375,13 @@ class MarkdownWriter:
         while self.lines and not self.lines[-1]:
             self.lines.pop()
         text = "\n".join(self.lines) + "\n"
-        for target, name in self.targets.items():
-            if target not in self.placed:  # a place the Markdown file has no anchor for: plain text, no link
-                text = re.sub(r"\[((?:\\.|[^\]\\])*)\]\(#" + re.escape(name) + r"\)", r"\1", text)
-                text = re.sub(r'<a href="#' + re.escape(name) + r'">(.*?)</a>', r"\1", text, flags=re.S)
+        lost = {name for target, name in self.targets.items() if target not in self.placed}
+        if lost:  # places the Markdown file has no anchor for: plain text, no link
+            def plain(m):
+                return m.group("text") if m.group("name") in lost else m.group()
+
+            text = re.sub(r"\[(?P<text>(?:\\.|[^\]\\])*)\]\(#(?P<name>[\w-]+)\)", plain, text)
+            text = re.sub(r'<a href="#(?P<name>[\w-]+)">(?P<text>.*?)</a>', plain, text, flags=re.S)
         return text
 
 

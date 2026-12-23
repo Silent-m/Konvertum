@@ -30,10 +30,11 @@ from docx_to_fb2 import MACROS_MESSAGE
 
 from html_to_fb2 import EPUB_NS, DocumentError, Pictures, looks_like_names, page_book, split_names, tidy
 from rtf_to_fb2 import LANGUAGES, Reader as RtfReader
-from zip_limits import ElementBudget
+from zip_limits import ElementBudget, TooManyElements, too_many
 
 MAX_DOC_SIZE = 256 * 1024 * 1024
 FREE, END_OF_CHAIN = 0xFFFFFFFF, 0xFFFFFFFE
+MAX_RUNS = 1_000_000  # pieces of text, and stretches of one format; a long novel has some tens of thousands
 MAX_DIRECTORY = 100_000  # entries in the folder list of an OLE file; a Word document has a few dozen
 OLE_SIGNATURE = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
 HEADING_STYLE = re.compile(r"^(?:heading|заголовок|überschrift|titre|título|titolo|nagłówek)\s*(\d)$", re.I)
@@ -366,6 +367,8 @@ class Document:
         lcb = struct.unpack_from("<I", clx, i + 1)[0]
         plc = clx[i + 5:i + 5 + lcb]
         n = (len(plc) - 4) // 12
+        if n > MAX_RUNS:
+            raise TooManyElements(too_many(self.ole.src))
         cps = struct.unpack_from(f"<{n + 1}I", plc)
         text, fcs, total = [], [], 0
         for k in range(n):
@@ -515,6 +518,9 @@ class Document:
             crun = page[511]
             if not 0 < crun <= (101 if chp else 29):
                 continue
+            if len(runs) + crun > MAX_RUNS:
+                raise TooManyElements(too_many(self.ole.src))
+            fb2_cancel.check()
             rgfc = struct.unpack_from(f"<{crun + 1}I", page)
             for k in range(crun):
                 if chp:
@@ -683,7 +689,7 @@ class Builder:
         self.blocks = []  # ("p" | "h" | "title" | "quote" | "table" | "subtitle", element)
         self.notes = []  # (number, [elements])
         self.note_at = {}  # reference cp -> (start, end)
-        self.fields = []  # [kind, instruction characters, link]
+        self.fields = []  # [kind, instruction characters, link, in a table of contents], link and the last with those around it
         self.other_pictures = 0
         self.floating = 0
         self.lang_counts = {}
@@ -826,12 +832,16 @@ class Builder:
                 fb2_cancel.check()
             props = doc.chars_at(cp, style_chars)
             if ch == "\x13":
-                self.fields.append(["instr", [], None])
+                around = self.fields[-1] if self.fields else (None, None, None, False)
+                self.fields.append(["instr", [], around[2], around[3]])
                 continue
             if ch == "\x14" and self.fields:
                 field = self.fields[-1]
+                if field[0] != "instr":
+                    continue
                 instr = "".join(field[1]).strip()
-                field[0] = "toc" if re.match(r"(?i)toc\b", instr) else "result"
+                field[0] = "result"
+                field[3] = field[3] or re.match(r"(?i)toc\b", instr) is not None
                 found = re.match(r'(?i)hyperlink\s+(?:\\[a-z]\s+)*"([^"]+)"', instr)
                 if found and not found.group(1).startswith("#"):
                     field[2] = found.group(1)
@@ -842,11 +852,11 @@ class Builder:
             if self.fields and self.fields[-1][0] == "instr":
                 self.fields[-1][1].append(ch)
                 continue
-            if any(f[0] == "toc" for f in self.fields):
+            if self.fields and self.fields[-1][3]:
                 continue
             if props.get("hidden") or props.get("deleted") and not fb2_changes.kept():
                 continue
-            link = next((f[2] for f in reversed(self.fields) if f[2]), None)
+            link = self.fields[-1][2] if self.fields else None
             fmt = frozenset(k for k in ("b", "i", "u", "s") if props.get(k)) | \
                 (frozenset("s") if props.get("deleted") else frozenset()) | \
                 (frozenset({props["pos"]}) if props.get("pos") else frozenset())

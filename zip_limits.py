@@ -22,6 +22,7 @@ ZIP64_END_RECORD = b"PK\x06\x06"
 MAX_RATIO = 200  # unpacked size over packed size of one file inside: ordinary books stay far below
 RATIO_FROM = 1024 * 1024  # files smaller than this unpacked are never refused for their ratio
 MAX_ELEMENTS = 1_000_000  # elements (paragraphs, words in italics, ...) in one book: about 70 times a long novel
+MAX_ATTRIBUTES = 1000  # attributes of one tag of a web page: real pages have a few dozen at most
 OFFICE_MARKS = 10  # markup signs per element of the book in Word and OpenDocument files, which describe each paragraph in detail
 
 
@@ -188,6 +189,38 @@ def check_elements(data, label, counted=0, per_element=2):
     if marks > MAX_ELEMENTS * per_element:
         raise TooManyElements(too_many(label))
     return marks
+
+
+class AttributeCount:
+    """Takes the tags of a web page from the parser one by one, without building the page."""
+
+    def __init__(self, label):
+        self.label = label
+
+    def start(self, name, attributes):
+        if len(attributes) > MAX_ATTRIBUTES:
+            raise TooManyElements(f"{self.label} has a tag with more than {MAX_ATTRIBUTES:,} attributes, "
+                                  f"so it was refused for safety.")
+
+    def end(self, name):
+        pass
+
+    def data(self, text):
+        pass
+
+    def close(self):
+        pass
+
+
+def check_attributes(page, label):
+    """Raise TooManyElements if a tag of the web page (text or bytes) has more than MAX_ATTRIBUTES attributes. The
+    time in which a page is built grows with the square of their number, and it cannot be cancelled."""
+    from lxml import etree
+    parser = etree.HTMLParser(target=AttributeCount(label), huge_tree=True)
+    try:
+        etree.fromstring(page, parser)
+    except (etree.ParserError, etree.XMLSyntaxError, ValueError):
+        pass  # reported where the page is read
 
 
 def check_tree(root, label):
