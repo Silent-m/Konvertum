@@ -3,6 +3,7 @@ meaning: a fraction becomes a/b, a root √(x), powers and indexes stay raised a
 its own, so a formula is written in one line."""
 import re
 
+import book_extras
 import fb2_cancel
 
 M = "http://schemas.openxmlformats.org/officeDocument/2006/math"
@@ -276,11 +277,18 @@ def mathml(el):
     return row(parts)
 
 
+FORMULA = "data-konvertum-math"  # attribute: the MathML of a formula that write_out wrote as text
+
+
 def write_out(root):
     """Replace every MathML formula in a web page by its text, with <sup> and <sub>. Gives the number of formulas
-    with parts, such as fractions, that a line of text only describes."""
+    with parts, such as fractions, that a line of text only describes. If the result of the conversion can hold
+    formulas, each also keeps its MathML, in an attribute, and none is counted."""
+    from office_math import as_text
     built = 0
+    real = book_extras.holds("math")
     for el in [e for e in root.iter() if local(e) == "math"]:
+        fb2_cancel.check()
         space = root.tag[:root.tag.index("}") + 1] if root.tag.startswith("{") else ""  # the page's, not MathML's
         span = el.makeelement(space + "span")
         last = None
@@ -295,7 +303,11 @@ def write_out(root):
                 span.text = (span.text or "") + text
             else:
                 last.tail = (last.tail or "") + text
-        built += any(local(e) in MATHML_BUILT for e in el.iter())
+        source = as_text(el) if real else ""
+        if source:
+            span.set(FORMULA, source)
+        else:
+            built += any(local(e) in MATHML_BUILT for e in el.iter())
         span.tail = el.tail
         if el.getparent() is not None:
             el.getparent().replace(el, span)

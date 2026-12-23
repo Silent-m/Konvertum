@@ -58,6 +58,17 @@ def test_cancel_stops_a_long_conversion_by_itself(tmp_path):
     assert sorted(p.name for p in tmp_path.iterdir()) == ["big.fb2"]
 
 
+def test_the_window_gets_its_turn_during_a_conversion(tmp_path):
+    src = big_book(tmp_path)
+    worker = threading.Thread(target=m.convert_file, args=(src, tmp_path / "big.docx"), daemon=True)
+    worker.start()
+    turns = 0
+    while worker.is_alive():
+        time.sleep(0.01)
+        turns += 1
+    assert turns >= 8  # without the pauses there can be as few as two or three
+
+
 def test_many_books_stop_before_the_next_one(tmp_path):
     for n in range(3):
         (tmp_path / f"{n}.fb2").write_text(BOOK.format("<section><p>x</p></section>"), encoding="utf-8")

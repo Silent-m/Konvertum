@@ -7,11 +7,14 @@ footnotes and clickable table of contents as the DOCX file. Word, LibreOffice, W
 word processors open it.
 """
 import copy
+import re
 import struct
 
 from docx.opc.constants import RELATIONSHIP_TYPE as RT
 
+import book_extras as extras
 import fb2_cancel
+from docx_extras import MARKERS
 from fb2_to_docx import web_address
 
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
@@ -37,6 +40,10 @@ ALIGN = {"left": r"\ql", "start": r"\ql", "center": r"\qc", "right": r"\qr", "en
          "both": r"\qj", "distribute": r"\qd"}
 BORDER_KINDS = {"single": r"\brdrs", "double": r"\brdrdb", "dotted": r"\brdrdot", "dashed": r"\brdrdash",
                 "thick": r"\brdrth"}
+
+
+MARKER_COLORS = {name: color[1:].upper() for color, name in MARKERS.items()}
+LEVEL_KINDS = {"decimal": 0, "upperRoman": 1, "lowerRoman": 2, "upperLetter": 3, "lowerLetter": 4, "bullet": 23}
 
 
 def rtf_char(ch):
@@ -145,11 +152,125 @@ class RtfWriter:
             if root is None:
                 root = etree.fromstring(footnotes_part.blob)
             self.footnotes = {fn.get(W + "id"): fn for fn in root.iter(W + "footnote")}
+        self.items = getattr(doc, "list_items", {})  # the paragraphs of lists -> their places (extras.Item)
+        self.list_numbers = {}  # Word's number of a list that is used -> its number in the RTF file
+        self.comments = self.read_comments()
+        self.begun = set()  # the comments already written
+        self.depth = 0  # of the table being written, inside other tables
         self.lang = None
         if self.default_rpr is not None:
             lang = self.default_rpr.find(W + "lang")
             if lang is not None:
                 self.lang = LCIDS.get(lang.get(W + "val"))
+
+    # ---------- what goes beyond FB2 (see book_extras) ----------
+    def read_comments(self):
+        """{number: (author, initials, date, [lines])} of the comments in the margin."""
+        part = next((p for r, p in self.part.related_parts.items() if self.part.rels[r].reltype == RT.COMMENTS), None)
+        found = {}
+        for note in part.element if part is not None else ():
+            found[note.get(W + "id")] = (
+                note.get(W + "author", ""), note.get(W + "initials", ""), note.get(W + "date", ""),
+                ["".join(t.text or "" for t in p.iter(W + "t")) for p in note.iter(W + "p")])
+        return found
+
+    def heads(self):
+        """[(kind, page, its root element)] of the headers and footers; page is "default", "first" or "even"."""
+        sect = self.doc.element.body.find(W + "sectPr")
+        found = []
+        for ref in sect if sect is not None else ():
+            kind = ref.tag[len(W):].removesuffix("Reference")
+            if kind in ("header", "footer") and ref.get(R + "id") in self.part.rels:
+                found.append((kind, ref.get(W + "type", "default"), self.part.related_parts[ref.get(R + "id")].element))
+        return found
+
+    def background(self, props):
+        """The colour "RRGGBB" behind text or in a table cell, from <w:highlight> or <w:shd>; None if there is none."""
+        if "highlight" in props:
+            return MARKER_COLORS.get(props["highlight"].get(W + "val"))
+        shade = props.get("shd")
+        fill = shade.get(W + "fill", "") if shade is not None else ""
+        return fill if re.fullmatch("[0-9A-Fa-f]{6}", fill) else None
+
+    def cell_color(self, tcpr):
+        return self.background({"shd": tcpr.find(W + "shd")}) if tcpr is not None else None
+
+    @staticmethod
+    def description(drawing):
+        """What the picture shows, in words, if the document says it."""
+        props = drawing.find(f".//{WP}docPr")
+        return props.get("descr", "") if props is not None else ""
+
+    def list_mark(self, p):
+        """The place of the paragraph p in a list, with the bullet or number for programs that know no lists."""
+        item = self.items.get(p)
+        if item is None or item.kind == "more":
+            return ""
+        number = p.find(f"{W}pPr/{W}numPr/{W}numId").get(W + "val")
+        ls = self.list_numbers.setdefault(number, len(self.list_numbers) + 1)
+        return rf"{{\listtext\pard\plain {text(extras.label_text(item))}\tab}}\ls{ls}\ilvl{item.level} "
+
+    def list_tables(self):
+        """The tables of the lists used, for the head of the file."""
+        if not self.list_numbers:
+            return ""
+        numbering = self.part.numbering_part.element
+        abstracts = {el.get(W + "abstractNumId"): el for el in numbering if el.tag == W + "abstractNum"}
+        nums = {el.get(W + "numId"): el for el in numbering if el.tag == W + "num"}
+        lists, overrides, done = [], [], set()
+        for number, ls in self.list_numbers.items():
+            abstract = nums[number].find(W + "abstractNumId").get(W + "val")
+            ident = 1000 + int(abstract)
+            if abstract not in done:
+                done.add(abstract)
+                levels = []
+                for lvl in abstracts[abstract].iter(W + "lvl"):
+                    level = int(lvl.get(W + "ilvl"))
+                    kind, sign = lvl.find(W + "numFmt").get(W + "val"), lvl.find(W + "lvlText").get(W + "val")
+                    if kind == "bullet":
+                        shown = r"{\leveltext\'01" + text(sign) + r";}{\levelnumbers;}"
+                    else:
+                        sign = sign[2:]
+                        shown = rf"{{\leveltext\'{1 + len(sign):02x}\'{level:02x}{sign};}}{{\levelnumbers\'01;}}"
+                    levels.append(rf"{{\listlevel\levelnfc{LEVEL_KINDS[kind]}\leveljc0\levelfollow0\levelstartat1{shown}"
+                                  rf"\fi-360\li{360 * (level + 1)}}}")
+                lists.append(rf"{{\list\listtemplateid{ident}\listhybrid{''.join(levels)}\listid{ident}}}" + "\n")
+            starts = [(int(el.get(W + "ilvl")), el[0].get(W + "val")) for el in nums[number].iter(W + "lvlOverride")]
+            # Word wants an entry for every level or for none.
+            known = dict(starts)
+            levels = "".join(rf"{{\lfolevel\listoverridestartat\levelstartat{known[n]}}}" if n in known else r"{\lfolevel}"
+                             for n in range(9)) if known else ""
+            overrides.append(rf"{{\listoverride\listid{ident}\listoverridecount{9 if known else 0}{levels}\ls{ls}}}")
+        return r"{\*\listtable" + "".join(lists) + r"}{\*\listoverridetable" + "".join(overrides) + "}\n"
+
+    def comment(self, number):
+        author, initials, date, lines = self.comments.get(number, ("", "", "", [""]))
+        when = ""
+        m = re.match(r"(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d)", date)
+        if m:  # the date in the bits of one number, as Word writes it
+            year, month, day, hour, minute = map(int, m.groups())
+            if year >= 1900:
+                when = rf"{{\*\atndate {minute | hour << 6 | day << 11 | month << 16 | (year - 1900) << 20}}}"
+        body = r"\par ".join(text(line) for line in lines)
+        return (rf"{{\*\atnid {text(initials)}}}{{\*\atnauthor {text(author)}}}\chatn "
+                rf"{{\*\annotation{{\*\atnref {number}}}{when}\pard\plain {body}}}")
+
+    def heads_rtf(self):
+        out = []
+        settings = self.doc.settings.element.find(W + "evenAndOddHeaders")
+        both = settings is not None and on(settings)
+        if both:
+            out.append(r"\facingp")
+        sect = self.doc.element.body.find(W + "sectPr")
+        if sect is not None and sect.find(W + "titlePg") is not None and on(sect.find(W + "titlePg")):
+            out.append(r"\titlepg")
+        for kind, page, root in self.heads():
+            letter = {"first": "f", "even": "l"}.get(page, "r" if both else "")
+            lines = []
+            for p in root.iter(W + "p"):
+                self.paragraph(p, lines)
+            out.append("{" + rf"\{kind}{letter} " + "".join(lines) + "}")
+        return "".join(out)
 
     # ---------- fonts, colours and styles ----------
     def read_theme(self):
@@ -311,6 +432,10 @@ class RtfWriter:
         color = props.get("color")
         if color is not None and color.get(W + "val") not in (None, "auto"):
             out.append(rf"\cf{self.color(color.get(W + 'val'))}")
+        back = self.background(props)
+        if back:
+            number = self.color(back)
+            out.append(rf"\highlight{number}" if "highlight" in props else rf"\chshdng0\chcbpat{number}")
         spacing = props.get("spacing")
         if spacing is not None and spacing.get(W + "val"):
             out.append(rf"\expndtw{int(spacing.get(W + 'val'))}")
@@ -365,8 +490,10 @@ class RtfWriter:
             if ppr.find(W + "rPr") is not None:  # the paragraph mark's own look, as for an empty line
                 rprops = dict(rprops, **self.merged([ppr.find(W + "rPr")], "rPr"))
         number = self.style_number(style_id)
-        out.append(r"\pard\plain" + (rf"\s{number}" if number else "") + (r"\intbl" if in_table else "")
-                   + self.ppr_rtf(pprops) + (r"\pagebb" if new_page else "") + self.rpr_rtf(rprops) + " ")
+        nested = (rf"\itap{self.depth}" if self.depth > 1 else "") if in_table else ""
+        out.append(r"\pard\plain" + (rf"\s{number}" if number else "") + (r"\intbl" if in_table else "") + nested
+                   + self.ppr_rtf(pprops) + (r"\pagebb" if new_page else "") + self.rpr_rtf(rprops) + " "
+                   + self.list_mark(p))
         self.inline(p, out, rprops)
         out.append(end + "\n")
 
@@ -397,6 +524,9 @@ class RtfWriter:
                 name = self.bookmarks.get(child.get(W + "id"))
                 if name and not name.startswith("_GoBack"):
                     out.append(r"{\*\bkmkend " + text(name) + "}")
+            elif tag in (W + "commentRangeStart", W + "commentRangeEnd"):
+                word = "atrfstart" if tag.endswith("Start") else "atrfend"
+                out.append(rf"{{\*\{word} {child.get(W + 'id')}}}")
             elif tag in (W + "smartTag", W + "ins", W + "fldSimple", W + "customXml"):
                 if tag == W + "fldSimple" and child.get(W + "instr"):
                     out.append(r"{\field{\*\fldinst " + text(child.get(W + "instr")) + r"}{\fldrslt ")
@@ -438,6 +568,8 @@ class RtfWriter:
             elif tag == W + "footnoteReference":  # the number, then the note in its own group
                 out.append("{" + look + " " + "".join(parts) + r"\chftn}" + self.footnote(child.get(W + "id")))
                 parts = []
+            elif tag == W + "commentReference":
+                out.append(self.comment(child.get(W + "id")))
             elif tag == W + "drawing":
                 parts.append(self.picture(child))
             elif tag == W + "fldChar":
@@ -498,10 +630,19 @@ class RtfWriter:
         height = int(extent.get("cy", "0")) // EMU_PER_TWIP
         hexdata = data.hex()
         lines = "\n".join(hexdata[i:i + 128] for i in range(0, len(hexdata), 128))
-        return (rf"{{\pict{kind}\picw{size[0]}\pich{size[1]}\picwgoal{width}\pichgoal{height}"
+        alt = text(self.description(drawing))
+        shown = rf"{{\*\picprop{{\sp{{\sn wzDescription}}{{\sv {alt}}}}}}}" if alt else ""
+        return (rf"{{\pict{shown}{kind}\picw{size[0]}\pich{size[1]}\picwgoal{width}\pichgoal{height}"
                 f"\n{lines}\n}}")
 
     def table(self, tbl, out):
+        self.depth += 1
+        try:
+            self.table_of(tbl, out)
+        finally:
+            self.depth -= 1
+
+    def table_of(self, tbl, out):
         tpr = tbl.find(W + "tblPr")
         style_id = None
         if tpr is not None and tpr.find(W + "tblStyle") is not None:
@@ -521,7 +662,7 @@ class RtfWriter:
                 left = source.find(f"{W}tblCellMar/{W}start")
             if left is not None and left.get(W + "w"):
                 margin = int(left.get(W + "w"))
-        grid = [int(g.get(W + "w", "0")) for g in tbl.iter(W + "gridCol")]
+        grid = [int(g.get(W + "w", "0")) for g in tbl.iterfind(f"{W}tblGrid/{W}gridCol")]
         if not grid or not all(grid):
             width = 9000
             columns = max(1, len(grid))
@@ -554,23 +695,32 @@ class RtfWriter:
                         b = borders.get("start" if side == "left" else "end")
                     if b is not None and b.get(W + "val") not in (None, "nil", "none"):
                         cell += rf"\clbrdr{word}" + self.border(b)
+                fill = self.cell_color(tcpr)
+                if fill:
+                    cell += rf"\clcbpat{self.color(fill)}"
                 col += span
                 edge = sum(grid[:col]) - margin if col <= len(grid) else edge + 1000
                 defs.append(cell + rf"\cellx{edge}")
-                paras = []
-                for item in tc:
-                    if item.tag == W + "p":
-                        paras.append(item)
+                items = [item for item in tc if item.tag in (W + "p", W + "tbl")]
+                cell_end = r"\nestcell{\nonesttables\par}" if self.depth > 1 else r"\cell"
                 part = []
-                for i, p in enumerate(paras):
-                    self.paragraph(p, part, end=r"\cell" if i == len(paras) - 1 else r"\par",
-                                   in_table=True, table_styles=chain)
-                if not paras:
-                    part.append(r"\pard\plain\intbl\cell" + "\n")
+                for i, item in enumerate(items):
+                    if item.tag == W + "tbl":
+                        self.table(item, part)
+                    else:
+                        self.paragraph(item, part, end=cell_end if i == len(items) - 1 else r"\par",
+                                       in_table=True, table_styles=chain)
+                if not items or items[-1].tag == W + "tbl":
+                    part.append(rf"\pard\plain\intbl\itap{self.depth}{cell_end}" + "\n" if self.depth > 1 else
+                                r"\pard\plain\intbl\cell" + "\n")
                 cells.append("".join(part))
             row_def = "".join(defs)
+            if self.depth > 1:
+                out.append("".join(cells) + r"{\*\nesttableprops" + row_def + r"\nestrow}{\nonesttables\par}" + "\n")
+                continue
             out.append(row_def + "\n" + "".join(cells) + row_def + r"\row" + "\n")
-        out.append(r"\pard" + "\n")
+        if self.depth == 1:
+            out.append(r"\pard" + "\n")
 
     def body(self):
         out = []
@@ -620,6 +770,7 @@ class RtfWriter:
 
     def write(self, out):
         body = list(self.body())  # made first: it chooses the fonts and colours the head lists
+        heads = self.heads_rtf()
         settings = self.doc.settings.element
         tab = settings.find(W + "defaultTabStop")
         head = [r"{\rtf1\ansi\ansicpg1252\deff0\uc1"]
@@ -635,6 +786,7 @@ class RtfWriter:
                          for c in self.colors)
         head.append(r"{\colortbl;" + colors + "}")
         head.append(stylesheet)
+        head.append(self.list_tables())
         head.append(self.info())
         head.append("\n" + self.page())
         head.append(rf"\deftab{int(tab.get(W + 'val'))}" if tab is not None and tab.get(W + "val") else "")
@@ -642,7 +794,7 @@ class RtfWriter:
             head.append(r"\hyphauto1")
         head.append(r"{\*\ftnsep \pard\plain\sa0\sl240\slmult1 {\chftnsep}\par}"
                     r"{\*\ftnsepc \pard\plain\sa0\sl240\slmult1 {\chftnsepc}\par}")  # the short line above footnotes
-        head.append(r"\widowctrl\ftnbj\ftnnar\ftnrstcont\fet0\viewkind1\sectd\sbknone" + self.page() + "\n")
+        head.append(r"\widowctrl\ftnbj\ftnnar\ftnrstcont\fet0\viewkind1\sectd\sbknone" + self.page() + heads + "\n")
         # Written piece by piece: joined into one text first, a book with many pictures (whose text form
         # is twice their size) would be held in memory twice more.
         with open(out, "w", encoding="ascii", newline="\r\n") as f:

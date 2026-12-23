@@ -11,9 +11,12 @@ import re
 import zipfile
 from xml.sax.saxutils import escape, quoteattr
 
+import book_extras as extras
 import fb2_cancel
+import office_math
 from fb2_rtf import EMU_PER_TWIP, R, W, A, WP, RtfWriter, on, only_page_break, png_size
 
+M = "{http://schemas.openxmlformats.org/officeDocument/2006/math}"
 TWIPS_PER_CM = 567
 EMU_PER_CM = 360000
 MIMETYPE = "application/vnd.oasis.opendocument.text"
@@ -33,6 +36,8 @@ NS = {
 NS_DECL = " ".join(f'xmlns:{k}="{v}"' for k, v in NS.items())
 ALIGN = {"left": "start", "start": "start", "center": "center", "right": "end", "end": "end",
          "both": "justify", "distribute": "justify"}
+LIST_FORMATS = {"decimal": "1", "lower-alpha": "a", "upper-alpha": "A", "lower-roman": "i", "upper-roman": "I"}
+FORMULA_TYPE = "application/vnd.oasis.opendocument.formula"
 BORDER_KINDS = {"single": "solid", "double": "double", "dotted": "dotted", "dashed": "dashed", "thick": "solid"}
 # Word's character property tags that become ODF text properties.
 TEXT_TAGS = ("rFonts", "sz", "b", "i", "strike", "dstrike", "caps", "smallCaps", "vanish", "u", "vertAlign",
@@ -65,6 +70,11 @@ def style_name(name):
     return result if result[:1].isalpha() else "S" + result
 
 
+class ListPiece(str):
+    """A paragraph of a list, with its place in it."""
+    item = None
+
+
 def attrs(props):
     return "".join(f" {k}={quoteattr(v)}" for k, v in sorted(props.items()))
 
@@ -85,6 +95,9 @@ class OdtWriter(RtfWriter):
         self.field = []  # stack of fields: True while their instruction is read, False in their result
         self.in_note = False
         self.toc_instruction = None
+        self.prefix = ""  # of the names of automatic styles, which each file of the document has its own of
+        self.list_styles = []  # [{level: (kind, sign)}] of the lists used
+        self.list_of = {}  # name of a list -> the number of its style
 
     # ---------- properties ----------
     def para_odf(self, props):
@@ -182,6 +195,9 @@ class OdtWriter(RtfWriter):
         va = props.get("vertAlign")
         if va is not None and va.get(W + "val") in ("superscript", "subscript"):
             out["style:text-position"] = "super 58%" if va.get(W + "val") == "superscript" else "sub 58%"
+        back = self.background(props)
+        if back:
+            out["fo:background-color"] = "#" + back.lower()
         color = props.get("color")
         if color is not None and color.get(W + "val") not in (None, "auto") and len(color.get(W + "val")) == 6:
             out["fo:color"] = "#" + color.get(W + "val").lower()
@@ -225,7 +241,7 @@ class OdtWriter(RtfWriter):
         if key not in self.auto:
             prefix = {"paragraph": "P", "text": "T", "table": "Tb", "table-column": "Tc",
                       "table-cell": "Td", "graphic": "fr"}[family]
-            name = f"{prefix}{sum(1 for k in self.auto if k[0] == family) + 1}"
+            name = f"{self.prefix}{prefix}{sum(1 for k in self.auto if k[0] == family) + 1}"
             self.auto[key] = name
             parent_attr = f' style:parent-style-name="{parent}"' if parent else ""
             self.auto_xml.append(f'<style:style style:name="{name}" style:family="{family}"{parent_attr}>'
@@ -282,7 +298,150 @@ class OdtWriter(RtfWriter):
         if level is not None and not in_table and not self.in_note:
             out.append(f'<text:h text:style-name="{name}" text:outline-level="{level}">{content}</text:h>')
         else:
-            out.append(f'<text:p text:style-name="{name}">{content}</text:p>')
+            made = ListPiece(f'<text:p text:style-name="{name}">{content}</text:p>')
+            made.item = self.items.get(p)
+            out.append(made)
+
+    # ---------- what goes beyond FB2 (see book_extras) ----------
+    def joined(self, pieces):
+        """The pieces of the text as one, the paragraphs of lists among them put into lists."""
+        out, held = [], []
+        for piece in pieces:
+            item = getattr(piece, "item", None)
+            if item is not None and (held or item.kind != "more"):
+                held.append(piece)
+                continue
+            if held:
+                out.append(self.lists(held))
+                held = []
+            out.append(piece)
+        if held:
+            out.append(self.lists(held))
+        return "".join(out)
+
+    def lists(self, held):
+        out, open_levels, last, counter = [], 0, None, extras.Counter()
+        for piece in held:
+            item = piece.item
+            if item.kind == "more":
+                while open_levels > item.level + 1:
+                    out.append("</text:list-item></text:list>")
+                    open_levels -= 1
+                out.append(piece)
+                continue
+            style = self.list_style(item)
+            if style != last:
+                out.append("</text:list-item></text:list>" * open_levels)
+                open_levels, last = 0, style
+            while open_levels > item.level + 1:
+                out.append("</text:list-item></text:list>")
+                open_levels -= 1
+            if open_levels == item.level + 1:
+                out.append("</text:list-item>")
+                goes_on = counter.goes_on(item)
+            else:
+                goes_on = counter.goes_on(item)
+                while open_levels < item.level:
+                    out.append(self.list_start(open_levels, style) + "<text:list-item>")
+                    open_levels += 1
+                out.append(self.list_start(open_levels, style))
+                open_levels += 1
+            out.append("<text:list-item>" if goes_on else f'<text:list-item text:start-value="{item.number}">')
+            out.append(piece)
+        out.append("</text:list-item></text:list>" * open_levels)
+        return "".join(out)
+
+    def list_start(self, level, style):
+        return f'<text:list text:style-name="L{style + 1}">' if level == 0 else "<text:list>"
+
+    def list_style(self, item):
+        """The number of the list style that item needs."""
+        sort = (item.kind, item.sign)
+        style = self.list_of.get(item.name)
+        if style is None or self.list_styles[style].get(item.level, sort) != sort:
+            style = self.list_of[item.name] = len(self.list_styles)
+            self.list_styles.append({})
+        self.list_styles[style][item.level] = sort
+        return style
+
+    def list_styles_xml(self):
+        out = []
+        for n, levels in enumerate(self.list_styles):
+            out.append(f'<text:list-style style:name="L{n + 1}">')
+            for level in range(extras.MAX_LEVEL + 1):
+                kind, sign = levels.get(level, ("bullet", ""))
+                place = 360 * (level + 1)
+                props = ('<style:list-level-properties text:list-level-position-and-space-mode="label-alignment">'
+                         '<style:list-level-label-alignment text:label-followed-by="listtab" '
+                         f'text:list-tab-stop-position="{twips(place)}" fo:text-indent="{twips(-360)}" '
+                         f'fo:margin-left="{twips(place)}"/></style:list-level-properties>')
+                if kind == "bullet":
+                    out.append(f'<text:list-level-style-bullet text:level="{level + 1}" text:bullet-char="•">{props}'
+                               "</text:list-level-style-bullet>")
+                else:
+                    out.append(f'<text:list-level-style-number text:level="{level + 1}" style:num-suffix="{sign}" '
+                               f'style:num-format="{LIST_FORMATS[kind]}">{props}</text:list-level-style-number>')
+            out.append("</text:list-style>")
+        return "".join(out)
+
+    def formula(self, el):
+        """A Word formula as an object in the text, which LibreOffice Math and Word can change."""
+        name = f"Object {sum(1 for f in self.files if f.startswith('Object ')) + 1}"
+        source = office_math.in_one_row(office_math.word_to_mathml(el))  # LibreOffice puts loose parts below each other
+        self.files[name + "/content.xml"] = (b'<?xml version="1.0" encoding="UTF-8"?>\n' + source.encode("utf-8"), "text/xml")
+        frame = self.auto_style("graphic", None, {"formula": ""}, '<style:graphic-properties style:vertical-pos="middle" '
+                                'style:vertical-rel="text" fo:border="none" fo:padding="0cm" draw:ole-draw-aspect="1"/>')
+        return (f'<draw:frame draw:style-name="{frame}" draw:name="{name}" text:anchor-type="as-char" draw:z-index="0">'
+                f'<draw:object xlink:href="./{name}" xlink:type="simple" xlink:show="embed" xlink:actuate="onLoad"/>'
+                f"</draw:frame>")
+
+    def comment(self, number):
+        if number in self.begun or number not in self.comments:
+            return ""
+        self.begun.add(number)
+        author, _, date, lines = self.comments[number]
+        date = f"<dc:date>{escape(date.removesuffix('Z'))}</dc:date>" if date else ""
+        text = "".join(f"<text:p>{odf_text(line)}</text:p>" for line in lines)
+        return (f'<office:annotation office:name="c{number}"><dc:creator>{escape(clean(author))}</dc:creator>{date}{text}'
+                f"</office:annotation>")
+
+    def master_page(self):
+        """(automatic styles, properties of the page layout, content) of the headers and footers."""
+        sect = self.doc.element.body.find(W + "sectPr")
+        settings = self.doc.settings.element.find(W + "evenAndOddHeaders")
+        title = sect.find(W + "titlePg") if sect is not None else None
+        shown = {"default": True, "even": settings is not None and on(settings), "first": title is not None and on(title)}
+        saved = self.auto, self.auto_xml, self.prefix
+        self.auto, self.auto_xml, self.prefix = {}, [], "M"
+        layout, content = "", []
+        for kind in ("header", "footer"):
+            for page, tag in (("default", kind), ("even", f"{kind}-left"), ("first", f"{kind}-first")):
+                root = next((el for k, p, el in self.heads() if (k, p) == (kind, page)), None)
+                if root is None or not shown[page]:
+                    continue
+                lines = []
+                for p in root.iter(W + "p"):
+                    self.paragraph(p, lines, in_table=True)
+                content.append(f"<style:{tag}>{self.joined(lines)}</style:{tag}>")
+                if f"<style:{kind}-style>" not in layout:
+                    layout += (f'<style:{kind}-style><style:header-footer-properties '
+                               f'fo:min-height="{twips(self.head_room(kind))}" fo:margin-'
+                               f'{"bottom" if kind == "header" else "top"}="0cm" style:dynamic-spacing="true"/>'
+                               f"</style:{kind}-style>")
+        styles = "".join(self.auto_xml)
+        self.auto, self.auto_xml, self.prefix = saved
+        return styles, layout, "".join(content)
+
+    def head_room(self, kind):
+        """The height of the header or footer in twips. Word puts it into the margin of the page, ODF inside it."""
+        margins = self.doc.element.body.find(f"{W}sectPr/{W}pgMar")
+        margin = abs(int(margins.get(W + ("top" if kind == "header" else "bottom"), "1440")))
+        return max(200, margin - self.head_distance(kind))
+
+    def head_distance(self, kind):
+        margins = self.doc.element.body.find(f"{W}sectPr/{W}pgMar")
+        margin = abs(int(margins.get(W + ("top" if kind == "header" else "bottom"), "1440")))
+        return min(margin, abs(int(margins.get(W + kind, "720"))))
 
     def inline(self, el, out, base, base_odf):
         for child in el:
@@ -314,6 +473,15 @@ class OdtWriter(RtfWriter):
                 name = self.bookmarks.get(child.get(W + "id"))
                 if name and not name.startswith("_GoBack"):
                     out.append(f"<text:bookmark-end text:name={quoteattr(name)}/>")
+            elif tag == W + "commentRangeStart":
+                out.append(self.comment(child.get(W + "id")))
+            elif tag == W + "commentRangeEnd":
+                if child.get(W + "id") in self.begun:
+                    out.append(f'<office:annotation-end office:name="c{child.get(W + "id")}"/>')
+            elif tag in (M + "oMath", M + "oMathPara"):
+                out.append(self.formula(child))
+            elif tag == W + "fldSimple" and child.get(W + "instr", "").strip() in FIELDS:
+                out.append(FIELDS[child.get(W + "instr").strip()])
             elif tag in (W + "smartTag", W + "ins", W + "fldSimple", W + "customXml"):
                 self.inline(child, out, base, base_odf)
 
@@ -378,6 +546,9 @@ class OdtWriter(RtfWriter):
             elif tag == W + "footnoteReference":
                 flush()
                 out.append(self.footnote(child.get(W + "id")))
+            elif tag == W + "commentReference":
+                flush()
+                out.append(self.comment(child.get(W + "id")))
             elif tag == W + "drawing":
                 flush()
                 out.append(self.picture(child))
@@ -402,7 +573,7 @@ class OdtWriter(RtfWriter):
             body.append('<text:p text:style-name="Footnote"/>')
         return (f'<text:note text:id="ftn{self.note_count}" text:note-class="footnote">'
                 f"<text:note-citation>{self.note_count}</text:note-citation>"
-                f"<text:note-body>{''.join(body)}</text:note-body></text:note>")
+                f"<text:note-body>{self.joined(body)}</text:note-body></text:note>")
 
     def picture(self, drawing):
         blip = drawing.find(f".//{A}blip")
@@ -436,12 +607,14 @@ class OdtWriter(RtfWriter):
             return ""
         width = cm(int(extent.get("cx", "0")) / EMU_PER_CM)
         height = cm(int(extent.get("cy", "0")) / EMU_PER_CM)
+        alt = clean(self.description(drawing))
+        alt = f"<svg:desc>{escape(alt)}</svg:desc>" if alt else ""
         frame = self.auto_style("graphic", "Graphics", {}, '<style:graphic-properties style:vertical-pos="top" '
                                 'style:vertical-rel="baseline" fo:border="none" fo:padding="0cm"/>')
         return (f'<draw:frame draw:style-name="{frame}" draw:name="Picture{len(self.files)}_{self.note_count}" '
                 f'text:anchor-type="as-char" svg:width="{width}" svg:height="{height}" draw:z-index="0">'
                 f'<draw:image xlink:href="{name}" xlink:type="simple" xlink:show="embed" '
-                f'xlink:actuate="onLoad"/></draw:frame>')
+                f'xlink:actuate="onLoad"/>{alt}</draw:frame>')
 
     def table(self, tbl, out, new_page=False):
         tpr = tbl.find(W + "tblPr")
@@ -463,7 +636,7 @@ class OdtWriter(RtfWriter):
                 left = source.find(f"{W}tblCellMar/{W}start")
             if left is not None and left.get(W + "w"):
                 margin = int(left.get(W + "w"))
-        grid = [int(g.get(W + "w", "0")) for g in tbl.iter(W + "gridCol")]
+        grid = [int(g.get(W + "w", "0")) for g in tbl.iterfind(f"{W}tblGrid/{W}gridCol")]
         if not grid or not all(grid):
             columns = max(1, len(grid))
             grid = [9000 // columns] * columns
@@ -535,6 +708,9 @@ class OdtWriter(RtfWriter):
                         cell_props[f"fo:border-{side}"] = self.border_odf(b)
                     else:
                         cell_props[f"fo:border-{side}"] = "none"
+                fill = self.cell_color(tc.find(W + "tcPr"))
+                if fill:
+                    cell_props["fo:background-color"] = "#" + fill.lower()
                 dstyle = self.auto_style("table-cell", None, cell_props,
                                          f"<style:table-cell-properties{attrs(cell_props)}/>")
                 span_attrs = ""
@@ -551,7 +727,7 @@ class OdtWriter(RtfWriter):
                 if not content:
                     content.append('<text:p text:style-name="Standard"/>')
                 xml.append(f'<table:table-cell table:style-name="{dstyle}" office:value-type="string"'
-                           f'{span_attrs}>{"".join(content)}</table:table-cell>')
+                           f'{span_attrs}>{self.joined(content)}</table:table-cell>')
                 xml.append("<table:covered-table-cell/>" * (span - 1))
                 col += span
             while col < columns:
@@ -605,7 +781,7 @@ class OdtWriter(RtfWriter):
         return found.group(1) if found else "3"
 
     # ---------- the whole file ----------
-    def page_layout(self):
+    def page_layout(self, heads=""):
         sect = self.doc.element.body.find(W + "sectPr")
         props = {}
         if sect is not None:
@@ -620,12 +796,19 @@ class OdtWriter(RtfWriter):
                 for side in ("left", "right", "top", "bottom"):
                     if margins.get(W + side):
                         props[f"fo:margin-{side}"] = twips(abs(int(margins.get(W + side))))
+                for kind, side in (("header", "top"), ("footer", "bottom")):
+                    if f"<style:{kind}-style>" in heads:
+                        props[f"fo:margin-{side}"] = twips(self.head_distance(kind))
         return (f'<style:page-layout style:name="pm1"><style:page-layout-properties{attrs(props)}>'
                 '<style:footnote-sep style:width="0.018cm" style:distance-before-sep="0.101cm" '
                 'style:distance-after-sep="0.101cm" style:line-style="solid" style:adjustment="left" '
-                'style:rel-width="25%" style:color="#000000"/></style:page-layout-properties></style:page-layout>')
+                'style:rel-width="25%" style:color="#000000"/></style:page-layout-properties>'
+                f"{heads}</style:page-layout>")
 
     def styles_xml(self):
+        head_styles, head_layout, heads = self.master_page()
+        master = (f'<style:master-page style:name="Standard" style:page-layout-name="pm1">{heads}</style:master-page>'
+                  if heads else '<style:master-page style:name="Standard" style:page-layout-name="pm1"/>')
         settings = self.doc.settings.element
         default_p = self.para_odf(self.merged([self.default_ppr], "pPr"))
         default_t = self.text_odf(self.merged([self.default_rpr], "rPr"))
@@ -665,9 +848,8 @@ class OdtWriter(RtfWriter):
         return (f'<?xml version="1.0" encoding="UTF-8"?>\n<office:document-styles {NS_DECL} office:version="1.3">'
                 f"<office:font-face-decls>{fonts}</office:font-face-decls>"
                 f"<office:styles>{''.join(styles)}</office:styles>"
-                f"<office:automatic-styles>{self.page_layout()}</office:automatic-styles>"
-                '<office:master-styles><style:master-page style:name="Standard" style:page-layout-name="pm1"/>'
-                "</office:master-styles></office:document-styles>")
+                f"<office:automatic-styles>{head_styles}{self.page_layout(head_layout)}</office:automatic-styles>"
+                f"<office:master-styles>{master}</office:master-styles></office:document-styles>")
 
     def meta_xml(self, generator):
         props = self.doc.core_properties
@@ -686,19 +868,22 @@ class OdtWriter(RtfWriter):
         for name in ("content.xml", "styles.xml", "meta.xml"):
             entries.append(f'<manifest:file-entry manifest:full-path="{name}" manifest:media-type="text/xml"/>')
         for name, (_, mtype) in self.files.items():
+            if name.startswith("Object "):
+                entries.append(f'<manifest:file-entry manifest:full-path="{name.partition("/")[0]}/" '
+                               f'manifest:media-type="{FORMULA_TYPE}"/>')
             entries.append(f'<manifest:file-entry manifest:full-path="{name}" manifest:media-type="{mtype}"/>')
         return ('<?xml version="1.0" encoding="UTF-8"?>\n<manifest:manifest '
                 'xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0" manifest:version="1.3">'
                 + "".join(entries) + "</manifest:manifest>")
 
     def write(self, out, generator="Konvertum"):
-        body = "".join(self.body())
+        body = self.joined(self.body())
         styles = self.styles_xml()  # after the text, which decides the styles that are used
         content = (f'<?xml version="1.0" encoding="UTF-8"?>\n<office:document-content {NS_DECL} office:version="1.3">'
                    "<office:font-face-decls>"
                    + "".join(f'<style:font-face style:name={quoteattr(f)} svg:font-family={quoteattr(font_family(f))}/>'
                              for f in self.font_faces)
-                   + f"</office:font-face-decls><office:automatic-styles>{''.join(self.auto_xml)}"
+                   + f"</office:font-face-decls><office:automatic-styles>{''.join(self.auto_xml)}{self.list_styles_xml()}"
                    f"</office:automatic-styles><office:body><office:text>{body}</office:text></office:body>"
                    "</office:document-content>")
         with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
@@ -711,6 +896,8 @@ class OdtWriter(RtfWriter):
             z.writestr("META-INF/manifest.xml", self.manifest_xml())
 
 
+FIELDS = {"PAGE": '<text:page-number text:select-page="current">1</text:page-number>',
+          "NUMPAGES": "<text:page-count>1</text:page-count>"}
 PARA_KEYS = {"fo:text-align", "fo:margin-top", "fo:margin-bottom", "fo:line-height", "style:line-height-at-least",
              "fo:margin-left", "fo:margin-right", "fo:text-indent", "style:contextual-spacing",
              "fo:keep-with-next", "fo:keep-together", "fo:break-before", "fo:widows", "fo:orphans",

@@ -15,12 +15,15 @@ from tkinter import filedialog, scrolledtext, ttk
 
 import fb2_cancel
 import fb2_i18n
+import fb2_names
 from fb2_i18n import LANGUAGES, message, tr
 import fb2_dialogs as messagebox  # own windows: the system's boxes ignore the chosen language
+from fb2_dialogs import Tick, Words, group
 from fb2_to_docx import (
     ALL_LEVELS, DEFAULT_FONT_SIZE, FORMATS, KINDLE_FORMATS, IN_PROGRESS, LIBREOFFICE_URL, Cancelled, Options,
     MONTHS, __version__, convert_file, release_date, batch_notes, books_for, convert_many, default_output, find_books, find_soffice, formats_for, holds_books,
-    is_other, kind_of, plan_batch, remove_part)
+    is_other, kind_of, name_from_pattern, output_format, plan_batch,
+    remove_part, TooManyFiles)
 from fb2_update import PROJECT_URL, RELEASES_URL, UpdateError, is_newer, latest_version
 
 TITLE = "Konvertum"
@@ -104,15 +107,18 @@ SPACING_CHOICES = {  # line spacing of EPUB files made by this program itself
     "Double": "double",
     "Let the e-book reader decide": "reader",
 }
-FOLDER_CHOICES = {  # what Folder… looks for; the first one is chosen at the start, as before
-    "FB2 books only": False,
-    "Every kind of file this program reads": True,
+KIND_NAMES = {  # the kinds of files that Folder… can look for; all are ticked at the start
+    "fb2": "FB2", "epub": "EPUB", "word": "Word", "odt": "ODT", "rtf": "RTF", "kindle": "Kindle",
+    "html": "Web pages", "md": "Markdown", "txt": "Text", "cbz": "Comics (CBZ)",
 }
+ASK_FROM = 20  # files found in a folder: from this number on, the program asks before it converts them
+FILE_LIMIT, MOST_FILES = 1000, 5000  # files converted at once: the usual limit, and the highest that can be chosen
 NAME_CHOICES = {  # how the results are named when many books are converted at once
     "Same base name as the input file": "{file}",
     "Author folder, then the title": r"{last} {first}\{title}",
     "Author - Title": "{last} {first} - {title}",
     "Series folder, then number and title": r"{series}\{number} {title}",
+    "My own": "own",  # put together in Settings; see App.name_pattern
 }
 NAME_EXAMPLES = {
     "Same base name as the input file": "my_book.fb2 becomes my_book.docx",
@@ -127,15 +133,21 @@ NAME_EXAMPLES = {
 # later version still finds its choice.
 REMEMBERED = {
     "toc_levels": TOC_CHOICES, "breaks": BREAK_CHOICES, "no_pictures": None, "no_title_page": None,
-    "blue_links": None, "info_page": None, "cover_thumbnail": None, "deleted_text": None, "font": FONT_CHOICES,
+    "blue_links": None, "info_page": None, "cover_thumbnail": None, "deleted_text": None,
+    "text_look": None, "font": FONT_CHOICES,
     "font_size": SIZE_CHOICES, "margins": MARGIN_CHOICES, "paper": PAPER_CHOICES, "encoding": ENCODING_CHOICES,
     "epub_maker": EPUB_CHOICES, "epub_spacing": SPACING_CHOICES, "pdf_maker": EPUB_CHOICES,
-    "rtf_maker": EPUB_CHOICES, "folder_kinds": FOLDER_CHOICES, "names": NAME_CHOICES,
+    "rtf_maker": EPUB_CHOICES, "names": NAME_CHOICES, "subfolders": None, "keep_structure": None,
 }
 
 
 SHOWN_FORMATS = FORMATS + ("fb2",)  # in the order of the buttons of the main window
 MIN_SHOWN = 2  # so that every file has a format it can become: a book cannot become its own format
+
+
+def limit_typed(text):
+    """True for what may stand in the box for the largest number of files: nothing yet, or 1 to MOST_FILES."""
+    return text == "" or (text.isascii() and text.isdigit() and text[0] != "0" and int(text[:6]) <= MOST_FILES)
 
 
 def saved_choice(saved, name, default):
@@ -178,18 +190,29 @@ def choice_box(parent, var, keys, width):
     """A drop-down list that shows the choices in the window language but keeps the
     English key of the chosen one in var.
 
-    Windows paints a drop-down list blue while it has the keyboard focus, so the list never
-    takes the focus by itself (when a tab is shown or the Tab key is pressed), and gives it
-    back to its window as soon as a choice is made: no list is ever left blue."""
+    never_blue keeps the list from staying blue after a click."""
     box = ttk.Combobox(parent, values=[tr(k) for k in keys], width=width, state="readonly", takefocus=False)
     box.current(keys.index(var.get()))
-
-    def chosen(event):
-        var.set(keys[box.current()])
-        box.selection_clear()
-        box.winfo_toplevel().focus_set()
-    box.bind("<<ComboboxSelected>>", chosen)
+    box.bind("<<ComboboxSelected>>", lambda event: var.set(keys[box.current()]))
+    never_blue(box)
     return box
+
+
+def never_blue(box):
+    """Windows paints a drop-down list blue while it has the keyboard focus. So the list never takes the
+    focus by itself (when a tab is shown or the Tab key is pressed), and gives it back to its window as soon
+    as it is closed, whether a choice was made or not: no list is ever left blue."""
+    def give_back():
+        if not box.winfo_exists():
+            return
+        opened = box.tk.call("ttk::combobox::PopdownWindow", box)
+        if not int(box.tk.call("winfo", "ismapped", opened)):
+            box.selection_clear()
+            if str(box.tk.call("focus")) == str(box):
+                box.winfo_toplevel().focus_set()
+
+    for event in ("<FocusIn>", "<ButtonRelease-1>", "<<ComboboxSelected>>"):
+        box.bind(event, lambda event: box.after_idle(give_back), add="+")
 
 
 class App:
@@ -206,7 +229,7 @@ class App:
         self.input_dir = saved.get("input_folder") if isinstance(saved.get("input_folder"), str) else None
         self.output_dir = saved.get("output_folder") if isinstance(saved.get("output_folder"), str) else None
         self.names = tk.StringVar(value=next(iter(NAME_CHOICES)))
-        self.folder_kinds = tk.StringVar(value=next(iter(FOLDER_CHOICES)))
+        self.own_name = tk.StringVar(value=fb2_names.FIRST_NAME)  # the name made with "My own"
         self.toc_levels = tk.StringVar(value="3")
         self.breaks = tk.StringVar(value="Never")
         self.no_pictures = tk.BooleanVar(value=False)
@@ -215,6 +238,7 @@ class App:
         self.info_page = tk.BooleanVar(value=False)
         self.cover_thumbnail = tk.BooleanVar(value=False)
         self.deleted_text = tk.BooleanVar(value=False)
+        self.text_look = tk.BooleanVar(value=False)
         self.font = tk.StringVar(value=next(iter(FONT_CHOICES)))
         self.font_size = tk.StringVar(value=str(DEFAULT_FONT_SIZE))
         self.margins = tk.StringVar(value="Normal (2 cm)")
@@ -228,6 +252,11 @@ class App:
         self.input_encoding = tk.StringVar(value=next(iter(INPUT_ENCODING_CHOICES)))
         # The format buttons shown in the main window: all of them unless some are unticked in Settings.
         self.shown = {fmt: tk.BooleanVar(value=True) for fmt in SHOWN_FORMATS}
+        # The kinds of files that are looked for in a folder.
+        self.kinds = {kind: tk.BooleanVar(value=True) for kind in KIND_NAMES}
+        self.subfolders = tk.BooleanVar(value=False)
+        self.keep_structure = tk.BooleanVar(value=False)  # only used with subfolders
+        self.file_limit = tk.StringVar(value=str(FILE_LIMIT))  # what the box shows; see limit()
         self.restore_settings(saved.get("settings"))
         self.status = tk.StringVar(value="")  # progress and results; empty until something happens
         self.sources = []  # files or folders chosen with the buttons
@@ -236,12 +265,12 @@ class App:
         self.cancelling = False  # Cancel was pressed and the conversion is stopping
         self.confirmed = None  # output path whose replacement the Save as dialog already confirmed
         self.result = None
+        self.unread = []  # files and folders that could not be opened in the search
         self.progress = None  # (done, total) while converting many books
         self.settings_window = None
         self.settings_tab = 0  # the Settings tab shown last
         self.frame = None
         self.build()
-        self.folder_kinds.trace_add("write", lambda *_: self.update_mode())  # FB2 for a folder of other files
 
     def restore_settings(self, saved):
         """Put back the Settings choices of the last start, and remember every later change.
@@ -252,19 +281,36 @@ class App:
             var = getattr(self, name)
             var.set(saved_choice(saved, name, var.get()))
             var.trace_add("write", lambda *_: self.save_choices())
+        if fb2_names.usable(saved.get("own_name")):
+            self.own_name.set(saved["own_name"])
+        self.own_name.trace_add("write", lambda *_: self.save_choices())
+        limit = saved.get("file_limit")
+        self.last_limit = limit if type(limit) is int and 1 <= limit <= MOST_FILES else FILE_LIMIT
+        self.file_limit.set(str(self.last_limit))
+        self.file_limit.trace_add("write", lambda *_: self.limit() != self.last_limit and self.save_choices())
         shown = saved.get("formats")
         if isinstance(shown, list) and len({f for f in shown if f in self.shown}) >= MIN_SHOWN:
             for fmt, var in self.shown.items():
                 var.set(fmt in shown)
         for var in self.shown.values():
             var.trace_add("write", lambda *_: self.shown_changed())
+        kinds = saved.get("file_kinds")
+        if isinstance(kinds, list) and any(kind in kinds for kind in KIND_NAMES):
+            for kind, var in self.kinds.items():
+                var.set(kind in kinds)
+        for kind, var in self.kinds.items():
+            var.trace_add("write", lambda *_, kind=kind: self.kinds_changed(kind))
 
     def usual_settings(self):
         """Put every Settings choice back to how the program starts the first time."""
         for name, value in self.usual.items():
             getattr(self, name).set(value)
+        self.own_name.set(fb2_names.FIRST_NAME)
         for var in self.shown.values():
             var.set(True)
+        for var in self.kinds.values():
+            var.set(True)
+        self.file_limit.set(str(FILE_LIMIT))
         self.input_encoding.set(next(iter(INPUT_ENCODING_CHOICES)))
         self.settings_tab = self.settings_window.tabs.index("current")
         self.settings_window.destroy()
@@ -276,7 +322,10 @@ class App:
         for name, choices in REMEMBERED.items():
             value = getattr(self, name).get()
             values[name] = bool(value) if choices is None else choices[value]
+        values["own_name"] = self.own_name.get()
         values["formats"] = [fmt for fmt, var in self.shown.items() if var.get()]
+        values["file_limit"] = self.last_limit = self.limit()
+        values["file_kinds"] = list(self.folder_kinds())
         fb2_i18n.save_settings(settings=values)
 
     def shown_changed(self):
@@ -290,6 +339,28 @@ class App:
                     return
         self.save_choices()
         self.update_mode()
+
+    def name_pattern(self):
+        """How the output files are named when many files are converted at once (see name_from_pattern)."""
+        choice = NAME_CHOICES[self.names.get()]
+        return self.own_name.get() if choice == "own" else choice
+
+    def limit(self):
+        """How many files may be converted at once: the number in the box, or the last one while it holds none."""
+        text = self.file_limit.get()
+        return int(text) if limit_typed(text) and text else self.last_limit
+
+    def folder_kinds(self):
+        """The kinds of files that are looked for in a folder."""
+        return tuple(kind for kind, var in self.kinds.items() if var.get())
+
+    def kinds_changed(self, changed):
+        """A kind of file was ticked or unticked in Settings: at least one stays, and the choice is remembered."""
+        if not self.folder_kinds():
+            self.kinds[changed].set(True)  # the kind just unticked comes back
+            return
+        self.save_choices()
+        self.update_mode()  # FB2 can be chosen for a folder of other files
 
     def build(self):
         """Create the menus and the main window's contents in the chosen language."""
@@ -446,6 +517,7 @@ class App:
             self.settings_window.lift()
             return
         win = self.settings_window = tk.Toplevel(self.root)
+        win.withdraw()  # shown only when it is laid out and in its place
         win.title(tr("{title} – Settings", title=TITLE))
         win.resizable(False, False)
         win.transient(self.root)
@@ -461,22 +533,22 @@ class App:
         tabs.select(self.settings_tab)
         tabs.bind("<<NotebookTabChanged>>", lambda event: setattr(self, "settings_tab", tabs.index("current")))
 
-        book = ttk.LabelFrame(main, text=tr("Output file"), padding=(10, 5))
+        book = group(main, tr("Output file"), (10, 5))
         book.grid(row=0, column=0, sticky="ew")
-        ttk.Label(book, text=tr("Levels in the table of contents:")).grid(row=0, column=0, sticky="w")
+        Words(book, text=tr("Levels in the table of contents:")).grid(row=0, column=0, sticky="w")
         choice_box(book, self.toc_levels, list(TOC_CHOICES), 6).grid(row=0, column=1, sticky="w", padx=5, pady=3)
-        ttk.Label(book, text=tr("Start on a new page:")).grid(row=1, column=0, sticky="w")
+        Words(book, text=tr("Start on a new page:")).grid(row=1, column=0, sticky="w")
         choice_box(book, self.breaks, list(BREAK_CHOICES), 30).grid(row=1, column=1, sticky="w", padx=5, pady=3)
-        ttk.Checkbutton(book, text=tr("Leave out pictures"), variable=self.no_pictures).grid(
+        Tick(book, text=tr("Leave out pictures"), variable=self.no_pictures).grid(
             row=2, column=0, columnspan=2, sticky="w", pady=(5, 0))
-        ttk.Checkbutton(book, text=tr("Leave out the cover and the title page"), variable=self.no_title_page).grid(
+        Tick(book, text=tr("Leave out the cover and the title page"), variable=self.no_title_page).grid(
             row=3, column=0, columnspan=2, sticky="w")
-        ttk.Checkbutton(book, text=tr("Make table-of-contents links blue and underlined"), variable=self.blue_links).grid(
+        Tick(book, text=tr("Make table-of-contents links blue and underlined"), variable=self.blue_links).grid(
             row=4, column=0, columnspan=2, sticky="w")
-        ttk.Checkbutton(book, text=tr("Add a page about the book: annotation, series, translator, publisher"),
+        Tick(book, text=tr("Add a page about the book: annotation, series, translator, publisher"),
                         variable=self.info_page).grid(row=5, column=0, columnspan=2, sticky="w")
 
-        page = ttk.LabelFrame(main, text=tr("Page and text"), padding=(10, 5))
+        page = group(main, tr("Page and text"), (10, 5))
         page.grid(row=1, column=0, sticky="ew", pady=(10, 0))
         for row, (label, var, keys, width) in enumerate((
                 ("Font:", self.font, list(FONT_CHOICES), 36),
@@ -484,77 +556,162 @@ class App:
                 ("Margins:", self.margins, list(MARGIN_CHOICES), 24),
                 ("Paper size:", self.paper, list(PAPER_CHOICES), 30),
                 ("EPUB line spacing:", self.epub_spacing, list(SPACING_CHOICES), 36))):
-            ttk.Label(page, text=tr(label)).grid(row=row, column=0, sticky="w")
+            Words(page, text=tr(label)).grid(row=row, column=0, sticky="w")
             choice_box(page, var, keys, width).grid(row=row, column=1, sticky="w", padx=5, pady=3)
 
-        many = ttk.LabelFrame(main, text=tr("When converting many files at once"), padding=(10, 5))
+        many = group(main, tr("When converting many files at once"), (10, 5))
         many.grid(row=2, column=0, sticky="ew", pady=(10, 0))
-        ttk.Label(many, text=tr("What to look for in a folder:")).grid(row=0, column=0, sticky="w")
-        choice_box(many, self.folder_kinds, list(FOLDER_CHOICES), 36).grid(row=0, column=1, sticky="w", padx=5,
-                                                                           pady=3)
-        ttk.Label(many, text=tr("File names:")).grid(row=1, column=0, sticky="w")
-        choice_box(many, self.names, list(NAME_CHOICES), 36).grid(row=1, column=1, sticky="w", padx=5, pady=3)
-        example = ttk.Label(many, foreground="gray")
-        example.grid(row=2, column=0, columnspan=2, sticky="w")
+        Words(many, text=tr("File names:")).grid(row=0, column=0, sticky="w")
+        naming = ttk.Frame(many)
+        naming.grid(row=0, column=1, sticky="w", padx=5, pady=3)
+        names = choice_box(naming, self.names, list(NAME_CHOICES), 36)
+        names.pack(side="left")
+        names.bind("<<ComboboxSelected>>", lambda event: self.names.get() == "My own" and self.show_own_name(), add="+")
+        change = win.change_name = ttk.Button(naming, text=tr("Change…"), command=self.show_own_name, takefocus=False)
+        example = win.example = Words(many, foreground="gray")
+        example.grid(row=1, column=0, columnspan=2, sticky="w")
 
         def show_example(*_):
-            example.config(text=tr("For example: {example}", example=tr(NAME_EXAMPLES[self.names.get()])))
+            change.pack_forget()
+            if self.names.get() == "My own":
+                change.pack(side="left", padx=(5, 0))
+            example.set(tr("For example: {example}", example=self.name_example()))
         show_example()
-        win.example_trace = self.names.trace_add("write", show_example)
-        win.bind("<Destroy>", lambda event: event.widget is win and self.names.trace_remove(
-            "write", win.example_trace))
+        self.while_open(win, show_example, self.names, self.own_name)
 
-        reading = ttk.LabelFrame(advanced, text=tr("Input files"), padding=(10, 5))
+        reading = group(advanced, tr("Input files"), (10, 5))
         reading.grid(row=0, column=0, sticky="ew")
-        ttk.Label(reading, text=tr("Encoding of text files:")).grid(row=0, column=0, sticky="w")
+        Words(reading, text=tr("Encoding of text files:")).grid(row=0, column=0, sticky="w")
         choice_box(reading, self.input_encoding, list(INPUT_ENCODING_CHOICES), 36).grid(
             row=0, column=1, sticky="w", padx=5, pady=3)
-        ttk.Label(reading, text=tr("For TXT, Markdown, HTML and FB2 files whose letters come out wrong. A file that "
+        Words(reading, text=tr("For TXT, Markdown, HTML and FB2 files whose letters come out wrong. A file that "
                                    "starts with a byte order mark (BOM) is always read by that mark. This choice is "
                                    "not remembered: at the next start it is Automatic again."),
-                  foreground="gray", wraplength=px(520), justify="left").grid(row=1, column=0, columnspan=2, sticky="w")
-        ttk.Checkbutton(reading, text=tr("Keep text deleted with Track Changes, struck out (Word, RTF and ODT files)"),
+                  foreground="gray", wraplength=px(520)).grid(row=1, column=0, columnspan=2, sticky="w")
+        Tick(reading, text=tr("Keep text deleted with Track Changes, struck out (Word, RTF and ODT files)"),
                         variable=self.deleted_text).grid(row=2, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        Tick(reading, text=tr("Keep the colours, fonts and text sizes of the input file"),
+                        variable=self.text_look).grid(row=3, column=0, columnspan=2, sticky="w")
 
-        files = ttk.LabelFrame(advanced, text=tr("Output files"), padding=(10, 5))
-        files.grid(row=1, column=0, sticky="ew", pady=(10, 0))
+        folder = group(advanced, tr("Folders and many files"), (10, 5))
+        folder.grid(row=1, column=0, sticky="ew", pady=(10, 0))
+        Words(folder, text=tr("What to look for in a folder:")).grid(row=0, column=0, sticky="nw", pady=3)
+        ticks = ttk.Frame(folder)
+        ticks.grid(row=0, column=1, sticky="w", padx=5, pady=3)
+        for place, (kind, var) in enumerate(self.kinds.items()):
+            Tick(ticks, text=tr(KIND_NAMES[kind]), variable=var, takefocus=False).grid(
+                row=place // 5, column=place % 5, sticky="w", padx=(0, 6))
+        Tick(folder, text=tr("Include subfolders"), variable=self.subfolders).grid(
+            row=1, column=0, columnspan=2, sticky="w")
+        structure = win.structure = Tick(folder, text=tr("Keep the folder structure in the output folder"),
+                                         variable=self.keep_structure)
+        structure.grid(row=2, column=0, columnspan=2, sticky="w", padx=(20, 0))
+
+        def show_structure(*_):
+            structure.enable(self.subfolders.get())
+        show_structure()
+        self.while_open(win, show_structure, self.subfolders)
+        Words(folder, text=tr("Largest number of files at once:")).grid(row=3, column=0, sticky="w")
+        most = ttk.Frame(folder)
+        most.grid(row=3, column=1, sticky="w", padx=5, pady=3)
+        number = win.limit_box = ttk.Spinbox(most, textvariable=self.file_limit, from_=1, to=MOST_FILES, increment=100,
+                                             format="%.0f", width=6, validate="key",
+                                             validatecommand=(win.register(limit_typed), "%P"))
+        number.pack(side="left")
+        Words(most, text=tr("from 1 to {most}", most=MOST_FILES), foreground="gray").pack(side="left", padx=(6, 0))
+
+        def leave_number(event):
+            self.file_limit.set(str(self.limit()))  # an empty box shows the last number again
+            number.selection_clear()
+        number.bind("<FocusOut>", leave_number)
+        number.bind("<Return>", lambda event: win.focus_set())
+
+        files = group(advanced, tr("Output files"), (10, 5))
+        files.grid(row=2, column=0, sticky="ew", pady=(10, 0))
         for row, (label, var, keys) in enumerate((
                 ("Make RTF files with:", self.rtf_maker, list(EPUB_CHOICES)),
                 ("Make PDF files with:", self.pdf_maker, list(EPUB_CHOICES)),
                 ("Make EPUB files with:", self.epub_maker, list(EPUB_CHOICES)),
                 ("TXT file encoding:", self.encoding, list(ENCODING_CHOICES)))):
-            ttk.Label(files, text=tr(label)).grid(row=row, column=0, sticky="w")
+            Words(files, text=tr(label)).grid(row=row, column=0, sticky="w")
             choice_box(files, var, keys, 40).grid(row=row, column=1, sticky="w", padx=5, pady=3)
-        ttk.Checkbutton(files, text=tr("Show the cover as the file thumbnail in Windows Explorer (DOCX only)"),
+        Tick(files, text=tr("Show the cover as the file thumbnail in Windows Explorer (DOCX only)"),
                         variable=self.cover_thumbnail).grid(row=4, column=0, columnspan=2, sticky="w", pady=(5, 0))
 
-        window = ttk.LabelFrame(main, text=tr("Program window"), padding=(10, 5))
+        window = group(main, tr("Program window"), (10, 5))
         window.grid(row=3, column=0, sticky="ew", pady=(10, 0))
-        ttk.Label(window, text=tr("Language:")).grid(row=0, column=0, sticky="w")
+        Words(window, text=tr("Language:")).grid(row=0, column=0, sticky="w")
         codes = list(LANGUAGES)
         language = ttk.Combobox(window, values=list(LANGUAGES.values()), width=10, state="readonly",
                                 takefocus=False)
         language.current(codes.index(fb2_i18n.language))
         language.bind("<<ComboboxSelected>>", lambda event: self.set_language(codes[language.current()]))
+        never_blue(language)
         language.grid(row=0, column=1, sticky="w", padx=5, pady=3)
-        ttk.Label(window, text=tr("Formats shown:")).grid(row=1, column=0, sticky="w")
+        Words(window, text=tr("Formats shown:")).grid(row=1, column=0, sticky="w")
         ticks = ttk.Frame(window)
         ticks.grid(row=1, column=1, sticky="w", padx=5, pady=3)
         for fmt, var in self.shown.items():
-            ttk.Checkbutton(ticks, text=fmt.upper(), variable=var, takefocus=False).pack(side="left", padx=(0, 6))
-        ttk.Label(window, text=tr("Untick the formats you never use to hide them in the main window. At least two "
-                                  "stay."), foreground="gray", wraplength=px(520), justify="left").grid(
+            Tick(ticks, text=fmt.upper(), variable=var, takefocus=False).pack(side="left", padx=(0, 6))
+        Words(window, text=tr("Untick the formats you never use to hide them in the main window. At least two "
+                                  "stay."), foreground="gray", wraplength=px(520)).grid(
             row=2, column=0, columnspan=2, sticky="w")
 
-        ttk.Label(frame, text=tr("These settings apply to the next conversion and are remembered, except the "
+        Words(frame, text=tr("These settings apply to the next conversion and are remembered, except the "
                                  "encoding of text files."),
-                  foreground="gray", wraplength=px(520), justify="left").grid(row=5, column=0, sticky="w", pady=(10, 0))
+                  foreground="gray", wraplength=px(520)).grid(row=5, column=0, sticky="w", pady=(10, 0))
         buttons = ttk.Frame(frame)
         buttons.grid(row=6, column=0, sticky="ew", pady=(10, 0))
         ttk.Button(buttons, text=tr("Restore default settings"), command=self.usual_settings).pack(side="left")
         ttk.Button(buttons, text=tr("Close"), command=win.destroy).pack(side="right")
         center(win, self.root)
         win.after_idle(lambda: win.winfo_exists() and win.focus_set())  # nothing in the window has the focus
+
+    def name_example(self):
+        """What a converted file would be called with the chosen kind of name."""
+        if self.names.get() != "My own":
+            return tr(NAME_EXAMPLES[self.names.get()])
+        name = f"{name_from_pattern(self.own_name.get(), 'my_book.fb2', fb2_names.example_details(), tidy=True)}.docx"
+        return name if len(name) <= 70 else name[:69] + "…"  # so that it does not widen the window
+
+    @staticmethod
+    def while_open(win, show, *variables):
+        """Call show at each change of the variables, until the window win is closed."""
+        traces = [(var, var.trace_add("write", show)) for var in variables]
+        win.bind("<Destroy>", lambda event: event.widget is win and [
+            var.trace_remove("write", trace) for var, trace in traces], add="+")
+
+    def show_own_name(self):
+        """The small window in which the name for "My own" is put together. Every change counts at once."""
+        settings = self.settings_window
+        if getattr(settings, "own_name", None) is not None and settings.own_name.winfo_exists():
+            settings.own_name.lift()
+            return
+        win = settings.own_name = tk.Toplevel(settings)
+        win.withdraw()
+        win.title(tr("Names of the output files"))
+        win.resizable(False, False)
+        win.transient(settings)
+        frame = ttk.Frame(win, padding=15)
+        frame.pack(fill="both", expand=True)
+        Words(frame, text=tr("Click a button to add a detail of the book, or × to take it out. Between the "
+                                 "details you can type any text."),
+                  wraplength=px(480)).pack(anchor="w", pady=(0, 8))
+        win.box = fb2_names.NameBox(frame, self.own_name)
+        win.box.pack(fill="x")
+        example = Words(frame)
+        example.pack(anchor="w", pady=(10, 0))
+        Words(frame, text=tr("A detail that a book does not have is left out."), foreground="gray",
+                  wraplength=px(480)).pack(anchor="w", pady=(4, 0))
+        ttk.Button(frame, text=tr("OK"), command=win.destroy).pack(anchor="e", pady=(12, 0))
+        win.bind("<Escape>", lambda event: win.destroy())
+
+        def show_example(*_):
+            example.set(tr("For example: {example}", example=self.name_example()))
+        show_example()
+        self.while_open(win, show_example, self.own_name)
+        center(win, settings)
+        win.box.box.focus_set()
 
     def set_language(self, code):
         """Switch the window language at once, and remember it for the next start."""
@@ -587,6 +744,7 @@ class App:
             rtf_maker=EPUB_CHOICES[self.rtf_maker.get()],
             input_encoding=INPUT_ENCODING_CHOICES[self.input_encoding.get()],
             deleted_text=self.deleted_text.get(),
+            text_look=self.text_look.get(),
         )
 
     def chosen(self):
@@ -612,7 +770,7 @@ class App:
         chosen format becomes FB2."""
         if not self.others_only():
             sources = self.chosen()
-            if self.every_kind() and len(sources) == 1 and sources[0].is_dir():
+            if self.other_kinds() and len(sources) == 1 and sources[0].is_dir():
                 return FORMATS + ("fb2",)  # the folder's other files become FB2; its FB2 books stay as they are
             return FORMATS
         allowed = KINDLE_FORMATS
@@ -678,8 +836,8 @@ class App:
             self.set_sources([Path(p) for p in paths])
 
     def pick_folder(self):
-        title = ("Choose a folder with books or documents (subfolders are included)" if self.every_kind()
-                 else "Choose a folder with FB2 books (subfolders are included)")
+        title = ("Choose a folder with books or documents (subfolders are included)" if self.subfolders.get()
+                 else "Choose a folder with books or documents (without its subfolders)")
         path = filedialog.askdirectory(title=tr(title), parent=self.root, initialdir=self.start_dir(self.input_dir))
         if path:
             self.set_sources([Path(path)])
@@ -777,8 +935,8 @@ class App:
                 out_dir = str(first if first.is_dir() else first.parent)
                 self.out.set(out_dir)
             self.status.set(tr("Reading input files…"))
-            self.busy(self.run_plan, sources, out_dir, self.fmt.get(), NAME_CHOICES[self.names.get()], options,
-                      self.every_kind())
+            self.busy(self.run_search, sources, self.fmt.get(), self.folder_kinds(), self.subfolders.get(),
+                      self.limit(), self.plan_choices(sources, out_dir, options))
             return
         src, out = str(sources[0]), self.out.get().strip()
         if not out:
@@ -799,21 +957,78 @@ class App:
         except Exception as exc:  # report every failure in the window
             self.result = ("error", str(exc), report)
 
-    def every_kind(self):
-        """True if Folder… is to find every kind of file the program reads, not only FB2 books."""
-        return FOLDER_CHOICES[self.folder_kinds.get()]
+    def other_kinds(self):
+        """True if other files than FB2 books are looked for in a folder."""
+        return self.folder_kinds() != ("fb2",)
 
-    def run_plan(self, sources, out_dir, fmt, pattern, options, every_kind=False):
+    def plan_choices(self, sources, out_dir, options):
+        """What run_plan needs besides the files, as chosen when Convert was pressed."""
+        structure = sources[0].is_dir() and self.subfolders.get() and self.keep_structure.get()
+        return {"out_dir": out_dir, "fmt": self.fmt.get(), "pattern": self.name_pattern(), "options": options,
+                "tidy": self.names.get() == "My own", "root": sources[0] if structure else None}
+
+    def run_search(self, sources, fmt, kinds, subfolders, limit, choices):
+        """Find the files to convert. In a folder, files that are in the chosen format already are left alone:
+        they are often the results of an earlier conversion."""
         try:
-            found = find_books(sources, every_kind=every_kind)
-            books = books_for(found, fmt)
+            unread = []
+            found = find_books(sources, kinds, subfolders, limit, unread)
+            books, folder = books_for(found, fmt), sources[0].is_dir()
+            if folder:
+                books = [book for book in books if output_format(book, fmt) == fmt]
             if not books:
                 if found:
-                    raise ValueError(tr("Only FB2 books were found there, and they are FB2 files already."))
-                raise ValueError(tr("No files that this program reads were found there." if every_kind
-                                    else "No .fb2 or .zip files were found there."))
-            self.result = ("plan", plan_batch(books, out_dir, fmt, pattern, options.input_encoding,
-                                               options.deleted_text), options)
+                    raise ValueError(tr("Only {format} files were found there, so there is nothing to convert.",
+                                        format=fmt.upper()))
+                text = tr("No .fb2 or .zip files were found there." if kinds == ("fb2",) else
+                          "No files of the kinds ticked in Settings were found there.")
+                if folder and not subfolders:
+                    text += "\n\n" + tr("Subfolders were not searched. They can be included in Settings, on the "
+                                        "Advanced tab.")
+                if unread:
+                    text += "\n\n" + unread_text(unread)
+                raise ValueError(text)
+            counts = {}
+            if folder:
+                for book in books:
+                    kind = {None: "fb2", "doc": "word"}.get(kind_of(book), kind_of(book))
+                    counts[kind] = counts.get(kind, 0) + 1
+            self.result = ("found", (books, counts, len(found) - len(books), subfolders, unread), choices)
+        except TooManyFiles:
+            self.result = ("too many", tr(
+                "More than {limit} files were found, so nothing was converted.\n\nChoose a smaller folder or fewer "
+                "kinds of files. The largest number of files at once can be changed in Settings, on the Advanced tab.",
+                limit=limit), None)
+        except Cancelled:
+            self.result = ("cancelled", None, None)
+        except Exception as exc:
+            self.result = ("error", str(exc), [])
+
+    def ask_and_plan(self, books, counts, left, subfolders, unread, choices):
+        """Before many files of a folder are converted, say how many were found and ask."""
+        self.unread = unread  # named at the end, unless the question names them
+        if counts and len(books) >= ASK_FROM:
+            self.unread = []
+            lines = [tr("Files found in the folder and its subfolders: {count}" if subfolders else
+                        "Files found in the folder, without its subfolders: {count}", count=len(books))]
+            lines += [f"• {tr(KIND_NAMES[kind])}: {counts[kind]}" for kind in KIND_NAMES if kind in counts]
+            lines += ["", tr("Convert them to {format}?", format=choices["fmt"].upper())]
+            if left:
+                lines.append(tr("Files that are {format} already and stay as they are: {count}",
+                                format=choices["fmt"].upper(), count=left))
+            if unread:
+                lines += ["", unread_text(unread)]
+            if not messagebox.askyesno(TITLE, "\n".join(lines), parent=self.root):
+                self.status.set(tr("Nothing was converted."))
+                return
+        self.busy(self.run_plan, books, choices)
+
+    def run_plan(self, books, choices):
+        options = choices["options"]
+        try:
+            self.result = ("plan", plan_batch(books, choices["out_dir"], choices["fmt"], choices["pattern"],
+                                              options.input_encoding, options.deleted_text, choices["tidy"],
+                                              choices["root"]), options)
         except Cancelled:
             self.result = ("cancelled", None, None)
         except Exception as exc:
@@ -855,6 +1070,11 @@ class App:
             self.status.set(tr("Saved {path} (see the notes)" if extra else "Saved {path}", path=value))
             if extra:
                 self.show_report(extra)
+        elif kind == "found":
+            self.ask_and_plan(*value, extra)
+        elif kind == "too many":
+            self.status.set(tr("Nothing was converted."))
+            messagebox.showwarning(TITLE, value, parent=self.root)
         elif kind == "plan":
             self.ask_and_convert(value, extra)
         elif kind == "many":
@@ -931,10 +1151,22 @@ class App:
                          else tr("{count} files could not be converted:", count=len(failed)))
             lines += report_text([f"{src.name}: {message(problem)}" for src, problem in failed]).split("\n")[2:]
         lines += [message(note) for note in batch_notes(done)]
-        (messagebox.showwarning if failed else messagebox.showinfo)(TITLE, "\n".join(lines), parent=self.root)
+        if self.unread:
+            lines += ["", unread_text(self.unread)]
+        (messagebox.showwarning if failed or self.unread else messagebox.showinfo)(TITLE, "\n".join(lines), parent=self.root)
 
 
 MAX_REPORT_LINES = 15
+MAX_UNREAD = 5
+
+
+def unread_text(unread):
+    """The files and folders that could not be opened in a search, as text for a dialog box."""
+    lines = [tr("Files and folders that could not be opened and are left out: {count}", count=len(unread))]
+    lines += ["• " + message(f"Cannot read {path}: {problem}") for path, problem in unread[:MAX_UNREAD]]
+    if len(unread) > MAX_UNREAD:
+        lines.append(tr("…and {count} more.", count=len(unread) - MAX_UNREAD))
+    return "\n".join(lines)
 
 
 def report_text(report):

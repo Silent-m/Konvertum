@@ -4,6 +4,23 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses [Semantic Versioning](https://semver.org/).
 
+## [0.25.0] - 2026-12-23
+
+### New
+- Formulas from Word, web pages, EPUB and ODT files stay real formulas in Word, ODT, EPUB and web page files. In PDF, RTF, FB2, text and Markdown files they are text in one line, as before.
+- Underlining, centring, indents and lists are kept in Word, ODT, RTF, EPUB, web page and PDF files. Lists are real lists there, not text with bullets.
+- Table cells keep their paragraphs, lists and the tables inside them. Pictures keep their size and their description (PDF files: the size only).
+- Comments, headers and footers of Word, ODT and RTF files are kept when the result is one of these formats.
+- Colours (also of table cells), fonts and text sizes can be kept: Settings, **Advanced** tab. By default they are left out.
+- Folders: the **Advanced** tab in Settings has a tick box for each kind of file to look for (all are ticked at first), the largest number of files to convert at once (1000 at first, up to 5000), and a choice to include subfolders and to keep the folder structure in the output.
+- **Folder…** now looks for every kind of file, not only FB2, and leaves out subfolders, unless you choose otherwise in Settings. Files that are in the chosen format already are left as they are.
+- Before 20 or more files of a folder are converted, the program says how many were found and asks whether to convert them. **Cancel** also stops the search.
+- The names of the output files can be put together from the author, the title, the series and other details of the book, when many files are converted at once: Settings, **File names**, **My own**.
+- The text of messages and of the Settings window can be selected with the mouse and copied.
+
+### Fixed
+- Numbered lists in Word files that do not start at 1 keep their numbers.
+
 ## [0.24.0] - 2026-12-22
 
 ### New

@@ -4,12 +4,11 @@ A .doc file is a small file system of its own (an OLE compound file) whose "Word
 the text and the formatting in Word's binary layout. This reader finds the text through the file's
 piece table, splits it into paragraphs, and keeps what a book needs: headings (by their style or
 outline level), bold, italic, underlined, struck-out, raised and lowered text, web links, tables,
-footnotes and endnotes, and pictures that sit in the text (PNG and JPEG). The title, authors and
+lists, footnotes and endnotes, comments, headers, footers, and pictures that sit in the text (PNG and JPEG). The title, authors and
 keywords come from the document's properties. A table of contents made by Word is left out,
 because the converted book makes its own.
 
-Not kept: the numbers and bullets of lists (Word makes them while it shows the page, so they are
-not in the text), pictures that float beside the text, drawings, text boxes, headers and footers.
+Not kept: formulas, pictures that float beside the text, drawings and text boxes.
 Word 6 and Word 95 files and password-protected files cannot be read.
 
 The page is then built as for a web page and read in the same way (see html_to_fb2).
@@ -24,6 +23,7 @@ from pathlib import Path
 
 from lxml import html as lxml_html
 
+import book_extras as extras
 import fb2_cancel
 import fb2_changes
 from docx_to_fb2 import MACROS_MESSAGE
@@ -185,7 +185,16 @@ def sprms(data):
         i += size
 
 
-CHAR_SPRMS = {0x0800: "deleted", 0x0835: "b", 0x0836: "i", 0x0837: "s", 0x083C: "hidden", 0x0855: "spec"}
+ICO = ("", "#000000", "#0000ff", "#00ffff", "#00ff00", "#ff00ff", "#ff0000", "#ffff00", "#ffffff", "#000080", "#008080",
+       "#008000", "#800080", "#800000", "#808000", "#808080", "#c0c0c0")  # Word's sixteen numbered colours
+
+
+def color_of(raw):
+    """The colour in the four bytes of a COLORREF, or "" for the automatic one."""
+    return "#%02x%02x%02x" % tuple(raw[:3]) if len(raw) >= 4 and raw[3] != 0xFF else ""
+
+
+CHAR_SPRMS = {0x083A: "small", 0x0800: "deleted", 0x0835: "b", 0x0836: "i", 0x0837: "s", 0x083C: "hidden", 0x0855: "spec"}
 
 
 def char_props(grpprl, base=None):
@@ -216,7 +225,17 @@ def char_props(grpprl, base=None):
             props["ole"] = bool(op[0])
         elif sprm == 0x4A30 and len(op) == 2:
             props["istd"] = struct.unpack("<H", op)[0]
-        elif sprm in (0x486D, 0x4A4F, 0x4873) and len(op) == 2:
+        elif sprm == 0x4A4F and len(op) == 2:
+            props["font"] = struct.unpack("<H", op)[0]
+        elif sprm == 0x4A43 and len(op) == 2:
+            props["size"] = struct.unpack("<H", op)[0] / 2
+        elif sprm == 0x6870:
+            props["fore"] = color_of(op)
+        elif sprm in (0x2A42, 0x2A0C) and op:
+            props["fore" if sprm == 0x2A42 else "marker"] = ICO[op[0]] if op[0] < len(ICO) else ""
+        elif sprm == 0xCA71 and len(op) >= 8:  # the colour behind the text
+            props["back"] = color_of(op[4:8])
+        elif sprm in (0x486D, 0x4873) and len(op) == 2:
             props["lid"] = struct.unpack("<H", op)[0]
     return props
 
@@ -228,6 +247,10 @@ def para_props(grpprl, base=None):
             props["outline"] = op[0]
         elif sprm in (0x2403, 0x2461) and op:
             props["align"] = {1: "center", 2: "right", 3: "justify"}.get(op[0])
+        elif sprm in (0x840F, 0x845E, 0x8411, 0x8460) and len(op) == 2:  # how far the text and its first line are set in
+            props["left" if sprm in (0x840F, 0x845E) else "first"] = struct.unpack("<h", op)[0]
+        elif sprm == 0xD612:  # the backgrounds of the first 22 cells of a row, ten bytes each
+            props["fills"] = [color_of(op[at + 4:at + 8]) for at in range(0, len(op) - 9, 10)]
         elif sprm == 0x2416 and op:
             props["table"] = bool(op[0])
         elif sprm == 0x2417 and op:
@@ -413,6 +436,69 @@ class Document:
             count = struct.unpack_from("<i", table, fc)[0]
             for k in range(max(0, min(count, (lcb - 4) // 16))):
                 self.list_of[k + 1] = struct.unpack_from("<i", table, fc + 4 + 16 * k)[0]
+
+    def fonts(self):
+        """The names of the document's fonts, by their numbers."""
+        table = self.part(15)
+        names, at = [], 4
+        while at < len(table) and len(names) < 5000:
+            size = table[at]
+            names.append(table[at + 40:at + 1 + size].decode("utf-16-le", "replace").split("\0")[0])
+            at += 1 + size
+        return names
+
+    def head_stories(self):
+        """[(kind, page, first character, end)] of the headers and footers of the first part that has any."""
+        plc = self.part(11)
+        cps = struct.unpack_from(f"<{len(plc) // 4}I", plc)
+        start = self.ccp["text"] + self.ccp["ftn"]
+        dop, plcfsed = self.part(31), self.part(6)
+        both = bool(dop) and bool(dop[0] & 1)  # even pages have their own
+        sections = (len(plcfsed) - 4) // 16
+        for n in range(max(0, min(sections, (len(cps) - 7) // 6))):
+            fc = struct.unpack_from("<I", plcfsed, 4 * (sections + 1) + 12 * n + 2)[0]
+            first = False
+            if fc + 2 <= len(self.word):
+                size = struct.unpack_from("<H", self.word, fc)[0]
+                first = any(sprm == 0x300A and op and op[0] for sprm, op in sprms(self.word[fc + 2:fc + 2 + size]))
+            found = []
+            for k, (kind, page) in enumerate((("header", "even"), ("header", "default"), ("footer", "even"),
+                                              ("footer", "default"), ("header", "first"), ("footer", "first"))):
+                here, end = cps[6 + 6 * n + k], cps[7 + 6 * n + k]
+                if page == "even" and not both or page == "first" and not first:
+                    continue
+                found.append((kind, page, start + here, min(start + end, len(self.text))))
+            if any(end > here for _, _, here, end in found):
+                return found
+        return []
+
+    def comments(self):
+        """{place in the text: (author's initials, first character, end)} of the comments in the margin."""
+        refs = self.part(4)
+        n = (len(refs) - 4) // 34
+        texts = self.part(5)
+        if n <= 0 or len(texts) < 4 * (n + 1):
+            return {}
+        places, cps = struct.unpack_from(f"<{n}I", refs), struct.unpack_from(f"<{n + 1}I", texts)
+        start = self.ccp["text"] + self.ccp["ftn"] + self.ccp["hdd"] + self.ccp["mcr"]
+        owners = self.owners()
+        found = {}
+        for k in range(min(n, extras.MAX_COMMENTS)):
+            raw = refs[4 * (n + 1) + 30 * k:][:30]
+            letters = min(struct.unpack_from("<H", raw)[0], 9)
+            owner = struct.unpack_from("<H", raw, 20)[0]
+            name = owners[owner] if owner < len(owners) else raw[2:2 + 2 * letters].decode("utf-16-le", "replace")
+            found[places[k]] = (name, start + cps[k], min(start + cps[k + 1], len(self.text)))
+        return found
+
+    def owners(self):
+        """The names of those who wrote the comments."""
+        table, names, at = self.part(36), [], 0
+        while at + 2 <= len(table) and len(names) < 5000:
+            size = struct.unpack_from("<H", table, at)[0]
+            names.append(table[at + 2:at + 2 + 2 * size].decode("utf-16-le", "replace"))
+            at += 2 + 2 * size
+        return names
 
     def read_bte(self, index, chp):
         """[(first fc, end fc, grpprl, istd)] from the PlcBteChpx (12) or PlcBtePapx (13) and its pages."""
@@ -604,8 +690,64 @@ class Builder:
         self.table = None  # rows of cells of paragraphs
         self.row = []
         self.cell = []
+        self.cell_fills = {}  # (row, cell) -> its background
         self.row_cells = []  # for each row of the table: its cells' edges and joins, or None
         self.counters = {}  # list id -> the numbers reached at each level
+        self.font_names = doc.fonts() if extras.look_wanted() else []
+        self.comments = doc.comments() if extras.holds("comments") else {}  # place -> (author, start, end)
+        self.look_counts = {}  # font and size as a style sheet says it -> letters
+
+    def plain_lines(self, start, end):
+        """The paragraphs of a comment, a header or a footer as [(alignment, [pieces])] (see Extras.head)."""
+        doc, lines, cp = self.doc, [], start
+        while cp < end:
+            stop = self.paragraph_end(cp, end)
+            pieces, instr, state = [], "", None
+            for ch in doc.text[cp:stop + (doc.text[stop] not in "\r\x07\x0c")]:
+                if ch == "\x13":
+                    instr, state = "", "instr"
+                elif ch == "\x14" or ch == "\x15":
+                    m = re.match(r"\s*(PAGE|NUMPAGES)\b", instr, re.I) if state == "instr" else None
+                    if m:
+                        pieces.append(("pages",) if len(m[1]) > 4 else ("page",))
+                    state = "number" if m and ch == "\x14" else None
+                elif state == "instr":
+                    instr += ch
+                elif state is None:
+                    pieces.append("\t" if ch == "\t" else ch if ch >= " " else "")
+            joined = []
+            for piece in pieces:
+                if isinstance(piece, str) and joined and isinstance(joined[-1], str):
+                    joined[-1] += piece
+                else:
+                    joined.append(piece)
+            lines.append((doc.paragraph_at(stop)[0].get("align") or "", joined))
+            cp = stop + 1
+        return lines
+
+    def read_beyond(self):
+        """Read the headers and footers, if the result can hold them."""
+        if extras.holds("heads"):
+            for kind, page, start, end in self.doc.head_stories():
+                lines = self.plain_lines(start, end)
+                while len(lines) > 1 and not "".join(p for p in lines[-1][1] if isinstance(p, str)).strip():
+                    lines.pop()
+                self.pictures.extras.head(kind, page, lines)
+
+    def comment(self, cp):
+        author, start, end = self.comments.pop(cp)
+        lines = ["".join(p for p in pieces if isinstance(p, str)).strip() for _, pieces in self.plain_lines(start, end)]
+        return self.pictures.extras.comment(author, "", lines)
+
+    def look(self, props):
+        """The look of a character as a style sheet says it."""
+        name = extras.family(self.font_names[props.get("font", 0)]) if props.get("font", 0) < len(self.font_names) else None
+        base = "; ".join(([f"font-family: '{name}'"] if name else []) + [f"font-size: {props.get('size', 10):g}pt"])
+        self.look_counts[base] = self.look_counts.get(base, 0) + 1
+        back = props.get("marker") or props.get("back")
+        return "; ".join([base] + ([f"color: {props['fore']}"] if props.get("fore") else [])
+                         + ([f"background-color: {back}"] if back else [])
+                         + (["font-variant: small-caps"] if props.get("small") else []))
 
     def run(self):
         doc = self.doc
@@ -619,6 +761,7 @@ class Builder:
             if total > 2 * len(doc.text):  # notes do not share text
                 raise doc.ole.damaged()
             self.note_at[ref] = (start, end)
+        self.read_beyond()
         self.read_range(0, main_end, self.blocks, main=True)
         self.end_table()
 
@@ -644,11 +787,16 @@ class Builder:
                 cp = stop + 1
                 continue
             label = self.list_label(pp)
-            if label and segments:
+            item = None
+            if label and extras.wanted():
+                item = extras.from_label(label, pp.get("ilvl", 0), f"d{pp.get('ilfo')}")
+            if item is not None and segments:
+                pp = dict(pp, item=item, label=label)
+            elif label and segments:
                 segments.insert(0, ("text", label, frozenset(), None))
             if main and pp.get("table") and stop < end and text[stop] == "\x07":
                 if pp.get("ttp") or pp.get("inner_ttp") and pp.get("itap", 1) > 1:
-                    self.end_row(row_cells(pp) if not pp.get("inner_ttp") else None)
+                    self.end_row(row_cells(pp) if not pp.get("inner_ttp") else None, pp.get("fills"))
                 else:
                     self.add_paragraph(segments, pp, names, self.cell, in_cell=True)
                     self.end_cell()
@@ -702,6 +850,11 @@ class Builder:
             fmt = frozenset(k for k in ("b", "i", "u", "s") if props.get(k)) | \
                 (frozenset("s") if props.get("deleted") else frozenset()) | \
                 (frozenset({props["pos"]}) if props.get("pos") else frozenset())
+            if self.font_names and ch >= " ":
+                fmt |= {("look", self.look(props))}
+            if ch == "\x05" and cp in self.comments:
+                out.append(("mark", "here", self.comment(cp)))
+                continue
             if props.get("lid"):
                 code = LANGUAGES.get(props["lid"])
                 if code:
@@ -713,7 +866,7 @@ class Builder:
             if ch == "\x01" and props.get("spec"):
                 name = self.picture(props.get("pic"))
                 if name:
-                    out.append(("img", name))
+                    out.append(("img", name, self.picture_size(props.get("pic")), ""))
                 continue
             if ch == "\x08" and props.get("spec"):
                 self.floating += 1
@@ -745,6 +898,13 @@ class Builder:
         self.fields = fields
         return number
 
+    def picture_size(self, offset):
+        """How large the document shows the picture at offset, as a style sheet says it."""
+        if not extras.wanted():
+            return ""
+        width, height, across, down = struct.unpack_from("<4H", self.doc.data_stream, offset + 28)
+        return f"width: {width * (across or 1000) / 20000:g}pt; height: {height * (down or 1000) / 20000:g}pt"
+
     def picture(self, offset):
         """The picture at offset in the Data stream (an inline picture), as a name in the book."""
         data = self.doc.data_stream
@@ -762,7 +922,7 @@ class Builder:
         return self.pictures.add(found, "picture")  # None for a format it cannot take, which it counts
 
     def add_paragraph(self, segments, pp, names, target, in_cell=False):
-        p = RtfReader.paragraph_element(None, segments)  # the RTF reader's way to build a paragraph
+        p = RtfReader.paragraph_element(None, segments, pp.get("label", ""), pp.get("item"))  # the RTF reader's way to build a paragraph
         if p is None:
             return
         if self.budget is not None:
@@ -787,9 +947,13 @@ class Builder:
                 break
         if kind == "p" and pp.get("outline") is not None and pp["outline"] < 9:
             kind, level = "h", pp["outline"] + 1
+        look = f"text-align: {pp['align']}" if pp.get("align") in ("center", "right", "justify") else ""
+        if extras.wanted():
+            look += "".join(f"; {name}: {pp[key] / 20:g}pt" for name, key in (("margin-left", "left"), ("text-indent", "first"))
+                            if pp.get(key))
         if in_cell or target is not self.blocks:
-            if pp.get("align") in ("center", "right", "justify"):
-                p.set("style", f"text-align: {pp['align']}")
+            if look:
+                p.set("style", look)
             target.append(p if target is not self.blocks else ("p", p))
             return
         if kind == "h":
@@ -801,15 +965,19 @@ class Builder:
         else:
             if kind == "subtitle":
                 p.set("class", "subtitle")
-            if pp.get("align") in ("center", "right", "justify"):
-                p.set("style", f"text-align: {pp['align']}")
+            if look:
+                p.set("style", look)
         target.append((kind, p))
 
     def end_cell(self):
         self.row.append(self.cell)
         self.cell = []
 
-    def end_row(self, cells=None):
+    def end_row(self, cells=None, fills=None):
+        if fills and extras.look_wanted():
+            for n, fill in enumerate(fills[:len(self.row)]):
+                if fill:
+                    self.cell_fills[(len(self.table or ()), n)] = fill
         if self.table is None:
             self.table = []
         if self.cell:
@@ -854,7 +1022,7 @@ class Builder:
         defs = self.row_cells + [None] * (len(rows) - len(self.row_cells))
         grid = sorted({edge for cells in defs if cells for c in cells for edge in c[:2]})
         above = {}  # left edge -> the cell (td) that started there in an earlier row, while it goes on down
-        for cells, layout in zip(rows, defs):
+        for n, (cells, layout) in enumerate(zip(rows, defs)):
             tr = lxml_html.Element("tr")
             here = {}
             last = None
@@ -878,6 +1046,8 @@ class Builder:
                     last = None
                     continue
                 td = lxml_html.Element("td")
+                if (n, k) in self.cell_fills:
+                    td.set("style", "background-color: " + self.cell_fills[(n, k)])
                 for p in paragraphs:
                     td.append(p)
                 tr.append(td)
@@ -897,12 +1067,14 @@ class Builder:
             above = here
             if len(tr):
                 table.append(tr)
-        self.table, self.row, self.cell, self.row_cells = None, [], [], []
+        self.table, self.row, self.cell, self.row_cells, self.cell_fills = None, [], [], [], {}
         if len(table):
             self.blocks.append(("table", table))
 
     def body(self):
         body = lxml_html.Element("body")
+        if self.look_counts:
+            body.set("style", max(self.look_counts, key=self.look_counts.get))
         quote = None
         for kind, el in self.blocks:
             if kind == "quote":
@@ -1026,7 +1198,7 @@ def doc_book(src, version="", labels=None, data=None):
     if not body.text_content().strip() and not pictures.files:
         raise DocumentError(f"{src} has no text to convert.")
     pictures.other += builder.other_pictures
-    pictures.comments = max(0, (len(doc.part(4)) - 4) // 34)  # comments: a place and 30 bytes for each
+    pictures.comments = 0 if extras.holds("comments") else max(0, (len(doc.part(4)) - 4) // 34)  # comments: a place and 30 bytes for each
     warnings = []
     if "Macros" in doc.ole.folders:  # where Word keeps them; they are never read or run
         warnings.append(MACROS_MESSAGE)

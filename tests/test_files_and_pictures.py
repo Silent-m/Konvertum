@@ -116,6 +116,43 @@ def test_file_problems_in_plain_words(exc, words):
     assert words in m.file_problem(exc)
 
 
+def test_too_long_paths_that_windows_calls_missing():
+    missing = OSError(errno.ENOENT, "The system cannot find the path specified")
+    missing.winerror = 3  # what Windows often says instead of error 206
+    assert "too long" in m.file_problem(missing, "x" * 260)
+    assert "too long" not in m.file_problem(missing, "C:/short.docx")
+
+
+def test_unreadable_files_of_a_folder_are_named(tmp_path, monkeypatch):
+    for name in ("good.fb2", "bad.fb2"):
+        (tmp_path / name).write_bytes(b"")
+    (tmp_path / "closed").mkdir()
+    lstat, scandir = m.os.lstat, m.os.scandir
+
+    def no_lstat(path, **more):
+        if str(path).endswith("bad.fb2"):
+            raise OSError(errno.ENAMETOOLONG, "File name too long", str(path))
+        return lstat(path, **more)
+
+    def no_scandir(path):
+        if str(path).endswith("closed"):
+            raise PermissionError(errno.EACCES, "Permission denied", str(path))
+        return scandir(path)
+    inside = m.inside_folder
+    monkeypatch.setattr(m, "inside_folder", lambda p, root: p.name != "bad.fb2" and inside(p, root))
+    monkeypatch.setattr(m.os, "lstat", no_lstat)
+    monkeypatch.setattr(m.os, "scandir", no_scandir)
+    unread = []
+    assert m.find_books([tmp_path], unread=unread) == [tmp_path / "good.fb2"]
+    problems = {path.name: problem for path, problem in unread}
+    assert "too long" in problems["bad.fb2"] and "access was refused" in problems["closed"]
+
+
+def test_an_input_file_that_cannot_be_read_is_named(tmp_path):
+    with pytest.raises(m.ConversionError, match="Cannot read .*gone.fb2: "):
+        m.convert_file(tmp_path / "gone.fb2", tmp_path / "a.docx")
+
+
 def test_file_problems_in_russian():
     import fb2_i18n
     old = fb2_i18n.language
@@ -123,6 +160,7 @@ def test_file_problems_in_russian():
     try:
         text = fb2_i18n.message(f"C:\\Книги\\a.docx could not be saved: {m.file_problem(OSError(errno.ENOSPC, 'x'))}")
         assert text == "Не удалось сохранить C:\\Книги\\a.docx: диск заполнен."
+        assert fb2_i18n.message("Cannot read C:\\a.fb2: the disk is full.") == "Не удаётся прочитать C:\\a.fb2: диск заполнен."
         assert "Закройте его" in fb2_i18n.message(
             "C:\\a.docx is open in another program (for example Word). Close it there and convert again.")
     finally:

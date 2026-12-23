@@ -8,7 +8,9 @@ embedded in the file, so the PDF looks the same everywhere. Characters that thes
 have, such as Chinese ones, are taken from other fonts of the computer.
 """
 import base64
+import copy
 import io
+import itertools
 import os
 import re
 import shutil
@@ -37,6 +39,7 @@ from reportlab.platypus.doctemplate import LayoutError
 from reportlab.platypus.flowables import PageBreakIfNotEmpty
 from reportlab.platypus.tableofcontents import TableOfContents
 
+import book_extras as extras
 import fb2_cancel
 from fb2_to_docx import (
     ConversionError, INFO_LABELS, PAPER_SIZES, TOC_LABELS, book_info, clean, find, full_name, get_href, local,
@@ -452,6 +455,10 @@ class PdfWriter:
         self.used_ids = set()
         self.doc = None
         self.chars = set()
+        self.look_fonts = {}  # name of a font that some of the text has -> its alias, or None if it is not here
+        self.look_styles = {}  # (style, look) -> the style with that look
+        self.text_size = self.size  # of the text being written
+        self.small_caps = False
 
     # ---------- helpers ----------
     def warn(self, href, problem):
@@ -525,7 +532,7 @@ class PdfWriter:
     def with_fonts(self, markup, font):
         """The markup with every character that font (such as "FbBody" or "FbHead-B") does not have
         put into a font that has it. Text that font has in full comes back as it is."""
-        if not self.extra or not any(c in self.extra for c in markup):
+        if (not self.extra or not any(c in self.extra for c in markup)) and '"FbLook' not in markup:
             return markup
         family, _, style = font.partition("-")
         bold, italic = int("B" in style), int("I" in style)
@@ -550,13 +557,15 @@ class PdfWriter:
                 out.append(token)
                 continue
             suffix = ("B" if bold > 0 else "") + ("I" if italic > 0 else "")
-            out.append(self.token_with_fonts(token, known, "-" + suffix if suffix else ""))
+            other = "FbBody" if fonts[-1].startswith("FbLook") else None
+            out.append(self.token_with_fonts(token, known, "-" + suffix if suffix else "", other))
         return "".join(out)
 
-    def token_with_fonts(self, token, known, suffix):
+    def token_with_fonts(self, token, known, suffix, other=None):
+        """other: the font for characters that the known ones of the text's font and the added fonts lack."""
         runs = []  # [font or None, text]
         for char in token:
-            font = self.extra.get(char) if ord(char) not in known else None
+            font = self.extra.get(char, other) if ord(char) not in known else None
             if font and unicodedata.combining(char) and runs and runs[-1][0] is None:
                 # A mark over a letter sits right only when both are from one font.
                 letter = runs[-1][1][-1]
@@ -571,8 +580,11 @@ class PdfWriter:
 
     def paragraph(self, markup, style):
         """A paragraph with a font for each character, and with line breaks between Chinese characters."""
+        if '<font size="' in markup:  # lines as high as their largest letters
+            style = self.look_styles.setdefault((id(style), "size"), ParagraphStyle(style.name, parent=style,
+                                                                                    autoLeading="max"))
         if not self.extra:
-            return Paragraph(markup, style)
+            return Paragraph(self.with_fonts(markup, style.fontName), style)
         text = TAG.sub("", markup)
         ideographs = sum(map(is_ideograph, text))
         if ideographs and (ideographs * 3 > len(text) or LONG_RUN.search(text)):
@@ -656,6 +668,9 @@ class PdfWriter:
         if pic is None:
             return None
         path, w, h = pic
+        width, height = extras.picture_size(el)
+        if width:
+            w, h = width, height or h * width / w
         scale = min(1, self.text_w / w, self.text_h * 0.9 / h)
         img = Image(path, width=w * scale, height=h * scale)
         img.hAlign = "CENTER"
@@ -669,13 +684,45 @@ class PdfWriter:
         path, w, h = pic
         height = self.size * 1.3  # about the height of a line, as in the Word document
         width = w * height / h
+        shown = extras.picture_size(el)
+        if all(shown):
+            room = self.text_w / 2 if self.in_cell else self.text_w
+            scale = min(1, room / shown[0], self.text_h * 0.5 / shown[1])
+            width, height = shown[0] * scale, shown[1] * scale
         return f'<img src="{escape(path)}" width="{width:.1f}" height="{height:.1f}" valign="middle"/>'
 
     # ---------- inline content ----------
     def text(self, value):
         value = clean(value)
+        if self.small_caps:
+            self.chars.update(value.upper())
+            return small_capitals(value, self.text_size)
         self.chars.update(value)
         return escape(value)
+
+    def look(self, el):
+        """The text of el with the look it asks for."""
+        look = extras.looks(el.get("style"))
+        saved = self.text_size, self.small_caps
+        self.text_size = extras.length(look, "font-size") or self.text_size
+        self.small_caps = self.small_caps or "font-variant" in look
+        text = self.inline(el)
+        size, (self.text_size, self.small_caps) = self.text_size, saved
+        font = self.look_font(look.get("font-family"))
+        for name, value in (("size", f"{size:g}" if "font-size" in look else None), ("color", look.get("color")),
+                            ("backColor", look.get("background-color")), ("face", font)):
+            if value:
+                text = f'<font {name}="{value}">{text}</font>'
+        return f"<u>{text}</u>" if "text-decoration" in look else text
+
+    def look_font(self, name):
+        """The alias of the font called name, or None if this computer does not have it."""
+        if name and name not in self.look_fonts and len(self.look_fonts) < 30:
+            alias = f"FbLook{len(self.look_fonts)}"
+            self.look_fonts[name] = alias if register_family(alias, name) else None
+            if self.look_fonts[name]:
+                self.known[alias] = known_chars(alias)
+        return self.look_fonts.get(name)
 
     def inline(self, el):
         out = [self.text(el.text or "")]
@@ -688,6 +735,8 @@ class PdfWriter:
             elif tag in INLINE:
                 start, end = INLINE[tag]
                 out.append(start + self.inline(child) + end)
+            elif child.tag == extras.LOOK:
+                out.append(self.look(child))
             else:
                 out.append(self.inline(child))
             out.append(self.text(child.tail or ""))
@@ -743,7 +792,40 @@ class PdfWriter:
         markup = self.inline(el).strip()
         if el.get("id") in self.ids:
             prefix = f'<a name="{self.ids[el.get("id")]}"/>' + prefix
-        return self.make_para(prefix + markup + suffix, style)
+        return self.make_para(prefix + markup + suffix, self.place(style, el.get(extras.STYLE)))
+
+    def place(self, style, look, item=None, last=True):
+        """The style with the alignment and indents look, or as the item of a list. last: nothing of the list follows."""
+        found = extras.looks(look)
+        if not found and item is None:
+            return style
+        style = self.st[style] if isinstance(style, str) else style
+        key = (id(style), extras.css(found), item and (item.level, item.kind == "more"), last)
+        if key not in self.look_styles:
+            changes = {"leftIndent": min(extras.length(found, "margin-left"), self.text_w / 2),
+                       "firstLineIndent": extras.length(found, "text-indent")}
+            if "text-align" in found:
+                changes["alignment"] = TA_CENTER if found["text-align"] == "center" else TA_RIGHT
+            if item is not None:
+                step = self.size * 1.8
+                changes.update(leftIndent=step * (item.level + 1), firstLineIndent=0, bulletIndent=step * item.level,
+                               bulletFontName=style.fontName, bulletFontSize=style.fontSize)
+                if not last:
+                    changes["spaceAfter"] = 0
+            self.look_styles[key] = ParagraphStyle(style.name + "-look", parent=style, **changes)
+        return self.look_styles[key]
+
+    def list_item(self, el, style, item, last, look=None, wrap=("", "")):
+        """The paragraph of a list."""
+        el = copy.deepcopy(el)
+        extras.take_label(el)
+        style = self.place(style, look, item, last)
+        prefix = f'<a name="{self.ids[el.get("id")]}"/>' if el.get("id") in self.ids else ""
+        if item.kind != "more":
+            label = extras.label_text(item)
+            self.chars.update(label)
+            prefix = f"<bullet>{escape(label)}</bullet>" + prefix
+        return self.make_para(prefix + wrap[0] + self.inline(el).strip() + wrap[1], style)
 
     def make_para(self, markup, style, split=True):
         style = self.st[style] if isinstance(style, str) else style
@@ -790,7 +872,8 @@ class PdfWriter:
     def blocks(self, el, depth, style=None, note=False, headings=True):
         out = []
         st = style or ("note" if note else "p")
-        for child in el:
+        children = list(el)
+        for n, child in enumerate(children):
             tag = local(child.tag)
             anchor = self.ids.get(child.get("id")) if child.get("id") else None
             if anchor and tag not in ("p", "title", "section", "v", "subtitle"):
@@ -813,6 +896,10 @@ class PdfWriter:
                     out.extend(self.heading(child, depth, in_toc=self.main_body))
                 else:
                     out.extend(self.para(p, "center", "<b>", "</b>") for p in child if local(p.tag) == "p")
+            elif tag == "p" and extras.list_item(child.get(extras.LIST)):
+                follows = n + 1 < len(children) and children[n + 1].get(extras.LIST)
+                out.append(self.list_item(child, st, extras.list_item(child.get(extras.LIST)), not follows,
+                                          child.get(extras.STYLE)))
             elif tag == "p":
                 out.append(self.para(child, st))
             elif tag == "v":
@@ -847,7 +934,8 @@ class PdfWriter:
             self.st[name] = ParagraphStyle(name, parent=parent, fontName="FbBody-I")
         return self.st[name]
 
-    def table(self, el):
+    def table(self, el, room=None):
+        """A table, as wide as the page or, in the cell of another one, as room."""
         rows = [r for r in el if local(r.tag) == "tr"]
         if not rows:
             return None
@@ -856,22 +944,48 @@ class PdfWriter:
         commands = [("GRID", (0, 0), (-1, -1), 0.5, colors.black), ("VALIGN", (0, 0), (-1, -1), "TOP"),
                     ("FONTNAME", (0, 0), (-1, -1), "FbBody")]
         self.in_cell += 1
+        col_w = (room or self.text_w) / cols
         for cell_el, r, c, rowspan, colspan in places:
+            fill = cell_el.get(extras.FILL) or ""
+            if extras.COLOR.match(fill):
+                commands.append(("BACKGROUND", (c, r), (c + colspan - 1, r + rowspan - 1), colors.HexColor(fill)))
+            if rowspan > 1 or colspan > 1:
+                commands.append(("SPAN", (c, r), (c + colspan - 1, r + rowspan - 1)))
+            parts = self.cell(cell_el, col_w * colspan - 12) if extras.has_parts(cell_el) and col_w >= 24 else None
+            if parts:
+                grid[r][c] = parts
+                continue
             markup = self.inline(cell_el).strip()
             if local(cell_el.tag) == "th":
                 markup = f"<b>{markup}</b>"
             grid[r][c] = self.paragraph(markup or "&nbsp;", self.st["cell"])
-            if rowspan > 1 or colspan > 1:
-                commands.append(("SPAN", (c, r), (c + colspan - 1, r + rowspan - 1)))
         self.in_cell -= 1
-        col_w = self.text_w / cols
         if col_w < 24:  # very many columns: the usual 6 pt padding would leave no room for the text
             pad = max(0.5, col_w / 10)
             commands += [(side, (0, 0), (-1, -1), pad) for side in ("LEFTPADDING", "RIGHTPADDING")]
         table = Table(grid, colWidths=[col_w] * cols, style=TableStyle(commands), hAlign="CENTER",
                       splitInRow=1)
-        table.spaceAfter = self.size * 10 / 11
+        table.spaceAfter = self.size * 10 / 11 if room is None else 0
         return table
+
+    def cell(self, cell_el, room):
+        """The paragraphs and tables of a table cell; None if they need more than a page, which only plain text can
+        be spread over."""
+        flows = []
+        wrap = ("<b>", "</b>") if local(cell_el.tag) == "th" else ("", "")
+        for kind, part, *more in extras.cell_parts(cell_el):
+            item = extras.list_item(more[1]) if more else None
+            if kind == "table":
+                inner = self.table(part, room)
+                flows += [inner] if inner is not None else []
+            elif item is not None:
+                flows.append(self.list_item(part, "cell", item, False, more[0], wrap))
+            else:
+                flows.append(self.paragraph(wrap[0] + (self.inline(part).strip() or "&nbsp;") + wrap[1],
+                                            self.place(self.st["cell"], more[0])))
+        flows = flatten(flows)
+        height = sum(flow.wrap(room, 1e6)[1] for flow in flows)
+        return flows if height < self.text_h * 0.8 else None
 
     def done(self, sec):
         """True if sec holds notes and every one of them became a footnote."""
@@ -1053,6 +1167,15 @@ class PdfWriter:
             if self.tmp:
                 shutil.rmtree(self.tmp, ignore_errors=True)
         return self.warnings
+
+
+def small_capitals(value, size):
+    """Markup of value with its small letters as smaller capitals."""
+    out = []
+    for small, letters in itertools.groupby(value, str.islower):
+        text = escape("".join(letters).upper() if small else "".join(letters))
+        out.append(f'<font size="{size * 0.8:.4g}">{text}</font>' if small else text)
+    return "".join(out)
 
 
 CHUNK = 4000  # characters of markup in one part of a huge paragraph

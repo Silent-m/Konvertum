@@ -17,8 +17,10 @@ from pathlib import Path
 from lxml import etree
 from lxml import html as lxml_html
 
+import book_extras as extras
 import fb2_changes
 import fb2_encoding
+from epub_to_fb2 import ITEM, MARK
 from zip_limits import ElementBudget
 from html_to_fb2 import (
     EPUB_NS, DocumentError, Pictures, looks_like_names, page_book, read_document, split_names, tidy)
@@ -54,6 +56,11 @@ TOC_STYLE = re.compile(r"^(?:toc\s*\d*|toc heading|оглавление\s*\d*|з
 QUOTE_STYLE = re.compile(r"quote|epigraph|цитата|эпиграф|zitat|citation", re.I)
 SUBTITLE_STYLE = re.compile(r"^(?:subtitle|подзаголовок|untertitel|sous-titre)$", re.I)
 MAX_GROUP_DEPTH = 300
+HEADS = {"header": ("header", "default"), "headerr": ("header", "default"), "headerl": ("header", "even"),
+         "headerf": ("header", "first"), "footer": ("footer", "default"), "footerr": ("footer", "default"),
+         "footerl": ("footer", "even"), "footerf": ("footer", "first")}
+LOOK = ("face", "size", "fore", "marker", "back", "small")  # the parts of a text's look beyond FB2 (see book_extras)
+NO_LOOK = dict.fromkeys(LOOK)
 
 
 class Field:
@@ -61,6 +68,7 @@ class Field:
         self.inst = []
         self.link = None
         self.toc = False
+        self.page = None  # "page" or "pages": a field that shows the number of the page, or of all pages
 
 
 def joined_text(segments):
@@ -122,17 +130,28 @@ class Reader:
         self.font_now = None
         self.pending_flags = None
         self.lang_counts = {}
+        # What goes beyond FB2, read only if the result can hold it.
+        self.wanted, self.looks = extras.wanted(), extras.look_wanted()
+        self.font_names = {}  # font number -> name
+        self.colors, self.color_now = [], None
+        self.look_counts = {}  # (font number, size) -> letters, to find the look of ordinary text
+        self.inner = []  # the tables inside the cell being read, the innermost last: [rows, row, cell]
+        self.comment_numbers = {}  # the file's number of a comment -> its number in the book
+        self.comment_author = []
+        self.filled = set()  # the comments whose text was found
+        self.heads = {}  # (kind, page) -> [[alignment, pieces]]
+        self.first_page, self.even_pages = False, False
 
     @staticmethod
     def new_state():
         return {"dest": "text", "skip": False, "b": False, "i": False, "u": False, "s": False, "sup": False,
                 "sub": False, "font": None, "uc": 1, "field": None, "discard": False, "link": None,
                 "star": False, "pict": None,
-                "deleted": False, "moved": False}
+                "deleted": False, "moved": False, "label": False, **NO_LOOK}
 
     @staticmethod
     def new_para():
-        return {"style": 0, "align": "", "intbl": False, "outline": None, "li": 0, "fi": 0}
+        return {"style": 0, "align": "", "intbl": False, "outline": None, "li": 0, "fi": 0, "itap": 1, "ls": 0, "ilvl": 0}
 
     # ---------- reading ----------
     def run(self):
@@ -219,6 +238,12 @@ class Reader:
             self.end_paragraph()
             self.target = self.saved_target
             self.segments, self.para = self.saved_segments, self.saved_para
+        elif dest == "annotation" and self.state["dest"] != "annotation":
+            self.end_comment(closing["comment"])
+        elif dest == "atrf" and self.state["dest"] != "atrf":
+            self.segments.append(("mark", closing["at"], self.comment_number("".join(closing["ref"]).strip())))
+        elif closing.get("outer_cells") is not None and self.state.get("outer_cells") is None:
+            self.cells_def, self.pending_flags = closing["outer_cells"], None
         elif dest == "pict" and self.state["dest"] != "pict":
             self.picture(closing["pict"])
         elif dest == "fldinst" and self.state["dest"] != "fldinst":
@@ -243,7 +268,8 @@ class Reader:
                 high, self.high = self.high, None
                 if 0xD800 <= code < 0xDC00:  # the first half of a character outside the basic range, such as 😀
                     self.high = code
-                elif state["dest"] in ("text", "footnote", "info", "stylesheet-entry", "fldinst"):
+                elif state["dest"] in ("text", "footnote", "info", "stylesheet-entry", "fldinst", "head", "annotation",
+                                       "atnauthor", "picprop", "fonttbl-entry"):
                     if 0xDC00 <= code < 0xE000 and high is not None:  # its second half
                         code = 0x10000 + ((high - 0xD800) << 10) + (code - 0xDC00)
                     elif high is not None:
@@ -259,6 +285,8 @@ class Reader:
         dest = state["dest"]
         star = state["star"]
         state["star"] = False
+        if self.wanted and self.beyond(word, arg, dest):
+            return
         if word == "annotation":
             self.pictures.comments += 1
         elif word.lower() == "momath":  # a formula made in Word
@@ -316,7 +344,7 @@ class Reader:
         elif word == "pard":
             self.para = self.new_para()
         elif word == "plain":
-            state.update(b=False, i=False, u=False, s=False, sup=False, sub=False, deleted=False, moved=False)
+            state.update(b=False, i=False, u=False, s=False, sup=False, sub=False, deleted=False, moved=False, **NO_LOOK)
         elif word == "b":
             state["b"] = on
         elif word == "i":
@@ -338,7 +366,7 @@ class Reader:
         elif word == "nosupersub":
             state.update(sup=False, sub=False)
         elif word == "f" and arg is not None:
-            state["font"] = arg
+            state["font"] = state["face"] = arg
         elif word == "uc" and arg is not None:
             state["uc"] = max(0, arg)
         elif word == "s" and arg is not None:
@@ -355,8 +383,20 @@ class Reader:
             para["intbl"] = True
         elif word == "itap" and arg is not None:
             para["intbl"] = arg > 0
+            para["itap"] = max(1, min(arg, extras.MAX_NESTED))
         elif word == "cell":
             self.end_cell()
+        elif word == "nestcell" and self.nests():
+            self.end_paragraph()
+            self.at_depth(self.para["itap"])
+            table = self.inner[-1]
+            table[1].append(table[2])
+            table[2] = []
+        elif word == "nestrow":
+            if self.inner:
+                table = self.inner[-1]
+                table[0].append((table[1], list(self.cells_def)))
+                table[1] = []
         elif word == "nestcell":
             # A cell of a table inside a table cell: FB2 has no tables in tables, so its text becomes
             # a paragraph of the outer cell, in order.
@@ -373,12 +413,27 @@ class Reader:
         elif word == "clvmrg":
             self.cell_flags()[1] = True
         elif word == "cellx":
-            self.cells_def.append(self.cell_flags() + [arg or 0])
+            horizontal, vertical, color = self.cell_flags()
+            self.cells_def.append([horizontal, vertical, arg or 0, color])
             self.pending_flags = None
         elif word == "line":
             self.segments.append(("br",))
         elif word in SYMBOLS:
             self.add_text(SYMBOLS[word])
+        elif word in ("ls", "ilvl") and arg is not None:
+            para[word] = arg
+        elif word == "titlepg":
+            self.first_page = True
+        elif word == "facingp":
+            self.even_pages = True
+        elif word == "clcbpat":
+            self.cell_flags()[2] = arg
+        elif word == "fs" and arg is not None:
+            state["size"] = arg / 2
+        elif word in ("cf", "highlight", "chcbpat"):
+            state[{"cf": "fore", "highlight": "marker", "chcbpat": "back"}[word]] = arg
+        elif word == "scaps":
+            state["small"] = on
         elif word == "ansicpg" and arg:
             self.codepage = codepage(arg)
         elif word == "deff" and arg is not None:
@@ -394,8 +449,216 @@ class Reader:
 
     def cell_flags(self):
         if self.pending_flags is None:
-            self.pending_flags = [False, False]
+            self.pending_flags = [False, False, None]
         return self.pending_flags
+
+    # ---------- what goes beyond FB2 (see book_extras) ----------
+    def beyond(self, word, arg, dest):
+        """Read the control word if it belongs to what only some results can hold; False if it is an ordinary one."""
+        state = self.state
+        if dest == "head":
+            lines = state["lines"]
+            if word == "par":
+                lines.append(["", []])
+            elif word in ("pard", "ql", "qj", "qc", "qr"):
+                lines[-1][0] = {"qc": "center", "qr": "right"}.get(word, "")
+            elif word == "chpgn":
+                lines[-1][1].append(("page",))
+            elif word == "tab":
+                lines[-1][1].append("\t")
+            elif word in ("pict", "shp", "do", "footnote", "bkmkstart"):
+                state["skip"] = True
+            elif word == "fldrslt" and state["field"] is not None and state["field"].page:
+                lines[-1][1].append((state["field"].page,))
+                state["skip"] = True
+            else:
+                return word not in ("field", "fldinst", "uc", "f") and word not in SYMBOLS and word not in SKIPPED
+            return True
+        if dest == "annotation":
+            comment = state["comment"]
+            if word in ("atnref", "atndate"):
+                state["part"] = word
+            elif word in ("par", "line"):
+                comment["lines"].append("")
+            elif word in ("pict", "footnote", "field"):
+                state["skip"] = word != "field"
+            else:
+                return word not in ("fldinst", "uc", "f") and word not in SYMBOLS and word not in SKIPPED
+            return True
+        if dest == "colortbl":
+            if word in ("red", "green", "blue") and arg is not None:
+                color = self.color_now or [0, 0, 0]
+                color[("red", "green", "blue").index(word)] = max(0, min(arg, 255))
+                self.color_now = color
+            return True
+        if dest == "picprop":
+            if word in ("sn", "sv"):
+                state["part"] = word
+                if word == "sn":
+                    state["pict"]["name"] = ""
+            return True
+        if dest == "pict":
+            if word == "picprop":
+                state["dest"] = "picprop"
+                state["part"] = None
+            elif word in ("picwgoal", "pichgoal", "picscalex", "picscaley") and arg is not None:
+                state["pict"][word] = arg
+            else:
+                return False
+            return True
+        if dest not in ("text", "footnote"):
+            return False
+        if word == "colortbl" and self.looks:
+            state["dest"] = "colortbl"
+        elif word in HEADS and extras.holds("heads"):
+            if HEADS[word] in self.heads:  # the next part of the document has other ones
+                state["skip"] = True
+            else:
+                state["dest"] = "head"
+                state["lines"] = self.heads[HEADS[word]] = [["", []]]
+        elif word in ("atrfstart", "atrfend", "atnauthor", "annotation") and extras.holds("comments"):
+            if self.left_out() or state["discard"]:
+                state["skip"] = True
+            elif word == "annotation":
+                state["dest"] = "annotation"
+                state["part"] = None
+                state["comment"] = {"lines": [""], "atnref": "", "atndate": ""}
+            elif word == "atnauthor":
+                state["dest"] = "atnauthor"
+                self.comment_author = []
+            else:
+                state.update(dest="atrf", at=word.removeprefix("atrf"), ref=[])
+        elif word in ("listtext", "pntext"):
+            state["label"] = True
+        elif word == "nesttableprops" and self.nests():
+            state["outer_cells"] = self.cells_def
+            self.cells_def, self.pending_flags = [], None
+        elif word == "nonesttables" and self.nests():
+            state["skip"] = True
+        else:
+            return False
+        return True
+
+    def text_beyond(self, text):
+        """Take the text of a part that beyond() reads; False if it is ordinary text."""
+        state = self.state
+        dest = state["dest"]
+        if dest == "head":
+            state["lines"][-1][1].append(text)
+        elif dest == "annotation":
+            comment = state["comment"]
+            if state["part"]:
+                comment[state["part"]] += text
+            else:
+                comment["lines"][-1] += text
+        elif dest == "atrf":
+            state["ref"].append(text)
+        elif dest == "atnauthor":
+            self.comment_author.append(text)
+        elif dest == "colortbl":
+            for _ in range(text.count(";")):
+                self.colors.append("#%02x%02x%02x" % tuple(self.color_now) if self.color_now else None)
+                self.color_now = None
+        elif dest == "picprop":
+            pict = state["pict"]
+            if state["part"] == "sn" and len(pict["name"]) < 100:
+                pict["name"] += text.strip()
+            elif state["part"] == "sv" and pict.get("name") == "wzDescription" and len(pict["alt"]) < 2000:
+                pict["alt"] += text
+        elif dest == "fonttbl-entry":
+            if len(self.font_names.get(self.font_now, "")) < 100:
+                self.font_names[self.font_now] = self.font_names.get(self.font_now, "") + text
+        elif state["label"] and dest in ("text", "footnote"):
+            if not state["discard"] and not self.left_out():
+                self.segments.append(("label", text))
+        else:
+            return False
+        return True
+
+    def comment_number(self, ref):
+        """The number in the book of the comment that the file calls ref. Its text follows later in the file."""
+        if ref not in self.comment_numbers:
+            if len(self.comment_numbers) >= extras.MAX_COMMENTS:
+                return 0
+            self.comment_numbers[ref] = self.pictures.extras.comment("", "", [])
+        return self.comment_numbers[ref]
+
+    def end_comment(self, comment):
+        ref = comment["atnref"].strip() or f"-{len(self.comment_numbers)}"
+        number = self.comment_number(ref)
+        if not number or number in self.filled:
+            return
+        date, value = "", comment["atndate"].strip()
+        if re.fullmatch(r"\d{1,10}", value) and int(value):  # its parts in the bits of one number
+            value = int(value)
+            date = (f"{1900 + (value >> 20 & 0x1FF)}-{value >> 16 & 15:02d}-{value >> 11 & 31:02d}T"
+                    f"{value >> 6 & 31:02d}:{value & 63:02d}:00")
+        # The number is there already, for the marks before it.
+        self.pictures.extras.set_comment(number, "".join(self.comment_author).strip(), date,
+                                         [line.strip() for line in comment["lines"]])
+        self.filled.add(number)
+        self.segments.append(("mark", "here", number))
+
+    def look(self):
+        """The look of the text being read as a style sheet says it, or ""."""
+        state = self.state
+        found = []
+        face = state["face"] if state["face"] is not None else self.default_font
+        size = state["size"] or 12
+        name = extras.family(self.font_names.get(face, "").strip().rstrip(";"))
+        if name:
+            found.append(f"font-family: '{name}'")
+        found.append(f"font-size: {size:g}pt")
+        fore = self.color_of(state["fore"])
+        if fore:
+            found.append(f"color: {fore}")
+        back = self.color_of(state["marker"]) or self.color_of(state["back"])
+        if back:
+            found.append(f"background-color: {back}")
+        if state["small"]:
+            found.append("font-variant: small-caps")
+        return "; ".join(found)
+
+    def color_of(self, number):
+        return self.colors[number] if number is not None and 0 < number < len(self.colors) else None
+
+    def base_css(self):
+        """The font and size of most of the text."""
+        if not self.look_counts:
+            return ""
+        return max(self.look_counts, key=self.look_counts.get)
+
+    def nests(self):
+        return self.wanted and self.target is self.blocks and self.para["intbl"]
+
+    def at_depth(self, depth):
+        """Close the inner tables deeper than depth (1: the table of the text itself) and begin those missing."""
+        while len(self.inner) > depth - 1:
+            rows, row, cell = self.inner.pop()
+            if cell:
+                row.append(cell)
+            if row:
+                rows.append((row, []))
+            table = self.table_element(rows)
+            if len(table):
+                (self.inner[-1][2] if self.inner else self.cell).append(table)
+        while len(self.inner) < depth - 1:
+            self.inner.append([[], [], []])
+
+    def par_look(self):
+        para = self.para
+        return "; ".join(part for part in (
+            f"text-align: {para['align']}" if para["align"] else "",
+            f"margin-left: {para['li'] / 20:g}pt" if para["li"] else "",
+            f"text-indent: {para['fi'] / 20:g}pt" if para["fi"] else "") if part)
+
+    def list_label(self, segments):
+        """Take the bullet or number out of segments: (its text, its place in a list or None)."""
+        label = "".join(seg[1] for seg in segments if seg[0] == "label")
+        if not label:
+            return "", None
+        item = extras.from_label(label, self.para["ilvl"], f"r{max(0, self.para['ls'])}")
+        return (label.strip() + " " if item else label), item
 
     def symbol(self, ch):
         if self.state["skip"]:
@@ -430,7 +693,7 @@ class Reader:
             self.state["skip"] = True
             return
         self.state["dest"] = "footnote"
-        self.state.update(b=False, i=False, u=False, s=False, sup=False, sub=False)
+        self.state.update(b=False, i=False, u=False, s=False, sup=False, sub=False, **NO_LOOK)
         number = len(self.notes) + 1
         self.notes.append((number, []))
         # A mark typed by hand before the note (such as "*") is left out: the note gets a number.
@@ -447,7 +710,7 @@ class Reader:
             self.state["skip"] = True
             return
         self.state["dest"] = "pict"
-        self.state["pict"] = {"kind": None, "hex": [], "bin": None}
+        self.state["pict"] = {"kind": None, "hex": [], "bin": None, "alt": ""}
 
     def dest_field(self, arg):
         self.state["field"] = Field()
@@ -490,6 +753,8 @@ class Reader:
             field.link = target
         elif re.match(r"^TOC\b", inst, re.I):
             field.toc = True
+        elif re.match(r"^(PAGE|NUMPAGES)\b", inst, re.I):
+            field.page = "pages" if inst[:3].upper() == "NUM" else "page"
 
     def picture(self, pict):
         if pict is None or self.state["skip"] or self.state["discard"]:
@@ -506,7 +771,11 @@ class Reader:
                 return
         name = self.pictures.add(data, "picture")
         if name:
-            self.segments.append(("img", name))
+            size = []
+            for side, goal, scale in (("width", "picwgoal", "picscalex"), ("height", "pichgoal", "picscaley")):
+                if self.wanted and 0 < pict.get(goal, 0) < 100000:
+                    size.append(f"{side}: {pict[goal] / 20 * max(1, min(pict.get(scale, 100), 1000)) / 100:g}pt")
+            self.segments.append(("img", name, "; ".join(size), " ".join(pict["alt"].split())))
 
     # ---------- text ----------
     def left_out(self):
@@ -521,6 +790,8 @@ class Reader:
         if self.high is not None:  # the first half of a character, never followed by its second half
             self.high = None
             text = "\ufffd" + text
+        if self.wanted and self.text_beyond(text):
+            return
         if dest == "fldinst":
             state["field"].inst.append(text)
         elif dest == "pict":
@@ -539,6 +810,11 @@ class Reader:
             fmt = frozenset(k for k in ("b", "i", "u", "s", "sup", "sub") if state[k])
             if state["deleted"]:
                 fmt |= {"s"}
+            if self.looks:
+                look = self.look()
+                fmt |= {("look", look)}
+                base = "; ".join(look.split("; ")[:2 if look.startswith("font-family") else 1])
+                self.look_counts[base] = self.look_counts.get(base, 0) + len(text)
             self.segments.append(("text", text, fmt, state["link"]))
 
     # ---------- paragraphs, tables ----------
@@ -553,15 +829,20 @@ class Reader:
         name, outline = self.style_of()
         if TOC_STYLE.match(name or ""):
             return
-        el = self.paragraph_element(segments)
+        label, item = self.list_label(segments)
+        el = self.paragraph_element(segments, label, item)
         if el is None:
             return
         if self.budget is not None:
             self.budget.spend(sum(1 for _ in el.iter()))
+        if self.wanted and self.par_look():
+            el.set("style", self.par_look())
         if para["intbl"] and self.target is self.blocks:
             if self.table is None:
                 self.table, self.row, self.cell = [], [], []
-            self.cell.append(el)
+            if self.wanted:
+                self.at_depth(para["itap"])
+            (self.inner[-1][2] if self.inner else self.cell).append(el)
             return
         if self.target is self.blocks:
             self.end_table()
@@ -570,22 +851,25 @@ class Reader:
         if self.target is self.blocks and (level is not None and 0 <= level < 9 or heading):
             el.tag = "h%d" % min(6, (level + 1) if level is not None and 0 <= level < 9 else int(heading.group(1)))
             etree.strip_tags(el, "strong")  # headings are bold by their style
+            el.attrib.pop("style", None)
             self.target.append(("h", el))
         elif self.target is self.blocks and TITLE_STYLE.match(name or ""):
             etree.strip_tags(el, "strong")
+            el.attrib.pop("style", None)
             self.target.append(("title", el))
         elif self.target is self.blocks and (QUOTE_STYLE.search(name or "") or para["li"] >= 500 and
-                para["fi"] >= 0 and not re.match(r"^\s*([•·\-–—*▪◦]|\d{1,3}[.)])\s", el.text_content())):
-            # A quote by its style, or a paragraph set in from the left that is no list entry.
+                not self.wanted and para["fi"] >= 0 and not re.match(r"^\s*([•·\-–—*▪◦]|\d{1,3}[.)])\s", el.text_content())):
+            # A quote by its style, or a paragraph set in from the left that is no list entry (which only a result
+            # that can hold no indents needs as a quote).
             self.target.append(("quote", el))
         else:
             if SUBTITLE_STYLE.match(name or ""):
                 el.set("class", "subtitle")
-            if para["align"]:
+            if para["align"] and not self.wanted:
                 el.set("style", f"text-align: {para['align']}")
             self.target.append(("p", el) if self.target is self.blocks else el)
 
-    def paragraph_element(self, segments):
+    def paragraph_element(self, segments, label="", item=None):
         """The paragraph made of segments, as a <p> element."""
         p = lxml_html.Element("p")
         has = False
@@ -617,7 +901,19 @@ class Reader:
                     have = have | {key}
                     node_stack.append((child, have, have_link))
                     el = child
+            look = next((entry for entry in fmt if isinstance(entry, tuple)), None)
+            if look is not None and look not in have:
+                child = lxml_html.Element("span", style=look[1])
+                el.append(child)
+                node_stack.append((child, have | {look}, have_link))
 
+        if item is not None:
+            p.set(ITEM, str(item))
+            mark = lxml_html.Element("span", {MARK: "label"})
+            mark.text = label
+            p.append(mark)
+        elif label:
+            append_text(label)
         for seg in joined_text(segments):
             kind = seg[0]
             if kind == "text":
@@ -631,7 +927,9 @@ class Reader:
                 node_stack[-1][0].append(lxml_html.Element("br"))
             elif kind == "img":
                 open_for(frozenset(), None)
-                node_stack[-1][0].append(lxml_html.Element("img", src=seg[1], alt=""))
+                node_stack[-1][0].append(lxml_html.Element("img", src=seg[1], alt=seg[3]))
+                if seg[2]:
+                    node_stack[-1][0][-1].set("style", seg[2])
                 has = True
             elif kind == "note":
                 open_for(frozenset(), None)
@@ -640,6 +938,9 @@ class Reader:
                 a.text = str(seg[1])
                 node_stack[-1][0].append(a)
                 has = True
+            elif kind == "mark" and seg[2]:
+                open_for(frozenset(), None)
+                node_stack[-1][0].append(lxml_html.Element("span", {MARK: f"comment {seg[2]} {seg[1]}"}))
             elif kind == "anchor":
                 anchors.append(seg[1])
         if not has:
@@ -660,6 +961,7 @@ class Reader:
         self.para["intbl"] = had
         if self.table is None:
             self.table, self.row, self.cell = [], [], []
+        self.at_depth(1)
         self.row.append(self.cell)
         self.cell = []
 
@@ -677,17 +979,25 @@ class Reader:
             return
         if self.row:
             self.table.append((self.row, list(self.cells_def)))
+        self.at_depth(1)
+        table = self.table_element(self.table)
+        self.table, self.row, self.cell = None, None, None
+        if len(table):
+            self.blocks.append(("table", table))
+
+    def table_element(self, rows):
+        """The HTML table made of rows: [(cells of paragraphs, the flags of each cell)]."""
         table = lxml_html.Element("table")
         # The columns of the whole table: every right edge of a cell in any row. A cell that reaches
         # over several of them is a joined cell.
-        edges = sorted({f[2] for _, flags in self.table for f in flags})
+        edges = sorted({f[2] for _, flags in rows for f in flags})
         above = {}  # column -> the cell that a vertically joined cell below belongs to
-        for cells, flags in self.table:
+        for cells, flags in rows:
             tr = lxml_html.Element("tr")
             last = None
             column = 0
             for n, paragraphs in enumerate(cells):
-                horizontal, vertical, right = flags[n] if n < len(flags) else (False, False, None)
+                horizontal, vertical, right, color = flags[n] if n < len(flags) else (False, False, None, None)
                 span = 1
                 if right is not None and edges:
                     span = max(1, bisect_right(edges, right) - column)
@@ -703,6 +1013,8 @@ class Reader:
                 td = lxml_html.Element("td")
                 if span > 1:
                     td.set("colspan", str(span))
+                if self.color_of(color):
+                    td.set("style", "background-color: " + self.color_of(color))
                 for p in paragraphs:
                     td.append(p)
                 tr.append(td)
@@ -710,13 +1022,23 @@ class Reader:
                 last = td
                 column += span
             table.append(tr)  # a row without cells of its own is left out later, and the spans adjusted
-        self.table, self.row, self.cell = None, None, None
-        if len(table):
-            self.blocks.append(("table", table))
+        return table
 
     # ---------- the result ----------
     def body(self):
         body = lxml_html.Element("body")
+        if self.base_css():
+            body.set("style", self.base_css())
+        for kind in ("header", "footer") if self.heads else ():  # pages of a kind of their own without a text for it
+            for page in ("first", "even"):
+                self.heads.setdefault((kind, page), [["", []]])
+        for (kind, page), lines in self.heads.items():
+            if page == "default" or page == "first" and self.first_page or page == "even" and self.even_pages:
+                while len(lines) > 1 and not lines[-1][1]:  # the end of the last paragraph is no new line
+                    lines.pop()
+                self.pictures.extras.head(kind, page, lines)
+        for number in [n for n in self.pictures.extras.comments if n not in self.filled]:
+            del self.pictures.extras.comments[number]
         quote = None
         for kind, el in self.blocks:
             if kind == "quote":

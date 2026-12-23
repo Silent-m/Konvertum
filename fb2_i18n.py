@@ -46,6 +46,8 @@ RU = {
         "Показывать обложку в виде миниатюры файла в Проводнике Windows (только DOCX)",
     "Keep text deleted with Track Changes, struck out (Word, RTF and ODT files)":
         "Сохранять зачёркнутым текст, удалённый в режиме исправлений (файлы Word, RTF и ODT)",
+    "Keep the colours, fonts and text sizes of the input file":
+        "Сохранять цвета, шрифты и размеры букв входного файла",
     "Page and text": "Страница и текст",
     "Font:": "Шрифт:",
     "Font size:": "Размер шрифта:",
@@ -82,8 +84,13 @@ RU = {
     "Mac Cyrillic": "Mac (кириллица)",
     "Windows-1252 (Western European)": "Windows-1252 (западноевропейские языки)",
     "Windows-1250 (Central European)": "Windows-1250 (центральноевропейские языки)",
-    "Only FB2 books were found there, and they are FB2 files already.":
-        "Там найдены только книги FB2, а они уже в формате FB2.",
+    "Only {format} files were found there, so there is nothing to convert.":
+        "Там найдены только файлы {format}, конвертировать нечего.",
+    "Folders and many files": "Папки и много файлов",
+    "Include subfolders": "Включать вложенные папки",
+    "Keep the folder structure in the output folder": "Сохранять структуру папок в выходной папке",
+    "Largest number of files at once:": "Наибольшее число файлов за один раз:",
+    "from 1 to {most}": "от 1 до {most}",
     "Make RTF files with:": "Чем создавать RTF:",
     "Make PDF files with:": "Чем создавать PDF:",
     "Make EPUB files with:": "Чем создавать EPUB:",
@@ -117,8 +124,9 @@ RU = {
         "компьютере не установлен.\n\nСоздавать RTF самой программой? LibreOffice для этого не нужен.",
     "When converting many files at once": "При конвертировании сразу нескольких файлов",
     "What to look for in a folder:": "Какие файлы искать в папке:",
-    "FB2 books only": "Только книги FB2",
-    "Every kind of file this program reads": "Все файлы, которые читает программа",
+    "Web pages": "Веб-страницы",
+    "Text": "Текст",
+    "Comics (CBZ)": "Комиксы (CBZ)",
     "File names:": "Названия файлов:",
     "Same base name as the input file": "Такое же имя, как у входного файла",
     "Author folder, then the title": "Папка автора, внутри название книги",
@@ -128,6 +136,25 @@ RU = {
     "Smith John\\My book.docx": "Иванов Иван\\Моя книга.docx",
     "Smith John - My book.docx": "Иванов Иван - Моя книга.docx",
     "My series\\1 My book.docx": "Моя серия\\1 Моя книга.docx",
+    "My own": "Своё название",
+    "Author": "Автор",
+    "Last name": "Фамилия",
+    "First name": "Имя",
+    "Title": "Название",
+    "Series": "Серия",
+    "Number in the series": "Номер в серии",
+    "Original name": "Исходное имя",
+    "New folder": "Новая папка",
+    "Change…": "Изменить…",
+    "Names of the output files": "Названия выходных файлов",
+    "Click a button to add a detail of the book, or × to take it out. Between the details you can type any text.":
+        "Нажмите кнопку, чтобы добавить сведения о книге, или ×, чтобы убрать их. Между ними можно вписать любой "
+        "текст.",
+    "A detail that a book does not have is left out.": "Сведения, которых у книги нет, пропускаются.",
+    "Smith": "Иванов",
+    "John": "Иван",
+    "My book": "Моя книга",
+    "My series": "Моя серия",
     "For example: {example}": "Например: {example}",
     "Language:": "Язык:",
     "Formats shown:": "Показывать форматы:",
@@ -211,8 +238,8 @@ RU = {
         "или Markdown.",
     "FB2 book": "Книга FB2",
     "All files": "Все файлы",
-    "Choose a folder with FB2 books (subfolders are included)":
-        "Выберите папку с книгами FB2 (вложенные папки тоже учитываются)",
+    "Choose a folder with books or documents (without its subfolders)":
+        "Выберите папку с книгами или документами (без вложенных папок)",
     "Choose a folder with books or documents (subfolders are included)":
         "Выберите папку с книгами или документами (вложенные папки тоже учитываются)",
     "Choose the folder for the output files": "Выберите папку для выходных файлов",
@@ -248,7 +275,21 @@ RU = {
     "Choose an input file or folder first.": "Сначала выберите входной файл или папку.",
     "{path}\n\nThis file already exists. Replace it?": "{path}\n\nТакой файл уже есть. Заменить его?",
     "No .fb2 or .zip files were found there.": "Там нет файлов .fb2 или .zip.",
-    "No files that this program reads were found there.": "Там нет файлов, которые читает программа.",
+    "No files of the kinds ticked in Settings were found there.":
+        "Там нет файлов тех видов, которые отмечены в настройках.",
+    "Subfolders were not searched. They can be included in Settings, on the Advanced tab.":
+        "Во вложенных папках поиска не было. Их можно включить в настройках, на вкладке «Дополнительные».",
+    "More than {limit} files were found, so nothing was converted.\n\nChoose a smaller folder or fewer kinds of files. "
+    "The largest number of files at once can be changed in Settings, on the Advanced tab.":
+        "Найдено больше файлов, чем {limit}, поэтому ничего не конвертировано.\n\nВыберите папку поменьше или меньше "
+        "видов файлов. Наибольшее число файлов за один раз можно изменить в настройках, на вкладке «Дополнительные».",
+    "Files found in the folder and its subfolders: {count}": "Найдено файлов в папке и вложенных папках: {count}",
+    "Files found in the folder, without its subfolders: {count}": "Найдено файлов в папке, без вложенных папок: {count}",
+    "Files that are {format} already and stay as they are: {count}":
+        "Файлов, которые уже в формате {format} и остаются как есть: {count}",
+    "Files and folders that could not be opened and are left out: {count}":
+        "Файлов и папок, которые не удалось открыть (они пропущены): {count}",
+    "Convert them to {format}?": "Конвертировать их в {format}?",
     "{existing} of the {total} output files already exist, for example:\n{path}\n\n"
     "Yes: replace them.\nNo: keep them and convert only the others.\nCancel: convert nothing.":
         "{existing} из {total} выходных файлов уже есть, например:\n{path}\n\n"
@@ -353,7 +394,7 @@ ERRORS = [
      r'earlier version of a result: look inside, keep what you need, then delete the folder\.',
      r"Незавершённое конвертирование (например, при отключении питания) оставило папку «\1» в \2. В ней может "
      r"быть прежняя версия выходного файла: посмотрите, сохраните нужное, затем удалите папку."),
-    (r"Cannot read (.+?): (.*)", lambda m: f"Не удаётся прочитать {m.group(1)}: {message(m.group(2))}"),
+    (r"Cannot read (.+?): (.*)", lambda m: f"Не удаётся прочитать {m.group(1)}: {FILE_PROBLEMS.get(m.group(2)) or message(m.group(2))}"),
     (r"(.+) lists too many files inside \(([\d,]+); at most ([\d,]+) can be read\), so it was not opened, "
      r"for safety",
      lambda m: f"{m.group(1)} содержит слишком много файлов ({ru_number(m.group(2))}; прочитать можно не больше "

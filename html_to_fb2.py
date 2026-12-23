@@ -25,17 +25,21 @@ import fb2_cancel
 import fb2_encoding
 import fb2_math
 import zip_limits
+from book_extras import Extras, wanted
 from docx_to_fb2 import comments_note
 from zip_limits import TooManyElements, ZipTooLarge, check_elements, open_zip, too_many
 
 XHTML = "http://www.w3.org/1999/xhtml"
 EPUB_NS = "http://www.idpf.org/2007/ops"
 MAX_DOCUMENT_SIZE = 256 * 1024 * 1024  # an HTML, Markdown, text or RTF file
+MAX_STYLES = 1024 * 1024  # characters of style sheets inside a web page
 MAX_PICTURE_SIZE = 64 * 1024 * 1024  # one picture next to a web page or inside it
 MAX_PICTURES_TOTAL = 512 * 1024 * 1024
 NAME = re.compile(r"^[a-z][a-z0-9]*$")
 KEPT_ATTRIBUTES = {"id", "href", "src", "alt", "title", "class", "style", "colspan", "rowspan", "align", "role",
                    "lang"}
+LOOK_ATTRIBUTES = {"width", "height", "color", "face", "size", "bgcolor", "start", "type", "value",
+                   fb2_math.FORMULA, "data-konvertum-mark", "data-konvertum-item"}  # for results that can show them
 DROPPED = {"script", "style", "noscript", "template", "iframe", "frame", "frameset", "form", "button", "input",
            "select", "textarea", "option", "svg", "canvas", "object", "embed", "video", "audio", "map", "head",
            "link", "meta", "title", "dialog", "menu", "source", "track"}
@@ -193,6 +197,8 @@ class Pictures:
         self.formulas = 0  # formulas with fractions, roots and the like, written in one line
         self.lost_formulas = 0
         self.comments = 0  # comments in the margin, which are left out
+        self.extras = Extras()  # comments, headers and footers that the result can hold
+        self.css = ""  # the style sheets inside a web page
         self.other = 0
 
     def add(self, data, label=""):
@@ -300,7 +306,7 @@ def xhtml_copy(el, parent=None):
                     local = key.rsplit("}", 1)[-1].lower()
                     if key.endswith("}type") or key.lower() == "epub:type":
                         new.set(f"{{{EPUB_NS}}}type", clean(value) or "")
-                    elif local in KEPT_ATTRIBUTES and "}" not in key and ":" not in key:
+                    elif (local in KEPT_ATTRIBUTES or wanted() and local in LOOK_ATTRIBUTES) and "}" not in key and ":" not in key:
                         new.set(local, clean(value) or "")
                 copy(child, new)
                 if child.tail:
@@ -321,6 +327,8 @@ def xhtml_copy(el, parent=None):
 
     add_tail = add_text
     body = etree.Element(f"{{{XHTML}}}body", nsmap={None: XHTML, "epub": EPUB_NS})
+    if wanted() and clean(el.get("style")):  # the look of the whole page
+        body.set("style", clean(el.get("style")))
     copy(el, body)
     return body
 
@@ -340,15 +348,19 @@ def page_book(src, body, info, pictures, version="", labels=None, kind="file"):
     package = Package()
     package.pages.append(("text.xhtml", etree.tostring(html, xml_declaration=True, encoding="utf-8")))
     package.files.update(pictures.files)
+    if pictures.css:
+        package.files["styles/page.css"] = (pictures.css.encode("utf-8"), "text/css")
     details = {"title": "", "authors": [], "language": "", "publisher": "", "description": "", "date": "",
                "isbn": "", "subjects": []}
     details.update({k: v for k, v in info.items() if v})
     if not details["title"]:
         details["title"] = Path(src).stem
     try:
-        root, warnings = epub_book(src, version, labels, data=package.epub(details, info.get("cover")))
+        root, warnings = epub_book(src, version, labels, data=package.epub(details, info.get("cover")),
+                                   document=True)
     except EpubError as exc:
         raise DocumentError(str(exc).replace("valid EPUB book", f"valid {kind}").replace("EPUB book", kind)) from exc
+    pictures.extras.attach(root)
     return root, pictures.warnings() + warnings
 
 
@@ -724,6 +736,8 @@ def html_book(src, version="", labels=None, data=None):
     if body is None:
         body = root
     pictures = Pictures(None if data is not None else Path(src).parent)
+    if wanted():
+        pictures.css = "\n".join(style.text or "" for style in root.iter("style"))[:MAX_STYLES]
     tidy(body, info, pictures, Path(src).stem)
     if not text_of(body) and not pictures.files:
         raise DocumentError(f"{src} has no text to convert.")

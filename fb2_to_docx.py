@@ -44,10 +44,13 @@ from docx.opc.packuri import PackURI
 from docx.opc.part import Part, XmlPart
 from docx.oxml import OxmlElement, parse_xml
 from docx.oxml.ns import nsdecls, qn
-from docx.shared import Cm, Inches, RGBColor
+from docx.shared import Cm, Inches, Pt, RGBColor
 from docx.text.paragraph import Paragraph
 
+import book_extras as extras
+import docx_extras
 import fb2_cancel
+import office_math
 from fb2_update import outside_environment
 import fb2_changes
 import fb2_encoding
@@ -55,8 +58,8 @@ from fb2_cancel import Cancelled  # noqa: F401 (the window takes it from here)
 from fb2_lang import XML_LANG, passages
 from zip_limits import TooManyElements, check_elements, check_tree, open_zip
 
-__version__ = "0.24.0"
-__date__ = "2026-12-22"  # the release date of this version, shown in the About window and by --version
+__version__ = "0.25.0"
+__date__ = "2026-12-23"  # the release date of this version, shown in the About window and by --version
 MONTHS = ("January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
           "November", "December")
 
@@ -393,6 +396,7 @@ class Options:
     rtf_maker: str = "builtin"  # this program's own RTF maker; "libreoffice" uses LibreOffice
     input_encoding: str = ""  # encoding of text, Markdown, web page and FB2 files read; "" finds it itself
     deleted_text: bool = False  # keep text deleted with Track Changes in Word, RTF and ODT files, struck out
+    text_look: bool = False  # keep the colours, fonts and text sizes of documents, web pages and e-books
 
     def __post_init__(self):
         self.font = (self.font or "").strip()
@@ -471,6 +475,7 @@ class Converter:
         self.root = root
         self.doc = Document()
         self.sect_pr = self.doc.element.body.sectPr
+        self.style_ids = {}  # name of a style -> the name for it in the file, None for the usual one
         self.styles = {}
         self.target = None  # the <w:footnote> being written, or None for the document body
         self.footnotes = None  # <w:footnotes> element, created on first use
@@ -522,6 +527,8 @@ class Converter:
         self.max_image_width = self.page_width - 2 * self.margin
         self.max_image_height = int((self.page_height - 2 * self.margin) * 0.9)
         self.cover_data = None  # the cover picture's bytes, for the file's thumbnail
+        self.lists = docx_extras.Lists(self.doc)
+        self.comments = docx_extras.Comments(self.doc, root)
         self.warnings = []  # problems the user should know about, in plain words
         self.warned = set()
 
@@ -539,10 +546,20 @@ class Converter:
         """Put the picture of an <image> element into run; return the shape, or None."""
         if not self.options.pictures:
             return None  # left out on request, without a note
+        width, height = extras.picture_size(el)
+        if width and height and "height" in size:  # a small picture in a line of text, as large as it was
+            scale = min(1, self.max_image_width / Pt(width), self.max_image_height / Pt(height))
+            size = {"width": int(Pt(width) * scale), "height": int(Pt(height) * scale)}
         href = get_href(el) or "(no name)"
         if self.target is not None:
             self.warn(href, "is inside a note, and pictures in footnotes are not supported, so it was left out.")
             return None
+        shape = self.picture_shape(run, href, size)
+        if shape is not None and el.get("alt"):
+            shape._inline.docPr.set("descr", clean(el.get("alt")))
+        return shape
+
+    def picture_shape(self, run, href, size):
         text = self.binary_text(href)
         if not text:
             self.warn(href, "is missing from the book file, so it was left out.")
@@ -604,10 +621,25 @@ class Converter:
             style = "footnote text" if style is None or style in BOOK_STYLES else style
         par = Paragraph(p, self.doc._body)
         if style:
-            par.style = self.style(style)
+            # "par.style = ..." compares with the usual style of the document, which is found anew every time.
+            if style not in self.style_ids:
+                par.style = self.style(style)
+                self.style_ids[style] = p.style
+            p.style = self.style_ids[style]
         return par
 
-    def heading(self, text, level):
+    def heading(self, text, level, title=None):
+        """Add a heading. title: the <title> element of the text, for formulas and comments in it."""
+        if title is not None and not any(el.tag in (extras.MATH, extras.COMMENT) for el in title.iter()):
+            title = None
+
+        def add_text(par):
+            if title is None:
+                return par.add_run(text)
+            for n, p in enumerate(p for p in title if local(p.tag) == "p" and plain_text(p)):
+                if n:
+                    par.add_run(" ")
+                self.add_title_runs(par, p)
         if self.toc and level >= 1 and self.target is None:
             self.toc = False  # once, right before the first chapter heading
             self.table_of_contents()
@@ -622,13 +654,27 @@ class Converter:
                 mark.set(qn("w:id"), name.rsplit("_", 1)[-1])
                 if kind == "bookmarkStart":
                     mark.set(qn("w:name"), name)
-                par._p.append(mark)
-            par._p.insert(len(par._p) - 1, par.add_run(text)._r)  # the text sits inside the bookmark
+                    par._p.append(mark)
+                    add_text(par)  # the text sits inside the bookmark
+                else:
+                    par._p.append(mark)
             return par
         par = self.new_par("Title" if level == 0 else f"Heading {min(level, 9)}")
         par.paragraph_format.page_break_before = new_page or None
-        par.add_run(text)
+        add_text(par)
         return par
+
+    def add_title_runs(self, par, el):
+        """The text of a heading without the looks of its parts, but with formulas and comments."""
+        if el.text:
+            par.add_run(clean(el.text))
+        for child in el:
+            if child.tag == extras.COMMENT:
+                self.comments.place(par, child)
+            elif child.tag != extras.MATH or not self.formula(par, child):
+                self.add_title_runs(par, child)
+            if child.tail:
+                par.add_run(clean(child.tail))
 
     def page_break(self):
         self.new_par().add_run().add_break(WD_BREAK.PAGE)
@@ -826,6 +872,9 @@ class Converter:
         if "link" in fmt:  # a web link looks as Word shows one: blue and underlined
             run.font.color.rgb = LINK_COLOR
             run.font.underline = True
+        for look in fmt:
+            if isinstance(look, tuple):
+                docx_extras.set_text_look(run, look[1])
         if lang:
             mark = OxmlElement("w:lang")
             mark.set(qn("w:val"), word_lang(lang))
@@ -859,6 +908,13 @@ class Converter:
                 note = self.is_note(child) or get_href(child) in self.end_notes
                 self.web_link(par, child, fmt | {"superscript"} if note else fmt,
                               anchor=self.links[get_href(child)])
+            elif child.tag == extras.COMMENT:
+                self.comments.place(par, child)
+            elif child.tag == extras.MATH and self.formula(par, child):
+                pass
+            elif child.tag == extras.LOOK:
+                before = next((entry for entry in fmt if isinstance(entry, tuple)), ("look", ""))
+                self.add_runs(par, child, fmt - {before} | {("look", extras.joined(before[1], child.get("style")))})
             else:
                 new_fmt = fmt
                 if tag in INLINE_TAGS:
@@ -868,6 +924,18 @@ class Converter:
                 self.add_runs(par, child, new_fmt)
             if child.tail:
                 self.put(par, child.tail, fmt)
+
+    def formula(self, par, el):
+        """Add the formula el as a real one; False if it cannot be, and its text is to be written."""
+        math = office_math.from_text(el.get("mathml"))
+        made = office_math.mathml_to_word(math) if math is not None else None
+        if made is None or not len(made):
+            return False
+        if math.get("display") == "block" and not (el.tail or "").strip() and el.getprevious() is None and \
+                el.getnext() is None and local(el.getparent().tag) == "p" and not (el.getparent().text or "").strip():
+            made = office_math.m("oMathPara", made)  # alone in its paragraph: large, in the middle of the page
+        par._p.append(made)
+        return True
 
     def is_note(self, link):
         """True for a link to a note: marked as one, or leading to a note section (FB2 allows the mark
@@ -903,7 +971,10 @@ class Converter:
         par._p.append(link)
 
     def para(self, el, style=None, align=None, fmt=frozenset()):
-        par = self.new_par(style)
+        item = extras.list_item(el.get(extras.LIST))
+        par = self.new_par("List Paragraph" if item and style is None else style)
+        if item:
+            el = docx_extras.without_label(el)
         self.add_runs(par, el, fmt)
         # Drop the indentation of pretty-printed source files: the spaces at the very start and end of the
         # paragraph, also when it starts or ends with a link (a space next to a link inside it stays).
@@ -916,7 +987,15 @@ class Converter:
                 last.text = last.text.rstrip(" ")
         if align is not None:
             par.alignment = align
+        self.set_place(par, el, item)
         return par
+
+    def set_place(self, par, el, item):
+        """The alignment, indents and list of a paragraph, if the book has any for the element el."""
+        if item:
+            self.lists.put(par, item)
+        if el.get(extras.STYLE):
+            docx_extras.set_par_look(par, el.get(extras.STYLE))
 
     # ---------- block content ----------
     def image(self, el):
@@ -926,6 +1005,11 @@ class Converter:
         if pic is None:
             par._element.getparent().remove(par._element)  # drop the empty paragraph
             return False
+        width, height = extras.picture_size(el)
+        if width and height:
+            pic.width, pic.height = Pt(width), Pt(height)
+        elif width and pic.width:
+            pic.width, pic.height = Pt(width), int(pic.height * Pt(width) / pic.width)
         if pic.width and pic.height:
             scale = min(1, self.max_image_width / pic.width, self.max_image_height / pic.height)
             if scale < 1:
@@ -933,7 +1017,8 @@ class Converter:
         par.alignment = WD_ALIGN_PARAGRAPH.CENTER
         return True
 
-    def table(self, el):
+    def table(self, el, into=None):
+        """Add a table to the document, or to the table cell into."""
         rows = [r for r in el if local(r.tag) == "tr"]
         if not rows:
             return
@@ -946,14 +1031,14 @@ class Converter:
                     self.add_runs(par, cell_el)
             return
         places, cols = table_layout(rows)
-        table = self.doc.add_table(rows=len(rows), cols=cols)
+        table = self.doc.add_table(rows=len(rows), cols=cols) if into is None else into.add_table(len(rows), cols)
         table.style = "Table Grid"
         if len(places) == sum(len(row_el) for row_el in rows) and \
                 not any(rowspan > 1 or colspan > 1 for _, _, _, rowspan, colspan in places):
             for row_el, row in zip(rows, table.rows):
                 for cell_el, cell in zip(row_el, row.cells):  # one cell lookup per row
                     fmt = frozenset({"bold"}) if local(cell_el.tag) == "th" else frozenset()
-                    self.add_runs(cell.paragraphs[0], cell_el, fmt)
+                    self.fill_cell(cell, cell_el, fmt)
             return
         cells = table._cells  # looked up once: python-docx goes through the whole table for each table.cell()
         for cell_el, r, c, rowspan, colspan in places:  # joined cells, as colspan and rowspan ask
@@ -962,7 +1047,32 @@ class Converter:
             if rowspan > 1 or colspan > 1:
                 cell = cell.merge(cells[(r + rowspan - 1) * cols + c + colspan - 1])
             fmt = frozenset({"bold"}) if local(cell_el.tag) == "th" else frozenset()
+            self.fill_cell(cell, cell_el, fmt)
+
+    def fill_cell(self, cell, cell_el, fmt):
+        fill = cell_el.get(extras.FILL) or ""
+        if extras.COLOR.match(fill):
+            cell._tc.get_or_add_tcPr().append(docx_extras.shading(fill))
+        if not extras.has_parts(cell_el):
             self.add_runs(cell.paragraphs[0], cell_el, fmt)
+            return
+        used = False  # the paragraph that every cell starts and must end with
+        for kind, part, *look in extras.cell_parts(cell_el):
+            if kind == "table":
+                if used is False:
+                    first = cell.paragraphs[0]._p
+                    first.getparent().remove(first)
+                self.table(part, into=cell)  # adds an empty paragraph behind itself
+                used = None
+                continue
+            par = cell.add_paragraph() if used else cell.paragraphs[-1]
+            used = True
+            item = extras.list_item(look[1])
+            if item:
+                extras.take_label(part)
+            self.add_runs(par, part, fmt)
+            part.set(extras.STYLE, look[0] or "")
+            self.set_place(par, part, item)
 
     def block(self, el, depth, style=None, headings=True):
         """Add the children of el. Section titles become headings only if headings is True."""
@@ -994,7 +1104,7 @@ class Converter:
                 if local(el.tag) == "body" and depth == 0 and not self.options.title_page:
                     continue  # the book's own title block, left out on request
                 if local(el.tag) == "body" or (headings and local(el.tag) == "section"):
-                    self.heading(text, depth)
+                    self.heading(text, depth, child)
                 else:  # poem, stanza and note titles stay out of the navigation pane
                     own = "Poem Title" if style is None and local(el.tag) in ("poem", "stanza") else style
                     for p in child:
@@ -1066,6 +1176,8 @@ class Converter:
             if find(body, "title") is None and body.get("name") == "notes":
                 self.heading("Notes", 1)
             self.block(body, 1, headings=False)
+        self.comments.finish()
+        docx_extras.add_heads(self.doc, self.root)
         self.set_fonts()
         if self.cover_data:
             add_thumbnail(self.doc, self.cover_data)
@@ -1846,6 +1958,7 @@ def load_book(src, report=None):
         check_elements(raw, src)
         root = parse_fb2(raw, report)
         check_tree(root, src)  # a short tag such as <empty-line/> has one "<" sign only
+        extras.drop(root)
         flatten_cells(root)
         for message in tidy_blocks(root):
             print(f"Warning: {message}", file=sys.stderr)
@@ -1856,7 +1969,7 @@ def load_book(src, report=None):
         raise ConversionError(str(exc)) from exc
     except (OSError, KeyError, EOFError, zipfile.BadZipFile, zlib.error,
             RuntimeError) as exc:  # RuntimeError: encrypted zip; zlib.error, EOFError: damaged zip
-        raise ConversionError(f"Cannot read {src}: {exc}") from exc
+        raise ConversionError(f"Cannot read {src}: {read_problem(exc, src)}") from exc
     except (ET.ParseError, LookupError, ValueError) as exc:  # the last two: an encoding that cannot be read
         raise ConversionError(f"{src} is not a valid FB2 file: {exc}") from exc
 
@@ -1869,7 +1982,7 @@ def word_book(src):
     except (DocxError, TooManyElements) as exc:
         raise ConversionError(str(exc)) from exc
     except OSError as exc:
-        raise ConversionError(f"Cannot read {src}: {exc}") from exc
+        raise ConversionError(f"Cannot read {src}: {read_problem(exc, src)}") from exc
     except MemoryError as exc:
         raise ConversionError(f"{src} is too large to convert: the computer ran out of memory.") from exc
     except RecursionError as exc:
@@ -1919,7 +2032,7 @@ def ebook(src, read, error, kind):
         raise ConversionError(f"{src} is nested too deeply to convert.") from exc
     except (OSError, KeyError, EOFError, zipfile.BadZipFile, zlib.error,
             RuntimeError) as exc:  # RuntimeError: encrypted zip; zlib.error, EOFError: damaged zip
-        raise ConversionError(f"Cannot read {src}: {exc}") from exc
+        raise ConversionError(f"Cannot read {src}: {read_problem(exc, src)}") from exc
     except Exception as exc:  # a damaged book can upset the reader in many unforeseen ways
         raise ConversionError(f"{src} is not a valid {kind}: {type(exc).__name__}: {exc}") from exc
 
@@ -1966,7 +2079,7 @@ def document_book(src):
     except RecursionError as exc:
         raise ConversionError(f"{src} is nested too deeply to convert.") from exc
     except (OSError, zipfile.BadZipFile, zlib.error, RuntimeError) as exc:
-        raise ConversionError(f"Cannot read {src}: {exc}") from exc
+        raise ConversionError(f"Cannot read {src}: {read_problem(exc, src)}") from exc
     except Exception as exc:  # a damaged file can upset the reader in many unforeseen ways
         raise ConversionError(f"{src} is not a valid {DOCUMENT_NAMES[kind]}: {type(exc).__name__}: {exc}") from exc
 
@@ -2005,7 +2118,7 @@ def convert_file(src, out, footnotes=True, toc=True, report=None, options=None, 
     if options is None:
         options = Options(footnotes=footnotes, toc=toc)
     src, out = Path(src), Path(out)
-    if out.exists() and out.resolve() == src.resolve():
+    if os.path.exists(out) and out.resolve() == src.resolve():
         raise ConversionError("The output file must not be the input file.")
     # The result is first written under a temporary name and only then given its real name. So a failed
     # conversion never leaves a half-written file, and a file of the same name that is being replaced
@@ -2017,7 +2130,7 @@ def convert_file(src, out, footnotes=True, toc=True, report=None, options=None, 
         out.parent.mkdir(parents=True, exist_ok=True)
         work = Path(tempfile.mkdtemp(prefix=WORK_PREFIX, dir=out.parent))
     except OSError as exc:
-        raise ConversionError(f"{out} could not be saved: {file_problem(exc)}") from exc
+        raise ConversionError(f"{out} could not be saved: {file_problem(exc, out)}") from exc
     part = work / f"result.part{out.suffix}"
     part_files = part.with_name(part.stem + "_files")  # the pictures of a Markdown file
     IN_PROGRESS.add(part)
@@ -2033,7 +2146,9 @@ def convert_file(src, out, footnotes=True, toc=True, report=None, options=None, 
     except MemoryError as exc:
         raise ConversionError(f"{src} is too large to convert: the computer ran out of memory.") from exc
     except OSError as exc:  # writing the result: the disk, the folder or the file refused
-        raise ConversionError(f"{out} could not be saved: {file_problem(exc)}") from exc
+        if exc.filename is not None and str(exc.filename) == str(src):
+            raise ConversionError(f"Cannot read {src}: {file_problem(exc, src)}") from exc
+        raise ConversionError(f"{out} could not be saved: {file_problem(exc, out)}") from exc
     finally:
         if remove_part(part):
             IN_PROGRESS.discard(part)
@@ -2140,13 +2255,21 @@ def put_in_place(part, out, part_files):
         raise
 
 
-def file_problem(exc):
-    """What went wrong with a file, in plain words, for the OSError exc."""
+def too_long_for_windows(path):
+    """True for a path so long that Windows may say it does not exist: 260 characters with the end mark, or
+    248 for a folder."""
+    return path is not None and len(os.path.abspath(os.fspath(path))) >= 248
+
+
+def file_problem(exc, path=None):
+    """What went wrong with a file, in plain words, for the OSError exc; path is the file, if exc may not name it."""
     import errno
     win = getattr(exc, "winerror", None)
     if win in (32, 33):
         return "it is open in another program (for example Word). Close it there and convert again."
-    if win == 206 or exc.errno == errno.ENAMETOOLONG:
+    missing = win in (2, 3) or win is None and sys.platform == "win32" and exc.errno == errno.ENOENT
+    if win == 206 or exc.errno == errno.ENAMETOOLONG or missing and any(
+            too_long_for_windows(p) for p in (path, exc.filename, exc.filename2) if not isinstance(p, int)):
         return "the folder path and the name together are too long for Windows. Choose a shorter name or folder."
     if win in (362, 388) or win is not None and 360 <= win <= 399:
         return "the folder is kept by a cloud service (such as OneDrive) that is not running or not reachable."
@@ -2158,6 +2281,11 @@ def file_problem(exc):
     if exc.errno == errno.EROFS:
         return "the disk or folder can only be read, not written."
     return exc.strerror or str(exc)
+
+
+def read_problem(exc, src):
+    """What went wrong while src was read: a problem of the disk or folder in plain words, others as they are."""
+    return file_problem(exc, src) if isinstance(exc, OSError) and exc.errno else exc
 
 
 def copy_over(part, out):
@@ -2207,6 +2335,18 @@ def remove_part(part):
     return True
 
 
+def base_look(options, root):
+    """The options with the font and text size of the document itself, where the user has chosen none."""
+    if not options.text_look:
+        return options
+    font, size = extras.family(root.get(extras.FONT)), root.get(extras.SIZE) or ""
+    if font and not options.font:
+        options = dataclasses.replace(options, font=font)
+    if re.fullmatch(r"\d{1,2}(\.\d{1,2})?", size) and options.font_size == DEFAULT_FONT_SIZE:
+        options = dataclasses.replace(options, font_size=max(6, min(72, float(size))))
+    return options
+
+
 def write_result(src, out, options, report, root, final=None):
     """The work of convert_file; the result is written to out."""
     fmt = out.suffix.lower().lstrip(".")
@@ -2219,7 +2359,10 @@ def write_result(src, out, options, report, root, final=None):
             article = "An" if name[0] in "AEIOURaeiou" else "A"
             raise ConversionError(f"{article} {name} can be converted to {', '.join(names[:-1])} or {names[-1]}; "
                                   f"the result's name must end in {', '.join(ends[:-1])} or {ends[-1]}.")
-        root, warnings = fb2_source(src)
+        maker = {"rtf": options.rtf_maker, "epub": options.epub_maker, "pdf": options.pdf_maker}.get(fmt)
+        with extras.using("libreoffice" if maker == "libreoffice" else fmt, options.text_look):
+            root, warnings = fb2_source(src)
+        options = base_look(options, root)
         for message in warnings:
             print(f"Warning: {message}", file=sys.stderr)
         if report is not None:
@@ -2314,7 +2457,6 @@ def write_result(src, out, options, report, root, final=None):
 
 
 # ---------- many books at once ----------
-BOOK_SUFFIXES = (".fb2", ".zip")
 NAME_PATTERNS = (  # offered in the window; {file} keeps the input file's name
     "{file}",
     r"{last} {first}\{title}",
@@ -2327,8 +2469,12 @@ RESERVED_NAMES = re.compile(r"^(con|prn|aux|nul|conin\$|conout\$|com[1-9¹²³]|
 MAX_NAME_PART = 100
 
 
-# Every kind of file the program reads, for searching folders when every kind is asked for.
-READABLE_SUFFIXES = BOOK_SUFFIXES + WORD_SUFFIXES + (".epub",) + KINDLE_SUFFIXES + tuple(DOCUMENT_KINDS)
+# Every kind of file the program reads, and the names of its files; folders are searched for the kinds chosen.
+FILE_KINDS = {
+    "fb2": (".fb2", ".zip"), "epub": (".epub",), "word": WORD_SUFFIXES + (".doc",), "odt": (".odt",), "rtf": (".rtf",),
+    "kindle": KINDLE_SUFFIXES, "html": (".html", ".htm", ".xhtml"), "md": (".md", ".markdown"), "txt": (".txt",),
+    "cbz": (".cbz",),
+}
 TEMPORARY_NAME = re.compile(r"^~\$|^~[0-9a-f]{8}\.part\.")  # Word's lock files, unfinished results of 0.18.0
 
 
@@ -2344,23 +2490,69 @@ def inside_folder(path, root):
         return False
 
 
-def find_books(paths, every_kind=False):
-    """The book files among paths; folders are searched, with their subfolders. In folders, only FB2
-    books (.fb2, .zip) are found, or, with every_kind, every kind of file the program reads."""
-    suffixes = READABLE_SUFFIXES if every_kind else BOOK_SUFFIXES
+class TooManyFiles(Exception):
+    """More files were found than may be converted at once."""
+
+
+def files_in(folder, subfolders, unread):
+    """Every file in folder, and in its subfolders if asked for, one by one, so that the search can stop at any
+    moment. Links to other folders are not followed, and the program's own unfinished folders are passed over.
+    Folders that cannot be opened are added to unread, as in find_books."""
+    def refused(exc):
+        unread.append((Path(exc.filename), file_problem(exc)))
+
+    for place, inner, names in os.walk(folder, onerror=refused):
+        fb2_cancel.check()
+        inner[:] = [d for d in inner if not d.startswith(WORK_PREFIX)] if subfolders else []
+        for name in names:
+            yield Path(place, name)
+
+
+def find_books(paths, kinds=("fb2",), subfolders=True, limit=None, unread=None):
+    """The book files among paths; folders are searched, with their subfolders. In folders, only files of
+    the kinds (names in FILE_KINDS) are found. A zip archive counts as an FB2 book; without that kind, the
+    EPUB or Kindle books in it are found if their kind is asked for. With a limit, TooManyFiles is raised as
+    soon as more files than that are found, so that a whole disk chosen by mistake is not searched to its end.
+    unread, if given, is a list that gets (path, problem) for each folder and file that could not be opened."""
+    unread = [] if unread is None else unread
+
+    def count(books):
+        if limit is not None and len(books) > limit:
+            raise TooManyFiles(limit)
+
+    suffixes = {suffix for kind in kinds for suffix in FILE_KINDS[kind]}
+    packed = tuple(s for kind in ("epub", "kindle") if kind in kinds for s in FILE_KINDS[kind])
+    suffixes |= {".zip"} if packed else set()
+    others = any(kind != "fb2" for kind in kinds)
     books = []
     for path in map(Path, paths):
         if path.is_dir():
             root = path.resolve()
-            found = sorted(p for p in path.rglob("*")
-                           if p.suffix.lower() in suffixes and inside_folder(p, root)
-                           and not any(d.startswith(WORK_PREFIX) for d in p.relative_to(path).parts[:-1])
-                           and not (every_kind and TEMPORARY_NAME.match(p.name)))
+            found = []
+            for p in files_in(path, subfolders, unread):
+                fb2_cancel.check()
+                if p.suffix.lower() not in suffixes or others and TEMPORARY_NAME.match(p.name):
+                    continue
+                if inside_folder(p, root):
+                    found.append(p)
+                    count(found)
+                    continue
+                try:
+                    os.lstat(p)  # a link that leads elsewhere is there, a file with too long a path is not
+                except OSError as exc:
+                    unread.append((p, file_problem(exc, p)))
+            found.sort()
         else:
             found = [path]
         for book in found:  # a zip archive with several books counts like a folder
+            fb2_cancel.check()
             names = zip_books(book)
-            books += [book / n for n in names] if len(names) > 1 else [book]
+            if path.is_dir() and "fb2" not in kinds and book.suffix.lower() == ".zip":
+                wanted = [n for n in names if n.lower().endswith(packed)]
+                books += [book] if wanted and len(names) == 1 else [book / n for n in wanted]
+            else:
+                books += [book / n for n in names] if len(names) > 1 else [book]
+            count(books)
     seen, unique = set(), []
     for book in books:
         key = book.resolve()
@@ -2379,9 +2571,32 @@ def safe_part(text):
     return "_" + text if RESERVED_NAMES.match(text) else text
 
 
-def name_from_pattern(pattern, src, details):
+class Missing(str):
+    """A detail that the book does not have: marked in the name, so that the signs around it can go too."""
+
+    def __format__(self, spec):
+        return format("", spec) if spec else "\x00"
+
+
+def without_gaps(text):
+    """One folder or file name without the signs left around missing details (\\x00):
+    "Smith John - " without a title is "Smith John", and "My series (, 1)" is "My series (1)"."""
+    if "\x00" not in text:
+        return text
+    text = re.sub(r"[#№]\s*\x00", "\x00", text)
+    text = re.sub(r"([(\[])(?:\s*\x00[\s,;:.–—-]*)+", r"\1", text)  # just after an opening bracket
+    text = re.sub(r"(?:[\s,;:.–—-]*\x00\s*)+([)\]])", r"\1", text)  # just before a closing one
+    text = re.sub(r"\(\s*\)|\[\s*\]", "\x00", text)
+    text = re.sub(r"^(?:\s*\x00[\s,;:.–—-]*)+", "", text)
+    text = re.sub(r"(?:[\s,;:.–—-]*\x00\s*)+$", "", text)
+    text = re.sub(r"[\s,;:.–—-]*\x00(?=\s*[,;:.–—-])", "", text)  # of the signs on both sides, one stays
+    return re.sub(r"\x00\s*", "", text)
+
+
+def name_from_pattern(pattern, src, details, tidy=False):
     r"""Relative output path (without extension) for a book, from a pattern such as
-    r"{last} {first}\{title}". Unknown details become empty; "\" or "/" make folders."""
+    r"{last} {first}\{title}". Unknown details become empty; "\" or "/" make folders.
+    With tidy, the signs around unknown details are left out too."""
     first = details["authors"][0] if details["authors"] else {}
     values = {
         "file": default_output(src, "x").stem,
@@ -2396,13 +2611,15 @@ def name_from_pattern(pattern, src, details):
     # A "/" or "\" in the book's own details ("Poems / Стихи", "Part 1/2") is part of the name: only the
     # pattern's own ones make folders.
     values = {k: re.sub(r"[\\/]", "-", v) if isinstance(v, str) else v for k, v in values.items()}
+    if tidy:
+        values = {k: v if v else Missing() for k, v in values.items()}
     try:
         text = pattern.format_map(values)
     except (KeyError, ValueError, IndexError, AttributeError) as exc:
         raise ConversionError(
             f"The name pattern {pattern!r} is not valid. Use the fields "
             + ", ".join("{" + f + "}" for f in NAME_FIELDS) + ".") from exc
-    parts = [safe_part(p) for p in re.split(r"[\\/]", text)]
+    parts = [safe_part(without_gaps(p)) for p in re.split(r"[\\/]", text)]
     parts = [p for p in parts if p]
     if not parts:
         return Path(values["file"])
@@ -2421,16 +2638,19 @@ def needs_details(pattern):
         return True
 
 
-def plan_batch(books, out_dir, fmt, pattern="{file}", input_encoding="", deleted_text=False):
+def plan_batch(books, out_dir, fmt, pattern="{file}", input_encoding="", deleted_text=False, tidy=False,
+               root=None):
     """[(src, out, error)] for each book; names that clash get " (2)", " (3)"...
     Without out_dir, each result goes next to its book. Books are read here only if the pattern uses
     their details, and read again when converted, so a big folder does not fill the memory.
-    input_encoding is the encoding chosen for text files ("" finds it); deleted_text is as in Options."""
+    input_encoding is the encoding chosen for text files ("" finds it); deleted_text is as in Options,
+    tidy as in name_from_pattern. With root, the folder that was searched, the results are put in the same
+    subfolders of out_dir as their books have in root."""
     with fb2_encoding.using(input_encoding), fb2_changes.using(deleted_text):
-        return plan_of(books, out_dir, fmt, pattern)
+        return plan_of(books, out_dir, fmt, pattern, tidy, root)
 
 
-def plan_of(books, out_dir, fmt, pattern):
+def plan_of(books, out_dir, fmt, pattern, tidy=False, root=None):
     plan = []
     next_number = {}  # name of a result -> the number to try next, when many books have the same name
     # The books themselves are never written over, even if a result would get the same name.
@@ -2438,6 +2658,8 @@ def plan_of(books, out_dir, fmt, pattern):
     for src in map(Path, books):
         inside = zip_member(src)  # a book inside a zip archive: results go next to the archive
         base = Path(out_dir) if out_dir else (inside[0].parent if inside else src.parent)
+        if out_dir and root is not None:
+            base = base / (inside[0] if inside else src).parent.relative_to(root)
         fmt_here = output_format(src, fmt)
         try:
             if not needs_details(pattern):  # the book is read only once, when it is converted
@@ -2446,7 +2668,7 @@ def plan_of(books, out_dir, fmt, pattern):
                 details = book_info(fb2_source(src)[0])
             else:
                 details = book_info(load_book(src))
-            rel = name_from_pattern(pattern, src, details)
+            rel = name_from_pattern(pattern, src, details, tidy)
         except ConversionError as exc:
             plan.append((src, None, exc))
             continue
@@ -2562,6 +2784,9 @@ def main():
     ap.add_argument("--deleted-text", action="store_true",
                     help="keep text that was deleted with Track Changes in Word, RTF and ODT files, struck out "
                          "(default: left out)")
+    ap.add_argument("--text-look", action="store_true",
+                    help="keep the colours, fonts and text sizes of documents, web pages and e-books "
+                         "(default: left out)")
     ap.add_argument("--epub-maker", choices=EPUB_MAKERS, default="builtin",
                     help="make EPUB files with this program's own writer (builtin, the default), which "
                          "needs no LibreOffice, or with LibreOffice")
@@ -2585,7 +2810,7 @@ def main():
             info_page=args.info_page, cover_thumbnail=args.cover_thumbnail,
             text_encoding=args.encoding, epub_maker=args.epub_maker, pdf_maker=args.pdf_maker,
             epub_spacing=args.epub_spacing, rtf_maker=args.rtf_maker, input_encoding=args.input_encoding,
-            deleted_text=args.deleted_text)
+            deleted_text=args.deleted_text, text_look=args.text_look)
     except ValueError as exc:
         ap.error(str(exc))
     inputs = args.input
@@ -2607,7 +2832,10 @@ def main():
         print(f"Saved {out}")
         return
 
-    found = find_books(inputs, every_kind=args.all_kinds)
+    unread = []
+    found = find_books(inputs, tuple(FILE_KINDS) if args.all_kinds else ("fb2",), unread=unread)
+    for path, problem in unread:
+        print(f"Warning: Cannot read {path}: {problem}", file=sys.stderr)
     books = books_for(found, args.format)
     if not books:
         if found:

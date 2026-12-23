@@ -398,6 +398,17 @@ def test_name_pattern(tmp_path):
         m.name_from_pattern("{nope}", src, info)
 
 
+@pytest.mark.parametrize("pattern, name", [
+    ("{author} - {title}", "Poems"), ("{title} - {author}", "Poems"), ("{series}. {number}. {title}", "Poems"),
+    ("{title} ({series}, {number})", "Poems"), ("{title} #{number}", "Poems"), ("{series} - {author}", "x"),
+    ("{title} - {number} - end", "Poems - end"), ("- {title} -", "- Poems -"), ("{title} {number:0>2}", "Poems 00")])
+def test_missing_details_leave_no_signs_behind(pattern, name):
+    details = {"title": "Poems", "authors": [], "series": "", "number": ""}
+    assert m.name_from_pattern(pattern, "x.fb2", details, tidy=True) == Path(name)
+    # The ready-made names and --names keep the signs, as in every earlier version.
+    assert m.name_from_pattern("{author} - {title}", "x.fb2", details) == Path("- Poems")
+
+
 def test_many_books(tmp_path):
     folder = tmp_path / "in"
     (folder / "sub").mkdir(parents=True)

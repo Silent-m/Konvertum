@@ -1,0 +1,234 @@
+"""Writes what the book in memory holds beyond FB2 (see book_extras) into a Word document: real lists, looks of text
+and paragraphs, comments, headers and footers. The class Converter of fb2_to_docx uses it."""
+import copy
+from pathlib import Path
+
+import docx
+from docx.enum.text import WD_ALIGN_PARAGRAPH
+from docx.oxml import OxmlElement
+from docx.oxml.ns import qn
+from docx.parts.comments import CommentsPart
+from docx.parts.hdrftr import FooterPart, HeaderPart
+from docx.shared import Pt, RGBColor
+
+import book_extras as extras
+
+ALIGN = {"center": WD_ALIGN_PARAGRAPH.CENTER, "right": WD_ALIGN_PARAGRAPH.RIGHT}
+FORMATS = {"bullet": "bullet", "decimal": "decimal", "lower-alpha": "lowerLetter", "upper-alpha": "upperLetter",
+           "lower-roman": "lowerRoman", "upper-roman": "upperRoman"}
+MARKERS = {"#ffff00": "yellow", "#00ff00": "green", "#00ffff": "cyan", "#ff00ff": "magenta", "#0000ff": "blue",
+           "#ff0000": "red", "#000080": "darkBlue", "#008080": "darkCyan", "#008000": "darkGreen",
+           "#800080": "darkMagenta", "#800000": "darkRed", "#808000": "darkYellow", "#808080": "darkGray",
+           "#c0c0c0": "lightGray"}  # the only backgrounds that Word's own marker pen has
+LEVEL_INDENT = 360  # twips from one list level to the next
+
+
+def template(name):
+    """A function for a part of python-docx that reads its empty form. python-docx looks for it by way of its folder
+    "parts", which the program made by PyInstaller does not have on the disk, so on Linux it would not be found."""
+    return classmethod(lambda cls: (Path(docx.__file__).parent / "templates" / name).read_bytes())
+
+
+CommentsPart._default_comments_xml = template("default-comments.xml")
+HeaderPart._default_header_xml = template("default-header.xml")
+FooterPart._default_footer_xml = template("default-footer.xml")
+
+
+def element(name, **values):
+    el = OxmlElement(f"w:{name}")
+    for key, value in values.items():
+        el.set(qn(f"w:{key}"), str(value))
+    return el
+
+
+def shading(color):
+    return element("shd", val="clear", color="auto", fill=color[1:].upper())
+
+
+def set_text_look(run, text):
+    """Give the run the look text (see book_extras)."""
+    look = extras.looks(text)
+    if "font-family" in look:
+        run.font.name = look["font-family"]
+        for side in ("cs", "eastAsia"):
+            run._r.rPr.rFonts.set(qn(f"w:{side}"), look["font-family"])
+    if "font-variant" in look:
+        run.font.small_caps = True
+    if "color" in look:
+        run.font.color.rgb = RGBColor.from_string(look["color"][1:].upper())
+    if "font-size" in look:
+        run.font.size = Pt(round(2 * extras.length(look, "font-size")) / 2)
+    back = look.get("background-color")
+    if back in MARKERS:
+        run._r.get_or_add_rPr()._insert_highlight(element("highlight", val=MARKERS[back]))
+    if "text-decoration" in look:
+        run.font.underline = True
+    if back and back not in MARKERS:  # the schema puts it behind all of the above
+        pr = run._r.rPr if run._r.rPr is not None else run._r.get_or_add_rPr()
+        after = next((el for el in pr if el.tag in (qn("w:vertAlign"), qn("w:lang"))), None)
+        pr.append(shading(back)) if after is None else after.addprevious(shading(back))
+
+
+def set_par_look(par, text):
+    look = extras.looks(text)
+    if "margin-left" in look:
+        par.paragraph_format.left_indent = Pt(extras.length(look, "margin-left"))
+    if "text-indent" in look:
+        par.paragraph_format.first_line_indent = Pt(extras.length(look, "text-indent"))
+    if "text-align" in look:
+        par.alignment = ALIGN[look["text-align"]]
+
+
+class Lists:
+    """Real Word lists. Each list of the book gets a list definition; where its numbers do not simply go on, a
+    second "w:num" that starts with the right number."""
+
+    def __init__(self, doc):
+        self.doc = doc
+        self.numbering = None
+        self.lists = {}  # name of the list -> [its definition, {level: kind and sign}, the number of its w:num]
+        self.counter = extras.Counter()
+        self.last_abstract = self.last_num = 0
+        self.items = doc.list_items = {}  # the paragraph (its <w:p>) -> its Item, for the ODT and RTF writers
+
+    def start(self):
+        self.numbering = self.doc.part.numbering_part.element
+        for el in self.numbering:
+            if el.tag == qn("w:abstractNum"):
+                self.last_abstract = max(self.last_abstract, int(el.get(qn("w:abstractNumId"))))
+            elif el.tag == qn("w:num"):
+                self.last_num = max(self.last_num, int(el.get(qn("w:numId"))))
+        self.first_num = next((el for el in self.numbering if el.tag == qn("w:num")), None)
+
+    def put(self, par, item):
+        """Make the paragraph par the item of a list."""
+        self.items[par._p] = item
+        if item.kind != "more":
+            if self.numbering is None:
+                self.start()
+            sort = (item.kind, item.sign)
+            known = self.lists.get(item.name)
+            if known is None or known[1].get(item.level, sort) != sort:
+                known = self.lists[item.name] = self.define()
+                self.counter.reached.pop(item.name, None)
+            if item.level not in known[1]:
+                known[1][item.level] = sort
+                for level in range(len(known[0]) - 1, item.level + 1):
+                    known[0].append(element("lvl", ilvl=level))
+                    self.set_level(known[0][-1], extras.Item("bullet", level))
+                self.set_level(known[0][1 + item.level], item)
+            before = {level: n for level, n in self.counter.reached.get(item.name, {}).items() if level < item.level}
+            if not self.counter.goes_on(item):
+                known[2] = self.number(known[0], {**{level: n + 1 for level, n in before.items()},
+                                                  item.level: item.number})
+            props = par._p.get_or_add_pPr()
+            num = props.get_or_add_numPr()
+            num.get_or_add_ilvl().val = item.level
+            num.get_or_add_numId().val = known[2]
+        left = LEVEL_INDENT * (item.level + 1)
+        par.paragraph_format.left_indent = Pt(left / 20)
+        if item.kind != "more":
+            par.paragraph_format.first_line_indent = Pt(-LEVEL_INDENT / 20)
+
+    def define(self):
+        self.last_abstract += 1
+        abstract = element("abstractNum", abstractNumId=self.last_abstract)
+        abstract.append(element("multiLevelType", val="hybridMultilevel"))
+        if self.first_num is None:
+            self.numbering.append(abstract)
+        else:  # the schema wants every definition before the first w:num
+            self.first_num.addprevious(abstract)
+        return [abstract, {}, self.number(abstract)]
+
+    def set_level(self, lvl, item):
+        lvl[:] = [element("start", val=1), element("numFmt", val=FORMATS[item.kind]),
+                  element("lvlText", val="•" if item.kind == "bullet" else f"%{item.level + 1}{item.sign}"),
+                  element("lvlJc", val="left"), element("pPr")]
+        lvl[-1].append(element("ind", left=LEVEL_INDENT * (item.level + 1), hanging=LEVEL_INDENT))
+
+    def number(self, abstract, starts=None):
+        self.last_num += 1
+        num = element("num", numId=self.last_num)
+        num.append(element("abstractNumId", val=abstract.get(qn("w:abstractNumId"))))
+        for level, start in sorted((starts or {}).items()):
+            num.append(element("lvlOverride", ilvl=level))
+            num[-1].append(element("startOverride", val=start))
+        self.numbering.append(num)
+        return self.last_num
+
+
+class Comments:
+    """Comments in the margin. Their places are written with the text, their texts at the end."""
+
+    def __init__(self, doc, root):
+        self.doc = doc
+        self.texts = extras.comments_of(root)
+        self.marks = {}  # number of the comment -> {"start", "end", "": the mark in the document}
+
+    def place(self, par, el):
+        number, at = el.get("number"), el.get("at")
+        if number not in self.texts or at in self.marks.setdefault(number, {}):
+            return
+        if at in ("start", "end"):
+            mark = element("commentRange" + at.capitalize(), id=number)
+        else:
+            at = ""
+            mark = OxmlElement("w:r")
+            mark.append(element("commentReference", id=number))
+        self.marks[number][at] = mark
+        par._p.append(mark)
+
+    def finish(self):
+        for number, marks in self.marks.items():
+            if "" not in marks:
+                last = marks.get("end", marks.get("start"))
+                marks[""] = OxmlElement("w:r")
+                marks[""].append(element("commentReference", id=number))
+                last.addnext(marks[""])
+            if ("start" in marks) != ("end" in marks):  # one of them stood in text that was left out
+                mark = marks.get("start", marks.get("end"))
+                mark.getparent().remove(mark)
+            author, date, lines = self.texts[number]
+            note = element("comment", id=number, author=author,
+                           initials="".join(word[0] for word in author.split()[:3]))
+            if date:
+                note.set(qn("w:date"), date)
+            for line in lines:
+                p = OxmlElement("w:p")
+                p.append(OxmlElement("w:r"))
+                p[0].append(OxmlElement("w:t"))
+                p[0][0].text = line
+                p[0][0].set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+                note.append(p)
+            self.doc.part._comments_part.element.append(note)
+
+
+def add_heads(doc, root):
+    """Write the headers and footers of the book root into the document."""
+    section = doc.sections[0]
+    for kind, page, lines in extras.heads_of(root):
+        if page == "first":
+            section.different_first_page_header_footer = True
+        elif page == "even":
+            doc.settings.odd_and_even_pages_header_footer = True
+        holder = getattr(section, {"default": "", "first": "first_page_", "even": "even_page_"}[page] + kind)
+        holder.is_linked_to_previous = False
+        for n, (align, pieces) in enumerate(lines):
+            par = holder.paragraphs[0] if n == 0 else holder.add_paragraph()
+            if align in ALIGN:
+                par.alignment = ALIGN[align]
+            for piece in pieces:
+                if isinstance(piece, str):
+                    par.add_run(piece)
+                    continue
+                field = element("fldSimple", instr=" NUMPAGES " if piece[0] == "pages" else " PAGE ")
+                run = par.add_run("1")
+                field.append(run._r)
+                par._p.append(field)
+
+
+def without_label(p):
+    """A copy of the paragraph p without the bullet or number at its start."""
+    p = copy.deepcopy(p)
+    extras.take_label(p)
+    return p

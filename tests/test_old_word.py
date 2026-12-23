@@ -27,7 +27,7 @@ def test_old_word_document_can_become_every_format(tmp_path):
 def test_folder_of_every_kind_finds_old_word_documents(tmp_path, monkeypatch):
     for name in ("a.fb2", "c.doc", "h.png"):
         (tmp_path / name).write_bytes(b"x")
-    assert [p.name for p in m.find_books([tmp_path], every_kind=True)] == ["a.fb2", "c.doc"]
+    assert [p.name for p in m.find_books([tmp_path], kinds=tuple(m.FILE_KINDS))] == ["a.fb2", "c.doc"]
     shutil.copy(HERE / "word97.doc", tmp_path / "word97.doc")
     (tmp_path / "a.fb2").unlink(), (tmp_path / "c.doc").unlink()
     monkeypatch.setattr(sys, "argv", ["fb2_to_docx.py", str(tmp_path), "-f", "odt", "--all-kinds"])

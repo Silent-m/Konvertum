@@ -86,7 +86,7 @@ def test_word_file_with_macros_is_known_everywhere(tmp_path):
     src = word_file(tmp_path / "letter.docm")
     assert m.default_output(src).name == "letter.fb2"
     assert "docx" not in m.formats_for(src)
-    assert src in m.find_books([tmp_path], every_kind=True)
+    assert src in m.find_books([tmp_path], kinds=tuple(m.FILE_KINDS))
 
 
 def test_message_in_russian(monkeypatch):

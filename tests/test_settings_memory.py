@@ -2,6 +2,7 @@
 Run with: python -m pytest"""
 import json
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -9,9 +10,11 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 tk = pytest.importorskip("tkinter")
 
+import fb2_dialogs  # noqa: E402
 import fb2_gui  # noqa: E402
 import fb2_i18n  # noqa: E402
-from fb2_to_docx import Options  # noqa: E402
+import fb2_names  # noqa: E402
+from fb2_to_docx import FILE_KINDS, Options  # noqa: E402
 
 
 @pytest.fixture
@@ -33,10 +36,18 @@ def start(tmp_path, monkeypatch):
         root.destroy()
 
 
+def tick(app, *kinds):
+    """Tick only these kinds of files."""
+    for kind in kinds:
+        app.kinds[kind].set(True)
+    for kind, var in app.kinds.items():
+        var.set(kind in kinds)
+
+
 def test_first_start_keeps_the_usual_settings(start, tmp_path):
     app = start()
     assert app.options() == Options()  # the same settings as every earlier version
-    assert (app.folder_kinds.get(), app.names.get()) == ("FB2 books only", "Same base name as the input file")
+    assert (app.folder_kinds(), app.names.get()) == (tuple(FILE_KINDS), "Same base name as the input file")
     assert not (tmp_path / "Konvertum" / "settings.json").exists()  # nothing is written just by starting
 
 
@@ -47,6 +58,7 @@ def test_choices_are_remembered(start, tmp_path):
     app.no_pictures.set(True)
     app.blue_links.set(True)
     app.deleted_text.set(True)
+    app.text_look.set(True)
     app.font.set("Georgia")
     app.font_size.set("14")
     app.margins.set("Wide (2.5 cm)")
@@ -54,34 +66,204 @@ def test_choices_are_remembered(start, tmp_path):
     app.encoding.set("Windows-1251 (Cyrillic, for older e-book readers)")
     app.pdf_maker.set("LibreOffice")
     app.epub_spacing.set("Double")
-    app.folder_kinds.set("Every kind of file this program reads")
+    tick(app, "epub")
+    app.subfolders.set(True)
+    app.keep_structure.set(True)
+    app.file_limit.set("250")
     app.names.set("Author - Title")
     expected = app.options()
     saved = json.loads((tmp_path / "Konvertum" / "settings.json").read_text(encoding="utf-8"))["settings"]
-    assert saved["margins"] == 2.5 and saved["folder_kinds"] is True and saved["names"] == "{last} {first} - {title}"
+    assert saved["margins"] == 2.5 and saved["file_kinds"] == ["epub"] and saved["names"] == "{last} {first} - {title}"
     again = start()
     assert again.options() == expected
-    assert (again.folder_kinds.get(), again.names.get()) == ("Every kind of file this program reads", "Author - Title")
+    assert (again.folder_kinds(), again.names.get()) == (("epub",), "Author - Title")
+    assert (again.subfolders.get(), again.keep_structure.get(), again.limit()) == (True, True, 250)
+
+
+def test_own_name_is_put_together_and_remembered(start, tmp_path):
+    app = start()
+    app.show_settings()
+    win = app.settings_window
+    app.names.set("My own")
+    app.root.update()
+    assert win.change_name.winfo_ismapped()
+    win.change_name.invoke()
+    app.root.update()
+    assert app.name_pattern() == "{file}"
+    box = win.own_name.box
+    box.box.delete("1.0", "end")
+    for step in ("series", "\\", "number", ". {", "title", "}"):
+        box.add(step) if step in fb2_names.NAME_PARTS else box.type_text(step)
+    app.root.update()
+    assert app.name_pattern() == "{series}\\{number}. {{{title}}}"
+    assert "My series" in win.example.text and "1. {My book}.docx" in win.example.text
+    box.remove(next(w for w in box.box.winfo_children() if box.blocks[str(w)] == "number"))
+    app.root.update()
+    assert app.name_pattern() == "{series}\\. {{{title}}}"
+    again = start()
+    assert again.name_pattern() == app.name_pattern()
+    again.show_settings()
+    again.show_own_name()
+    again.root.update()
+    assert again.name_pattern() == app.name_pattern()  # showing it changes nothing
+    again.usual_settings()
+    assert (again.name_pattern(), again.own_name.get()) == ("{file}", "{file}")
+
+
+@pytest.mark.parametrize("pattern", ["{nope}", "{title", "{title!r}", "{0}", "", 5, None])
+def test_unusable_own_name_is_not_taken(start, tmp_path, pattern):
+    (tmp_path / "Konvertum").mkdir()
+    (tmp_path / "Konvertum" / "settings.json").write_text(
+        json.dumps({"settings": {"names": "own", "own_name": pattern}}), encoding="utf-8")
+    assert start().name_pattern() == "{file}"
+
+
+def test_text_in_settings_can_be_selected(start):
+    app = start()
+    app.show_settings()
+    app.root.update()
+    win = app.settings_window
+    widgets = list(every_widget(win))
+    assert not [w for w in widgets if w.winfo_class() == "TLabel"]  # every text is one that can be selected
+    tick = next(w for w in widgets if isinstance(w, fb2_dialogs.Tick) and w.words.text == "Leave out pictures")
+    box = tick.words.box
+
+    def mouse(*events):
+        for name, x in events:
+            box.event_generate(name, x=x, y=5)
+        app.root.update()
+    mouse(("<Button-1>", 5), ("<ButtonRelease-1>", 5))
+    assert app.no_pictures.get() and not box.tag_ranges("sel")  # a click ticks
+    box.event_generate("<Button-1>", x=1, y=5, time=5000)
+    mouse(("<B1-Motion>", 60), ("<ButtonRelease-1>", 60))
+    assert app.no_pictures.get() and box.tag_ranges("sel")  # dragging only selects
+    win.example.box.event_generate("<Button-1>", x=1, y=1, time=9000)
+    assert not box.tag_ranges("sel")  # nothing stays selected after a click elsewhere
+
+
+def test_largest_number_of_files(start, tmp_path):
+    app = start()
+    app.show_settings()
+    box = app.settings_window.limit_box
+    box.delete(0, "end")
+    assert (app.file_limit.get(), app.limit()) == ("", 1000)  # an empty box does not count
+    for typed, limit in (("0", 1000), ("5001", 500), ("12a", 12), ("5000", 5000)):
+        box.delete(0, "end")
+        for place, letter in enumerate(typed):
+            box.insert("end", letter)  # refused where it would leave 1 to 5000
+        assert app.limit() == limit, typed
+    app.settings_window.destroy()
+    assert start().limit() == 5000
+
+
+@pytest.fixture
+def convert(start, monkeypatch):
+    """A function that converts a folder in the window: (results, every message shown)."""
+    app, shown = start(), []
+
+    def asked(title, text, parent=None):
+        shown.append(text)
+        return convert.answer
+    for name in ("showinfo", "showwarning", "showerror", "askyesno", "askyesnocancel"):
+        monkeypatch.setattr(fb2_gui.messagebox, name, asked)
+
+    def convert(folder, out, fmt="txt"):
+        shown.clear()
+        app.set_sources([folder])
+        app.fmt.set(fmt)
+        app.out.set(str(out))
+        app.start()
+        for _ in range(600):
+            app.root.update()
+            if not app.worker.is_alive() and app.button.cget("text") == "Convert":
+                break
+            time.sleep(0.02)
+        return sorted(p.relative_to(out).as_posix() for p in out.rglob("*") if p.is_file()), list(shown)
+    convert.answer, convert.app = True, app
+    return convert
+
+
+def test_a_question_only_for_many_files(convert, tmp_path):
+    for n in range(20):
+        (tmp_path / f"{n}.md").write_text("text", encoding="utf-8")
+    convert.answer = False
+    assert convert(tmp_path, tmp_path / "out")[0] == []
+    assert len(convert(tmp_path, tmp_path / "out")[1]) == 1
+    (tmp_path / "0.md").unlink()
+    results, shown = convert(tmp_path, tmp_path / "out")
+    assert len(results) == 19 and len(shown) == 1 and shown[0].startswith("19 files were converted")
+
+
+def test_files_that_cannot_be_opened_are_named_at_the_end(convert, tmp_path, monkeypatch):
+    (tmp_path / "a.md").write_text("text", encoding="utf-8")
+
+    def find(sources, kinds, subfolders, limit, unread):
+        unread.append((tmp_path / "bad.md", "the disk is full."))
+        return [tmp_path / "a.md"]
+    monkeypatch.setattr(fb2_gui, "find_books", find)
+    assert "bad.md: the disk is full." in convert(tmp_path, tmp_path / "out")[1][-1]
+
+
+def test_converting_a_folder(convert, tmp_path, monkeypatch):
+    monkeypatch.setattr(fb2_gui, "ASK_FROM", 1)
+    folder, app = tmp_path / "in", convert.app
+    (folder / "one" / "two").mkdir(parents=True)
+    for name in ("a.html", "b.md", "c.txt", "one/a.html", "one/two/d.md"):
+        (folder / name).write_text("text", encoding="utf-8")
+    convert.answer = False
+    results, shown = convert(folder, tmp_path / "no")
+    assert results == [] and len(shown) == 1 and "without its subfolders: 2\n" in shown[0]  # c.txt is TXT already
+    assert "Web pages: 1" in shown[0] and "stay as they are: 1" in shown[0] and "Convert them to TXT?" in shown[0]
+    convert.answer = True
+    assert convert(folder, tmp_path / "flat")[0] == ["a.txt", "b.txt"]
+    app.keep_structure.set(True)  # has no meaning without subfolders
+    assert convert(folder, tmp_path / "flat2")[0] == ["a.txt", "b.txt"]
+    app.subfolders.set(True)
+    assert convert(folder, tmp_path / "kept")[0] == ["a.txt", "b.txt", "one/a.txt", "one/two/d.txt"]
+    app.keep_structure.set(False)
+    assert convert(folder, tmp_path / "all")[0] == ["a (2).txt", "a.txt", "b.txt", "d.txt"]
+    app.file_limit.set("4")
+    results, shown = convert(folder, tmp_path / "many")
+    assert results == [] and len(shown) == 1 and shown[0].startswith("More than 4 files were found")
+    app.file_limit.set("5")
+    assert len(convert(folder, tmp_path / "enough")[0]) == 4
+
+
+def test_a_folder_converted_again_does_not_convert_its_results(convert, tmp_path):
+    (tmp_path / "a.md").write_text("text", encoding="utf-8")
+    for _ in range(2):
+        convert(tmp_path, tmp_path, "html")
+        assert {p.name for p in tmp_path.iterdir() if p.is_file()} == {"a.md", "a.html"}
+
+
+def test_a_folder_without_files_mentions_the_subfolders(convert, tmp_path):
+    (tmp_path / "in" / "one").mkdir(parents=True)
+    (tmp_path / "in" / "one" / "a.md").write_text("text", encoding="utf-8")
+    assert "Subfolders were not searched" in convert(tmp_path / "in", tmp_path / "out")[1][0]
 
 
 def test_unusable_saved_choices_fall_back_to_defaults(start, tmp_path):
     folder = tmp_path / "Konvertum"
     folder.mkdir()
     (folder / "settings.json").write_text(json.dumps({"language": "en", "settings": {
-        "toc_levels": 7, "margins": "wide", "no_pictures": "yes", "font": "<b>", "folder_kinds": 1,
+        "toc_levels": 7, "margins": "wide", "no_pictures": "yes", "font": "<b>", "file_kinds": ["x", 1], "file_limit": 5001,
         "font_size": 14}}), encoding="utf-8")
     app = start()
     assert app.options() == Options(font_size=14)
-    assert app.folder_kinds.get() == "FB2 books only"
+    assert (app.folder_kinds(), app.limit()) == (tuple(FILE_KINDS), 1000)
 
 
 def test_back_to_the_usual_settings(start):
     app = start()
     app.font.set("Arial")
     app.info_page.set(True)
+    tick(app, "txt")
+    app.subfolders.set(True)
+    app.file_limit.set("5")
     app.show_settings()
     app.usual_settings()
     assert app.options() == Options()
+    assert (app.folder_kinds(), app.subfolders.get(), app.limit()) == (tuple(FILE_KINDS), False, 1000)
     app.settings_window.destroy()
     assert start().options() == Options()
 
@@ -92,8 +274,7 @@ def test_settings_have_a_main_and_an_advanced_tab(start):
     tabs = app.settings_window.tabs
     assert [tabs.tab(t, "text") for t in tabs.tabs()] == ["Main", "Advanced"]
     advanced = app.settings_window.nametowidget(tabs.tabs()[1])
-    texts = [w.cget("text") for w in advanced.winfo_children()[0].winfo_children() + advanced.winfo_children()[1]
-             .winfo_children() if isinstance(w, (tk.ttk.Label, tk.ttk.Checkbutton))]
+    texts = [w.text for w in every_widget(advanced) if isinstance(w, fb2_dialogs.Words)]
     assert "Encoding of text files:" in texts and "Make PDF files with:" in texts
     assert "Keep text deleted with Track Changes, struck out (Word, RTF and ODT files)" in texts
     tabs.select(1)
@@ -156,11 +337,32 @@ def test_fb2_can_be_chosen_for_a_folder_of_every_kind(start, tmp_path):
     folder.mkdir()
     (folder / "a.txt").write_text("Текст.", encoding="utf-8")
     app = start()
+    tick(app, "fb2")
     app.set_sources([folder])
     assert "fb2" not in app.allowed_formats()  # FB2 books only: FB2 is what they are already
-    app.folder_kinds.set("Every kind of file this program reads")
+    app.kinds["txt"].set(True)
     assert "fb2" in app.allowed_formats()
     assert dict(app.format_buttons)["fb2"].instate(["!disabled"])
+
+
+def test_one_kind_of_file_stays_ticked(start):
+    app = start()
+    tick(app, "fb2")
+    app.kinds["fb2"].set(False)
+    assert app.folder_kinds() == ("fb2",)
+    app.kinds["md"].set(True)
+    app.kinds["fb2"].set(False)
+    assert app.folder_kinds() == ("md",)
+
+
+def test_every_kind_has_a_tick_box(start):
+    app = start()
+    assert list(app.kinds) == list(FILE_KINDS)
+    app.show_settings()
+    texts = [w.words.text for w in every_widget(app.settings_window) if isinstance(w, fb2_dialogs.Tick)]
+    for text in ("Kindle", "Web pages", "Comics (CBZ)", "Keep the colours, fonts and text sizes of the input file"):
+        assert text in texts
+    app.settings_window.destroy()
 
 
 def shown_buttons(app):

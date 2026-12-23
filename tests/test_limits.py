@@ -273,7 +273,7 @@ def test_folder_skips_unfinished_results(tmp_path):
     work = tmp_path / "~konvertum-abc123"
     work.mkdir()
     (work / "result.part.docx").write_bytes(b"x")
-    assert [p.name for p in m.find_books([tmp_path], every_kind=True)] == ["a.fb2"]
+    assert [p.name for p in m.find_books([tmp_path], kinds=tuple(m.FILE_KINDS))] == ["a.fb2"]
 
 
 # ---------- putting results in place (review point 8) ----------

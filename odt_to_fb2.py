@@ -17,8 +17,10 @@ from pathlib import Path
 from lxml import etree
 from lxml import html as lxml_html
 
+import book_extras as extras
 import fb2_cancel
 import fb2_changes
+from epub_to_fb2 import ITEM, MARK
 
 from html_to_fb2 import EPUB_NS, MAX_PICTURE_SIZE, DocumentError, Pictures, looks_like_names, page_book, split_names, tidy
 from zip_limits import OFFICE_MARKS, ElementBudget, ZipTooLarge, check_elements, is_number, open_zip
@@ -34,6 +36,7 @@ DRAW = "urn:oasis:names:tc:opendocument:xmlns:drawing:1.0"
 FO = "urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0"
 XLINK = "http://www.w3.org/1999/xlink"
 DC = "http://purl.org/dc/elements/1.1/"
+SVG = "urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0"
 META = "urn:oasis:names:tc:opendocument:xmlns:meta:1.0"
 MIMETYPES = ("application/vnd.oasis.opendocument.text", "application/vnd.oasis.opendocument.text-template")
 HEADING_STYLE = re.compile(r"^(?:heading|заголовок|überschrift|titre|título|titolo|nagłówek)\s*(\d)$", re.I)
@@ -49,6 +52,7 @@ SKIPPED = {"table-of-content", "alphabetical-index", "illustration-index", "tabl
            "annotation-end", "change", "change-start", "change-end", "toc-mark", "alphabetical-index-mark",
            "page-number", "page-count", "forms", "dde-connection-decls", "note-citation"}
 MATHML = "http://www.w3.org/1998/Math/MathML"
+NUMBER_KINDS = {"a": "lower-alpha", "A": "upper-alpha", "i": "lower-roman", "I": "upper-roman"}
 MAX_DEPTH = 200
 MAX_STYLE_CHAIN = 50  # styles based on each other that are followed for one paragraph
 MAX_SPACES = 100_000  # spaces written as a number (text:c) in one file, all together
@@ -69,6 +73,7 @@ class Style:
         self.name = ""  # the name people see, of this style or the named style it comes from
         self.parent = None
         self.props = {}  # bold, italic, underline, strike, position, align, outline
+        self.css = {}  # colours, font and indents (see book_extras), as a style sheet names them
         self.list_numbered = None
 
 
@@ -80,6 +85,7 @@ class Reader:
         self.spaces = 0  # spaces written as a number so far
         self.styles = {}  # (family, name) -> Style
         self.list_styles = {}  # name -> {level: True for numbers, False for bullets}
+        self.list_sorts = {}  # name -> {level: (kind, sign after the number, first number)}
         self.notes = []  # (number, [paragraph elements])
         self.deleted = {}  # change id -> the text deleted with Track Changes, if it is to be kept
         self.struck = False  # inside such text
@@ -88,9 +94,17 @@ class Reader:
         self.lang_counts = {}
         self.picture_names = {}
         self.default_lang = ""
+        self.fonts = {}  # name of a font declaration -> name of the font
+        self.numbers = {}  # list style -> (name of the last list with it, the number it reached)
+        self.list_count = 0
+        self.ended_comments = set()  # names of the comments whose text has an end of its own
+        self.comment_numbers = {}
+        self.in_cell = False
 
     # ---------- styles ----------
     def read_styles(self, root):
+        for face in root.iterfind(f"{q(OFFICE, 'font-face-decls')}/{q(STYLE, 'font-face')}"):
+            self.fonts[face.get(q(STYLE, "name"))] = face.get(q(SVG, "font-family")) or ""
         for container in (root.find(q(OFFICE, "styles")), root.find(q(OFFICE, "automatic-styles"))):
             if container is None:
                 continue
@@ -130,14 +144,22 @@ class Reader:
                     para = el.find(q(STYLE, "paragraph-properties"))
                     if para is not None and para.get(q(FO, "text-align")):
                         style.props["align"] = para.get(q(FO, "text-align"))
+                    self.read_look(style, text, para)
+                    if family == "table-cell":
+                        cell = el.find(q(STYLE, "table-cell-properties"))
+                        if cell is not None and cell.get(q(FO, "background-color")):
+                            style.css["background-color"] = cell.get(q(FO, "background-color"))
                     self.styles[(family, name)] = style
                 elif el.tag == q(STYLE, "default-style") and el.get(q(STYLE, "family")) == "paragraph":
                     text = el.find(q(STYLE, "text-properties"))
+                    style = self.styles[("paragraph", None)] = Style()
+                    self.read_look(style, text, None)
                     lang = text.get(q(FO, "language")) if text is not None else None
                     if lang and lang not in ("zxx", "none"):
                         self.default_lang = lang.lower()
                 elif el.tag == q(TEXT, "list-style"):
                     levels = {}
+                    sorts = self.list_sorts[el.get(q(STYLE, "name"))] = {}
                     for level in el:
                         try:
                             n = int(level.get(q(TEXT, "level"), "1"))
@@ -145,6 +167,10 @@ class Reader:
                             continue
                         levels[n] = level.tag == q(TEXT, "list-level-style-number") and \
                             bool(level.get(q(STYLE, "num-format")))
+                        start = level.get(q(TEXT, "start-value"))
+                        sorts[n] = (NUMBER_KINDS.get(level.get(q(STYLE, "num-format")), "decimal") if levels[n] else "bullet",
+                                    ")" if level.get(q(STYLE, "num-suffix")) == ")" else ".",
+                                    int(start) if is_number(start) else 1)
                     self.list_styles[el.get(q(STYLE, "name"))] = levels
 
     def prop(self, family, name, key):
@@ -159,6 +185,99 @@ class Reader:
                 return style.props[key]
             name = style.parent
         return None
+
+    # ---------- what goes beyond FB2 (see book_extras) ----------
+    def read_look(self, style, text, para):
+        """Take the look in the properties of text and paragraphs into style."""
+        if not extras.wanted():
+            return
+        if para is not None:
+            for name in ("margin-left", "text-indent"):
+                if para.get(q(FO, name)):
+                    style.css[name] = para.get(q(FO, name))
+        if text is None or not extras.look_wanted():
+            return
+        for name in ("color", "background-color", "font-size", "font-variant"):
+            if text.get(q(FO, name)):
+                style.css[name] = text.get(q(FO, name))
+        font = text.get(q(FO, "font-family")) or self.fonts.get(text.get(q(STYLE, "font-name")), "")
+        if extras.family(font):
+            style.css["font-family"] = "'" + extras.family(font) + "'"
+
+    def css(self, family, name, *wanted):
+        """The style attribute with the properties wanted (or all those of text) of a style and those it is based on."""
+        found, seen = {}, set()
+        while name and (family, name) not in seen and len(seen) < MAX_STYLE_CHAIN:
+            seen.add((family, name))
+            style = self.styles.get((family, name))
+            if style is None:
+                break
+            for key, value in style.css.items():
+                found.setdefault(key, value)
+            name = style.parent
+        wanted = wanted or extras.KEPT_ON_REQUEST
+        return "; ".join(f"{key}: {found[key]}" for key in wanted if key in found)
+
+    def base_css(self):
+        """The font and size of ordinary text."""
+        first = self.css("paragraph", "Standard", "font-family", "font-size")
+        default = self.styles.get(("paragraph", None), Style()).css
+        return "; ".join([f"{key}: {default[key]}" for key in ("font-family", "font-size") if key in default] + [first])
+
+    def comment(self, el, dst):
+        """Take the comment el into the book and mark its place in dst."""
+        if not extras.holds("comments") or len(self.comment_numbers) >= extras.MAX_COMMENTS:
+            return
+        lines = ["".join(p.itertext()) for p in el.iter(q(TEXT, "p"))]
+        number = self.pictures.extras.comment(el.findtext(q(DC, "creator")) or "", (el.findtext(q(DC, "date")) or "")[:19],
+                                              lines)
+        name = el.get(q(OFFICE, "name"))
+        ranged = name in self.ended_comments and name not in self.comment_numbers
+        self.comment_numbers[name if ranged else number] = number
+        dst.append(lxml_html.Element("span", {MARK: f"comment {number} {'start' if ranged else 'here'}"}))
+
+    def comment_end(self, el, dst):
+        number = self.comment_numbers.pop(el.get(q(OFFICE, "name")), None)
+        if number is not None:
+            for at in ("end", "here"):
+                dst.append(lxml_html.Element("span", {MARK: f"comment {number} {at}"}))
+
+    def read_heads(self, root):
+        """Take the headers and footers of the document into the book. To be called before the styles of the text are
+        read, whose names may be the same."""
+        if not extras.holds("heads"):
+            return
+        pages = root.findall(f"{q(OFFICE, 'master-styles')}/{q(STYLE, 'master-page')}")
+        pages.sort(key=lambda page: page.get(q(STYLE, "name")) != "Standard")
+        for page in pages:
+            for el in page:
+                m = re.fullmatch(r"(header|footer)(-left|-first)?", el.tag.rsplit("}", 1)[-1])
+                if not m or el.get(q(STYLE, "display")) == "false":
+                    continue
+                lines = []
+                for p in el.iter(q(TEXT, "p"), q(TEXT, "h")):
+                    pieces = []
+                    self.head_pieces(p, pieces)
+                    lines.append((self.prop("paragraph", p.get(q(TEXT, "style-name")), "align") or "", pieces))
+                self.pictures.extras.head(m.group(1), {"-left": "even", "-first": "first"}.get(m.group(2), "default"), lines)
+            if any(lines for _, _, lines in self.pictures.extras.heads):
+                return
+
+    def head_pieces(self, el, pieces, depth=0):
+        """The pieces of a line of a header or footer, as Extras.head takes them."""
+        self.budget.spend()
+        if depth > 20:
+            return
+        pieces.append(re.sub(r"\s+", " ", el.text or ""))
+        for child in el:
+            name = child.tag.rsplit("}", 1)[-1] if isinstance(child.tag, str) else ""
+            if name in ("page-number", "page-count"):
+                pieces.append(("page",) if name == "page-number" else ("pages",))
+            elif name in ("tab", "s"):
+                pieces.append("\t" if name == "tab" else " ")
+            elif name not in SKIPPED and name != "frame":
+                self.head_pieces(child, pieces, depth + 1)
+            pieces.append(re.sub(r"\s+", " ", child.tail or ""))
 
     def names(self, family, name):
         """The names people see of a style and the styles it is based on, nearest first."""
@@ -251,7 +370,12 @@ class Reader:
             own = self.text_format("text", child.get(q(TEXT, "style-name")))
             if "hidden" in own:
                 return
-            self.inline(child, self.wrap(dst, own - formats), formats | own)
+            into = self.wrap(dst, own - formats)
+            look = self.css("text", child.get(q(TEXT, "style-name")))
+            if look:
+                into.append(lxml_html.Element("span", style=look))
+                into = into[-1]
+            self.inline(child, into, formats | own)
         elif tag == q(TEXT, "a"):
             href = child.get(q(XLINK, "href")) or ""
             if href.startswith("#"):
@@ -296,6 +420,10 @@ class Reader:
                 if n:
                     dst.append(lxml_html.Element("br"))
                 self.inline(p, self.wrap(dst, {"s"} - formats), formats | {"s"})
+        elif tag == q(OFFICE, "annotation"):
+            self.comment(child, dst)
+        elif tag == q(OFFICE, "annotation-end"):
+            self.comment_end(child, dst)
         elif tag.rsplit("}", 1)[-1] in SKIPPED:
             return
 
@@ -338,7 +466,12 @@ class Reader:
                     except ValueError:
                         name = None
             if name is not None:
-                dst.append(lxml_html.Element("img", src=name, alt=""))
+                alt = frame.findtext(q(SVG, "desc")) or frame.findtext(q(SVG, "title")) or ""
+                img = lxml_html.Element("img", src=name, alt=" ".join(alt.split())[:2000])
+                size = [f"{side}: {frame.get(q(SVG, side))}" for side in ("width", "height") if frame.get(q(SVG, side))]
+                if size and extras.wanted():
+                    img.set("style", "; ".join(size))
+                dst.append(img)
             elif re.match(r"^(https?|ftp):", href, re.I):  # a picture on the internet, which is not fetched
                 self.pictures.web += 1
             elif href and href not in self.zf.NameToInfo:  # a file outside the ODT file, which is not read
@@ -411,6 +544,11 @@ class Reader:
         align = self.prop("paragraph", name, "align")
         if align in ("center", "end", "right", "justify") and kind[0] in ("p", "quote"):
             out.set("style", "text-align: " + {"end": "right"}.get(align, align))
+        if extras.wanted() and kind[0] in ("p", "quote"):
+            look = [out.get("style"), self.css("paragraph", name),
+                    self.css("paragraph", name, "margin-left", "text-indent") if kind[0] == "p" else ""]
+            if any(look):
+                out.set("style", "; ".join(part for part in look if part))
         return kind, out
 
     def blocks(self, container, out, in_note=False, quote=None):
@@ -465,8 +603,9 @@ class Reader:
                 quote = None
                 flush_titles()
                 poem = None
-                table = self.table(el, in_note)
-                if in_note:
+                nested = in_note and self.in_cell
+                table = self.table(el, in_note and not nested)
+                if in_note and not nested:
                     out.extend(table)
                 elif table is not None:
                     out.append(table)
@@ -561,23 +700,41 @@ class Reader:
             style = el.get(q(TEXT, "style-name")) or style
             numbered = self.list_styles.get(style, {}).get(level, False)
             lst = lxml_html.Element("ol" if numbered else "ul")
+            kind, sign, number = self.list_sorts.get(style, {}).get(level, ("bullet", ".", 1))
+            goes_on = level == 1 and style in self.numbers and (
+                el.get(q(TEXT, "continue-numbering")) == "true" or el.get(q(TEXT, "continue-list")))
+            if goes_on:
+                self.list_name, number = self.numbers[style]
+            elif level == 1:
+                self.list_count += 1
+                self.list_name = f"o{self.list_count}"
             for item in el:
                 if item.tag not in (q(TEXT, "list-item"), q(TEXT, "list-header")):
                     continue
                 li = lxml_html.Element("li")
+                if extras.wanted():
+                    start = item.get(q(TEXT, "start-value"))
+                    number = int(start) if is_number(start) and len(start) < 7 else number
+                    li.set(ITEM, str(extras.Item(kind, level - 1, number, sign, self.list_name)))
+                    number += item.tag == q(TEXT, "list-item")
                 for part in item:
                     if part.tag in (q(TEXT, "p"), q(TEXT, "h")):
                         _, p = self.paragraph(part)
                         if text_or_picture(p):
                             if len(li) or (li.text or "").strip():
                                 li.append(lxml_html.Element("br"))
-                            move_into(p, li)
+                            look = self.css("paragraph", part.get(q(TEXT, "style-name")))
+                            if look:
+                                li.append(lxml_html.Element("span", style=look))
+                            move_into(p, li[-1] if look else li)
                     elif part.tag == q(TEXT, "list"):
                         inner = self.list(part, level + 1, style)
                         if inner is not None:
                             li.append(inner)
                 if len(li) or (li.text or "").strip():
                     lst.append(li)
+            if level == 1:
+                self.numbers[style] = self.list_name, number
             return lst if len(lst) else None
         finally:
             self.depth -= 1
@@ -609,7 +766,12 @@ class Reader:
                         if is_number(value) and int(value) > 1:
                             td.set(attr, str(min(int(value), 63)))
                     content = []
+                    look = self.css("table-cell", cell.get(q(TABLE, "style-name")), "background-color")
+                    if look and extras.look_wanted():
+                        td.set("style", look)
+                    around, self.in_cell = self.in_cell, extras.wanted() and not in_note
                     self.nested_blocks(cell, content, in_note=True)
+                    self.in_cell = around
                     if in_note:
                         paragraphs.extend(content)
                         continue
@@ -633,6 +795,10 @@ class Reader:
                 if found is not None:
                     name = region.get(q(TEXT, "id")) or region.get("{http://www.w3.org/XML/1998/namespace}id")
                     self.deleted[name] = [el for el in found if el.tag != q(OFFICE, "change-info")]
+        if extras.look_wanted():
+            body.set("style", self.base_css())
+        if extras.holds("comments"):
+            self.ended_comments = {el.get(q(OFFICE, "name")) for el in text.iter(q(OFFICE, "annotation-end"))} - {None}
         self.blocks(text, body)
         for number, paragraphs in self.notes:
             aside = lxml_html.Element("aside", id=f"odtnote{number}")
@@ -768,6 +934,7 @@ def odt_book(src, version="", labels=None, data=None):
         reader = Reader(zf, pictures, ElementBudget(src))
         if styles is not None:
             reader.read_styles(styles)
+            reader.read_heads(styles)
         reader.read_styles(content)
         body = reader.body(content, src)
     info = details(meta)
@@ -785,7 +952,7 @@ def odt_book(src, version="", labels=None, data=None):
             if not info["authors"]:
                 info["authors"] = split_names(" ".join(nxt.text_content().split()))
             body.remove(nxt)
-    pictures.comments = sum(1 for _ in content.iter(q(OFFICE, "annotation")))
+    pictures.comments = 0 if extras.holds("comments") else sum(1 for _ in content.iter(q(OFFICE, "annotation")))
     tidy(body, info, pictures, Path(src).stem)
     for el in body.iter("h1"):
         el.attrib.pop("class", None)

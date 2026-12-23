@@ -18,9 +18,11 @@ from urllib.parse import unquote, urlsplit
 
 from lxml import etree
 
+import book_extras as extras
 import fb2_cancel
 import fb2_math
 from zip_limits import ZipTooLarge, check_elements, is_number, open_zip
+from office_math import from_text
 from docx_to_fb2 import (
     FB, HREF, KEPT_PICTURES, NOTES_TITLES, XLINK, Book, Inline, fb, fix_section, local, strip_unused_ids)
 
@@ -34,6 +36,9 @@ BLOCKS = {"p", "div", "section", "article", "main", "aside", "header", "footer",
           "center", "body", "hgroup", "details", "summary", "form", "fieldset", "caption"} | set(HEADINGS)
 SKIPPED = {"script", "style", "head", "title", "meta", "link", "noscript", "template", "rt", "rp",
            "object", "embed", "iframe", "video", "audio", "math", "button", "input", "select", "textarea"}
+MARK = "data-konvertum-mark"  # attribute: the place of a comment, in pages that the readers of ODT and RTF make
+ITEM = "data-konvertum-item"  # attribute: the place of a paragraph in a list, in pages of the same kind
+FONT_SIZES = {"1": 7.5, "2": 10, "3": 12, "4": 13.5, "5": 18, "6": 24, "7": 36}  # <font size="4">
 WHITESPACE = re.compile(r"[ \t\r\n\f]+")  # not \s, which would also swallow non-breaking spaces
 NOTE_LABEL = re.compile(r"^\s*[\[(]?(\d{1,4}|[*†‡]{1,3}|[a-z])[\])]?\s*$", re.I)
 NOTE_CLASS = re.compile(r"foot-?note|end-?note|\bnote\b|\bfn\d*\b", re.I)
@@ -134,9 +139,9 @@ def drop_page_numbers(root):
                 el.tail = el.tail.lstrip()  # "comply 175 with" becomes "comply with", not "comply  with"
 
 
-def style_value(el, prop):
+def style_value(el, prop, lower=True):
     m = re.search(r"(?:^|;)\s*%s\s*:\s*([^;]+)" % prop, el.get("style") or "", re.I)
-    return m.group(1).strip().lower() if m else ""
+    return (m.group(1).strip().lower() if lower else m.group(1).strip()) if m else ""
 
 
 def is_note_block(el):
@@ -170,6 +175,10 @@ class Epub:
         self.labels = labels or {}
         self.warnings = []
         self.built_formulas = 0  # formulas with fractions, roots and the like, written in one line
+        self.document = False  # made from a document or a web page (see epub_book)
+        self.nested = 0  # tables inside the cells of tables
+        self.lists = 0  # the lists met so far
+        self.base_font, self.base_size, self.found_size = None, 11, False  # of ordinary text, in points
         self.marks = 0  # markup signs in the parts read so far, for check_elements
         try:
             self.zip = open_zip(self.src if data is None else data, self.src)
@@ -487,6 +496,12 @@ class Epub:
     def read_css(self):
         """Text styles given to classes in the book's style sheets, such as .italic { font-style: italic }."""
         self.css = {}
+        self.tag_css = {}  # the styles of whole kinds of elements, such as body
+        known = ("font-style", "font-weight", "text-align", "vertical-align", "text-decoration", "text-decoration-line")
+        if extras.wanted():
+            known += ("margin", "margin-left", "text-indent", "width", "height")
+        if extras.look_wanted():
+            known += ("color", "background", "background-color", "font-family", "font-size", "font-variant")
         for name, media, _ in self.manifest.values():
             if media != "text/css" or name not in self.names:
                 continue
@@ -504,15 +519,17 @@ class Epub:
                 for decl in body.split(";"):
                     prop, _, value = decl.partition(":")
                     prop = prop.strip().lower()
-                    if prop in ("font-style", "font-weight", "text-align", "vertical-align", "text-decoration",
-                                "text-decoration-line"):
-                        decls[prop.replace("-line", "")] = value.strip().lower().replace("!important", "").strip()
+                    if prop in known:
+                        value = value.strip() if prop == "font-family" else value.strip().lower()
+                        decls[prop.replace("-line", "")] = value.replace("!important", "").strip()
                 if not decls:
                     continue
                 for selector in selectors.split(","):
                     m = re.fullmatch(r"\s*(?:[a-z0-9]+)?\.([\w-]+)\s*", selector, re.I)
                     if m:
                         self.css.setdefault(m.group(1), {}).update(decls)
+                    elif selector.strip().lower() in ("html", "body", "p"):
+                        self.tag_css.setdefault(selector.strip().lower(), {}).update(decls)
 
     def style(self, el, prop):
         """The value of a text style of el, from its style attribute or its classes."""
@@ -695,8 +712,24 @@ class Epub:
         name = tag(el)
         if not name or name in SKIPPED:
             return
+        cell = out.cell
         if el.get("id") and (page, el.get("id")) in self.targets:
             out.anchors.append(self.fb2_id((page, el.get("id"))))
+        if el.get(fb2_math.FORMULA) and extras.holds("math"):
+            made = from_text(el.get(fb2_math.FORMULA))
+            if made is not None and out.in_formula is None:
+                out.open_formula(etree.tostring(made, encoding="unicode"))
+                self.inline(el, out, page, fmt)
+                out.close_formula()
+                return
+        if el.get(MARK) and extras.wanted():  # what the readers of ODT and RTF files put into their pages
+            m = re.match(r"^comment (\d{1,6}) (start|end|here)$", el.get(MARK))
+            if m:
+                out.comment(m.group(1), m.group(2).removeprefix("here"))
+                return
+            if el.get(MARK) == "label":
+                out.label(el.text or "", out.item)
+                return
         if name == "a":
             if el in self.note_of_link:
                 out.note(self.note_number(self.note_of_link[el]))
@@ -727,7 +760,7 @@ class Epub:
             picture = self.image_name(el, page)
             bid = self.picture(picture) if picture else None
             if bid:
-                out.image(bid)
+                out.image(extras.Picture(bid, el.get("alt") or "", *self.picture_size(el)))
             return
         if name == "svg":
             for img in el.iter():
@@ -756,12 +789,178 @@ class Epub:
             new.add("sub")
         if name in ("code", "tt", "kbd", "samp"):
             new.add("code")
+        if extras.wanted():
+            if cell and name == "table" and self.nested < extras.MAX_NESTED:
+                self.nested += 1
+                table = self.table(el, page)
+                self.nested -= 1
+                if table is not None:
+                    if out.has_text():
+                        out.text(" ")
+                    out.nested_table(table)
+                return
+            if cell and name in ("ul", "ol"):
+                self.cell_list(el, out, page, frozenset(new))
+                return
+            if out.link is None and not out.heading:
+                look = self.text_look(el, new)
+                new = {f for f in new if not isinstance(f, tuple)} | ({look} if look else set())
+        if cell and name in BLOCKS and extras.wanted():
+            if not any(tag(c) in BLOCKS for c in el):
+                out.look = self.par_look(el, page)
+                item = extras.list_item(el.get(ITEM))
+                if out.begun():
+                    out.cell_paragraph(item)
+                else:
+                    out.first_in_cell(item)
+            self.inline(el, out, page, frozenset(new))
+            return
         if name in BLOCKS and name not in ("span",):
             if out.has_text():
                 out.line_break()
         self.inline(el, out, page, frozenset(new))
         if name in BLOCKS and name in ("p", "div", "li"):
             out.line_break()
+
+    # ---------- looks (see book_extras) ----------
+    def text_look(self, el, fmt):
+        """The look of the text in el, inside text with the formats fmt, as an entry for Inline.text, or None."""
+        found = extras.looks(next((f[1] for f in fmt if isinstance(f, tuple)), ""))
+        name = tag(el)
+        if name in ("u", "ins") or "underline" in self.style(el, "text-decoration"):
+            found["text-decoration"] = "underline"
+        if extras.look_wanted():
+            back = extras.color(self.style(el, "background-color") or self.style(el, "background")
+                                or ("#ffff00" if name == "mark" else ""))
+            fore = extras.color(self.style(el, "color") or el.get("color") or "")
+            font = extras.family(self.font_name(el))
+            size = self.font_size(el, extras.length(found, "font-size") or self.base_size)
+            for prop, value, usual in (
+                    ("background-color", back, "#ffffff"), ("color", fore, "#000000"), ("font-family", font, self.base_font),
+                    ("font-size", extras.pt(size) if size and 2 <= size <= 200 else None, extras.pt(self.base_size))):
+                if value == usual:
+                    found.pop(prop, None)
+                elif value:
+                    found[prop] = value
+            if "small-caps" in self.style(el, "font-variant"):
+                found["font-variant"] = "small-caps"
+        text = extras.css(found)
+        return ("look", text) if text else None
+
+    def font_size(self, el, around):
+        """The size of the text in el in points, if el sets one; around is the size of the text around it."""
+        value = self.style(el, "font-size")
+        if not value and tag(el) == "font" and el.get("size") in FONT_SIZES:
+            return FONT_SIZES[el.get("size")]
+        if value in extras.SIZE_WORDS:
+            return extras.SIZE_WORDS[value]
+        if value in ("smaller", "larger"):
+            return around * (1.2 if value == "larger" else 1 / 1.2)
+        return extras.points(value, around)
+
+    def font_name(self, el):
+        value = style_value(el, "font-family", lower=False) or el.get("face") or ""
+        for cls in (el.get("class") or "").split() if not value else ():
+            value = self.css.get(cls, {}).get("font-family", value)
+        return value
+
+    def read_base(self):
+        """Find the font and size that the book gives to all of its text."""
+        if not extras.look_wanted():
+            return
+        body = next((el for root in self.pages.values() for el in root.iter() if tag(el) == "body"), None)
+        rules = {**self.tag_css.get("html", {}), **self.tag_css.get("body", {}), **self.tag_css.get("p", {})}
+        name = (self.font_name(body) if body is not None else "") or rules.get("font-family", "")
+        self.base_font = extras.family(name)
+        size = (self.style(body, "font-size") if body is not None else "") or rules.get("font-size", "")
+        if re.search(r"pt|px|cm|mm|in$", size) and 6 <= (extras.points(size) or 0) <= 72:
+            self.base_size, self.found_size = extras.points(size), True
+
+    def block_format(self, el):
+        """The formats that the paragraph el and the blocks around it give all of its text."""
+        if not extras.wanted():
+            return frozenset()
+        chain = [el]
+        if extras.look_wanted():
+            while chain[-1].getparent() is not None and tag(chain[-1].getparent()) not in ("html", ""):
+                chain.append(chain[-1].getparent())
+        fmt = set()
+        for block in reversed(chain):
+            look = self.text_look(block, fmt)
+            fmt = {look} if look else set()
+        return frozenset(fmt)
+
+    def par_look(self, el, page):
+        """The look of the paragraph el: its alignment, and how far it is set in."""
+        align = self.alignment(el) or self.outer_alignment(el)
+        left = self.indent(el)
+        if tag(el) in ("p", "div") and not left:  # a block around several paragraphs may set them in
+            around = el.getparent()
+            if around is not None and tag(around) in ("div", "section") and self.indent(around):
+                body = next((a for a in around.iterancestors() if tag(a) == "body"), None)
+                # A block that holds most of the page is the page itself, whose margin says nothing.
+                if body is not None and self.lengths(around)[0] < 0.5 * self.lengths(body)[0]:
+                    left = self.indent(around)
+        first = extras.points(self.style(el, "text-indent")) if self.document else 0
+        return extras.par_look(align, left, first)
+
+    def outer_alignment(self, el):
+        """The alignment that the blocks around el give it."""
+        for around in el.iterancestors():
+            align = (around.get("align") or self.style(around, "text-align") or
+                     ("center" if tag(around) == "center" else "")).lower()
+            if align or tag(around) == "body":
+                return align
+        return ""
+
+    def indent(self, el):
+        value = self.style(el, "margin-left") or self.margin(self.style(el, "margin"))
+        return extras.points(value) or 0 if not value.endswith("%") else 0
+
+    @staticmethod
+    def margin(value):
+        """The left margin in the short form of all four, such as "0 0 0 2em"."""
+        sides = value.split()
+        return (sides + sides[:1] * 4)[0] if len(sides) == 1 else sides[1] if len(sides) in (2, 3) else \
+            sides[3] if len(sides) == 4 else ""
+
+    def picture_size(self, el):
+        """(width, height) in points that a page shows the picture el with; 0 for what it does not say."""
+        if not extras.wanted():
+            return 0, 0
+        found = []
+        for side in ("width", "height"):
+            value = self.style(el, side) or el.get(side) or ""
+            value += "px" if is_number(value) else ""  # an attribute counts in pixels
+            found.append(0 if value.endswith("%") else extras.points(value) or 0)
+        return found
+
+    def cell_list(self, el, out, page, fmt, level=0):
+        """Write a list inside a table cell."""
+        self.lists += 1
+        name, number = f"c{self.lists}", 1
+        for li in el:
+            if tag(li) != "li" or li in self.consumed:
+                continue
+            label = "•" if tag(el) == "ul" else self.list_label(number, el.get("type") or "")
+            item = extras.from_label(label, level, name, {"i": "roman", "a": "alpha"}.get((el.get("type") or "").lower()))
+            number += 1
+            out.look = ""
+            if out.begun():
+                out.cell_paragraph(item)
+            else:
+                out.first_in_cell(item)
+            out.label(label + " ")
+            if li.text:
+                out.text(self.clean(li.text), fmt)
+            for child in li:
+                if tag(child) in ("ul", "ol") and level < extras.MAX_LEVEL:
+                    self.cell_list(child, out, page, fmt, level + 1)
+                elif tag(child) in BLOCKS and tag(child) != "table":
+                    self.inline(child, out, page, fmt)
+                else:
+                    self.inline_child(child, out, page, fmt)
+                out.text(self.clean(child.tail), fmt)
 
     def ruby_base(self, el):
         if el.text:
@@ -796,12 +995,17 @@ class Epub:
         """Block items of the content of el: ("heading", level, Inline), ("p"/"cite", Inline,
         alignment), ("table", element), ("image", ids), ("empty",)."""
         ctx = ctx or {}
+        name_of_el = tag(el)
         items = []
         run = None  # loose text and inline elements between blocks
 
         def flush():
             nonlocal run
             if run is not None:
+                if extras.wanted():
+                    align = (el.get("align") or self.style(el, "text-align")).lower() or \
+                        ("center" if name_of_el == "center" else self.outer_alignment(el))
+                    run.look = extras.par_look(align)
                 items.extend(self.paragraph_item(run, ctx, ""))
                 run = None
 
@@ -890,6 +1094,7 @@ class Epub:
             return []
         if name in HEADINGS:
             out = self.new_inline()
+            out.heading = True
             self.inline(el, out, page)
             self.finish(out)
             if not out.has_text():
@@ -935,7 +1140,7 @@ class Epub:
         if name in ("blockquote",) or cls & {"epigraph", "cite", "quote", "blockquote", "poem", "stanza", "verse"}:
             if name in ("p",) and not any(tag(c) in BLOCKS for c in el):
                 out = self.new_inline()
-                self.inline(el, out, page)
+                self.inline(el, out, page, self.block_format(el))
                 return self.paragraph_item(out, {**ctx, "cite": True}, self.alignment(el))
             return self.blocks(el, page, {**ctx, "cite": True})
         if name in ("section", "article", "main", "body", "div", "aside", "header", "footer", "nav", "figure",
@@ -945,7 +1150,11 @@ class Epub:
                 return []
             return self.blocks(el, page, ctx)
         out = self.new_inline()
-        self.inline(el, out, page)
+        if el.get(ITEM) and extras.wanted():
+            out.item = extras.list_item(el.get(ITEM))
+        self.inline(el, out, page, self.block_format(el))
+        if extras.wanted():
+            out.look = self.par_look(el, page) if out.item is None else ""
         if cls & {"subtitle", "subheading", "subhead"} or re.fullmatch(r"\s*(\*\s*){3}|\s*⁂\s*", out.plain()) or (
                 (cls & {"centered", "center"} or (self.style(el, "text-align") or "").strip() == "center")
                 and re.fullmatch(r"[*\s⁂•~-]+", out.plain() or "x")):
@@ -1030,39 +1239,61 @@ class Epub:
             if out.images:
                 return [("image", out.images)]
             return [("empty",)] if not out.anchors else [("empty",)]
+        if ctx.get("cite") or ctx.get("subtitle"):  # these have a look of their own in every format
+            out.look = extras.par_look("center" if align == "center" and ctx.get("cite") else "")
         if ctx.get("subtitle") and not ctx.get("cite"):
             return [("subtitle", out, align)]
         return [("cite" if ctx.get("cite") else "p", out, align)]
 
     def list_items(self, el, page, ctx):
         items = []
+        self.lists += 1
+        level, name = ctx.get("level", 0), f"h{self.lists}"
+        inside = {**ctx, "level": level + 1}
         number = int(el.get("start")) if is_number((el.get("start") or "").removeprefix("-")) else 1
         kind = el.get("type") or ""
         for li in el:
             if tag(li) != "li":
                 if tag(li) in ("ul", "ol"):
-                    items += self.list_items(li, page, ctx)
+                    items += self.list_items(li, page, inside)
                 continue
             if li in self.consumed:
                 continue
             if is_number(li.get("value")):
                 number = int(li.get("value"))
             prefix = "• " if tag(el) == "ul" else f"{self.list_label(number, kind)} "
+            item = extras.from_label(prefix, level, name, {"i": "roman", "a": "alpha"}.get(kind.lower()))
+            if li.get(ITEM) and extras.wanted() and extras.list_item(li.get(ITEM)):
+                item = extras.list_item(li.get(ITEM))
+                prefix = extras.label_text(item) + " "
             number += 1
             if li.get("id") and (page, li.get("id")) in self.targets:
                 self.pending_anchors.append(self.fb2_id((page, li.get("id"))))
             if any(tag(c) in BLOCKS for c in li):
-                sub = self.blocks(li, page, ctx)
-                for i, item in enumerate(sub):
-                    if item[0] in ("p", "cite"):
-                        first = item[1].line_els[0]
-                        first.text = prefix + (first.text or "")
-                        break
+                sub = self.blocks(li, page, inside)
+                labelled = False
+                for block in sub:
+                    if block[0] not in ("p", "cite"):
+                        continue
+                    if not labelled:
+                        first = block[1].line_els[0]
+                        if item is not None and extras.wanted():
+                            mark = first.makeelement(extras.LABEL)
+                            mark.text, mark.tail, first.text = prefix, first.text, None
+                            first.insert(0, mark)
+                            block[1].item = item
+                        else:
+                            first.text = prefix + (first.text or "")
+                        labelled = True
+                    elif item is not None and extras.wanted() and block[1].item is None:
+                        block[1].item = extras.Item("more", level)
+                    if block[1].item is not None:
+                        block[1].look = ""  # its place in the list says how far it is set in
                 items += sub
             else:
                 out = self.new_inline()
-                out.text(prefix)
-                self.inline(li, out, page)
+                out.label(prefix, item)
+                self.inline(li, out, page, self.block_format(li))
                 items += self.paragraph_item(out, ctx, "")
         return items
 
@@ -1089,6 +1320,7 @@ class Epub:
                 if tag(td) not in ("td", "th"):
                     continue
                 cell = etree.SubElement(row, fb(tag(td)))
+                look = self.cell_look(td, cell)
                 for key in ("colspan", "rowspan"):
                     if is_number(td.get(key)) and int(td.get(key)) > 1:
                         cell.set(key, td.get(key))
@@ -1096,11 +1328,31 @@ class Epub:
                 if align in ("left", "right", "center"):
                     cell.set("align", align)
                 out = Inline(self, cell)
-                self.inline(td, out, page)
+                self.inline(td, out, page, look)
                 out.finish_cell()
                 rstrip_line(cell)
         drop_empty_rows(table)
         return table if len(table) else None
+
+    def cell_look(self, td, cell):
+        """Give the new cell the look of the page's cell td; return the formats of its text."""
+        if not extras.wanted():
+            return frozenset()
+        align = extras.par_look(self.alignment(td))
+        if align:
+            cell.set(extras.STYLE, align)
+        if extras.look_wanted():
+            for el in (td, td.getparent()):
+                fill = extras.color(self.style(el, "background-color") or self.style(el, "background")
+                                    or el.get("bgcolor") or "")
+                if fill:
+                    cell.set(extras.FILL, fill)
+                    break
+        look = self.text_look(td, ())
+        kept = extras.looks(look[1]) if look else {}
+        kept.pop("background-color", None)  # it is the cell's
+        text = extras.css(kept)
+        return frozenset({("look", text)} if text else ())
 
     @staticmethod
     def owner_table(tr):
@@ -1174,6 +1426,7 @@ class Epub:
                 self.warnings.append(f'Page "{posixpath.basename(name)}" could not be read ({exc}), '
                                      f'so it was left out.')
         self.find_notes(pages)
+        self.read_base()
         toc_titles = {}
         for name, frag, title, depth in self.toc:
             if not frag and name not in toc_titles and title:
@@ -1253,6 +1506,9 @@ class Epub:
         lang = self.language(info["language"], items)
 
         root = etree.Element(fb("FictionBook"), nsmap={None: FB, "l": XLINK})
+        for name, value in ((extras.FONT, self.base_font), (extras.SIZE, self.found_size and self.base_size)):
+            if value:
+                root.set(name, str(value))
         desc = etree.SubElement(root, fb("description"))
         title_info = etree.SubElement(desc, fb("title-info"))
         etree.SubElement(title_info, fb("genre")).text = "unrecognised"
@@ -1391,10 +1647,12 @@ def strip_start(el, count):
         el.text = el.text.lstrip()
 
 
-def epub_book(src, version="", labels=None, data=None):
+def epub_book(src, version="", labels=None, data=None, document=False):
     """(FB2 root, warnings) for the EPUB file src; raises EpubError if it cannot be read.
-    data, if given, is a file object with the book (for a book inside a zip archive)."""
+    data, if given, is a file object with the book (for a book inside a zip archive). document says that the book
+    was made from a document or a web page, whose first lines are set in on purpose, not as in every novel."""
     book = Epub(src, version, labels, data)
+    book.document = document
     try:
         root = book.build()
     except RecursionError as exc:

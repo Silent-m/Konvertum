@@ -64,6 +64,37 @@ def test_message_button_is_russian(root, monkeypatch):
     assert answer is None and labels == [fb2_i18n.RU["OK"]] and labels != ["OK"]
 
 
+def test_message_text_can_be_copied(root, monkeypatch):
+    monkeypatch.setattr(fb2_i18n, "language", "en")
+    seen = {}
+    text = "First line, long enough to need more than one line in the window. " * 4 + "\n\n• the last line"
+
+    def look():
+        win = next(w for w in root.winfo_children() if isinstance(w, tk.Toplevel))
+        if not win.winfo_viewable():
+            root.after(50, look)
+            return
+        box = next(w for w in walk(win) if isinstance(w, tk.Text))
+        buttons = {str(b.cget("text")): b for b in walk(win) if isinstance(b, ttk.Button)}
+        box.insert("1.0", "typed")  # the text cannot be changed
+        seen["last line shown"] = box.dlineinfo("end-1c") is not None and box.yview() == (0.0, 1.0)
+        seen["menus"] = [w for w in walk(win) if isinstance(w, tk.Menu)]
+        box.focus_force()
+        box.event_generate("<Control-a>")
+        box.event_generate("<Control-c>")
+        seen["all"] = root.clipboard_get()
+        box.tag_remove("sel", "1.0", "end")
+        box.tag_add("sel", "1.0", "1.5")
+        box.event_generate("<Button-3>")
+        seen["selected"] = root.clipboard_get()
+        seen["buttons"] = list(buttons)
+        buttons["OK"].invoke()
+
+    root.after(50, look)
+    fb2_dialogs.showwarning("Title", text, parent=root)
+    assert seen == {"last line shown": True, "all": text, "selected": "First", "buttons": ["OK"], "menus": []}
+
+
 def test_window_uses_own_dialogs():
     source = (Path(__file__).resolve().parent.parent / "fb2_gui.py").read_text(encoding="utf-8")
     assert "import fb2_dialogs as messagebox" in source

@@ -5,6 +5,7 @@ supports them, web links stay clickable, and the book's details go into the e-bo
 Older readers find a classic table of contents (toc.ncx) as well as the EPUB 3 one.
 """
 import base64
+import copy
 import datetime
 import hashlib
 import re
@@ -12,7 +13,11 @@ import uuid
 import zipfile
 from xml.sax.saxutils import escape, quoteattr
 
+from lxml import etree
+
+import book_extras as extras
 import fb2_cancel
+import office_math
 from fb2_to_docx import (
     INFO_LABELS, TOC_LABELS, TOO_MANY_PIXELS, WEB_LINK, book_info, clean, find, full_name, get_href, local, loads_fully,
     own_lang, plain_text, to_png, too_many_pixels)
@@ -54,6 +59,9 @@ div.cover img { max-width: 100%; max-height: 98vh; }
 """
 
 
+LIST_TYPES = {"lower-alpha": "a", "upper-alpha": "A", "lower-roman": "i", "upper-roman": "I"}
+
+
 def attr(value):
     return quoteattr(value)
 
@@ -90,6 +98,8 @@ class EpubWriter:
         self.toc = []  # (level, text, file name, id)
         self.counter = 0
         self.current = None  # the page being written
+        self.formula_pages = set()  # the pages with MathML in them
+        self.size = options.font_size  # of the text being written, in points
 
     # ---------- helpers ----------
     def new_id(self):
@@ -199,6 +209,110 @@ class EpubWriter:
                 self.lang_marks.pop()
         return self.inline_of(el)
 
+    # ---------- what goes beyond FB2 (see book_extras) ----------
+    def styled(self, look):
+        """The attribute with the look of a paragraph or a cell (without a look: nothing)."""
+        found = extras.looks(look)
+        # Lengths are counted in the size of the text, so that they grow with it.
+        lines = [f"{name}:{extras.length(found, name) / self.options.font_size:.3g}em" if name in (
+            "margin-left", "text-indent") else f"{name}:{value}" for name, value in found.items()]
+        if "text-align" in found and "text-indent" not in found:
+            lines.append("text-indent:0")
+        return f' style="{";".join(lines)}"' if lines else ""
+
+    def look(self, el):
+        """The text of el with the look it asks for."""
+        found = extras.looks(el.get("style"))
+        around = self.size
+        self.size = extras.length(found, "font-size") or around
+        text = self.inline(el)
+        lines = []
+        for name, value in found.items():
+            if name == "font-size":
+                value = f"{self.size / around:.3g}em"
+            elif name == "font-family":
+                value = f"'{value}'"
+            lines.append(f"{name}:{value}")
+        self.size = around
+        if set(found) == {"text-decoration"}:
+            return f"<u>{text}</u>"
+        return f'<span style="{";".join(lines)}">{text}</span>' if lines else text
+
+    def formula(self, el):
+        """The formula el as MathML, or its text if it cannot be shown."""
+        math = office_math.from_text(el.get("mathml"))
+        if math is None:
+            return self.inline(el)
+        self.formula_pages.add(self.current)
+        return etree.tostring(math, encoding="unicode", with_tail=False)
+
+    @staticmethod
+    def picture_look(el):
+        """The attribute with the size of the picture el, if the book says it. The height follows from the width, and
+        the page's own style keeps the picture inside the page."""
+        width, _ = extras.picture_size(el)
+        return f' style="width:{extras.pt(width)};height:auto;object-fit:contain"' if width else ""
+
+    def parts(self, parts):
+        """Paragraphs and tables one after another (as extras.cell_parts gives them), with their lists."""
+        out, held = [], []
+        for kind, el, *more in parts:
+            item = extras.list_item(more[1]) if kind == "p" else None
+            if item is not None and (held or item.kind != "more"):
+                held.append((item, el, more[0]))
+                continue
+            if held:
+                out.append(self.lists(held))
+                held = []
+            if kind == "table":
+                out.append(self.table(el))
+            elif item is not None:  # goes on after something that stands between the parts of a list item
+                out.append(self.para(el, look=f"margin-left:{24 * (item.level + 1)}pt"))
+            else:
+                out.append(self.para(el, look=more[0]))
+        if held:
+            out.append(self.lists(held))
+        return "".join(out)
+
+    def lists(self, held):
+        """The paragraphs held, all of them items of lists, as <ul> and <ol> elements inside each other."""
+        out, stack = [], []  # stack: [level, what sort of list it is, the number it has reached] of the open ones
+        for item, el, look in held:
+            if item.kind == "more":
+                while len(stack) > 1 and stack[-1][0] > item.level:
+                    out.append(stack.pop()[3])
+                out.append(self.para(el, look="").replace("<p", '<p style="text-indent:0"', 1))
+                continue
+            sort = (item.kind, item.sign, item.name)
+            while stack and (stack[-1][0] > item.level or stack[-1][0] == item.level and stack[-1][1] != sort):
+                out.append(stack.pop()[3])
+            value = ""
+            if stack and stack[-1][0] == item.level:
+                out.append("</li>")
+                if item.kind != "bullet" and item.number != stack[-1][2] + 1:
+                    value = f' value="{item.number}"'
+                stack[-1][2] = item.number
+            else:
+                tag = "ul" if item.kind == "bullet" else "ol"
+                sign = f' type="{LIST_TYPES[item.kind]}"' if item.kind in LIST_TYPES else ""
+                start = f' start="{item.number}"' if tag == "ol" and item.number != 1 else ""
+                out.append(f"<{tag}{sign}{start}>")
+                stack.append([item.level, sort, item.number, f"</li></{tag}>"])
+            extras.take_label(el)
+            out.append(self.para(el, tag="li", look=look).removesuffix("</li>").replace("<li", "<li" + value, 1))
+        while stack:
+            out.append(stack.pop()[3])
+        return "".join(out)
+
+    def cell(self, cell):
+        """The content of a table cell."""
+        if not extras.has_parts(cell):
+            return self.inline(cell)
+        parts = extras.cell_parts(cell)
+        if len(parts) == 1 and parts[0][0] == "p" and not parts[0][2] and not parts[0][3]:
+            return self.inline(parts[0][1])
+        return self.parts(parts)
+
     def inline_of(self, el):
         out = [self.words(el.text or "")]
         for child in el:
@@ -206,7 +320,12 @@ class EpubWriter:
             if tag == "image":
                 name = self.picture(child)
                 if name:
-                    out.append(f'<img class="inline" src={attr(name)} alt=""/>')
+                    out.append(f'<img class="inline" src={attr(name)} alt={attr(clean(child.get("alt") or ""))}'
+                               f'{self.picture_look(child)}/>')
+            elif child.tag == extras.MATH:
+                out.append(self.formula(child))
+            elif child.tag == extras.LOOK:
+                out.append(self.look(child))
             elif tag == "a":
                 out.append(self.link(child))
             elif tag in INLINE:
@@ -231,12 +350,13 @@ class EpubWriter:
             return f"<a href={attr(href)}>{text}</a>"
         return f"<sup>{text}</sup>" if el.get("type") == "note" else text
 
-    def para(self, el, cls=None, tag="p"):
+    def para(self, el, cls=None, tag="p", look=None):
         id_attr = self.anchor(el)
         cls_attr = f' class="{cls}"' if cls else ""
         mark = self.marked() if own_lang(el) is None else None  # a part the book marks as another language
         lang_attr = f' lang="{mark}" xml:lang="{mark}"' if mark else ""
-        return f"<{tag}{id_attr}{cls_attr}{lang_attr}>{self.inline(el)}</{tag}>"
+        look = self.styled(el.get(extras.STYLE) if look is None else look)
+        return f"<{tag}{id_attr}{cls_attr}{lang_attr}{look}>{self.inline(el)}</{tag}>"
 
     def anchor(self, el):
         if el.get("id") in self.ids and self.id_owners.get(el.get("id")) is el:
@@ -267,10 +387,16 @@ class EpubWriter:
                 self.lang_marks.pop()
 
     def block_of(self, el, depth, notes=False):
-        out = []
+        out, held = [], []  # held: the paragraphs of a list
         for child in el:
             fb2_cancel.check()
             tag = local(child.tag)
+            if tag == "p" and child.get(extras.LIST):
+                held.append(("p", self.for_list(child), child.get(extras.STYLE), child.get(extras.LIST)))
+                continue
+            if held:
+                out.append(self.parts(held))
+                held = []
             if tag == "section":
                 if notes and child.get("id") in self.note_ids:
                     out.append(self.note(child))
@@ -298,7 +424,8 @@ class EpubWriter:
                 name = self.picture(child)
                 if name:
                     alt = next((v for k, v in child.attrib.items() if local(k) == "alt"), "")
-                    out.append(f'<div class="image"{self.anchor(child)}><img src={attr(name)} alt={attr(alt)}/></div>')
+                    out.append(f'<div class="image"{self.anchor(child)}><img src={attr(name)} alt={attr(alt)}'
+                               f'{self.picture_look(child)}/></div>')
             elif tag in ("epigraph", "cite"):
                 out.append(f'<blockquote class="{tag}"{self.anchor(child)}>{self.block(child, depth)}</blockquote>')
             elif tag == "poem":
@@ -309,7 +436,16 @@ class EpubWriter:
                 out.append(f"<div>{self.block(child, depth)}</div>")
             elif tag == "table":
                 out.append(self.table(child))
+        if held:
+            out.append(self.parts(held))
         return "".join(out)
+
+    def for_list(self, p):
+        """A copy of the paragraph p, whose bullet or number a list takes out."""
+        made = copy.deepcopy(p)
+        if self.id_owners.get(p.get("id")) is p:
+            self.id_owners[p.get("id")] = made
+        return made
 
     def table(self, el):
         rows = []
@@ -320,7 +456,10 @@ class EpubWriter:
             for cell in row:
                 tag = "th" if local(cell.tag) == "th" else "td"
                 spans = span_attr(cell, "colspan") + span_attr(cell, "rowspan")
-                cells.append(f"<{tag}{spans}>{self.inline(cell)}</{tag}>")
+                fill = cell.get(extras.FILL) or ""
+                if extras.COLOR.match(fill):
+                    spans += f' style="background-color:{fill}"'
+                cells.append(f"<{tag}{spans}>{self.cell(cell)}</{tag}>")
             rows.append("<tr>" + "".join(cells) + "</tr>")
         return f"<table{self.anchor(el)}>" + "".join(rows) + "</table>" if rows else ""
 
@@ -527,7 +666,8 @@ class EpubWriter:
                  '<item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>',
                  '<item id="css" href="style.css" media-type="text/css"/>']
         for n, (name, _, _) in enumerate(self.pages):
-            items.append(f'<item id="page{n}" href="{name}" media-type="application/xhtml+xml"/>')
+            formulas = ' properties="mathml"' if name in self.formula_pages else ""
+            items.append(f'<item id="page{n}" href="{name}" media-type="application/xhtml+xml"{formulas}/>')
         for n, (name, media_type, _) in enumerate(self.image_files):
             cover = ' properties="cover-image"' if name == self.cover else ""
             items.append(f'<item id="img{n}" href="{name}" media-type="{media_type}"{cover}/>')

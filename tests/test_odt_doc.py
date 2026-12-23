@@ -161,7 +161,7 @@ def test_folder_finds_fb2_books_only_by_default(tmp_path):
                  "~0123abcd.part.docx", "h.png"):
         (tmp_path / name).write_bytes(b"x")
     assert [p.name for p in m.find_books([tmp_path])] == ["a.fb2"]
-    found = [p.name for p in m.find_books([tmp_path], every_kind=True)]
+    found = [p.name for p in m.find_books([tmp_path], kinds=tuple(m.FILE_KINDS))]
     assert found == ["a.fb2", "b.docx", "c.doc", "d.odt", "e.epub", "f.txt", "g.mobi"]
 
 
