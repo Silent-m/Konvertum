@@ -202,6 +202,9 @@ RU = {
     "Text files": "Текстовые файлы",
     "RTF files": "Файлы RTF",
     "Comic books": "Комиксы",
+    "PDF files": "Файлы PDF",
+    "Ready. A PDF file can become an FB2 or EPUB book or a DOCX, ODT, RTF, TXT, HTML or Markdown file.":
+        "Готово. Файл PDF можно конвертировать в книгу FB2 или EPUB либо в файл DOCX, ODT, RTF, TXT, HTML или Markdown.",
     "Ready. A comic book can become an FB2 or EPUB book or a DOCX, ODT, RTF, PDF, TXT, HTML or Markdown file.":
         "Готово к работе. Комикс можно конвертировать в книгу FB2 или EPUB или в файл DOCX, ODT, RTF, PDF, TXT, HTML "
         "или Markdown.",
@@ -307,6 +310,9 @@ RU = {
     "Yes": "Да",
     "No": "Нет",
     "Cancel": "Отмена",
+    "{name} is protected with a password. Enter it to convert the file; it is not saved.":
+        "Файл {name} защищён паролем. Чтобы конвертировать его, введите пароль; он не сохраняется.",
+    "This password is not right. Try again.": "Неверный пароль. Попробуйте ещё раз.",
     "OK": "ОК",
 }
 
@@ -361,6 +367,47 @@ FILE_PROBLEMS = {
 }
 
 ERRORS = [
+    (r"Paragraphs, headings and notes are worked out from the look of the pages, because a PDF file does not hold them: "
+     r"please look the result through\.",
+     "Абзацы, заголовки и сноски определены по виду страниц, потому что в файле PDF их нет: пожалуйста, просмотрите "
+     "результат."),
+    (r"Page numbers and repeated page headers were left out\.", "Номера страниц и повторяющиеся колонтитулы пропущены."),
+    (r"The makers of this PDF file marked it as not to be copied: use the result only as they allow\.",
+     "Создатели этого файла PDF пометили его как запрещённый к копированию: используйте результат только так, как они "
+     "разрешают."),
+    (r"The printed table of contents was left out\.", "Напечатанное оглавление пропущено."),
+    (r"The letters of (\d+) page\(s\) have no meaning in the file, so these pages are kept as pictures: (.+)\.",
+     r"Буквы на некоторых страницах (\1) не имеют значения в файле, поэтому эти страницы сохранены как рисунки: \2."),
+    (r"(\d+) letter\(s\) have no meaning in the file and are shown as \ufffd\.",
+     "Букв, значение которых в файле не указано: \\1; они показаны знаком \ufffd."),
+    (r"(\d+) page\(s\) are only pictures \(scans\) and are kept as pictures\.",
+     r"Страниц, которые состоят только из рисунка (сканов): \1; они сохранены как рисунки."),
+    (r"(\d+) page\(s\) are scans with a recognised text laid over them: the text can hold mistakes\.",
+     r"Страниц-сканов с распознанным текстом: \1; в тексте могут быть ошибки."),
+    (r"(\d+) table\(s\) could not be read and are kept as pictures\.",
+     r"Таблицы, которые не удалось прочитать, сохранены как рисунки: \1."),
+    (r"(\d+) formula\(s\) are kept as pictures\.", r"Формулы сохранены как рисунки: \1."),
+    (r"(\d+) letter\(s\) of text written sideways were left out\.",
+     r"Пропущен текст, написанный боком (букв: \1)."),
+    (r"Damaged page\(s\) could not be read: (.+)\.", r"Не удалось прочитать повреждённые страницы: \1."),
+    (r"(.+) holds only pictures of its pages \(a scan\) and no text, so there is nothing to convert\. Reading such pages "
+     r"needs text recognition \(OCR\), which Konvertum does not do\.",
+     r"\1 содержит только изображения страниц (скан), без текста, поэтому конвертировать нечего. Для таких страниц нужно "
+     r"распознавание текста (OCR), которого в Konvertum нет."),
+    (r"(.+) is protected with a password, so it cannot be converted\.", r"\1 защищён паролем, поэтому конвертировать его нельзя."),
+    (r"(.+) is protected with a password, and the password given is not right\.", r"\1 защищён паролем, а указанный пароль неверный."),
+    (r"The PDF file is damaged: some of its text or pictures may be missing\.",
+     r"Файл PDF повреждён: часть текста или рисунков может отсутствовать."),
+    (r"(.+) is not a PDF file\.", r"\1 — не файл PDF."),
+    (r"(.+) is not a valid PDF file or is damaged\.", r"\1 — повреждённый или неправильный файл PDF."),
+    (r"(.+) could not be read: it is damaged or needs too much memory\.",
+     r"\1 не удалось прочитать: файл повреждён или требует слишком много памяти."),
+    (r"(.+) needs too much memory to read, so it was refused for safety\.",
+     r"\1 требует слишком много памяти, поэтому он отклонён из соображений безопасности."),
+    (r"(.+) has (\d+) pages, more than can be converted \((\d+)\)\.",
+     r"\1: страниц \2, это больше, чем можно конвертировать (\3)."),
+    (r"(.+) has a page with (\d+) letters, too many to convert\.",
+     r"\1: на одной странице \2 букв, это слишком много для конвертирования."),
     (r"(.+) output needs LibreOffice, which was not found\. It is free: (\S+) Or let this program make the "
      r"\S+ file itself: (--\S+ builtin) \(in the window: Settings\)\.",
      r"Для формата \1 нужна программа LibreOffice, а она не найдена. Она бесплатная: \2 Или пусть эта "
@@ -537,6 +584,8 @@ ERRORS = [
      r"На странице «\1» есть ошибки; она прочитана, насколько это возможно."),
     (r"Parts of the book with names that FB2 does not have \((.*)\) were read as ordinary text\.",
      r"Части книги с названиями, которых нет в FB2 (\1), прочитаны как обычный текст."),
+    (r"Text outside the paragraphs of the book was put into paragraphs of its own\.",
+     "Текст, стоявший в книге вне абзацев, помещён в отдельные абзацы."),
     (r"Paragraphs inside paragraphs were made paragraphs of their own\.",
      "Абзацы внутри абзацев сделаны отдельными абзацами."),
     (r"(\d+) part\(s\) of the book's text are damaged, so some text is missing\.",

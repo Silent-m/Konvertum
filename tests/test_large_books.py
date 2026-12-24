@@ -375,3 +375,55 @@ def test_colours_and_lines_of_rtf_files_are_limited(tmp_path, monkeypatch):
     reader.wanted = reader.looks = True
     reader.run()
     assert len(reader.colors) == rtf_to_fb2.MAX_ENTRIES
+
+
+@pytest.mark.parametrize("piece", [rb"{\b a}b", rb"{\footnote}", rb"{\footnote a}", rb"{\*\bkmkstart a}", rb"\line ", rb"{\shp{\*\shpinst{\shptxt{\b a}b\par}}}"])
+def test_all_kinds_of_pieces_of_a_paragraph_are_counted(tmp_path, monkeypatch, piece):
+    convert(tmp_path, "a.rtf", rb"{\rtf1 x" + piece * 20 + rb"\par}")
+    for name in ("MAX_PIECES", "MAX_ELEMENTS")["shp" in piece.decode():]:  # a text box is finished paragraph by paragraph
+        with monkeypatch.context() as patch:
+            patch.setattr(rtf_to_fb2, name, 100)
+            patch.setattr(zip_limits, name, 100, raising=False)
+            with pytest.raises(m.ConversionError, match="too many elements"):
+                convert(tmp_path, "a.rtf", rb"{\rtf1 x" + piece * 200 + rb"\par}")
+
+
+def test_pieces_are_counted_over_paragraphs_that_wait_for_each_other():
+    reader = rtf_to_fb2.Reader(r"{\rtf1 {\b a}b{\footnote {\b a}b\par}{\b a}\par {\b a}b\par}", None)
+    reader.run()
+    assert reader.pieces == 0
+
+
+def test_texts_outside_the_rtf_paragraphs_are_limited():
+    long = "ab\n" * 100_000
+    reader = rtf_to_fb2.Reader(r"{\rtf1{\stylesheet{\s1 %s}}{\info{\title %s}}{\*\bkmkstart %s}{\field{\*\fldinst HYPERLINK %s}{\fldrslt x}}\par}"
+                               % ((long,) * 4), None)
+    reader.run()
+    assert len(str(reader.info["title"])) == 200_000
+    assert reader.styles and all(len(name) <= rtf_to_fb2.MAX_NAME for name, *_ in reader.styles.values())
+    text = rtf_to_fb2.Text(most=10)
+    for _ in range(5000):
+        text.add("abc")
+    assert str(text) == "abcabcabca" and len(text.new) + len(text.parts) < 10
+    text = rtf_to_fb2.Text()
+    for _ in range(5000):
+        text.add("abc")
+    assert str(text) == "abc" * 5000 and len(text.new) + len(text.parts) < 1010
+
+
+def test_rows_of_an_rtf_table_share_their_description(monkeypatch):
+    cells = "".join(rf"\cellx{n}" for n in range(1, 500))
+    reader = rtf_to_fb2.Reader(r"{\rtf1\trowd" + cells + r"\intbl a\cell" + r"\row" * 300 + r"\pard x\par}", None)
+    reader.run()
+    assert reader.described == 499
+    reader = rtf_to_fb2.Reader(r"{\rtf1" + (r"\trowd" + cells + r"\intbl a\cell\row") * 30 + r"\pard x\par}", None)
+    monkeypatch.setattr(rtf_to_fb2, "MAX_DESCRIBED", 5000)
+    reader.run()
+    assert reader.described > 5000
+
+
+def test_the_number_of_pictures_is_limited(tmp_path, monkeypatch):
+    picture = rb"{\pict\pngblip 89504e470d0a1a0a0000}"
+    monkeypatch.setattr(zip_limits, "MAX_ZIP_ENTRIES", 100)
+    with pytest.raises(m.ConversionError, match="too many files inside"):
+        convert(tmp_path, "a.rtf", rb"{\rtf1 x" + picture * 200 + rb"\par}")

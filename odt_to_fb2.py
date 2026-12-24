@@ -35,6 +35,7 @@ TEXT = "urn:oasis:names:tc:opendocument:xmlns:text:1.0"
 TABLE = "urn:oasis:names:tc:opendocument:xmlns:table:1.0"
 DRAW = "urn:oasis:names:tc:opendocument:xmlns:drawing:1.0"
 FO = "urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0"
+LOEXT = "urn:org:documentfoundation:names:experimental:office:xmlns:loext:1.0"
 XLINK = "http://www.w3.org/1999/xlink"
 DC = "http://purl.org/dc/elements/1.1/"
 SVG = "urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0"
@@ -48,10 +49,11 @@ POEM_STYLES = {"verse": ("verse", False), "verse quote": ("verse", True), "poem 
                "text author": ("textauthor",)}
 QUOTE_STYLE = re.compile(r"quot|epigraph|цитата|эпиграф|zitat|citation", re.I)
 SKIPPED = {"table-of-content", "alphabetical-index", "illustration-index", "table-index", "object-index",
-           "user-index", "bibliography", "sequence-decls", "variable-decls", "user-field-decls",
+           "user-index", "sequence-decls", "variable-decls", "user-field-decls",
            "tracked-changes", "soft-page-break", "bookmark-end", "reference-mark-end", "annotation",
            "annotation-end", "change", "change-start", "change-end", "toc-mark", "alphabetical-index-mark",
-           "page-number", "page-count", "forms", "dde-connection-decls", "note-citation"}
+           "page-number", "page-count", "page-variable-get", "page-continuation", "forms", "dde-connection-decls",
+           "note-citation", "number", "ruby-text", "hidden-text", "script", "execute-macro"}
 MATHML = "http://www.w3.org/1998/Math/MathML"
 NUMBER_KINDS = {"a": "lower-alpha", "A": "upper-alpha", "i": "lower-roman", "I": "upper-roman"}
 MAX_DEPTH = 200
@@ -61,6 +63,10 @@ MAX_SPACES = 100_000  # spaces written as a number (text:c) in one file, all tog
 
 def q(ns, name):
     return f"{{{ns}}}{name}"
+
+
+def local_name(el):
+    return el.tag.rsplit("}", 1)[-1] if isinstance(el.tag, str) else ""
 
 
 def decode_name(name):
@@ -415,16 +421,6 @@ class Reader:
         elif tag == q(DRAW, "a"):
             for inner in child:
                 self.inline_child(inner, dst, formats)
-        elif tag in (q(TEXT, "sequence"), q(TEXT, "date"), q(TEXT, "time"), q(TEXT, "chapter"),
-                     q(TEXT, "title"), q(TEXT, "author-name"), q(TEXT, "bookmark-ref"), q(TEXT, "sequence-ref"),
-                     q(TEXT, "reference-ref"), q(TEXT, "note-ref"), q(TEXT, "user-defined"), q(TEXT, "meta"),
-                     q(TEXT, "variable-get"), q(TEXT, "variable-set"), q(TEXT, "user-field-get"),
-                     q(TEXT, "expression"), q(TEXT, "text-input"), q(TEXT, "drop-down"), q(TEXT, "hidden-text"),
-                     q(TEXT, "ruby"), q(TEXT, "ruby-base"), q(TEXT, "subject"), q(TEXT, "description"),
-                     q(TEXT, "initial-creator"), q(TEXT, "creator"), q(TEXT, "keywords")):
-            if tag == q(TEXT, "hidden-text"):
-                return
-            self.inline(child, dst, formats)  # a field: its text as shown
         elif tag == q(TEXT, "change"):  # the place of deleted text
             for n, p in enumerate(self.deleted.pop(child.get(q(TEXT, "change-id")), ())):
                 if n:
@@ -434,8 +430,12 @@ class Reader:
             self.comment(child, dst)
         elif tag == q(OFFICE, "annotation-end"):
             self.comment_end(child, dst)
-        elif tag.rsplit("}", 1)[-1] in SKIPPED:
+        elif local_name(child) in SKIPPED:
             return
+        elif tag.startswith((f"{{{TEXT}}}", f"{{{LOEXT}}}")):
+            self.inline(child, dst, formats)  # a field: its text as shown
+        elif tag.startswith(f"{{{DRAW}}}"):
+            self.shape(child, dst, formats)
 
     def wrap(self, dst, formats):
         """dst, or the innermost of new bold, italic... elements put into it for formats."""
@@ -489,7 +489,23 @@ class Reader:
                 self.pictures.outside.append(posixpath.basename(href.replace("\\", "/")) or href)
             elif href:  # in the file, but in a format that cannot be converted
                 self.other_pictures += 1
-        elif box is not None and any(p.tag in (q(TEXT, "list"), q(TABLE, "table"), q(TEXT, "section")) for p in box):
+        else:
+            self.box(box, dst, formats)
+
+    def shape(self, el, dst, formats):
+        """The text in a drawn shape, or in the parts of a group of them."""
+        if el.tag == q(DRAW, "g"):
+            for part in el:
+                if part.tag == q(DRAW, "frame"):
+                    self.frame(part, dst, formats)
+                elif isinstance(part.tag, str) and part.tag.startswith(f"{{{DRAW}}}"):
+                    self.inline_child(part, dst, formats)
+        elif any(p.tag.startswith(f"{{{TEXT}}}") and ("".join(p.itertext()).strip() or len(p)) for p in el
+                 if isinstance(p.tag, str)):  # most shapes hold an empty paragraph
+            self.box(el, dst, formats)
+
+    def box(self, box, dst, formats):
+        if box is not None and any(p.tag in (q(TEXT, "list"), q(TABLE, "table"), q(TEXT, "section")) for p in box):
             self.boxes.append(box)  # after the paragraph, as no paragraph can hold a list or a table
         elif box is not None:  # a text box: its text, in the paragraph
             for p in box:
@@ -641,7 +657,8 @@ class Reader:
                 elif table is not None:
                     out.append(table)
             elif tag in (q(TEXT, "section"), q(TEXT, "index-body"), q(OFFICE, "text"), q(TEXT, "list-item"),
-                         q(TEXT, "list-header")):
+                         q(TEXT, "list-header"), q(TEXT, "numbered-paragraph"), q(TEXT, "bibliography"),
+                         q(TEXT, "index-title")):
                 flush_titles()
                 poem = None
                 self.nested_blocks(el, out, in_note)
@@ -649,13 +666,14 @@ class Reader:
                 before, self.struck = self.struck, True
                 self.nested_blocks(self.deleted.pop(el.get(q(TEXT, "change-id")), ()), out, in_note)
                 self.struck = before
-            elif tag.rsplit("}", 1)[-1] in SKIPPED:
+            elif local_name(el) in SKIPPED:
                 continue
-            elif tag == q(DRAW, "frame"):  # a picture anchored to the page or the paragraph
-                flush_titles()
-                poem = None
+            elif isinstance(tag, str) and tag.startswith(f"{{{DRAW}}}"):  # anchored to the page or the paragraph
                 p = lxml_html.Element("p")
-                self.frame(el, p, set())
+                self.inline_child(el, p, set())
+                if tag == q(DRAW, "frame") or text_or_picture(p):
+                    flush_titles()
+                    poem = None
                 if text_or_picture(p):
                     out.append(p)
 
@@ -911,7 +929,8 @@ def safe_zip(zf, src):
 
 
 def xml(zf, name, src):
-    parser = etree.XMLParser(resolve_entities=False, no_network=True, huge_tree=False, load_dtd=False)
+    parser = etree.XMLParser(resolve_entities=False, no_network=True, huge_tree=False, load_dtd=False,
+                             remove_comments=True, remove_pis=True)
     try:
         data = zf.read(name)
     except KeyError:

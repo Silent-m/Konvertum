@@ -117,3 +117,15 @@ def test_short_line_stays_with_its_formula(tmp_path, monkeypatch):
         if pages[-1] > 1:
             return
     raise AssertionError("no second page")
+
+
+def test_formulas_of_a_whole_book_are_limited(tmp_path, monkeypatch):
+    page = "".join(f"<p>Line {n} {math(FRACTION.replace('1', str(n + 10)))}</p>" for n in range(30))
+    pieces, warnings = made(tmp_path, monkeypatch, page)
+    whole = len(pieces)
+    assert whole >= 30 and not any("one line" in w for w in warnings)
+    for name, most in (("MAX_BOOK_PARTS", 50), ("MAX_BOOK_SIZE", 2000)):
+        with monkeypatch.context() as patch:
+            patch.setattr(fb2_formula, name, most)
+            pieces, warnings = made(tmp_path, monkeypatch, page)
+            assert 0 < len(pieces) < whole and any("formula(s) were written in one line" in w for w in warnings)

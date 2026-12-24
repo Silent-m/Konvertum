@@ -250,11 +250,12 @@ def needs_glyph(char):
     return ord(char) > 32 and char != "\u00ad" and unicodedata.category(char) not in ("Cc", "Cf", "Cn", "Co", "Cs")
 
 
+IDEOGRAPH = re.compile("[\u3000-\u31ff\u3400-\u9fff\uf900-\ufaff\uff00-\uffef\U00020000-\U0003ffff]")
+
+
 def is_ideograph(char):
     """True for Chinese characters and Japanese letters, which are written without spaces between words."""
-    code = ord(char)
-    return 0x3000 <= code <= 0x31FF or 0x3400 <= code <= 0x9FFF or 0xF900 <= code <= 0xFAFF \
-        or 0xFF00 <= code <= 0xFFEF or 0x20000 <= code <= 0x3FFFF
+    return IDEOGRAPH.match(char) is not None
 
 
 def extra_families(chars, lang):
@@ -307,7 +308,26 @@ class BookCanvas(Canvas):
 BLANK = re.compile("([ \t\n\r\f\v\u1680\u2000-\u200b\u2028\u2029\u202f\u205f\u3000]+)")
 
 
-class FormulaParagraph(Paragraph):
+class TextParagraph(Paragraph):
+    """A paragraph that keeps its line breaks. ReportLab asks for them again and again: for each try to place a table,
+    and for the whole book once more when it has a table of contents."""
+
+    broken = None  # (widths, parts of the text, line breaks) of the last time
+
+    def breakLines(self, width):
+        widths = tuple(width) if isinstance(width, (list, tuple)) else (width,)
+        if self.broken and self.broken[0] == widths and self.broken[1] is self.frags:
+            return self.broken[2]
+        found = self.find_breaks(width)
+        if not self.bulletText:  # which changes the widths
+            self.broken = widths, self.frags, found
+        return found
+
+    def find_breaks(self, width):
+        return super().breakLines(width)
+
+
+class FormulaParagraph(TextParagraph):
     """A paragraph with formulas. It finds its line breaks itself: ReportLab would let a line start with the comma
     after a formula, and could not break a long formula. self.frags becomes a list of the parts of the text:
     (kind, frag, text or Piece), where kind is "text", "space", "formula", "mark" (such as an anchor) or "break"."""
@@ -382,7 +402,7 @@ class FormulaParagraph(Paragraph):
                 add(part, width * content.scale + (0 if content.first else content.lead))
             elif kind == "text":
                 width = pdfmetrics.stringWidth(content, frag.fontName, frag.fontSize)
-                if len(content) > 1 and (width > room or any(map(is_ideograph, content))):
+                if len(content) > 1 and (width > room or IDEOGRAPH.search(content)):
                     for char in content:
                         if is_ideograph(char) and unicodedata.category(char)[0] == "L":
                             finish()
@@ -394,7 +414,7 @@ class FormulaParagraph(Paragraph):
         finish()
         return words
 
-    def breakLines(self, width):
+    def find_breaks(self, width):
         widths = list(width) if isinstance(width, (list, tuple)) else [width]
         if self.bulletText:  # as ReportLab does: a wide bullet pushes the first line
             from reportlab.platypus.paragraph import _handleBulletWidth
@@ -679,6 +699,7 @@ class PdfWriter:
         self.small_caps = False
         self.formulas = {}  # MathML of a formula -> its number in self.shown, or None if it cannot be drawn
         self.shown = []  # the formulas as fb2_formula lays them out
+        self.formula_room = fb2_formula.MAX_BOOK_SIZE  # characters of MathML that may still be laid out
         self.flat = {}  # MathML of a formula written in one line -> its element
         self.formula_chars = set()
         self.formula_fonts = None
@@ -815,12 +836,12 @@ class PdfWriter:
                 style.name, parent=style, autoLeading="max", allowOrphans=1))
             return self.formula_paragraph(self.with_fonts(markup, style.fontName), style)
         if not self.extra:
-            return Paragraph(self.with_fonts(markup, style.fontName), style)
+            return TextParagraph(self.with_fonts(markup, style.fontName), style)
         text = TAG.sub("", markup)
         ideographs = sum(map(is_ideograph, text))
         if ideographs and (ideographs * 3 > len(text) or LONG_RUN.search(text)):
             style = self.asian_styles.setdefault(id(style), ParagraphStyle(style.name, parent=style, wordWrap="CJK"))
-        return Paragraph(self.with_fonts(markup, style.fontName), style)
+        return TextParagraph(self.with_fonts(markup, style.fontName), style)
 
     def styles(self):
         s, k = self.size, self.size / 11
@@ -973,8 +994,11 @@ class PdfWriter:
 
     def lay_out(self, source):
         """The number of the formula with the MathML source in self.shown, or None if it cannot be drawn."""
+        self.formula_room -= len(source)
+        if self.formula_fonts is None or self.formula_room < 0 or self.formula_fonts.parts > fb2_formula.MAX_BOOK_PARTS:
+            return None
         math = office_math.from_text(source)
-        if math is None or self.formula_fonts is None:
+        if math is None:
             return None
         try:
             made = fb2_formula.lay_out(math, self.formula_fonts, math.get("display") == "block")
@@ -1492,8 +1516,16 @@ class PdfWriter:
         self.book_chars = {c for c in letters if c.isalpha() and c < "\u2000"}
         publish = find(self.root, "description", "publish-info")
         self.all_chars = letters.union(*publish.itertext()) if publish is not None else letters
-        formulas = {el.get("mathml") for body in self.bodies for el in body.iter(extras.MATH)}
-        for source in formulas:
+        formulas, room = set(), fb2_formula.MAX_BOOK_SIZE
+        for el in (el for body in self.bodies for el in body.iter(extras.MATH)):
+            fb2_cancel.check()
+            source = el.get("mathml") or ""
+            if source in formulas:
+                continue
+            room -= len(source)
+            if room < 0:
+                break
+            formulas.add(source)
             math = office_math.from_text(source)
             if math is not None:
                 self.formula_chars |= fb2_formula.characters(math)

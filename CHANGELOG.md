@@ -4,6 +4,24 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses [Semantic Versioning](https://semver.org/).
 
+## [0.27.0] - 2026-12-24
+
+### New
+- PDF files can be converted to FB2, EPUB, DOCX, ODT, RTF, TXT, HTML and Markdown. This is meant for books and articles. A PDF file does not hold chapters, paragraphs and footnotes, so they are worked out from the look of the pages: look the result through. Formulas inside a line of text may come out damaged, and scans (pages that are only pictures) cannot be read.
+- A PDF file protected with a password is opened once you type the password, which is not saved. If a PDF file is damaged and text may be missing, a message says so.
+- When a folder is searched, PDF files are left out unless you tick them in Settings, on the **Advanced** tab.
+
+### Fixed
+- FB2 books: text that stands outside the paragraphs is kept, and a message says so.
+- Web pages: a page that stands inside a form is read, and text between the items of a list is kept.
+- Web pages and EPUB: captions of tables are kept.
+- Word files: table rows and cells inside content controls (fields to fill in) are kept, and so is Japanese text with reading signs above it (the signs themselves are left out).
+- ODT files: text in drawn shapes, the bibliography and more kinds of fields are kept.
+- RTF files: the last row of a table is kept when its end mark is missing.
+- Markdown: subtitles inside poems are kept.
+- Books with many tables and long documents are converted to PDF faster, and old Word files (`.doc`) are read faster.
+- RTF files made to fill the memory are read with much less of it, or refused.
+
 ## [0.26.0] - 2026-12-23
 
 ### New

@@ -6,6 +6,13 @@ Usage:
 """
 import gc
 import sys
+
+import pdf_process
+
+if __name__ == "__main__" and pdf_process.asked(sys.argv[1:]):  # started by the program itself, to read one PDF file
+    pdf_process.work(sys.argv[2])
+    sys.exit()
+
 import threading
 import tkinter as tk
 import webbrowser
@@ -39,6 +46,7 @@ READY = {  # the line under the buttons once a file of each kind is chosen
     "md": "Ready. A Markdown file can become an FB2 or EPUB book or a DOCX, ODT, RTF, PDF, TXT or HTML file.",
     "txt": "Ready. A text file can become an FB2 or EPUB book or a DOCX, ODT, RTF, PDF, HTML or Markdown file.",
     "cbz": "Ready. A comic book can become an FB2 or EPUB book or a DOCX, ODT, RTF, PDF, TXT, HTML or Markdown file.",
+    "pdf": "Ready. A PDF file can become an FB2 or EPUB book or a DOCX, ODT, RTF, TXT, HTML or Markdown file.",
     "rtf": "Ready. An RTF file can become an FB2 or EPUB book or a DOCX, ODT, PDF, TXT, HTML or Markdown file.",
     "doc": "Ready. An old Word document can become an FB2 or EPUB book or a DOCX, ODT, RTF, PDF, TXT, HTML or "
            "Markdown file.",
@@ -107,10 +115,12 @@ SPACING_CHOICES = {  # line spacing of EPUB files made by this program itself
     "Double": "double",
     "Let the e-book reader decide": "reader",
 }
-KIND_NAMES = {  # the kinds of files that Folder… can look for; all are ticked at the start
+KIND_NAMES = {  # the kinds of files that Folder… can look for; all but UNTICKED are ticked at the start
     "fb2": "FB2", "epub": "EPUB", "word": "Word", "odt": "ODT", "rtf": "RTF", "kindle": "Kindle",
     "html": "Web pages", "md": "Markdown", "txt": "Text", "cbz": "Comics (CBZ)",
+    "pdf": "PDF",
 }
+UNTICKED = {"pdf"}  # a folder often holds PDF files that were made from its books
 ASK_FROM = 20  # files found in a folder: from this number on, the program asks before it converts them
 FILE_LIMIT, MOST_FILES = 1000, 5000  # files converted at once: the usual limit, and the highest that can be chosen
 NAME_CHOICES = {  # how the results are named when many books are converted at once
@@ -253,7 +263,7 @@ class App:
         # The format buttons shown in the main window: all of them unless some are unticked in Settings.
         self.shown = {fmt: tk.BooleanVar(value=True) for fmt in SHOWN_FORMATS}
         # The kinds of files that are looked for in a folder.
-        self.kinds = {kind: tk.BooleanVar(value=True) for kind in KIND_NAMES}
+        self.kinds = {kind: tk.BooleanVar(value=kind not in UNTICKED) for kind in KIND_NAMES}
         self.subfolders = tk.BooleanVar(value=False)
         self.keep_structure = tk.BooleanVar(value=False)  # only used with subfolders
         self.file_limit = tk.StringVar(value=str(FILE_LIMIT))  # what the box shows; see limit()
@@ -267,6 +277,9 @@ class App:
         self.result = None
         self.unread = []  # files and folders that could not be opened in the search
         self.progress = None  # (done, total) while converting many books
+        self.single = True  # one file is converted
+        self.question = None  # what the conversion waits for: (text, list for the answer, event); see ask_password
+        pdf_process.PASSWORDS = pdf_process.Passwords(self.ask_password)
         self.settings_window = None
         self.settings_tab = 0  # the Settings tab shown last
         self.frame = None
@@ -308,8 +321,8 @@ class App:
         self.own_name.set(fb2_names.FIRST_NAME)
         for var in self.shown.values():
             var.set(True)
-        for var in self.kinds.values():
-            var.set(True)
+        for kind, var in self.kinds.items():
+            var.set(kind not in UNTICKED)
         self.file_limit.set(str(FILE_LIMIT))
         self.input_encoding.set(next(iter(INPUT_ENCODING_CHOICES)))
         self.settings_tab = self.settings_window.tabs.index("current")
@@ -820,7 +833,7 @@ class App:
             title=tr("Choose one or more books or documents"), parent=self.root, initialdir=self.start_dir(self.input_dir),
             filetypes=[(tr("All books and documents"),
                         "*.fb2 *.zip *.docx *.docm *.doc *.odt *.epub *.mobi *.prc *.azw *.azw3 *.html *.htm *.xhtml *.md "
-                        "*.markdown *.txt *.rtf *.cbz"),
+                        "*.markdown *.txt *.rtf *.cbz *.pdf"),
                        (tr("FictionBook files"), "*.fb2 *.zip"),
                        (tr("Word files"), "*.docx *.docm *.doc"),
                        (tr("ODT files"), "*.odt"),
@@ -830,7 +843,7 @@ class App:
                        (tr("Markdown files"), "*.md *.markdown"),
                        (tr("Text files"), "*.txt"),
                        (tr("RTF files"), "*.rtf"),
-                       (tr("Comic books"), "*.cbz"), (tr("All files"), "*.*")],
+                       (tr("Comic books"), "*.cbz"), (tr("PDF files"), "*.pdf"), (tr("All files"), "*.*")],
         )
         if paths:
             self.set_sources([Path(p) for p in paths])
@@ -928,7 +941,8 @@ class App:
             messagebox.showwarning(TITLE, tr("Choose an input file or folder first."), parent=self.root)
             return
         options = self.options()
-        if self.is_batch():
+        self.single = not self.is_batch()
+        if not self.single:
             out_dir = self.out.get().strip()
             if not out_dir:
                 first = sources[0]
@@ -947,6 +961,18 @@ class App:
             return
         self.status.set(tr("Converting…"))
         self.busy(self.run, src, out, options)
+
+    def ask_password(self, name, wrong):
+        """The password of the protected PDF file name, or None. Called by the conversion, which runs beside the
+        window: the window asks in poll."""
+        text = tr("{name} is protected with a password. Enter it to convert the file; it is not saved.", name=Path(name).name)
+        answer, done = [], threading.Event()
+        self.question = tr("This password is not right. Try again.") + "\n\n" + text if wrong else text, answer, done
+        while not done.wait(0.1):
+            fb2_cancel.check()
+        if answer[0] is None and self.single:
+            raise Cancelled
+        return answer[0]
 
     def run(self, src, out, options):
         report = []
@@ -1051,6 +1077,10 @@ class App:
 
     def poll(self):
         if self.worker.is_alive():
+            if self.question:
+                (text, answer, done), self.question = self.question, None
+                answer.append(None if self.cancelling else messagebox.askpassword(TITLE, text, parent=self.root))
+                done.set()
             if self.progress and not self.cancelling:
                 i, total = self.progress
                 self.status.set(tr("Converting file {number} of {total}…", number=i + 1, total=total))
@@ -1061,6 +1091,8 @@ class App:
         if self.result is None:  # Cancel came after the work was done, while the thread was ending
             self.result = ("cancelled", None, None)
         kind, value, extra = self.result
+        if kind not in ("found", "plan"):  # the work is finished
+            pdf_process.PASSWORDS.clear()
         if kind == "cancelled":
             self.cancelled(value, extra)
             return

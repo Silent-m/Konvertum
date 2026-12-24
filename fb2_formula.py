@@ -15,6 +15,9 @@ from office_math import ACCENTS, BRACES, LINES
 SIZES = (1, 0.72, 0.56)  # of ordinary letters, of raised and lowered ones, and of those of these
 LINE = 0.045  # thickness of the lines of fractions and roots
 MAX_PARTS = 30_000  # elements of one formula
+MAX_BOOK_PARTS = 300_000  # elements of all formulas of a book, each different one counted once; a manual of 500 pages
+# full of formulas has 21,000
+MAX_BOOK_SIZE = 10_000_000  # characters of their MathML; that manual has 540,000
 
 BIG = set("∑∏∐⋃⋂⋁⋀⨀⨁⨂⨄⨆")
 INTEGRALS = set("∫∬∭∮∯∰")
@@ -111,6 +114,7 @@ class Fonts:
 
     def __init__(self, names, more):
         self.names, self.more = names, more
+        self.parts = 0  # elements of the formulas laid out with these fonts, that is, of the book
         self.boxes = {}
 
     def of(self, char, style=""):
@@ -676,7 +680,8 @@ class Layout:
         """The Atom for el, without its box, which can depend on what comes after it."""
         fb2_cancel.check()
         self.count += 1
-        if self.count > MAX_PARTS:
+        self.fonts.parts += 1
+        if self.count > MAX_PARTS or self.fonts.parts > MAX_BOOK_PARTS:
             raise Unable("size")
         atom = Atom(None, "ord", el)
         sign = core(el)

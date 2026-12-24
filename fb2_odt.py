@@ -91,6 +91,7 @@ class OdtWriter(RtfWriter):
         self.font_faces = {}  # font name -> family kind
         self.pictures = {}  # part name -> name in the ODT file
         self.files = {}  # name in the ODT file -> (bytes, media type)
+        self.formulas = 0
         self.note_count = 0
         self.table_count = 0
         self.field = []  # stack of fields: True while their instruction is read, False in their result
@@ -388,7 +389,8 @@ class OdtWriter(RtfWriter):
 
     def formula(self, el):
         """A Word formula as an object in the text, which LibreOffice Math and Word can change."""
-        name = f"Object {sum(1 for f in self.files if f.startswith('Object ')) + 1}"
+        self.formulas += 1
+        name = f"Object {self.formulas}"
         source = office_math.in_one_row(office_math.word_to_mathml(el))  # LibreOffice puts loose parts below each other
         self.files[name + "/content.xml"] = (b'<?xml version="1.0" encoding="UTF-8"?>\n' + source.encode("utf-8"), "text/xml")
         frame = self.auto_style("graphic", None, {"formula": ""}, '<style:graphic-properties style:vertical-pos="middle" '

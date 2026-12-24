@@ -31,7 +31,7 @@ import symbol_fonts
 from docx_to_fb2 import MACROS_MESSAGE
 
 from html_to_fb2 import EPUB_NS, DocumentError, Pictures, looks_like_names, page_book, split_names, tidy
-from rtf_to_fb2 import LANGUAGES, Reader as RtfReader
+from rtf_to_fb2 import LANGUAGES, joined_text, paragraph_element
 from zip_limits import MAX_ELEMENTS, ElementBudget, TooManyElements, too_many
 
 MAX_DOC_SIZE = 256 * 1024 * 1024
@@ -559,6 +559,7 @@ class Document:
 
     def read_styles(self):
         self.styles = {}
+        self.last_chars = (None, None, None, None)  # of chars_at: (place, style, its properties, result)
         self.style_cache = {}
         data = self.part(1)
         if len(data) < 4:
@@ -637,13 +638,17 @@ class Document:
         k = bisect_right(self.chp_starts, fc) - 1 if fc is not None else -1
         if k < 0 or fc >= self.chp_runs[k][1]:
             return style_chars
+        if self.last_chars[:2] == (k, id(style_chars)):  # most letters look like the one before them
+            return self.last_chars[3]
         grpprl = self.chp_runs[k][2]
         base = style_chars
         for sprm, op in sprms(grpprl):
             if sprm == 0x4A30 and len(op) == 2:  # a character style under the direct changes
                 _, style_cp, _ = self.style_props(struct.unpack("<H", op)[0])
                 base = dict(style_chars, **style_cp)
-        return char_props(grpprl, base)
+        found = char_props(grpprl, base)
+        self.last_chars = k, id(style_chars), style_chars, found
+        return found
 
     def note_ranges(self, ref_index, txt_index, first_cp):
         """[(reference cp, start cp, end cp)] of the footnotes (2, 3) or endnotes (46, 47)."""
@@ -850,6 +855,7 @@ class Builder:
         ("br",), ("img", name), ("note", number)."""
         doc = self.doc
         out = []
+        before = None
         for cp in range(start, stop):
             ch = doc.text[cp]
             if not cp % 1000:
@@ -884,9 +890,12 @@ class Builder:
             if props.get("hidden") or props.get("deleted") and not fb2_changes.kept():
                 continue
             link = self.fields[-1][2] if self.fields else None
-            fmt = frozenset(k for k in ("b", "i", "u", "s") if props.get(k)) | \
-                (frozenset("s") if props.get("deleted") else frozenset()) | \
-                (frozenset({props["pos"]}) if props.get("pos") else frozenset())
+            if props is not before:
+                before = props
+                plain = frozenset(k for k in ("b", "i", "u", "s") if props.get(k)) | \
+                    (frozenset("s") if props.get("deleted") else frozenset()) | \
+                    (frozenset({props["pos"]}) if props.get("pos") else frozenset())
+            fmt = plain
             if self.font_names and ch >= " ":
                 fmt |= {("look", self.look(props))}
             if ch == "\x05" and cp in self.comments:
@@ -972,11 +981,9 @@ class Builder:
         return self.pictures.add(found, "picture")  # None for a format it cannot take, which it counts
 
     def add_paragraph(self, segments, pp, names, target, in_cell=False):
-        p = RtfReader.paragraph_element(None, segments, pp.get("label", ""), pp.get("item"))  # the RTF reader's way to build a paragraph
+        p = paragraph_element(joined_text(segments), pp.get("label", ""), pp.get("item"), self.budget)
         if p is None:
             return
-        if self.budget is not None:
-            self.budget.spend(sum(1 for _ in p.iter()))
         kind = "p"
         level = None
         for name in names:

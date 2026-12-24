@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Convert FB2 (FictionBook 2) books to DOCX, RTF, PDF, EPUB, TXT, HTML or Markdown, and the other way
 round: Word files, EPUB books, Kindle books (.mobi, .prc, .azw, .azw3), web pages (.html), Markdown
-(.md), plain text (.txt), RTF and comic book (.cbz) files to FB2, or through FB2 to any of the other
+(.md), plain text (.txt), RTF, comic book (.cbz) and PDF files to FB2, or through FB2 to any of the other
 formats.
 
 RTF, PDF and EPUB files are made by this program itself; LibreOffice can be chosen to make them instead.
@@ -20,6 +20,7 @@ import base64
 import codecs
 import copy
 import dataclasses
+import functools
 import html
 import io
 import os
@@ -60,8 +61,8 @@ from fb2_cancel import Cancelled  # noqa: F401 (the window takes it from here)
 from fb2_lang import XML_LANG, passages
 from zip_limits import TooManyElements, check_elements, check_tree, open_zip
 
-__version__ = "0.26.0"
-__date__ = "2026-12-23"  # the release date of this version, shown in the About window and by --version
+__version__ = "0.27.0"
+__date__ = "2026-12-24"  # the release date of this version, shown in the About window and by --version
 MONTHS = ("January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
           "November", "December")
 
@@ -79,10 +80,10 @@ KINDLE_SUFFIXES = (".mobi", ".prc", ".azw", ".azw3")
 ALL_FORMATS = KINDLE_FORMATS  # every format the program writes
 # Other files that are read into an FB2 book: web pages, Markdown, plain text and RTF.
 DOCUMENT_KINDS = {".html": "html", ".htm": "html", ".xhtml": "html", ".md": "md", ".markdown": "md",
-                  ".txt": "txt", ".rtf": "rtf", ".cbz": "cbz", ".odt": "odt",
+                  ".txt": "txt", ".rtf": "rtf", ".cbz": "cbz", ".odt": "odt", ".pdf": "pdf",
                   ".doc": "doc"}
 DOCUMENT_NAMES = {"cbz": "comic book", "html": "web page", "md": "Markdown file", "txt": "text file",
-                  "rtf": "RTF file", "odt": "ODT file", "doc": "old Word document", "word": "Word file", "epub": "EPUB book", "kindle": "Kindle book"}
+                  "rtf": "RTF file", "odt": "ODT file", "doc": "old Word document", "pdf": "PDF file", "word": "Word file", "epub": "EPUB book", "kindle": "Kindle book"}
 TEXT_ENCODINGS = ("utf-8", "utf-8-bom", "windows-1251", "koi8-r", "utf-16")  # for .txt output
 EPUB_MAKERS = ("libreoffice", "builtin")
 EPUB_SPACINGS = ("standard", "1.5", "double", "reader")  # line spacing of the program's own EPUB
@@ -1159,9 +1160,8 @@ class Converter:
         info = find(self.root, "description", "title-info")
         details = book_info(self.root)
         book_title = details["title"]
-        authors = [" ".join(n for n in (a["first"], a["middle"], a["last"]) if n)
-                   for a in details["authors"]]
-        authors = [a for a in authors if a]
+        # "Unknown" is what the readers of other formats write for a file that names no author.
+        authors = [n for n in map(full_name, details["authors"]) if n not in ("", "Unknown")]
 
         self.doc.core_properties.title = core_text(book_title)
         self.doc.core_properties.author = core_text(", ".join(authors))
@@ -1615,25 +1615,83 @@ FB2_BLOCKS = {"section", "title", "epigraph", "image", "annotation", "p", "poem"
 FB2_INLINE = {"strong", "emphasis", "style", "a", "strikethrough", "sub", "sup", "code", "image"}
 FB2_KNOWN = FB2_BLOCKS | FB2_INLINE | {"body", "tr", "td", "th"}
 TEXT_HOLDERS = {"p", "v", "subtitle", "text-author", "date", "td", "th"} | FB2_INLINE  # hold text, not blocks
+NOT_INLINE = (FB2_BLOCKS | {"tr", "td", "th"}) - FB2_INLINE
+BLOCK_HOLDERS = {"body", "section", "title", "epigraph", "annotation", "cite", "poem", "stanza", "table", "tr"}
 
 
 def tidy_blocks(root):
-    """Repair two faults of the book's text, in place, and return what was repaired (a list of messages):
-    a paragraph inside a paragraph becomes paragraphs one after another, and parts with names that FB2
-    does not have (such as <div>) are read as their contents, so their text is not lost. A book without
-    such faults is not changed."""
-    found = {"unknown": set(), "nested": False}
+    """Repair three faults of the book's text, in place, and return what was repaired (a list of messages):
+    a paragraph inside a paragraph becomes paragraphs one after another, parts with names that FB2 does
+    not have (such as <div>) are read as their contents, and text that stands outside paragraphs, table
+    cells or lines of verse gets one of its own, so nothing of it is lost. A book without such faults is
+    not changed."""
+    found = {"unknown": set(), "nested": False, "loose": False}
     for body in [el for el in root if local(el.tag) == "body"]:
         if any(local(el.tag) not in FB2_KNOWN or (local(el.tag) == "p" and is_holding_blocks(el))
                for el in body.iter()):
             tidy_children(body, found)
+    for el in list(root.iter()):
+        if local(el.tag) in BLOCK_HOLDERS and is_holding_text(el):
+            found["loose"] = True
+            wrap_text(el)
     messages = []
     if found["unknown"]:
         shown = ", ".join(f"<{n}>" for n in sorted(found["unknown"])[:5])
         messages.append(f"Parts of the book with names that FB2 does not have ({shown}) were read as ordinary text.")
     if found["nested"]:
         messages.append("Paragraphs inside paragraphs were made paragraphs of their own.")
+    if found["loose"]:
+        messages.append("Text outside the paragraphs of the book was put into paragraphs of its own.")
     return messages
+
+
+def is_holding_text(el):
+    """True if text or its marks stand directly in el, which should hold blocks only."""
+    name = local(el.tag)
+    if (el.text or "").strip():
+        return True
+    for child in el:
+        kind = local(child.tag)
+        if (child.tail or "").strip() or kind in FB2_INLINE and kind != "image" \
+                or kind in ("td", "th") and name != "tr" or kind == "tr" and name != "table":
+            return True
+    return False
+
+
+def wrap_text(el):
+    """Put what is_holding_text finds in el into paragraphs; in a table into cells and rows, in a stanza
+    into lines."""
+    name = local(el.tag)
+    space = el.tag[:-len(name)]
+    pieces = paragraphs(el, el.tag)
+    if name in ("table", "tr", "stanza"):
+        for piece in pieces:
+            if local(piece.tag) == "p":
+                piece.tag = space + ("v" if name == "stanza" else "td")
+    elif name == "poem":  # its text is in stanzas
+        for i, piece in enumerate(pieces):
+            if local(piece.tag) == "p":
+                piece.tag = space + "v"
+                pieces[i] = ET.Element(space + "stanza")
+                pieces[i].append(piece)
+    rows, last = [], None  # cells outside a row, and rows outside a table, get one
+    for piece in pieces:
+        kind = local(piece.tag)
+        if kind in ("td", "th") and name != "tr" or kind == "tr" and name != "table":
+            if last is None:
+                last = ET.Element(space + ("tr" if name == "table" else "table"))
+                rows.append(last)
+            if kind != "tr" and name != "table":
+                if not len(last):
+                    ET.SubElement(last, space + "tr")
+                last[-1].append(piece)
+            else:
+                last.append(piece)
+        else:
+            rows.append(piece)
+            last = None
+    el[:] = rows
+    el.text = None
 
 
 def is_holding_blocks(el):
@@ -1723,7 +1781,7 @@ def paragraphs(el, tag):
     add_text(el.text)
     for child in list(el):
         tail, child.tail = child.tail, None
-        if local(child.tag) in FB2_BLOCKS - FB2_INLINE:
+        if local(child.tag) in NOT_INLINE or current is None and local(child.tag) == "image" and not (tail or "").strip():
             pieces.append(child)
             current = None
         else:
@@ -1863,7 +1921,7 @@ def default_output(src, fmt=None):
     """Output path next to src, without the .fb2/.zip (or .docx, .epub, .mobi...) extensions."""
     src = Path(src)
     fmt = output_format(src, fmt)
-    return src.with_name(re.sub(r"(\.fb2|\.epub|\.mobi|\.prc|\.azw3?|\.html?|\.xhtml|\.md|\.markdown|\.txt|\.rtf|\.cbz|\.odt)?"
+    return src.with_name(re.sub(r"(\.fb2|\.epub|\.mobi|\.prc|\.azw3?|\.html?|\.xhtml|\.md|\.markdown|\.txt|\.rtf|\.cbz|\.odt|\.pdf)?"
                                 r"(\.zip)?$|\.doc[xm]?$", "", src.name,
                                 count=1, flags=re.I)
                          + "." + fmt)
@@ -1901,7 +1959,7 @@ def registry_soffice():
 
 
 def run_stoppable(cmd, env, timeout):
-    """Run another program (LibreOffice) and return its finished process, with its output as text.
+    """Run another program (LibreOffice, or this program as a reader of PDF files) and return its finished process, with its output as text.
     Cancel stops it at once: the program and every program it started are ended, and Cancelled is
     raised."""
     windows = sys.platform == "win32"
@@ -2087,6 +2145,9 @@ def document_book(src):
         from odt_to_fb2 import odt_book as read
     elif kind == "doc":
         from doc_to_fb2 import doc_book as read
+    elif kind == "pdf":
+        from pdf_process import pdf_book
+        read = functools.partial(pdf_book, run=run_stoppable)
     else:
         read = markdown_book if kind == "md" else html_book
     try:
@@ -2509,7 +2570,7 @@ MAX_NAME_PART = 100
 FILE_KINDS = {
     "fb2": (".fb2", ".zip"), "epub": (".epub",), "word": WORD_SUFFIXES + (".doc",), "odt": (".odt",), "rtf": (".rtf",),
     "kindle": KINDLE_SUFFIXES, "html": (".html", ".htm", ".xhtml"), "md": (".md", ".markdown"), "txt": (".txt",),
-    "cbz": (".cbz",),
+    "cbz": (".cbz",), "pdf": (".pdf",),
 }
 TEMPORARY_NAME = re.compile(r"^~\$|^~[0-9a-f]{8}\.part\.")  # Word's lock files, unfinished results of 0.18.0
 
@@ -2764,6 +2825,17 @@ def levels(text):
     return ALL_LEVELS if text == "all" else int(text)
 
 
+def ask_password(given, name, wrong):
+    """The password of the protected PDF file name: the one given with --pdf-password, or typed in the terminal."""
+    if given is not None:
+        return None if wrong else given
+    if not (sys.stdin and sys.stdin.isatty()):
+        return None
+    import getpass
+    print(("This password is not right. " if wrong else "") + f"{name} is protected with a password.", file=sys.stderr)
+    return getpass.getpass("Password: ") or None
+
+
 def main():
     ap = argparse.ArgumentParser(
         description="Convert FB2 books to DOCX, ODT, RTF, PDF, EPUB, TXT, HTML or Markdown, and Word (.docx) "
@@ -2775,7 +2847,7 @@ def main():
     ap.add_argument("input", nargs="+",
                     help="input .fb2 or .fb2.zip file(s) or folder(s), Word (.docx, .docm) file(s), .epub book(s), "
                          "Kindle book(s) (.mobi, .prc, .azw, .azw3), ODT (.odt) files, web pages (.html, .htm), "
-                         "Markdown (.md), plain text (.txt), RTF (.rtf) or comic book (.cbz) files; "
+                         "Markdown (.md), plain text (.txt), RTF (.rtf), comic book (.cbz) or PDF (.pdf) files; "
                          "for one book, an output file may follow, whose extension (.docx, .odt, .rtf, .pdf, .epub, "
                          ".txt, .html, .md or .fb2) sets the format")
     ap.add_argument("-f", "--format", choices=FORMATS + ("fb2",), default=None,
@@ -2836,8 +2908,13 @@ def main():
     ap.add_argument("--rtf-maker", choices=RTF_MAKERS, default="builtin",
                     help="make RTF files with this program's own writer (builtin, the default), which "
                          "needs no LibreOffice, or with LibreOffice")
+    ap.add_argument("--pdf-password", metavar="PASSWORD",
+                    help="password of the protected PDF files. The terminal keeps it in its history: without this "
+                         "option the program asks for it instead, and does not save it")
     args = ap.parse_args()
 
+    import pdf_process
+    pdf_process.PASSWORDS = pdf_process.Passwords(functools.partial(ask_password, args.pdf_password))
     try:
         options = Options(
             footnotes=not args.no_footnotes, toc=not args.no_toc, toc_levels=levels(args.toc_levels),

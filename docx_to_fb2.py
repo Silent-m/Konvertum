@@ -68,7 +68,7 @@ def leave_out_deleted(root):
         table = row.getparent()
         if table is not None:
             table.remove(row)
-            if table.tag == w("tbl") and table.find(w("tr")) is None and table.getparent() is not None:
+            if table.tag == w("tbl") and next(table_parts(table, "tr"), None) is None and table.getparent() is not None:
                 table.getparent().remove(table)
     waiting, last = [], None  # what goes to the next paragraph, and the last paragraph it comes from
     ends = [p for p in root.iter(w("p")) if any(
@@ -150,6 +150,16 @@ def drawing_parts(el):
             children = [next(c for c in children if c.tag == "{%s}Choice" % MC)]
         todo += reversed(children)
     return own, boxes
+
+
+def table_parts(el, kind):
+    """The rows of a table ("tr") or the cells of a row ("tc"), also those that stand in a content control,
+    such as a section that repeats."""
+    for child in el:
+        if child.tag == w(kind):
+            yield child
+        elif local(child.tag) in ("sdt", "sdtContent", "customXml", "ins", "moveTo"):
+            yield from table_parts(child, kind)
 
 
 def with_part(address, part):
@@ -874,6 +884,10 @@ class Book:
                     choice = child.find("{%s}Fallback" % MC)
                 if choice is not None:
                     self.run_content(list(choice), fmt, out, signs)
+            elif tag == "ruby":  # as in web pages: the text without the small signs above it
+                base = child.find(w("rubyBase"))
+                if base is not None:
+                    self.runs(base, out)
 
     def sign(self, el):
         """The character that Word's <w:sym> stands for."""
@@ -928,6 +942,8 @@ class Book:
                     items += self.blocks(content)
             elif local(el.tag) in ("customXml", "ins", "moveTo"):
                 items += self.blocks(el)
+            elif el.tag == "{%s}AlternateContent" % MC and len(el):  # the first way is the one wanted most
+                items += self.blocks(el[0])
         return items
 
     def paragraph(self, p):
@@ -1050,7 +1066,7 @@ class Book:
     def table(self, tbl):
         table = etree.Element(fb("table"))
         spans = {}  # column -> [td, rowspan] of the cell that a vertical merge continues
-        for tr in tbl.iterfind(w("tr")):
+        for tr in table_parts(tbl, "tr"):
             row = etree.SubElement(table, fb("tr"))
             header = on(tr.find(f"{w('trPr')}/{w('tblHeader')}"))
             col = 0
@@ -1058,7 +1074,7 @@ class Book:
             if grid_before is not None and is_number(grid_before.get(w("val"))):
                 col += int(grid_before.get(w("val")))
             continued = []  # cells of earlier rows that this row continues
-            for tc in tr.iterfind(w("tc")):
+            for tc in table_parts(tr, "tc"):
                 pr = tc.find(w("tcPr"))
                 span = pr.find(w("gridSpan")) if pr is not None else None
                 span = int(span.get(w("val"))) if span is not None and is_number(span.get(w("val"))) else 1

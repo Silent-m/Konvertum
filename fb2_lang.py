@@ -34,6 +34,7 @@ LETTERS = {  # letters that only some of these languages use
 WORD = re.compile(r"[^\W\d_]+(?:['’][^\W\d_]+)?")
 LATIN = re.compile(r"^[a-zA-Z\u00c0-\u024f'’]+$")
 CYRILLIC = re.compile(r"^[\u0400-\u04ff'’]+$")
+HAS_LATIN, HAS_CYRILLIC = re.compile("[a-zA-Z\u00c0-\u024f]"), re.compile("[\u0400-\u04ff]")
 MIN_LETTERS = 8  # shorter passages, such as "O, E" in a formula, are left as they are
 BETWEEN = re.compile(r"^[\s\d.,;:!?«»\"“”„()\[\]—–\-…/*'’]*$")  # what may stand between the words of a passage
 
@@ -73,7 +74,7 @@ def cyrillic_language(words):
 def passages(text, book_lang):
     """The parts of text in another language than the book's: a list of (start, end, language code)."""
     script = main_script(book_lang)
-    if not script or not text:
+    if not script or not text or not (HAS_LATIN if script == "cyrl" else HAS_CYRILLIC).search(text):
         return []
     found = []
     words = [(m.start(), m.end(), m.group()) for m in WORD.finditer(text)]

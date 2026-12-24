@@ -11,7 +11,7 @@ import fb2_cancel  # noqa: E402
 import fb2_to_docx as m  # noqa: E402
 
 NAMES = ("a.fb2", "b.fb2.zip", "c.epub", "d.docx", "e.docm", "f.doc", "g.odt", "h.rtf", "i.mobi", "j.azw3", "k.html", "l.htm",
-         "m.md", "n.TXT", "o.cbz", "p.jpg", "~$d.docx")
+         "m.md", "n.TXT", "o.cbz", "q.pdf", "p.jpg", "~$d.docx")
 
 
 @pytest.fixture
@@ -39,7 +39,7 @@ def test_only_the_chosen_kinds_are_found(folder):
     assert names(folder, "kindle") == {"i.mobi", "j.azw3"}
     assert names(folder, "epub") == {"c.epub", "two.zip/y.epub", "one.zip"}
     assert names(folder, *m.FILE_KINDS) == fb2 | {
-        "c.epub", "in/d.docx", "e.docm", "f.doc", "g.odt", "h.rtf", "i.mobi", "j.azw3", "k.html", "l.htm", "m.md", "n.TXT", "o.cbz"}
+        "c.epub", "in/d.docx", "e.docm", "f.doc", "g.odt", "h.rtf", "i.mobi", "j.azw3", "k.html", "l.htm", "m.md", "n.TXT", "o.cbz", "q.pdf"}
 
 
 def test_search_without_subfolders_and_with_a_limit(folder):

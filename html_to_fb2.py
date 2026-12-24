@@ -41,9 +41,10 @@ KEPT_ATTRIBUTES = {"id", "href", "src", "alt", "title", "class", "style", "colsp
                    "lang"}
 LOOK_ATTRIBUTES = {"width", "height", "color", "face", "size", "bgcolor", "start", "type", "value",
                    fb2_math.FORMULA, "data-konvertum-mark", "data-konvertum-item"}  # for results that can show them
-DROPPED = {"script", "style", "noscript", "template", "iframe", "frame", "frameset", "form", "button", "input",
+DROPPED = {"script", "style", "noscript", "template", "iframe", "frame", "frameset", "button", "input",
            "select", "textarea", "option", "svg", "canvas", "object", "embed", "video", "audio", "map", "head",
-           "link", "meta", "title", "dialog", "menu", "source", "track"}
+           "link", "meta", "title", "dialog", "source", "track"}
+FORM_TEXT = 200  # letters of a form that holds text to read, not only names of its fields
 HEADINGS = ("h1", "h2", "h3", "h4", "h5", "h6")
 TOC_TITLES = {"contents", "table of contents", "содержание", "оглавление", "зміст", "змест", "inhalt",
               "inhaltsverzeichnis", "table des matières", "sommaire", "índice", "indice", "spis treści", "obsah"}
@@ -211,6 +212,9 @@ class Pictures:
         if len(data) > MAX_PICTURE_SIZE or self.total + len(data) > MAX_PICTURES_TOTAL:
             self.missing.append(label or "?")
             return None
+        if len(self.files) >= zip_limits.MAX_ZIP_ENTRIES:  # the book is built as an EPUB file, which could not be read then
+            raise ZipTooLarge(f"The document lists too many files inside ({len(self.files) + 1:,}; at most "
+                              f"{zip_limits.MAX_ZIP_ENTRIES:,} can be read), so it was not opened, for safety")
         name = f"images/{len(self.files) + 1:04d}.{ext}"
         self.files[name] = (data, mtype)
         self.total += len(data)
@@ -500,6 +504,11 @@ def hidden(el):
         el.get("aria-hidden") == "true" and not text_of(el)
 
 
+def is_only_fields(form):
+    """True for a form to fill in, such as a search line. Some pages stand in a form as a whole."""
+    return len(text_of(form)) < FORM_TEXT and next(form.iter("p", *HEADINGS), None) is None
+
+
 def remove(el):
     """Take el out of the tree, keeping its tail text."""
     parent = el.getparent()
@@ -592,8 +601,10 @@ def tidy(body, info, pictures, stem=""):
             continue
         if el.getparent() is None:
             continue
-        if tag(el) in DROPPED or hidden(el):
+        if tag(el) in DROPPED or hidden(el) or tag(el) == "form" and is_only_fields(el):
             remove(el)
+        elif tag(el) in ("menu", "dir"):
+            el.tag = "ul"
     for el in list(body.iter("nav")):
         remove(el)
     part = main_part(body)

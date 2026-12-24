@@ -1200,7 +1200,8 @@ class Epub:
             self.inline_child(el, out, page, frozenset())
             return [("image", out.images)] if out.images else []
         if name == "table":
-            return [("table", self.table(el, page))]
+            above = [item for c in el if tag(c) == "caption" for item in self.block(c, page, ctx)]
+            return [item for item in above if item[0] != "empty"] + [("table", self.table(el, page))]
         if name == "pre":
             out = self.new_inline()
             self.pre_lines(el, out, frozenset())
@@ -1400,10 +1401,16 @@ class Epub:
         inside = {**ctx, "level": level + 1}
         number = int(el.get("start")) if is_number((el.get("start") or "").removeprefix("-")) else 1
         kind = el.get("type") or ""
-        for li in el:
+        if (el.text or "").strip():
+            items += self.list_text(el.text, ctx)
+        for before, li in zip((None, *el), el):
+            if before is not None and (before.tail or "").strip():
+                items += self.list_text(before.tail, ctx)
             if tag(li) != "li":
                 if tag(li) in ("ul", "ol"):
                     items += self.list_items(li, page, inside)
+                elif tag(li) and tag(li) not in SKIPPED and li not in self.consumed:  # it should be in an item
+                    items += self.block(li, page, inside)
                 continue
             if li in self.consumed:
                 continue
@@ -1443,7 +1450,15 @@ class Epub:
                 out.label(prefix, item)
                 self.inline(li, out, page, self.block_format(li))
                 items += self.paragraph_item(out, ctx, "")
+        if len(el) and (el[-1].tail or "").strip():
+            items += self.list_text(el[-1].tail, ctx)
         return items
+
+    def list_text(self, text, ctx):
+        """Text of a list that is in none of its items, as a paragraph."""
+        out = self.new_inline()
+        out.text(self.clean(text))
+        return self.paragraph_item(out, ctx, "")
 
     @staticmethod
     def list_label(number, kind):

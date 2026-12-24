@@ -109,10 +109,10 @@ def group(parent, text, padding):
     return frame
 
 
-def show(parent, title, text, icon, buttons):
+def show(parent, title, text, icon, buttons, typed=None):
     """Show a window with text and buttons [(label, answer)], wait, and return the answer.
     Enter presses the button that has the focus (at first the first one); Esc or closing
-    the window gives the last button's answer."""
+    the window gives the last button's answer. typed: a variable for a field, whose letters are shown as dots."""
     win = tk.Toplevel(parent)
     win.withdraw()  # shown only when it is laid out and in its place
     win.title(title)
@@ -130,8 +130,12 @@ def show(parent, title, text, icon, buttons):
     except tk.TclError:
         pass  # this Tk has no such picture
     Words(frame, text, WRAP).grid(row=0, column=1, sticky="w")
+    if typed is not None:
+        field = ttk.Entry(frame, textvariable=typed, show="•", width=40)
+        field.grid(row=1, column=1, sticky="w", pady=(10, 0))
+        field.bind("<Return>", lambda event: press(buttons[0][1]))
     row = ttk.Frame(frame)
-    row.grid(row=1, column=0, columnspan=2, sticky="e", pady=(15, 0))
+    row.grid(row=2, column=0, columnspan=2, sticky="e", pady=(15, 0))
     first = None
     for label, value in buttons:
         button = ttk.Button(row, text=tr(label), command=lambda v=value: press(v))
@@ -149,7 +153,7 @@ def show(parent, title, text, icon, buttons):
     win.deiconify()
     win.wait_visibility()
     win.grab_set()  # the main window waits for the answer
-    first.focus_set()
+    (first if typed is None else field).focus_set()
     win.wait_window()
     return answer[0]
 
@@ -174,3 +178,9 @@ def askyesno(title, message, parent=None):
 def askyesnocancel(title, message, parent=None):
     """True for Yes, False for No; None for Cancel or a closed window."""
     return show(parent, title, message, "question", [("Yes", True), ("No", False), ("Cancel", None)])
+
+
+def askpassword(title, message, parent=None):
+    """The password typed; None for Cancel or a closed window."""
+    typed = tk.StringVar(parent)
+    return typed.get() if show(parent, title, message, "question", [("OK", True), ("Cancel", False)], typed) else None

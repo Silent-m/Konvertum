@@ -16,7 +16,8 @@ BUILT = {"f", "rad", "nary", "m", "eqArr", "limLow", "limUpp", "sPre", "acc", "b
 
 
 def local(el):
-    return re.split(r"[}:]", el.tag)[-1] if isinstance(el.tag, str) else ""
+    tag = el.tag
+    return tag.rpartition("}")[2].rpartition(":")[2] if isinstance(tag, str) else ""
 
 
 def part(el, name):

@@ -191,7 +191,7 @@ class MarkdownWriter:
                     for p in child:
                         if local(p.tag) == "p":
                             self.para(p, prefix, "**", "**")
-            elif tag == "p":
+            elif tag in ("p", "v"):
                 self.para(child, prefix)
             elif tag in ("subtitle",):
                 self.para(child, prefix, "**", "**")
@@ -219,6 +219,8 @@ class MarkdownWriter:
                         text = self.inline(v).strip()
                         if text:
                             verses.append(escape_start(text))
+                    elif local(v.tag) == "subtitle":
+                        verses.append("**" + self.inline(v).strip() + "**")
                     elif local(v.tag) == "title":
                         verses.extend("**" + self.inline(p).strip() + "**" for p in v if local(p.tag) == "p")
                 if verses:  # a backslash at the end of a line keeps the next verse on its own line

@@ -16,6 +16,8 @@ import fb2_i18n  # noqa: E402
 import fb2_names  # noqa: E402
 from fb2_to_docx import FILE_KINDS, Options  # noqa: E402
 
+USUAL_KINDS = tuple(kind for kind in FILE_KINDS if kind != "pdf")  # ticked at the start
+
 
 @pytest.fixture
 def start(tmp_path, monkeypatch):
@@ -47,7 +49,7 @@ def tick(app, *kinds):
 def test_first_start_keeps_the_usual_settings(start, tmp_path):
     app = start()
     assert app.options() == Options()  # the same settings as every earlier version
-    assert (app.folder_kinds(), app.names.get()) == (tuple(FILE_KINDS), "Same base name as the input file")
+    assert (app.folder_kinds(), app.names.get()) == (USUAL_KINDS, "Same base name as the input file")
     assert not (tmp_path / "Konvertum" / "settings.json").exists()  # nothing is written just by starting
 
 
@@ -250,7 +252,7 @@ def test_unusable_saved_choices_fall_back_to_defaults(start, tmp_path):
         "font_size": 14}}), encoding="utf-8")
     app = start()
     assert app.options() == Options(font_size=14)
-    assert (app.folder_kinds(), app.limit()) == (tuple(FILE_KINDS), 1000)
+    assert (app.folder_kinds(), app.limit()) == (USUAL_KINDS, 1000)
 
 
 def test_back_to_the_usual_settings(start):
@@ -263,7 +265,7 @@ def test_back_to_the_usual_settings(start):
     app.show_settings()
     app.usual_settings()
     assert app.options() == Options()
-    assert (app.folder_kinds(), app.subfolders.get(), app.limit()) == (tuple(FILE_KINDS), False, 1000)
+    assert (app.folder_kinds(), app.subfolders.get(), app.limit()) == (USUAL_KINDS, False, 1000)
     app.settings_window.destroy()
     assert start().options() == Options()
 

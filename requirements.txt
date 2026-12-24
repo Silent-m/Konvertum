@@ -7,3 +7,4 @@ Pillow==13.0.0  # needs Python 3.11 or newer
 reportlab==5.1.3
 Markdown==3.11.4
 rl_accel==0.9.3  # speed-up for ReportLab; PDF files are the same without it, only slower to make
+pypdfium2==5.16.0  # reads PDF files; holds PDFium, whose security fixes come often: renew it with every version

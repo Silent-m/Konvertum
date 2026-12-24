@@ -113,3 +113,52 @@ def test_error_texts_are_russian(monkeypatch):
         shown = fb2_i18n.message(text)
         assert russian in shown
         assert not re.search(r"\b(inside|file|pages|refused|valid|large)\b", shown)
+
+
+def test_a_password_is_typed_as_dots(root):
+    def typed(press):
+        def ask_it(title, text, parent):
+            def write():
+                win = next((w for w in root.winfo_children() if isinstance(w, tk.Toplevel)), None)
+                fields = [w for w in walk(win) if type(w) is ttk.Entry] if win else []
+                if not fields:
+                    root.after(10, write)
+                    return
+                assert str(fields[0].cget("show")) == "\u2022"
+                fields[0].insert(0, " p\u00e4ss ")
+            root.after(10, write)
+            return fb2_dialogs.askpassword(title, text, parent)
+        return ask(root, ask_it, press)[0]
+    assert typed(0) == " p\u00e4ss "
+    assert typed(1) is None
+
+
+def test_the_window_asks_for_the_password_of_a_pdf_file(root, monkeypatch, tmp_path):
+    import threading
+    import fb2_gui
+    import pdf_process
+    monkeypatch.setattr(fb2_i18n, "load_settings", dict)
+    monkeypatch.setattr(pdf_process, "PASSWORDS", pdf_process.PASSWORDS)
+    win = tk.Toplevel(root)
+    app = fb2_gui.App(win)
+    asked, answers, got = [], ["word", None, None], []
+    monkeypatch.setattr(fb2_dialogs, "askpassword", lambda title, text, parent: asked.append(text) or answers.pop(0))
+    for single in (True, True, False):
+        app.single = single
+
+        def work():
+            try:
+                got.append(app.ask_password("folder/a.pdf", True))
+                app.result = ("error", "x", [])
+            except m.Cancelled:
+                got.append("cancelled")
+                app.result = ("cancelled", None, None)
+        monkeypatch.setattr(fb2_dialogs, "showerror", lambda *args, **more: None)
+        pdf_process.PASSWORDS.known = {"a.pdf": "word"}
+        app.busy(work)
+        while app.worker.is_alive() or app.result is not None and pdf_process.PASSWORDS.known:
+            root.update()
+            threading.Event().wait(0.01)
+    assert got == ["word", "cancelled", None] and pdf_process.PASSWORDS.known == {}
+    assert all("a.pdf" in text and "folder" not in text and "not right" in text for text in asked)
+    win.destroy()
