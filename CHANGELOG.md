@@ -4,6 +4,19 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses [Semantic Versioning](https://semver.org/).
 
+## [0.28.0] - 2026-12-24
+
+### New
+- PDF files: simple formulas inside a line of text are read as text, with raised and lowered signs; complicated ones are kept as small pictures in the line.
+- PDF files: a table without lines stays a table when its columns are clear. Tables printed sideways and tables with coloured cells are read too.
+- PDF files of old scientific articles that do not name their letters are read: the letters are told by their shape.
+
+### Fixed
+- PDF files: Greek letters printed slanted and joined letters such as "fl" and "fi" are kept.
+- PDF files: a hyphen that belongs to the word ("long-term") stays when it stands at the end of a line.
+- PDF files: in tables, cells of several lines, cells beside several rows and headings of two lines are kept together; words inside a drawing are not taken for a table.
+- PDF files: blocks of text side by side, as in letters and tickets, are read one after the other, and a paragraph that goes on after a picture stays one paragraph.
+
 ## [0.27.0] - 2026-12-24
 
 ### New

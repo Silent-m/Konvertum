@@ -61,7 +61,7 @@ from fb2_cancel import Cancelled  # noqa: F401 (the window takes it from here)
 from fb2_lang import XML_LANG, passages
 from zip_limits import TooManyElements, check_elements, check_tree, open_zip
 
-__version__ = "0.27.0"
+__version__ = "0.28.0"
 __date__ = "2026-12-24"  # the release date of this version, shown in the About window and by --version
 MONTHS = ("January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
           "November", "December")
