@@ -280,7 +280,7 @@ def test_fb2_book_in_utf16_is_counted_too(tmp_path, small_limit, monkeypatch, en
 # ---------- messages in Russian ----------
 @pytest.mark.parametrize("english,russian", [
     ("Cannot read a.zip: b.fb2 inside a.zip unpacks to far more than its size, so it was refused for safety.",
-     "Не удаётся прочитать a.zip: b.fb2 внутри a.zip при распаковке во много раз больше своего размера, "
+     "Не удаётся прочитать a.zip: b.fb2 внутри a.zip при распаковке становится во много раз больше, "
      "поэтому он отклонён из соображений безопасности."),
     ("x.fb2 has too many elements (paragraphs, italics, notes and the like: more than 1,000,000), "
      "so it was refused for safety.",
@@ -290,9 +290,9 @@ def test_fb2_book_in_utf16_is_counted_too(tmp_path, small_limit, monkeypatch, en
      "x.epub содержит слишком много файлов (200\u202f000; прочитать можно не больше 100\u202f000), "
      "поэтому он отклонён из соображений безопасности"),
     ('Page "p.xhtml" unpacks to far more than its size, so it was left out for safety.',
-     "Страница «p.xhtml» при распаковке во много раз больше своего размера, поэтому пропущена из соображений безопасности."),
+     "Страница «p.xhtml» при распаковке становится во много раз больше, поэтому пропущена из соображений безопасности."),
     ('Picture "a.png" unpacks to far more than its size, so it was left out for safety.',
-     "Рисунок «a.png» при распаковке во много раз больше своего размера, поэтому пропущен из соображений безопасности."),
+     "Рисунок «a.png» при распаковке становится во много раз больше, поэтому пропущен из соображений безопасности."),
 ])
 def test_messages_in_russian(monkeypatch, english, russian):
     monkeypatch.setattr(fb2_i18n, "language", "ru")

@@ -62,6 +62,14 @@ def latin_language(words):
     return best
 
 
+def book_language(text):
+    """The language of a whole book or page in Latin letters that does not name it."""
+    words = WORD.findall(text)
+    code = latin_language(words)
+    # A page of a handbook can repeat a sign such as "e", which is a word in Italian.
+    return code if code and len(COMMON[code].intersection(w.lower() for w in words)) >= 4 else "en"
+
+
 def cyrillic_language(words):
     letters = set("".join(words).lower())
     if letters & set("іїєґ"):

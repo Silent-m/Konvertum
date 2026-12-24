@@ -371,7 +371,7 @@ def test_a_leftover_work_folder_is_named_once(tmp_path, monkeypatch):
     assert fb2_i18n.message(f'An unfinished conversion (for example during a power cut) left the folder '
                             f'"~konvertum-abc" in {tmp_path}. It may hold an earlier version of a result: look '
                             f'inside, keep what you need, then delete the folder.').startswith(
-        "Незавершённое конвертирование (например, при отключении питания) оставило папку «~konvertum-abc»")
+        "После незавершённого конвертирования (например, из-за отключения питания) в ")
 
 
 def test_a_leftover_work_folder_is_named_after_many_books(tmp_path, monkeypatch):

@@ -659,6 +659,9 @@ def font_level(el, p):
     return None
 
 
+NOTE_START = re.compile(r"^[\[({]?\s*[←↑]?\s*\d{1,4}\s*[\])}]$")  # such as "[←12]", which Calibre writes
+
+
 def font_headings(body):
     """Old Mobipocket books have no heading tags: a chapter title is a paragraph in big letters
     (<font size="4"> and larger) at the top of a page. Such paragraphs become one heading."""
@@ -676,8 +679,8 @@ def font_headings(body):
             for piece, owner in ((el.text, el), (el.tail, el.getparent())):
                 if piece and piece.strip() and owner is not None:
                     levels.add(font_level(owner, block) if owner is not block else None)
-        if None in levels or not levels:
-            break
+        if None in levels or not levels or NOTE_START.match(text) and block.find(".//a[@href]") is not None:
+            break  # not a title, nor is the number of a note that leads back to the text
         found.append((block, min(levels)))
     if not found:
         return

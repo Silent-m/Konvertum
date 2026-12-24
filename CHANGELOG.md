@@ -4,6 +4,28 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses [Semantic Versioning](https://semver.org/).
 
+## [0.29.0] - 2026-12-25
+
+### New
+- PDF files: links inside the file, for example from the table of contents to a chapter or from the text to a figure, work in the result.
+- PDF files that mark their headings, paragraphs and tables themselves: these marks are used where they agree with the look of the page.
+
+### Fixed
+- PDF files: old-style figures, small capitals and accents printed apart from their letter are read, and so are letters that the file wrongly calls spaces.
+- PDF files: spaces next to a slanted f or j are kept, and French compounds such as "quarante-cinq" keep their hyphen at the end of a line.
+- PDF files: in a book of verse, every line stays a line of its own.
+- Web pages: a book typed as one block of text gets its paragraphs and chapters, text outside paragraphs is kept, and pages with tags of their own keep their paragraphs, verse and headings.
+- Web pages saved by Word: footnotes become notes. Links inside old web pages work.
+- EPUB books: poems with every line in a block of its own keep their lines, and text before the contents page is kept.
+- EPUB books: chapters with bare numbers in the table of contents are no longer repeated as notes.
+- EPUB and web pages: notes marked with Roman numbers, such as (iv), become footnotes.
+- EPUB and Kindle books: notes that begin with an arrow, such as [←12], keep their links.
+- Text files: files with control characters are read instead of refused, and verse keeps its lines.
+- ODT files: some files that were refused are read.
+- Books and web pages that do not name their language are no longer marked as English when they are in another language.
+- Old Word files (.doc): the text of text boxes inside a table follows the table.
+- Russian window texts, messages and Readme corrected.
+
 ## [0.28.2] - 2026-12-24
 
 ### Fixed

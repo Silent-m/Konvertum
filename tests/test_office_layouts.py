@@ -57,6 +57,28 @@ def test_word_numbers_of_several_levels(tmp_path):
         "а) first", "б) second", "05 nought"]
 
 
+def test_word_lists_that_share_their_form_count_together(tmp_path):
+    """As in Word: a second list with the same form goes on counting, unless it has a first number of its own."""
+    doc = docx.Document()
+    n = numbered(doc, [("decimal", "%1.", 1)])
+    for num_id, own in ((80, ""), (81, '<w:lvlOverride w:ilvl="0"><w:startOverride w:val="1"/></w:lvlOverride>')):
+        doc.part.numbering_part.element.append(parse_xml(
+            f'<w:num {nsdecls("w")} w:numId="{num_id}"><w:abstractNumId w:val="{n}"/>{own}</w:num>'))
+    for text, num_id in (("a", n), ("b", n), ("c", 80), ("d", 81), ("e", 81)):
+        item(doc.add_paragraph(text), num_id)
+    doc.save(tmp_path / "a.docx")
+    assert texts(read(tmp_path / "a.docx"), "p") == ["1. a", "2. b", "3. c", "1. d", "2. e"]
+
+
+def test_word_levels_without_a_number(tmp_path):
+    doc = docx.Document()
+    n = numbered(doc, [("none", "", 1), ("none", "Note:", 1), ("none", "%3", 1)])
+    for text, level in (("bare", 0), ("words", 1), ("own number", 2)):
+        item(doc.add_paragraph(text), n, level)
+    doc.save(tmp_path / "a.docx")
+    assert texts(read(tmp_path / "a.docx"), "p") == ["bare", "Note: words", "own number"]
+
+
 def test_word_numbers_of_headings_and_cells(tmp_path):
     doc = docx.Document()
     n = numbered(doc, [("decimal", "Part %1:", 1), ("decimal", "%1.%2", 1)])
@@ -245,6 +267,26 @@ def test_text_boxes_of_an_old_word_document():
     for cut in range(len(texts_part)):  # a damaged file
         parts[56] = texts_part[:cut]
         doc_to_fb2.text_boxes(doc)
+
+
+def test_text_boxes_in_the_cells_of_an_old_word_document():
+    """The boxes of a table come after it and before the next paragraph, whose own boxes stay with that paragraph."""
+    import doc_to_fb2
+    text = "Start\rone\x08\x07two\x08\x07\x07After\x08\rEnd\rlast\x08\x07\x07" + "Box1\rBox2\rBox3\rBox4\r"
+    main = text.index("Box1")
+    in_table = [n for n in range(main) if text.index("one") <= n < text.index("After") or n >= text.index("last")]
+    ends = {n for n in in_table if text[n] == "\x07" and text[n - 1] == "\x07"}
+    doc = SimpleNamespace(
+        text=text, lists={}, list_of={}, style_props=lambda istd: ({}, {}, []),
+        paragraph_at=lambda n: ({"table": True, "itap": 1, "ttp": n in ends} if n in in_table else {}, 0),
+        chars_at=lambda n, style: {"spec": text[n] == "\x08"})
+    builder = doc_to_fb2.Builder(doc, None)
+    drawn = [n for n, c in enumerate(text) if c == "\x08"]
+    builder.boxes = {at: [(main + 5 * k, main + 5 * k + 5)] for k, at in enumerate(drawn)}
+    builder.read_range(0, main, builder.blocks, main=True)
+    builder.end_table()
+    assert ["".join(el.itertext()) for _, el in builder.blocks] == [
+        "Start", "onetwo", "Box1", "Box2", "After", "Box3", "End", "last", "Box4"]
 
 
 @pytest.mark.parametrize("kind", ["alphabetical-index", "user-index", "bibliography"])

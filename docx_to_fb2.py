@@ -21,6 +21,7 @@ import fb2_changes
 import fb2_math
 import office_math
 import symbol_fonts
+from fb2_lang import book_language
 from zip_limits import (
     MAX_ELEMENTS, OFFICE_MARKS, TooManyElements, ZipTooLarge, check_elements, check_ratio, check_zip, is_number, open_zip,
     too_many)
@@ -1494,7 +1495,7 @@ class Book:
         if cyrillic > latin and lang not in ("ru", "uk", "be", "bg", "sr", "mk", "kk"):
             lang = "ru"  # the text is Cyrillic, whatever Word's default language says
         if not re.fullmatch(r"[a-z]{2,3}", lang):
-            lang = "ru" if cyrillic > latin else "en"
+            lang = "ru" if cyrillic > latin else book_language(sample)
         return lang
 
     def sections(self, body, items):
@@ -1540,8 +1541,10 @@ class Book:
             if kind == "empty":
                 etree.SubElement(sec, fb("empty-line"))
             elif kind == "image":
-                for bid in item[1]:
+                for n, bid in enumerate(item[1]):
                     put_picture(sec, bid)
+                    if n == 0 and len(item) > 2 and item[2]:
+                        sec[-1].set("id", item[2][0])
             elif kind == "poem" and len(item) > 2 and item[2]:  # a poem in a quote or an epigraph
                 last = last_block(sec)
                 if last is not None and local(last.tag) in ("cite", "epigraph") and last.find(fb("text-author")) is None:

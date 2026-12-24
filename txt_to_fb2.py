@@ -39,10 +39,11 @@ MAX_HEADING = 100
 
 
 class Line:
-    __slots__ = ("text", "indent", "blank_before", "blank_after")
+    __slots__ = ("text", "indent", "blank_before", "blank_after", "marked")
 
-    def __init__(self, text, indent):
+    def __init__(self, text, indent, marked=False):
         self.text = text
+        self.marked = marked  # the file itself marks the line as a heading
         self.indent = indent
         self.blank_before = 0
         self.blank_after = 0
@@ -63,7 +64,11 @@ def read_lines(text, budget=None):
         if not raw.strip():
             blanks += 1
             continue
-        line = Line(raw.strip(), len(raw) - len(raw.lstrip()))
+        marked = raw.strip()[0] == "\x14" and raw[-1] == "\x15"  # some libraries mark their headings so
+        raw = raw.replace("\x14", "").replace("\x15", "").rstrip()
+        if not raw:
+            continue
+        line = Line(raw.strip(), len(raw) - len(raw.lstrip()), marked)
         line.blank_before = blanks if lines else 9
         if lines:
             lines[-1].blank_after = blanks
@@ -74,6 +79,13 @@ def read_lines(text, budget=None):
     if lines:
         lines[-1].blank_after = 9
     return lines
+
+
+def is_verse(lines):
+    """True if nearly every line begins with a capital letter, also those that go on with a sentence. A line that is
+    set in after one without room for the next word is the rest of it."""
+    after = [line.text.lstrip("\"'«„“”‘’([-–— .…") for before, line in zip(lines, lines[1:]) if before.blank_after == 0]
+    return len(after) >= 5 and sum(1 for text in after if text[:1].isupper() and not text.isupper()) > 0.7 * len(after)
 
 
 def layout(lines):
@@ -88,6 +100,8 @@ def layout(lines):
     together = sum(1 for line in lines if line.blank_before == 0)
     if together < 0.3 * len(lines) or width < 45:
         return "line"  # short lines, each set apart: dialogue, verse or one paragraph per line
+    if is_verse(lines):
+        return "line"
     # Lines broken at a fixed width: the lines inside a paragraph are nearly as long as the widest.
     inner = [line for n, line in enumerate(lines[:-1]) if line.blank_after == 0 and
              lines[n + 1].indent < 2 and not heading_kind(line, 0)]
@@ -111,7 +125,7 @@ def heading_kind(line, lines_count):
         return 1
     if HEADING_2.match(text) and not text.endswith((",", ";")):
         return 2
-    if HEADING_ALONE.match(text) and len(text) <= 40:
+    if line.marked or HEADING_ALONE.match(text) and len(text) <= 40:
         return 2
     if ROMAN_OR_NUMBER.match(text) and (line.blank_before or line.blank_after):
         return 2
@@ -129,7 +143,7 @@ class TextBook:
         """The title and authors at the start: up to three short lines before a gap of empty lines."""
         head = []
         for line in self.lines[:4]:
-            if len(line.text) > 80 or heading_kind(line, 0) is not None and heading_kind(line, 0) != 0:
+            if len(line.text) > 80 or heading_kind(line, 0) and (head or not line.marked):
                 break
             head.append(line)
             if line.blank_after:
@@ -141,7 +155,7 @@ class TextBook:
             return 0
         if len(texts) == 1:
             following = self.lines[1] if len(self.lines) > 1 else None
-            if head[0].blank_after < 2 and not texts[0].lower() == self.stem.lower() and not (
+            if head[0].blank_after < 2 and not head[0].marked and not texts[0].lower() == self.stem.lower() and not (
                     following is not None and heading_kind(following, 0)):
                 return 0
             self.info["title"] = texts[0]
@@ -217,6 +231,9 @@ class TextBook:
         style = layout(self.lines[start:])
         lengths = sorted(len(line.text) for line in self.lines[start:]) or [70]
         width = lengths[int(len(lengths) * 0.9)]
+        verse = style == "line" and is_verse(self.lines[start:])
+        reach = sorted(line.indent + len(line.text) for line in self.lines[start:]) or [70]
+        reach = reach[int(len(reach) * 0.98)]
         own = self.own_headings()
         kinds = [heading_kind(line, len(self.lines)) for line in self.lines]
         has_parts = any(k == 1 for k in kinds[start:])
@@ -227,6 +244,7 @@ class TextBook:
         items = []  # the text of "p" and "quote" as a list of pieces until the end
         current = None
         quote_indent = 4 if style == "line" else 99
+        first_indent = 0  # of the line of verse being written
         i = start
         while i < len(self.lines):
             fb2_cancel.check()
@@ -268,6 +286,19 @@ class TextBook:
             if style == "indent" and not starts and current is not None and current[0] != "quote":
                 if len(self.lines[i - 1].text) < 0.6 * width:  # a short line ends its paragraph
                     starts = True
+            if verse and current is not None and line.blank_before == 0 and line.indent >= 2:
+                before = self.lines[i - 1]
+                if line.indent > first_indent + 1 and (line.text[:1].islower() and len(before.text) > 0.6 * reach or
+                        before.indent + len(before.text) + 1 + len(line.text.split()[0]) > 0.9 * reach):
+                    current[1].append(" " + line.text)  # the rest of a long line of verse
+                    i += 1
+                    continue
+            if verse and line.blank_before == 0 and current is not None and current[0] == "p":
+                items.append(("p", [line.text]))  # a line of verse that is set in is no quote
+                current, first_indent = items[-1], line.indent
+                i += 1
+                continue
+            first_indent = line.indent
             if style == "line" and line.indent >= quote_indent:
                 if current is not None and current[0] == "quote" and line.blank_before == 0:
                     current[1].append("\n" + line.text)
@@ -356,7 +387,7 @@ class TextBook:
 
 def txt_book(src, version="", labels=None, data=None):
     """(FB2 root, warnings) for the plain text file src."""
-    text, codec, notes = decode_text(read_document(src, data), fb2_encoding.chosen())
+    text, codec, notes = decode_text(read_document(src, data), fb2_encoding.chosen(), marks=True)
     if not text.strip():
         raise DocumentError(f"{src} has no text to convert.")
     book = TextBook(text, Path(src).stem, src)

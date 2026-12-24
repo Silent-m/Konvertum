@@ -191,14 +191,17 @@ def test_the_messages_have_russian_versions(monkeypatch):
     from pdf_to_fb2 import PdfReader
     reader = object.__new__(PdfReader)
     reader.__dict__.update(damaged=True, dropped=1, locked=True, contents=4, unread=[1, 2], unknown=0, scans=2, hidden=1, table_pictures=3,
-                           formula_pictures=5, sideways=9, notes_messages=[7], unknown_signs=4, crowded=[3], many_links=[5, 5])
+                           formula_pictures=5, sideways=9, notes_messages=[7], unknown_signs=4, crowded=[3], many_links=[5, 5],
+                           marked=0, marked_breaks=False)
     messages = reader.warnings()
     reader.unread, reader.unknown = [], 20
     messages += [w for w in reader.warnings() if "\ufffd" in w]
     reader.unknown = 0
     messages += [w for w in reader.warnings() if "\ufffd" in w]
+    reader.marked = 1
+    messages += [w for w in reader.warnings() if "these marks were used" in w]
     messages.append("The memory that reading this PDF file may use could not be limited on this computer.")
-    assert len(messages) == 17
+    assert len(messages) == 18
     monkeypatch.setattr(fb2_i18n, "language", "ru")
     name = "C:\\books\\a.pdf "
     messages += [name + end for end in (
@@ -308,11 +311,26 @@ def test_note_and_page_number_of_a_single_page(tmp_path):
 def test_the_reader_watches_its_own_memory(tmp_path):
     assert pdf_process.used_memory() > 1_000_000
     code = ("import sys; sys.path.insert(0, sys.argv[1]); import pdf_process; pdf_process.MEMORY_LIMIT = 1000; "
-            "pdf_process.watch_memory(sys.argv[2], 'big.pdf'); print('went on')")
+            "import threading; pdf_process.watch_memory(sys.argv[2], 'big.pdf', threading.Event()); print('went on')")
     done = subprocess.run([sys.executable, "-c", code, str(Path(pdf_process.__file__).parent), str(tmp_path)],
                           capture_output=True, text=True, timeout=60)
     assert done.returncode == 1 and "went on" not in done.stdout
     assert "big.pdf needs too much memory" in json.loads((tmp_path / "result.json").read_text(encoding="utf-8"))["error"]
+
+
+@pytest.mark.parametrize("limited", [False, True])
+def test_a_watch_that_fails_later_is_reported_and_goes_on(tmp_path, limited):
+    (tmp_path / "job.json").write_text(json.dumps({"name": "a.pdf", "parent": os.getpid()}), encoding="utf-8")
+    code = ("import sys, time; sys.path.insert(0, sys.argv[1]); import pdf_process as p; seen = []\n"
+            "def used():\n    seen.append(1)\n    return None if len(seen) == 2 else 1\n"
+            "def read(*_):\n    time.sleep(1.5)\n    return {'warnings': []}\n"
+            f"p.used_memory, p.read, p.limit_memory = used, read, lambda: {limited}\n"
+            "p.work(sys.argv[2]); print(len(seen))")
+    done = subprocess.run([sys.executable, "-c", code, str(Path(pdf_process.__file__).parent), str(tmp_path)],
+                          capture_output=True, text=True, timeout=60)
+    assert int(done.stdout) > 3, done.stderr
+    warnings = json.loads((tmp_path / "result.json").read_text(encoding="utf-8"))["warnings"]
+    assert len(warnings) == (0 if limited else 1) and all("could not be limited" in w for w in warnings)
 
 
 def alive(number):

@@ -120,7 +120,7 @@ def test_rtf_with_libreoffice_chosen_but_missing(tmp_path, monkeypatch):
         m.convert_file(src, tmp_path / "book.rtf", options=m.Options(rtf_maker="libreoffice"))
     monkeypatch.setattr(fb2_i18n, "language", "ru")
     assert fb2_i18n.message(str(error.value)).endswith(
-        "Или пусть эта программа сама создаст файл RTF: --rtf-maker builtin (в окне: «Настройки»).")
+        "Кроме того, эта программа может создать файл RTF сама: --rtf-maker builtin (в окне: «Настройки»).")
 
 
 @pytest.mark.skipif(shutil.which("soffice") is None, reason="LibreOffice is not installed")

@@ -19,10 +19,13 @@ from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
 from pathlib import Path
 from statistics import median
+from typing import NamedTuple
 
 from lxml import etree
+from PIL import ImageChops, ImageStat
 
 import fb2_cancel
+import pdf_marks
 from html_to_fb2 import EPUB_NS, DocumentError, Pictures
 from sign_shapes import closest
 from symbol_fonts import sign
@@ -58,6 +61,7 @@ TEX_FONTS = {
 }
 LATER_CODES = {27: "ff", 28: "fi", 29: "fl", 30: "ffi", 31: "ffl"}  # and of the newer ones
 JOINED = {"ff": "ﬀ", "fi": "ﬁ", "fl": "ﬂ", "ffi": "ﬃ", "ffl": "ﬄ"}
+HIDDEN = -2  # stands for the code of a letter that the file calls a space
 PAIR = -1  # stands for the code of a joined pair of letters of which only the first is known
 DRAWN_CODES = {127: "-", 0x2104: "]"}  # signs of fonts without a name
 FALSE_SIGNS = {"¼": "=", "½": "[", "þ": "+", "ð": "(", "Þ": ")"}
@@ -70,6 +74,11 @@ SYMBOL_FONT = re.compile(r"(?:^|_)(symbol|wingdings|webdings|zapfdingbats)", re.
 END = tuple(".!?:;…»”\"")
 LABEL = re.compile(r"^(?:\[\d{1,3}\]|\(?\d{1,3}[.)]|\(?[a-zа-я][.)]|[•·▪◦●○■□➢✓–])$", re.I)
 NOTE_START = re.compile(r"^[\[(]?(\d{1,3}|[*∗†‡§¶]{1,3})[\])]?[.]?")
+SMALL_DIGITS = "⁰¹²³⁴⁵⁶⁷⁸⁹"  # letters of their own, with which some files print the marks of their notes
+LETTER_GROUPS = re.compile(f"[{SMALL_DIGITS}]+|[^\\W_{SMALL_DIGITS}]+|.", re.S)
+# Page numbers, also those whose signs have no meaning in the file or look like the letters l and o.
+PAGE_DIGITS = re.compile(r"\d+(?!\d*\ufffd)|(?<![^\W\d_])[lo\d]*\ufffd[lo\d\ufffd]*|\ufffd+")
+BARE_MARK = re.compile(r"^[\[({]?(?:\d{1,4}|[*†‡]{1,3}|[a-z])[\])}]?$", re.I)
 EQUATION_NUMBER = re.compile(r"^\(\d{1,3}(?:\.\d{1,3})*[a-z]?['′]?\)[.,]?$")
 PREFIX = re.compile(r"^(светло|темно|тёмно|бледно|ярко|северо|юго|вице|экс|штабс|обер|унтер|кое)$")
 KEEP_HYPHEN = re.compile(r"(?:^(?:кое|по|во|в|из|non|self|multi|semi|demi|celui|celle|ceux|quelques?|peut|au|là|ci)$)", re.I)
@@ -95,6 +104,16 @@ CLOSED = re.compile(r"^(highlight|workflow|workshop|workplace|workload|network|f
 ENDINGS = re.compile(r"^(ment|ments|tion|tions|sion|sions|ness|ally|able|ible|less|ship|ships|hood|ward|wards|wise|ings?|tial|"
                      r"tive|ture|ular|ical|ized|ised|izing|ation|ations|ality|ities|ance|ence|ences|ances)$")  # the ends of words, no words
 TENS = re.compile(r"^(twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)-(one|two|three|four|five|six|seven|eight|nine)$")
+COMPOUND = re.compile(  # words that always have a hyphen, whatever the rest of the book tells; the first part ends at it
+    r"^(?:(?:vingt|trente|quarante|cinquante|soixante|quatre-vingt)-(?:deux|trois|quatre|cinq|six|sept|huit|neuf|dix|onze|douze|treize|"
+    r"quatorze|quinze|seize)|(?:soixante-|quatre-vingt-)?dix-(?:sept|huit|neuf)|quatre-vingts?|"
+    r"après-(?:midi|demain)|avant-(?:hier|garde|propos|derni(?:er|ère)s?|coureurs?)|est-à(?:-dire)?|"
+    r"(?:au|par|ci|là)-(?:dessus|dessous|devant|dedans|dehors|delà|deçà|bas|haut|contre|après|joint)|"
+    r"(?:grands?|arrière-grands?)-(?:mères?|pères?|parents|tantes?|oncles?|chose|peine)|petits?-(?:fils|enfants|neveux?)|petites?-filles?|"
+    r"beaux?-(?:frères?|pères?|fils|parents|arts)|belles?-(?:mères?|sœurs?|filles?|lettres)|"
+    r"vis-à(?:-vis)?|rendez-vous|moi-même|sur-le(?:-champ)?|quelques-(?:uns|unes)|"
+    r"\w+ez-(?:vous|moi|le|la|les|lui|leur|nous|y|en)|\w+s-tu|\w+-t-(?:il|elle|on|ils|elles)|\w+-[dl]['’]\w+.*|"
+    r"из-(?:за|под))$")
 CAPTION = re.compile(r"^(?:fig\.|figure|table|scheme|chart|рис\.|рисунок|таблица|табл\.|tableau|abb\.|abbildung|tabelle)\s*\S{0,3}\d", re.I)
 LEADERS = re.compile(r"(?:\.\s?){4,}\s*(?:\d+|\b[ivxlc]+)\s*$|(?:\.\s?){8,}$")  # . . . . . 12, as in a printed table of contents
 CONTENTS = re.compile(r"^(contents|table of contents|содержание|оглавление|table des matières|sommaire|inhaltsverzeichnis|inhalt)$", re.I)
@@ -105,15 +124,26 @@ FIGURES = re.compile(r"^[(\[<>≤≥~∼±+−–-]*\s?\d|^(?:[-–—−]+|n/?a
 
 
 class Word:
-    __slots__ = ("text", "x0", "x1", "y", "size", "bold", "italic", "math", "space", "link", "raised", "picture", "box")
+    __slots__ = ("text", "x0", "x1", "y", "size", "bold", "italic", "math", "space", "link", "raised", "picture", "box", "edges", "tag")
 
     def __init__(self, text, x0, x1, y, size, bold, italic, math, space):
         self.text, self.x0, self.x1, self.y, self.size = text, x0, x1, y, size
         self.bold, self.italic, self.math, self.space = bold, italic, math, space
-        self.link = None
+        self.link = None  # an address, a Goal, or [(first letter, end, address or Goal)] if only a part of the word is a link
+        self.edges = None  # the places of the letters, until the links of the page are read
         self.raised = ""
+        self.tag = None  # the heading, paragraph or cell to which the file itself counts the word
         self.box = None  # the whole place of that picture on the page
         self.picture = None  # a sign or formula inside a line that is kept as a picture
+
+
+class Goal(NamedTuple):
+    """The place in the file that a link leads to, and the text of the link; x and y are None where the file does
+    not tell them."""
+    page: int
+    x: float | None
+    y: float | None
+    label: str = ""
 
 
 class Line:
@@ -180,8 +210,21 @@ DOTS = re.compile(r"(?<![.\s])\s?\.\s\.\s\.(?!\s?\.)")  # an ellipsis set as thr
 
 ACCENTS = {"´": "\u0301", "`": "\u0300", "¨": "\u0308", "ˆ": "\u0302", "˜": "\u0303", "¸": "\u0327", "˘": "\u0306", "ˇ": "\u030c",
            "˚": "\u030a", "˝": "\u030b", "¯": "\u0304", "˙": "\u0307"}
-MARKS = ACCENTS | {"\ufffd": "\u0338", "\u20d7": "\u20d7", "\u0338": "\u0338", "\u0302": "\u0302", "\u0304": "\u0304", "\u0303": "\u0303", "\u0307": "\u0307"}
+# Figures of the old style and small capitals have numbers of their own in many fonts (from Adobe's list of the names of signs).
+OWN_FORMS = {code: chr(code - 0xF700) for code in (0xF721, 0xF724, 0xF726, *range(0xF730, 0xF73A), 0xF73F, 0xF760, *range(0xF761, 0xF77B),
+                                                  0xF7A1, 0xF7A2, 0xF7A8, 0xF7AF, 0xF7B4, 0xF7B8, 0xF7BF, *range(0xF7E0, 0xF7F7),
+                                                  *range(0xF7F8, 0xF800))} | {0xF6F9: "ł", 0xF6FA: "œ", 0xF6FD: "š", 0xF6FF: "ž"}
+# Joined letters of the fonts Junicode, and the letters that a Polish edition of it gives under the number of their place in the font.
+JUNICODE = {0xEECA: "fr", 0xEECB: "ft", 0xEECC: "fü", 0xEECD: "fy", 0xEECE: "fft", 0xEED0: "fty", 0xF1BC: "fö"}
+JUNICODE_PLACES = {0xC17: "j"} | {0xC1A + n: letter for n, letter in enumerate("ąćęłńśźż")}
+PAIRS = {code: unicodedata.normalize("NFKC", chr(code)) for code in (*range(0x1C7, 0x1CD), *range(0x1F1, 0x1F4))}  # nj, lj and dz as one sign
+# The numbers of the accents in the newer and in the older TeX fonts.
+HIGH_CODES = dict(enumerate("`´ˆ˜¨˝˚ˇ˘¯˙")) | {16: "“", 17: "”", 18: "`", 19: "´", 20: "ˇ", 21: "˘", 22: "¯", 23: "˚", 94: "ˆ", 95: "˙",
+                                               125: "˝", 126: "˜", 127: "¨"}
+ALONE = {"˜": "~", "ˆ": "^", "˚": "°"}
+MARKS = ACCENTS | {"\ufffd": "\u0338", "\u20d7": "\u20d7", "\u0301": "\u0301", "\u0308": "\u0308", "\u0338": "\u0338", "\u0302": "\u0302", "\u0304": "\u0304", "\u0303": "\u0303", "\u0307": "\u0307"}
 ACCENT = re.compile("([" + "".join(ACCENTS) + r"])([^\W\d_])")
+SLAVONIC = re.compile("([\u0300\u0301])(\u0486)")  # the breathing of Church Slavonic is written before the accent
 
 
 def accents(text):
@@ -196,11 +239,58 @@ def accents(text):
     return ACCENT.sub(one, text)
 
 
+def western(run, n):
+    """The letter of a German or Danish word inside a Russian text, as in "Straße" and "smørrebrød", or "" if it is Russian."""
+    char, x0, x1 = run[n][:3]
+    near = 0.4 * (x1 - x0)  # and not across a space
+    before = run[n - 1][0] if n and x0 - run[n - 1][2] < near else ""
+    after = run[n + 1][0] if n + 1 < len(run) and run[n + 1][1] - x1 < near else ""
+    if char < "\xc0" or not (before.isascii() and before.islower()) or not (
+            after.isascii() and after.islower() or char == "\xff" and not after.isalpha()):
+        return ""
+    return {"\xff": "ß", "\xf7": "œ", "\xd7": "Œ"}.get(char, char)  # where the TeX fonts have them
+
+
 def gap_between(a, b):
     """True if there is a space between two neighbouring words of a line."""
     if a.space is True:
         return True
     return b.x0 - a.x1 > (a.space or 0.16) * min(max(a.size, b.size), 1.4 * min(a.size, b.size))
+
+
+def link_part(w, x0, x1):
+    """The part of the word w between x0 and x1, as (first letter, end): whole groups of letters or digits, and
+    single signs."""
+    if not w.edges or len(w.edges) != len(w.text):
+        return (0, len(w.text)) if x0 - 1 <= (w.x0 + w.x1) / 2 <= x1 + 1 else (0, 0)
+    inside = [m.span() for m in LETTER_GROUPS.finditer(w.text)
+              if x0 - 0.5 <= w.x0 + (w.edges[m.start()] + w.edges[m.end() - 1]) / 2 <= x1 + 0.5]
+    return (inside[0][0], inside[-1][1]) if inside else (0, 0)
+
+
+def link_words(w, first, last, target):
+    """Make the letters of the word w from first to last a link to target."""
+    if first == 0 and last == len(w.text):
+        w.link = target
+        return
+    parts = [p for p in w.link if p[1] <= first or p[0] >= last] if isinstance(w.link, list) else []
+    if len(parts) < 100:
+        w.link = sorted([*parts, (first, last, target)], key=lambda p: p[0])
+
+
+def answers(item, name):
+    """True if a line begins with the name that a link has, or is the caption with that number."""
+    if not name or not isinstance(item, Line):
+        return False
+    return bool(re.match(r"\W*(?:[^\W\d_]+\.?\s*)?" + re.escape(name) + r"(?![^\W_])", item.text, re.I)) or \
+        plain(item.text).startswith(plain(name)) and not name[-1].isdigit()
+
+
+def reach(item):
+    """How far a line, or the column it stands in, a table or a picture reaches to the left and to the right."""
+    if isinstance(item, Area) or item.right <= item.left:
+        return item.x0, item.x1
+    return min(item.x0, item.left), max(item.x1, item.right)
 
 
 def union(a, b):
@@ -365,11 +455,15 @@ class PdfReader:
         self.skew = None  # the slant of a whole page that is being read again, in degrees
         self.slants = Counter()
         self.starts = set()  # the first lines of blocks that stand side by side
+        self.known_page, self.known = None, {}  # the letters of the page looked at last, see same_shape
         self.checks = 0  # pages drawn to look at the shapes of letters
         self.pages = []  # for each page: (width, height, items)
         self.letters = 0
         self.unknown = 0  # letters without a known meaning
         self.unknown_signs = 0  # signs without a known meaning that the result shows
+        self.goals = {}  # Goal -> the line, table or picture at that place, once find_goals has looked
+        self.small_marks = False  # the marks of notes are printed with letters such as ²
+        self.tried = 0  # words looked at for links
         self.crowded, self.many_links = [], []  # pages with more drawn parts or links than are read
         self.sideways = 0
         self.scans = 0  # pages that are only a picture
@@ -378,6 +472,10 @@ class PdfReader:
         self.table_pictures = self.formula_pictures = 0
         self.notes_messages = []
         self.gutters = Counter()
+        self.own_marks = pdf_marks.Marks(raw)
+        self.tags = {}  # address of a piece of text on the page -> its Block
+        self.marked_breaks = self.marked_pages = False  # whether the marks of the file tell its paragraphs, also over pages
+        self.marked = 0  # headings, tables and pages put right by the marks
 
     # ---------- reading a page ----------
     def window(self, obj):
@@ -444,6 +542,7 @@ class PdfReader:
         matrix = raw.FS_MATRIX()
         objects, drawn_fonts, heights = {}, {}, defaultdict(float)
         runs, run = [], []
+        tags = {}  # id of a run -> its Block
         last = None
         skip = -1
         seen = {}
@@ -480,10 +579,11 @@ class PdfReader:
                     font.drawn = True
                 elif 0.12 < abs(matrix.c) < 0.6 * abs(matrix.d) and abs(matrix.b) < 0.01 * abs(matrix.a) and not font.italic:
                     font = self.slanted(font)  # upright letters pushed over
-                known = (font, abs(size), round(exact / 90) * 90 % 360, hidden, bool(obj) and self.cut_off(obj), slant)
+                known = (font, abs(size), round(exact / 90) * 90 % 360, hidden, bool(obj) and self.cut_off(obj), slant,
+                         self.tags.get(key) if self.tags else None)
                 if key:
                     objects[key] = known
-            font, size, sideways, hidden, cut, slant = known
+            font, size, sideways, hidden, cut, slant, tag = known
             code = unicode_of(textpage, n)
             if cut:
                 self.seen_objects.add(key)
@@ -512,6 +612,8 @@ class PdfReader:
             x0, x1 = min(box.left, box.right), max(box.left, box.right)
             if turn:
                 x, y, x0, x1 = self.turned(turn, x, y, box)
+            elif x0 < x < x0 + 0.3 * abs(size) and x < x1:
+                x0 = x  # the tail of j and of a slanted f reaches under the letter before, also over a space
             if slant:  # a line that leans is laid flat: a whole leaning page around its middle, a single label where it begins
                 slants[slant] += code > 32
                 whole = self.skew is not None and abs(slant - self.skew) < 1.5
@@ -525,6 +627,13 @@ class PdfReader:
                 char = "-"
             elif code in LIGATURES:
                 char = LIGATURES[code]
+            elif code in OWN_FORMS and not font.symbol and not font.math:
+                char = OWN_FORMS[code]
+            elif code in PAIRS:
+                char = PAIRS[code]
+            elif font.junicode and (code in JUNICODE or code in JUNICODE_PLACES and raw.FPDFText_HasUnicodeMapError(textpage, n) == 1):
+                char = JUNICODE.get(code) or JUNICODE_PLACES[code]
+                code = ord(char) if len(char) == 1 else code  # not the f of "fr", which is as wide as both letters
             elif font.symbol and 0xF000 <= code <= 0xF0FF:
                 char = sign(re.sub(r"(MT|-Regular|,.*)$", "", font.name), code) or chr(code)
             elif font.symbol and 32 < code < 256 and DINGBATS.search(font.name):
@@ -550,6 +659,11 @@ class PdfReader:
                 char = "\ufffd"
             elif code == 0xA4:
                 doubt = True  # often the number of the euro sign
+            if code == 32 and not odd and not slant and not font.tex and size > 2 and charbox(textpage, n, left, right, low, high) and \
+                    right.value - left.value > 0.05 * size and high.value - low.value > 0.05 * size and \
+                    not (n and raw.FPDFText_GetCharOrigin(textpage, n - 1, left, low) and
+                         abs(left.value - ox.value) < 0.01 and abs(low.value - oy.value) < 0.01):  # one sign for "à "
+                doubt, char, code = True, "\ufffd", HIDDEN  # a letter that the file calls a space
             if italic_sign:
                 font = self.slanted(font)
             if hidden:
@@ -567,15 +681,17 @@ class PdfReader:
                 heights[id(font)] = max(heights[id(font)], abs(box.top - box.bottom))
                 size = 9
             if last is None or abs(y - last[1]) > 0.08 * size or abs(size - last[2]) > 0.3 or font is not last[3] or \
-                    not -0.6 * size < x0 - last[0] < 3 * size:
+                    tag is not last[4] or not -0.6 * size < x0 - last[0] < 3 * size:
                 run = []
                 runs.append((run, font, size))
+                if tag:
+                    tags[id(run)] = tag
             if doubt:
                 doubts.append((run, len(run), n, font, code, key))
             if wide and wide[-1][4] == n:
                 wide[-1] = (*wide[-1][:3], run, *wide[-1][4:], len(run))
             run.append((char, x0, x1, y))
-            last = (x1, y, size, font)
+            last = (x1, y, size, font, tag)
         runs = [(run, font, heights[id(font)] / 0.93 if heights.get(id(font)) else size) for run, font, size in runs]
         for width, x, x1, run, n, font, code, key, at in (found for found in wide if len(found) == 9):
             # A joined pair such as "fi" or "Th" for which the file tells only the first letter.
@@ -594,16 +710,21 @@ class PdfReader:
                 sum(1 for c in letters if "\xc0" <= c[0] <= "\xff") > 0.6 * len(letters):
             # Russian letters under the numbers of Windows-1251, which the file does not tell.
             for run, _, _ in runs:
-                run[:] = [(c[0].encode("latin-1").decode("cp1251", "replace"), *c[1:]) if "\xa0" <= c[0] <= "\xff" else c
-                          for c in run]
+                run[:] = [(western(run, n) or c[0].encode("latin-1").decode("cp1251", "replace"), *c[1:])
+                          if "\xa0" <= c[0] <= "\xff" else c for n, c in enumerate(run)]
             bad = sum(1 for run, _, _ in runs for c in run if c[0] == "\ufffd")
         self.unknown += bad
         self.page_bad = bad
         self.page_letters = sum(1 for run, _, _ in runs for c in run if c[0].strip())
         self.join_marks(runs)
+        self.cut_tails(runs)
         words = []
         for run, font, size in runs:
-            words += self.split_run(run, font, size)
+            made = self.split_run(run, font, size)
+            if id(run) in tags:
+                for w in made:
+                    w.tag = tags[id(run)]
+            words += made
         for x0, y, box in self.tall:
             for w in words:
                 if w.x0 - 0.1 <= x0 <= w.x1 and abs(w.y - y) < 0.1:
@@ -634,7 +755,7 @@ class PdfReader:
                                 sign.isalpha() if mark in ACCENTS or MARKS[mark] != "\u0338" else sign in "=∈∋≡<>≤≥⊂⊃⊆⊇∼≈≅∃|∥→←↔⇒"):
                             continue
                         far = abs(a + b - x0 - x1) / 2
-                        if b - a > 1.2 * large or b - a > 1.7 * (x1 - x0) and any(
+                        if b - a > 1.2 * large or sign not in "ıȷ" and b - a > 1.7 * (x1 - x0) and any(
                                 abs(q[3] - level) < 0.5 and a - 0.5 < (q[1] + q[2]) / 2 < b + 0.5 for q in (*other[max(0, k - 1):k], *other[k + 1:k + 2])):
                             continue  # over several letters
                         if MARKS[mark] == "\u0338":  # the stroke has no width of its own
@@ -671,7 +792,7 @@ class PdfReader:
             box = a.value - corner[0], c.value - corner[1], b.value - corner[0], d.value - corner[1]
             level = y.value - corner[1]
             key = (code, number, n) if code == PAIR else code  # "fi" and "fl" can be equally wide
-            if code == 0xFFFD or 0 <= code < 32:  # several signs can share such a number
+            if code in (0xFFFD, HIDDEN) or 0 <= code < 32:  # several signs can share such a number
                 key = code, round((box[2] - box[0]) / size * 12), round((box[3] - box[1]) / size * 12), round((box[1] - level) / size * 12)
             if key not in font.shapes and len(font.shapes) < (400 if code != PAIR else 5000):
                 if picture is None and self.checks < 200 and self.width * self.height < 2e6:
@@ -685,7 +806,9 @@ class PdfReader:
                 font.shapes[key] = likely
             found.append(key)
         unknown = 0
-        for (run, at, _, font, code, obj), key in zip(doubts, found):
+        maths = {}
+        hidden = defaultdict(list)  # the letters called spaces, for each piece of text on the page
+        for (run, at, n, font, code, obj), key in zip(doubts, found):
             char = run[at][0]
             likely = font.shapes.get(key) if key is not None else None
             if code == PAIR:
@@ -697,6 +820,8 @@ class PdfReader:
                     run[at] = ("€", *run[at][1:])
             elif char == "\ufffd":
                 char = sure(likely)
+                if not char and font.name and picture is not None and key is not None:
+                    char = self.same_shape(textpage, n, font, picture, scale, corner, height)
                 if not font.name and code in (*TEX_CODES, 27):
                     told = {sign: far for far, sign in likely or []}
                     if code == 13 and told.get("c", 9) < min(0.35, told.get("ﬂ", 9)):
@@ -705,11 +830,20 @@ class PdfReader:
                     if pair and char not in pair:  # joined letters look much alike
                         near = [(told[JOINED[s]], s) for s in pair if JOINED.get(s) in told]
                         char = min(near)[1] if near and min(near)[0] < 0.35 else char or pair[-1]
+                if not font.name and code in HIGH_CODES and key is not None:
+                    char = self.high_sign(textpage, n, run, at, code, sizes[id(run)]) or char
+                if not font.name and code == 25 and char in ("l", "i", "I", "ı") and self.is_low(textpage, n, sizes[id(run)]):
+                    char = "ı"  # an accent stands over it
                 if char == "x" and font.math and likely[0][0] + 0.05 > next((far for far, s in likely if s == "×"), 9):
                     char = "×"
-                if char:
+                if char and code == HIDDEN:
+                    hidden[obj].append((run, at, char))
+                elif char:
                     self.seen_objects.add(obj)
                     run[at] = (char, *run[at][1:])
+                elif code == HIDDEN:
+                    maths[obj] = font.math
+                    hidden[obj].append((run, at, " "))
                 elif not font.math:
                     unknown += 1
             elif code >= 192 and code < 256 and not font.name:
@@ -726,7 +860,66 @@ class PdfReader:
                     run[at] = (FALSE_SIGNS[char], *run[at][1:])
             elif not font.name and not self.believable():
                 unknown += 1
+        for obj, letters in hidden.items():
+            whole = obj in self.seen_objects or all(char != " " for _, _, char in letters)
+            if whole:
+                self.seen_objects.add(obj)
+            for run, at, char in letters:  # a formula read only in part is better kept as a picture
+                if whole and char == " " and not maths[obj]:
+                    char, unknown = "\ufffd", unknown + 1
+                run[at] = (char if whole else " ", *run[at][1:])
         return unknown
+
+    def same_shape(self, textpage, n, font, picture, scale, corner, height):
+        """The letter that looks exactly like letter n and is printed on the same page in a font of the same name, or None."""
+        raw = self.raw
+        a, b, c, d, x, y = (ctypes.c_double() for _ in range(6))
+
+        def place(k):
+            """(size, box around the place of the letter) in the unit of the page."""
+            if not raw.FPDFText_GetCharBox(textpage, k, a, b, c, d) or not raw.FPDFText_GetCharOrigin(textpage, k, x, y):
+                return None
+            return raw.FPDFText_GetFontSize(textpage, k), a.value - x.value, c.value - y.value, b.value - x.value, d.value - y.value
+
+        def cut():
+            left, top = (a.value - corner[0]) * scale, (height - d.value + corner[1]) * scale
+            return picture.crop((round(left) - 1, round(top) - 1, round(left + (b.value - a.value) * scale) + 1,
+                                 round(top + (d.value - c.value) * scale) + 1))
+        if self.known_page != self.page_number:
+            self.known_page, self.known = self.page_number, defaultdict(dict)
+            for k in range(min(raw.FPDFText_CountChars(textpage), 20_000)):
+                code = raw.FPDFText_GetUnicode(textpage, k)
+                if 32 < code < 0x2000 and raw.FPDFText_HasUnicodeMapError(textpage, k) != 1 and (found := place(k)):
+                    self.known[self.font(textpage, k).name].setdefault((chr(code), tuple(round(v, 1) for v in found)), cut())
+        own = place(n)
+        if not own:
+            return None
+        shape, best = cut(), {}
+        for (char, there), other in self.known[font.name].items():
+            if all(abs(p - q) < 0.02 * own[0] + 0.06 for p, q in zip(own, there)):
+                same = other.resize(shape.size) if other.size != shape.size else other
+                far = ImageStat.Stat(ImageChops.difference(shape, same)).mean[0] / 255
+                best[char] = min(far, best.get(char, 9))
+        order = sorted(best, key=best.get)
+        return order[0] if order and best[order[0]] < 0.09 and (len(order) < 2 or best[order[1]] > 1.4 * best[order[0]] + 0.01) else None
+
+    def is_low(self, textpage, n, size):
+        a, b, c, d = (ctypes.c_double() for _ in range(4))
+        return bool(self.raw.FPDFText_GetCharBox(textpage, n, a, b, c, d)) and d.value - c.value < 0.55 * size
+
+    def high_sign(self, textpage, n, run, at, code, size):
+        """An accent or a quotation mark of a TeX font without a name: small and high above the line. Else ""."""
+        raw = self.raw
+        a, b, c, d, x, y = (ctypes.c_double() for _ in range(6))
+        if not raw.FPDFText_GetCharBox(textpage, n, a, b, c, d) or not raw.FPDFText_GetCharOrigin(textpage, n, x, y) or \
+                c.value - y.value < 0.36 * size or not 0 < d.value - c.value < 0.42 * size:
+            return ""
+        char = HIGH_CODES[code]
+        middle = (run[at][1] + run[at][2]) / 2
+        if char in ALONE and len(run) > 1 and not any(
+                k != at and c[0].isalpha() and abs((c[1] + c[2]) / 2 - middle) < 0.33 * size for k, c in enumerate(run[max(0, at - 3):at + 4], max(0, at - 3))):
+            return ALONE[char]
+        return ACCENTS.get(char, char) if char in "´¨¯" else char  # these three could be taken for Russian letters later on
 
     def believable(self):
         """True if the letters of fonts without a name make words: their numbers are then those of the usual letters."""
@@ -761,6 +954,21 @@ class PdfReader:
         return nx, ny, min(p[0] for p in points), max(p[0] for p in points)
 
     @staticmethod
+    def cut_tails(runs):
+        """A slanted f reaches over the space after it: let it end where the next letter of its word usually begins."""
+        for run, font, size in runs:
+            for a, b in zip(run, run[1:]):
+                if a[0] == "f" and font.italic and b[0].isalpha() and b[0] not in "fj":
+                    font.steps[round((b[1] - a[1]) / size, 2)] += 1
+        for run, font, size in runs:
+            step = next(iter(font.steps.most_common(1)), None) if font.italic else None
+            if step and step[1] > 2 and 0.15 < step[0] < 0.45:
+                for n, c in enumerate(run):
+                    double = any(b[0] == "f" and abs(b[1] - c[1]) < 0.42 * size for b in (*run[max(0, n - 1):n], *run[n + 1:n + 2]))
+                    if c[0] == "f" and not double and c[2] - c[1] < 1.2 * font.narrow.get(102, 9) * size:  # "ff" can be one sign
+                        run[n] = (c[0], c[1], min(c[2], c[1] + step[0] * size), *c[3:])
+
+    @staticmethod
     def split_run(run, font, size):
         gaps = [b[1] - a[2] for a, b in zip(run, run[1:]) if a[0].strip() and b[0].strip()]
         spread = 0
@@ -777,6 +985,8 @@ class PdfReader:
             if letters:
                 word = Word(accents("".join(c[0] for c in letters)), letters[0][1], max(c[2] for c in letters), letters[0][3],
                             size, font.bold, font.italic, font.math, space)
+                if len(word.text) == sum(len(c[0]) for c in letters):
+                    word.edges = [(c[1] + c[2]) / 2 - word.x0 for c in letters for _ in c[0]]
                 out.append(word)
                 letters.clear()
             elif out and space is True:
@@ -972,6 +1182,8 @@ class PdfReader:
         # Positions are counted from the corner of the visible part of the page.
         self.page_hidden = 0
         self.seen_objects, self.silent = set(), []
+        pieces, marked_tables = self.own_marks.read(page)
+        self.tags = self.own_marks.objects(page, pieces)
         textpage = page.get_textpage()
         lying = self.sideways
         counted = self.letters, self.unknown
@@ -1002,8 +1214,10 @@ class PdfReader:
         aside = (self.turn - way) % 360 if count > 300 and not self.turned_once else None
         across, down, drawn, images = self.read_objects(page)
         crop = page.get_cropbox()
+        self.frame = self.turn, self.raw_size, 0, 0
         if (abs(crop[0]) > 1 or abs(crop[1]) > 1) and not self.turn:
             dx, dy = crop[0], crop[1]
+            self.frame = self.turn, self.raw_size, dx, dy
             for w in words:
                 w.x0, w.x1, w.y = w.x0 - dx, w.x1 - dx, w.y - dy
 
@@ -1037,6 +1251,7 @@ class PdfReader:
         tables = self.find_tables(page, words, rules, down, images, number)
         tables += self.find_loose_tables(page, words, rules, down, tables, number)
         tables = [t for t in tables if not self.is_diagram(t, drawn)]
+        tables = self.find_marked_tables(marked_tables, words, rules, down, images, tables, number)
         areas = list(tables)
         if self.beside_text:
             words = [w for w in words if any(inside(w, a) for a in areas)]
@@ -1229,11 +1444,12 @@ class PdfReader:
         return found
 
     def finish_page(self, page, textpage, items, rules):
-        self.pages.append(SimplePage(self.width, self.height, items, rules))
+        self.pages.append(SimplePage(self.width, self.height, items, rules, self.frame))
         textpage.close()
         page.close()
 
     def read_links(self, page, words):
+        """Give the words of the page the web addresses and the places in the file that they are links to."""
         raw = self.raw
         pos, link = ctypes.c_int(0), raw.FPDF_LINK()
         rect = raw.FS_RECTF()
@@ -1242,32 +1458,167 @@ class PdfReader:
             if len(found) >= MAX_PAGE_LINKS:
                 self.many_links.append(self.page_number + 1)
                 break
-            action = raw.FPDFLink_GetAction(link)
-            if not action or raw.FPDFAction_GetType(action) != raw.PDFACTION_URI:
+            target = self.link_target(link)
+            if not target or not raw.FPDFLink_GetAnnotRect(link, rect):
                 continue
-            size = raw.FPDFAction_GetURIPath(self.doc, action, None, 0)
-            if not 1 < size < 4000 or not raw.FPDFLink_GetAnnotRect(link, rect):
-                continue
-            buf = ctypes.create_string_buffer(size)
-            raw.FPDFAction_GetURIPath(self.doc, action, buf, size)
-            address = buf.value.decode("utf-8", "replace")
-            if re.match(r"^(https?|ftp|mailto):", address, re.I):
-                found.append((rect.left, min(rect.bottom, rect.top), rect.right, max(rect.bottom, rect.top), address))
-        if not found:
-            return
+            (x0, y0), (x1, y1) = (shown_at(self.frame, *c) for c in ((rect.left, rect.bottom), (rect.right, rect.top)))
+            found.append((min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1), target))
         ordered = sorted(words, key=lambda w: w.y + 0.2 * w.size)  # so that only the words at the height of a link are tried
         levels = [w.y + 0.2 * w.size for w in ordered]
-        tried = 0
-        for x0, y0, x1, y1, address in found:
+        for x0, y0, x1, y1, target in found:
             first, last = bisect_left(levels, y0 - 2), bisect_right(levels, y1 + 1)
-            tried += last - first
-            if tried > 20 * MAX_PAGE_LETTERS:  # links laid over each other without end
+            self.tried += last - first
+            if self.tried > 5_000_000:  # links laid over each other without end
                 self.many_links.append(self.page_number + 1)
                 break
             fb2_cancel.check()
-            for w in ordered[first:last]:
-                if x0 - 1 <= (w.x0 + w.x1) / 2 <= x1 + 1:
-                    w.link = address
+            parts = [(w, *link_part(w, x0, x1)) for w in ordered[first:last] if w.x0 < x1 + 1 and w.x1 > x0 - 1]
+            parts = [part for part in parts if part[1] < part[2]]
+            if isinstance(target, Goal) and parts:
+                target = target._replace(label="".join(w.text[a:b] for w, a, b in sorted(parts, key=lambda n: n[0].x0))[:60])
+                self.goals[target] = None
+            for part in parts:
+                link_words(*part, target)
+        self.part_marks(words)
+        for w in words:
+            w.edges = None
+
+    def part_marks(self, words):
+        """Marks of notes that are printed with letters such as ² and lead somewhere become words of their own."""
+        pattern = re.compile(f"[{SMALL_DIGITS}]+")
+        for w in words:
+            if w.link and w.edges and pattern.search(w.text):
+                self.small_marks = self.small_marks or any(
+                    isinstance(link, Goal) and pattern.fullmatch(w.text[a:b])
+                    for a, b, link in (w.link if isinstance(w.link, list) else [(0, len(w.text), w.link)]))
+        if not self.small_marks:
+            return
+        out = []
+        for w in words:
+            spots = [m.span() for m in pattern.finditer(w.text)]
+            if not spots or not w.edges or len(w.edges) != len(w.text):
+                out.append(w)
+                continue
+            cuts = sorted({0, len(w.text), *(at for spot in spots for at in spot)})
+            for a, b in zip(cuts, cuts[1:]):
+                x0 = w.x0 + (w.edges[a - 1] + w.edges[a]) / 2 if a else w.x0
+                x1 = w.x0 + (w.edges[b - 1] + w.edges[b]) / 2 if b < len(w.text) else w.x1
+                part = Word(w.text[a:b], x0, x1, w.y, w.size, w.bold, w.italic, w.math, w.space if b == len(w.text) else False)
+                links = w.link if isinstance(w.link, list) else [(0, len(w.text), w.link)] if w.link else []
+                links = [(max(f, a) - a, min(t, b) - a, link) for f, t, link in links if f < b and t > a]
+                part.tag = w.tag
+                part.link = links[0][2] if links and links[0][:2] == (0, b - a) else links or None
+                if (a, b) in spots:
+                    part.text = part.text.translate(str.maketrans(SMALL_DIGITS, "0123456789"))
+                    part.raised = "sup"
+                out.append(part)
+        words[:] = out
+
+    def link_target(self, link):
+        """The web address or the Goal of a link, or None."""
+        raw = self.raw
+        action = raw.FPDFLink_GetAction(link)
+        kind = raw.FPDFAction_GetType(action) if action else 0
+        if kind == raw.PDFACTION_URI:
+            size = raw.FPDFAction_GetURIPath(self.doc, action, None, 0)
+            if not 1 < size < 4000:
+                return None
+            buf = ctypes.create_string_buffer(size)
+            raw.FPDFAction_GetURIPath(self.doc, action, buf, size)
+            address = buf.value.decode("utf-8", "replace")
+            return address if re.match(r"^(https?|ftp|mailto):", address, re.I) else None
+        if kind not in (0, raw.PDFACTION_GOTO):
+            return None  # another file or a program
+        return self.goal(raw.FPDFLink_GetDest(self.doc, link) or action and raw.FPDFAction_GetDest(self.doc, action))
+
+    def goal(self, dest):
+        """The Goal of a destination of the file, or None."""
+        raw = self.raw
+        page = raw.FPDFDest_GetDestPageIndex(self.doc, dest) if dest else -1
+        if not 0 <= page < len(self.doc):
+            return None
+        has_x, has_y, zoomed = ctypes.c_int(), ctypes.c_int(), ctypes.c_int()
+        x, y, zoom = ctypes.c_float(), ctypes.c_float(), ctypes.c_float()
+        if raw.FPDFDest_GetLocationInPage(dest, has_x, has_y, zoomed, x, y, zoom):
+            place = x.value if has_x.value else None, y.value if has_y.value else None
+        else:
+            count, values = ctypes.c_ulong(), (ctypes.c_float * 4)()
+            view = raw.FPDFDest_GetView(dest, count, values)
+            place = None, None
+            if view == raw.PDFDEST_VIEW_FITR and count.value == 4:
+                place = values[0], max(values[1], values[3])
+            elif view in (raw.PDFDEST_VIEW_FITH, raw.PDFDEST_VIEW_FITBH) and count.value:
+                place = None, values[0]
+        if any(v is not None and not -1e6 < v < 1e6 for v in place):
+            place = None, None
+        return Goal(page, *place)
+
+    def find_goals(self):
+        """Find the line, table or picture that each link inside the file leads to. entries: the lines that begin like
+        an entry of a list and are named by a link."""
+        steps = 5_000_000  # lines to look at in the whole file, so that links without end do no harm
+        pages = {}
+        for goal in self.goals:
+            fb2_cancel.check()
+            if goal.page not in pages:
+                pages[goal.page] = [(i, i.top, *reach(i)) for i in self.pages[goal.page].items] \
+                    if goal.page < len(self.pages) else []
+            steps -= len(pages[goal.page])
+            self.goals[goal] = None if steps < 0 else self.item_at(goal, pages[goal.page])
+        self.entries = {id(line) for goal, line in self.goals.items() if goal.y is not None and isinstance(line, Line) and
+                        re.match(r"[\[(]?[^\W_](?!\d*[\])][.,;:])", line.text) and not line.text[:1].islower() and
+                        (answers(line, goal.label) or re.search(r"\d{4}", goal.label))}
+
+    def item_at(self, goal, items):
+        """The line, table or picture at a place that a link leads to."""
+        def following():
+            return next((p.items[0] for p in self.pages[goal.page + 1:goal.page + 4] if p.items), None)
+        if not items:
+            return following()
+        page = self.pages[goal.page]
+        x, y = None, page.height
+        if goal.y is not None and (goal.x is not None or not page.frame[0]):
+            x, y = shown_at(page.frame, goal.x or 0, goal.y)
+            x = x if goal.x else None
+        column = items
+        if x is not None:
+            column = [n for n in items if abs(n[2] - x) <= 30] or [n for n in items if n[2] <= x <= n[3]] or \
+                [n for n in items if n[2] - 80 <= x <= n[3]] or items  # links name the left edge, or a place just before it
+            left, right = min(n[2] for n in column), max(n[3] for n in column)
+            chosen = set(map(id, column))
+            column = [n for n in items if id(n) in chosen or left <= (n[2] + n[3]) / 2 <= right and isinstance(n[0], Area)] \
+                if len(column) < len(items) else items
+        for item, top, x0, x1 in column:
+            if isinstance(item, Area) and item.bottom <= y <= top + 3 and (x is None or x0 - 10 <= x <= x1):
+                return item
+        below = max((n for n in column if n[1] <= y + (3 if isinstance(n[0], Area) else 0.3 * n[0].size)),
+                    key=lambda n: n[1], default=(None,))[0]
+        # Some files name the foot of the line, not its top; the line above can have its foot there too.
+        level = next((n[0] for n in column if isinstance(n[0], Line) and -0.25 * n[0].size <= y - n[0].y <= 0.1 * n[0].size), None)
+        name = re.search(r"[^\W_](?:.*[^\W_])?", goal.label)
+        name = name.group() if name else ""
+        if level is not None and (below is None or answers(level, name) and not answers(below, name)):
+            return level
+        if below is not None and (isinstance(below, Area) or not re.fullmatch(r"\d{1,4}(\.\d{1,3})*[a-z]?", name) or answers(below, name)):
+            return below
+        if name[:1].isdigit():  # the place is not exact: a formula or an entry of a list with this number stands near it
+            near = [(abs(y - n[1]), k, n[0]) for k, n in enumerate(items) if isinstance(n[0], (Line, Area)) and
+                    abs(y - n[1]) < 90 and (n[0].number if isinstance(n[0], Area) else n[0].text).rstrip(" .,").endswith(f"({name})")]
+            entry = re.compile(r"^[\[(]?" + re.escape(name) + r"(?:[.)\]]|\s|$)")
+            near = near or not goal.label.startswith("(") and [
+                (y - n[1], k, n[0]) for k, n in enumerate(items)
+                if isinstance(n[0], Line) and n[1] <= y + n[0].size and entry.match(n[0].text)]
+            if near:
+                return min(near)[2]
+        if below is None:
+            last = next(k for k in range(len(items) - 1, -1, -1) if items[k] is column[-1])
+            return items[last + 1][0] if last + 1 < len(items) else following() or column[-1][0]
+        return below
+
+    def aim(self, w):
+        """What the link on the word w leads to inside the file, or None."""
+        link = w.link[0][2] if isinstance(w.link, list) else w.link
+        return self.goals.get(link) if isinstance(link, Goal) else None
 
     @staticmethod
     def join_rules(across):
@@ -1326,6 +1677,39 @@ class PdfReader:
                 if table and (table.kind != "table" or self.is_filled(table) or self.has_caption(words, box)):
                     out.append(table)
         return out
+
+    def find_marked_tables(self, marked, words, rules, down, images, tables, number):
+        """The tables of the page, with those that the file itself marks in place of what was found by the look."""
+        out, kept = [], []
+        for source in marked:
+            found = pdf_marks.table_rows(source, words)
+            if not found:
+                continue
+            count, rows, box = found
+            own = {id(w) for row in rows for part in row.values() for w in part[1] if w}
+            others = [w for w in words if id(w) not in own]
+
+            def alone(b):
+                area = Area("table", b, number)
+                return not any(inside(w, area) for w in others)
+            if not alone(box) or any(b[2] - b[0] > 20 and b[3] - b[1] > 20 and touch(b, box) for b, obj in images):
+                continue
+            for line in [(r[0], r[1], r[2], r[1]) for r in rules] + down:  # the lines around the cells
+                if touch(line, box, 12) and alone(union(box, line)):
+                    box = union(box, line)
+            area = Area("table", box, number)
+            area.rows = count, rows
+            out.append((area, box, own))
+        for old in tables if out else ():
+            place = old.x0, old.bottom, old.x1, old.top
+            near = [m for m in out if touch(m[1], place, -1)]
+            those = [w for w in words if inside(w, old)]
+            if near and sum(1 for w in those if any(id(w) in m[2] for m in near)) > 0.8 * len(those):
+                continue
+            out = [m for m in out if m not in near]  # what was found reaches further than the marks
+            kept.append(old)
+        self.marked += len(out)
+        return kept + [m[0] for m in out] if out else tables
 
     @staticmethod
     def is_diagram(table, drawn):
@@ -1855,9 +2239,57 @@ class PdfReader:
         items = []
         self.columns = 0
         self.arrange(pieces, areas, gutter, 0, self.width, items, number, 0)
+        items = self.marked_order(items, words, areas, number)
         out = []
         for part in items:
             out += self.formulas(page, part, number) if part and not isinstance(part, Area) else [part] if part else []
+        return out
+
+    def marked_order(self, items, words, areas, number):
+        """The columns of a page in the order that the marks of the file tell, if they tell another one than the look
+        and if the parts of the page can be read in that order."""
+        tagged = defaultdict(list)
+        for w in words:
+            if w.tag is not None and not w.tag.note:
+                tagged[w.tag].append(w)
+        if len(tagged) < 3 or sum(len(w.text) for part in tagged.values() for w in part) < 0.8 * sum(len(w.text) for w in words):
+            return items
+        blocks = sorted(tagged, key=lambda b: b.order)
+        boxes = {b: pdf_marks.extent(tagged[b]) for b in blocks}
+        way = [w.tag for part in items for line in part if isinstance(line, Line) for w in line.words if w.tag in boxes]
+        way = [b for n, b in enumerate(way) if not n or b is not way[n - 1]]
+        seen = [b.order for b in dict.fromkeys(way)]
+        mixed = len(way) - len(seen) > 4  # lines that run from one part into another one beside it
+        if all(a < b for a, b in zip(seen, seen[1:])) and not mixed or not pdf_marks.goes_well([boxes[b] for b in blocks]):
+            return items
+        if not mixed and pdf_marks.goes_well([boxes[b] for b in sorted(blocks, key=lambda b: seen.index(b.order) if b.order in seen else -1)]) and \
+                self.columns < 3:
+            return items  # both can be read: what stands beside the text is a matter of taste
+        loose = [(pdf_marks.extent(piece), piece, None) for piece in self.pieces([w for w in words if w.tag not in boxes])]
+        loose += [((a.x0, a.bottom, a.x1, a.top), None, a) for a in areas]
+        runs = []  # [box, words, areas]: parts that stand one under the other with nothing beside them
+        for n, block in enumerate(blocks):
+            box = boxes[block]
+            if runs:
+                whole = union(runs[-1][0], box)
+                before = boxes[blocks[n - 1]]
+                if box[3] <= before[1] + 2 and not any(touch(whole, boxes[b]) for b in blocks if b not in runs[-1][3] and b is not block):
+                    runs[-1][0] = whole
+                    runs[-1][1] += tagged[block]
+                    runs[-1][3].add(block)
+                    continue
+            runs.append([box, list(tagged[block]), [], {block}])
+        for box, piece, area in loose:  # pictures, notes and what has no marks go with the text above them
+            above = [r for r in runs if r[0][0] < box[2] and r[0][2] > box[0] and r[0][3] > box[3]]
+            run = min(above, key=lambda r: abs(max(r[0][1], box[3]) - box[3])) if above else runs[0]
+            if area:
+                run[2].append(area)
+            else:
+                run[1].extend(piece)
+        out = []
+        for box, some, those, _ in runs:
+            self.column(self.pieces(some), those, out, number)
+        self.marked += 1
         return out
 
     @staticmethod
@@ -2363,7 +2795,7 @@ class PdfReader:
                     if y < 0.17 * page.height if end else y > 0.83 * page.height:
                         level.sort(key=lambda n: n.x0)
                         whole = Level(level)
-                        edges.append((number, end, rank, whole, re.sub(r"\d+", "#", whole.text).strip().lower()))
+                        edges.append((number, end, rank, whole, PAGE_DIGITS.sub("#", whole.text).strip().lower()))
         same = defaultdict(set)
         spots, exact = defaultdict(set), defaultdict(set)
         for number, end, rank, line, key in edges:
@@ -2387,7 +2819,8 @@ class PdfReader:
             wide = any(b.x0 - a.x1 > 1.8 * line.size for a, b in zip(line.words, line.words[1:]))
             head = len(line.text) < 130 and steady and (wide or len(same[(end, key)]) > 1 or
                                                         not end and page_numbers(line.text))
-            if end and line.y < notes[number] and not (bare and rank == 0) and len(exact[line.text]) < 0.5 * count + 1:
+            foot = rank == 0 and (bare or steady and len(same[(end, key)]) > max(2, 0.2 * count) and not NOTE_START.match(line.text))
+            if end and line.y < notes[number] and not foot and len(exact[line.text]) < 0.5 * count + 1:
                 continue  # a footnote, even if many are alike ("Ibid., p. 12")
             if rank <= 2 and (numbered and (bare or head or repeated) or
                               bare and steady and count > 2 or
@@ -2465,10 +2898,10 @@ class PdfReader:
                         for line in lines:
                             taken[id(line)] = True
                         continue
-                    word = next((w for w in marks.get(label, []) if id(w) not in self.refs), None)
+                    word = self.mark_of(lines, marks.get(label, []))
                     if word is None and number:  # a note that did not fit on the page of its mark
                         before = self.marks(self.pages[number - 1], set())
-                        word = next((w for w in before.get(label, []) if id(w) not in self.refs), None)
+                        word = self.mark_of(lines, before.get(label, []))
                     if word is None or not any(line.text.strip(" .)]") != label for line in lines):  # no text of its own
                         continue
                     key = f"note-{number + 1}-{len(self.notes) + 1}"
@@ -2478,6 +2911,50 @@ class PdfReader:
                     for line in lines:
                         taken[id(line)] = True
             page.items = [i for i in page.items if id(i) not in taken]
+            if self.goals:
+                self.linked_notes(number, page)
+        if self.goals and self.notes:  # more marks that lead to the same note
+            owner = {id(line): key for key, lines in self.notes.items() for line in lines}
+            for page in self.pages:
+                for words in self.marks(page, set()).values():
+                    for w in words:
+                        if id(w) not in self.refs and w.raised == "sup" and id(self.aim(w)) in owner:
+                            self.refs[id(w)] = owner[id(self.aim(w))]
+
+    def linked_notes(self, number, page):
+        """Take the notes that were not found by their look, but have a link that leads to them from their mark."""
+        starts = {}
+        for item in page.items:
+            for w in item.words if isinstance(item, Line) else ():
+                note = self.aim(w) if w.raised == "sup" and id(w) not in self.refs else None
+                if isinstance(note, Line) and note.page == item.page and note.y < item.y and note.size < 0.95 * item.size and \
+                        note.words[0].raised == "sup" and self.note_label(note) == w.text.strip("[](){}.,;:"):
+                    starts.setdefault(id(note), []).append(w)
+        taken, last = set(), None
+        for item in page.items:
+            if id(item) in starts:
+                last = f"note-{number + 1}-{len(self.notes) + 1}"
+                self.notes[last] = [item]
+                self.refs.update(dict.fromkeys(map(id, starts[id(item)]), last))
+            elif last and isinstance(item, Line) and self.follows(self.notes[last][-1], item):
+                self.notes[last].append(item)
+            else:
+                last = None
+                continue
+            taken.add(id(item))
+        page.items = [i for i in page.items if id(i) not in taken]
+
+    @staticmethod
+    def follows(a, b):
+        """True if b can be the next line of a note after its line a."""
+        return b.column == a.column and abs(a.size - b.size) < 0.3 and 0 < a.y - b.y < 1.6 * a.size and b.words[0].raised != "sup"
+
+    def mark_of(self, lines, marks):
+        """The first free one of the marks that can lead to the note: one that is a link leads where the link does."""
+        free = [w for w in marks if id(w) not in self.refs]
+        note = set(map(id, lines))
+        aimed = next((w for w in free if id(self.aim(w)) in note), None)
+        return aimed or next((w for w in free if self.aim(w) is None), None)
 
     @staticmethod
     def note_label(line):
@@ -2510,6 +2987,72 @@ class PdfReader:
                         out[m.group(1)].append(w)
         return out
 
+    def weigh_marks(self):
+        """Find out whether the paragraphs that the file marks agree with what is seen on its pages."""
+        letters = marked = parts = wrong = odd = over = 0
+        last = None
+        for page in self.pages:
+            for item in page.items:
+                if not isinstance(item, Line):
+                    continue
+                tag = item.words[0].tag
+                letters += len(item.text)
+                marked += len(item.text) if tag else 0
+                before = last and last.words[-1].tag
+                if tag and before and not tag.cell and not tag.note:
+                    full = last.x1 > last.right - 2 * last.size
+                    if last.page != item.page:
+                        over += before.after and tag.before
+                    elif last.column == item.column:
+                        if tag is not before:
+                            parts += 1
+                            wrong += full and item.text[:1].islower() and not last.text.endswith((*END, ",")) and \
+                                abs(last.size - item.size) < 0.3 and last.y - item.y < 1.3 * item.pitch
+                        else:
+                            odd += last.text.endswith(END) and item.text[:1].isupper() and (
+                                last.y - item.y > 1.35 * item.pitch or full and last.x0 - last.left < 0.3 * last.size and
+                                0.6 * item.size < item.x0 - item.left < 4 * item.size)
+                last = item
+        self.marked_breaks = marked > 0.6 * letters and parts > 2 and wrong <= 0.05 * parts and odd <= 0.1 * parts
+        self.marked_pages = self.marked_breaks and over > 0
+
+    def told(self, a, b):
+        """Whether line b begins a new paragraph after line a by the marks of the file; None if they do not tell it."""
+        one, two = a.words[-1].tag, b.words[0].tag
+        if not self.marked_breaks or not one or not two or one.note or two.note:
+            return None
+        if a.page != b.page:
+            return False if one.after and two.before else True if self.marked_pages else None
+        if one is not two:
+            return True
+        word = b.words[0]
+        room = a.right - a.x1 - 0.3 * b.size
+        # A line may end early inside a paragraph, as in a poem or an address.
+        return None if room > word.x1 - word.x0 + 2 * b.size else False
+
+    def marked_headings(self):
+        """{id of a line: (level, group)} for the headings that the file marks, and how many they are."""
+        found, total = defaultdict(list), 0
+        for page in self.pages:
+            for item in page.items:
+                if isinstance(item, Line):
+                    total += len(item.text)
+                    tag = item.words[0].tag
+                    if tag and tag.level and not tag.cell:
+                        found[tag].append(item)
+        found = {tag: lines for tag, lines in found.items() if re.search(r"[^\W_]", "".join(n.text for n in lines))}
+
+        def fits(tag, lines):
+            """False for what cannot be a heading: a sentence of the text, lines far from each other or parts of lines."""
+            text = " ".join(n.text for n in lines)
+            return len(text) <= 250 and not (len(text) > 80 and (text.rstrip().endswith((".", ",", ";")) or text[:1].islower())) and \
+                all(0 < a.y - b.y < 3 * max(a.size, b.size) for a, b in zip(lines, lines[1:])) and \
+                sum(len(w.text) for n in lines for w in n.words if w.tag is not tag) <= 0.2 * len(text)
+        good = {tag: lines for tag, lines in found.items() if fits(tag, lines)}
+        if sum(len(n.text) for lines in found.values() for n in lines) > 0.25 * total or len(good) < 0.85 * len(found):
+            return {}, 0  # whole text under the marks of headings
+        return {id(n): (tag.level, group) for group, (tag, lines) in enumerate(good.items(), 1) for n in lines}, len(good)
+
     def outline(self):
         """The bookmarks: {page: [(level, title without spaces, title)]}."""
         out = defaultdict(list)
@@ -2530,15 +3073,21 @@ class PdfReader:
 
     def find_headings(self):
         """{id of a line: (level, group)} for lines that are headings."""
-        self.heads = {}
+        self.heads, group = self.marked_headings()
+        matched = marked = group
+        self.marked += marked
+        titles = defaultdict(str)  # (page, heading) -> its text
+        for page in self.pages if marked else ():
+            for item in page.items:
+                if id(item) in self.heads:
+                    titles[item.page, self.heads[id(item)][1]] += plain(item.text)
+        titles = {(page, title) for (page, _), title in titles.items()}
         toc = self.outline()
-        group = 0
-        matched = 0
         for number, marks in toc.items():
             if not 0 <= number < len(self.pages):
                 continue
             for level, key, title in marks:
-                done = False
+                done = any(at == number and (title.endswith(key) or key.endswith(title)) for at, title in titles)
                 for at in (number, number + 1):
                     if done or at >= len(self.pages):
                         break
@@ -2595,6 +3144,8 @@ class PdfReader:
                         not short and after.share("bold") < 0.5 and line.y - after.y < 1.2 * line.pitch
                     if not inline and short or line.text[:1].isdigit() and not inline:
                         candidates.append((line, 0, False, before))
+        if marked > 2 and marked >= 0.5 * len(candidates):  # the makers marked all headings: other short lines are none
+            candidates = [c for c in candidates if c[2] or not c[0].page or not c[0].words[0].tag or c[0].words[0].tag.cell]
         # A book whose text is mostly in "large" letters has no such headings.
         weights = Counter()
         for line, size, large, _ in candidates:
@@ -2617,12 +3168,20 @@ class PdfReader:
         base = 0 if not matched else min(deepest, 3)
         lowest = max(list(levels.values()) or [0])
         previous = None
+        like = defaultdict(float)  # level of the marked headings -> the size of their letters
+        for page in self.pages if marked > 2 else ():
+            for item in page.items:
+                if id(item) in self.heads and self.heads[id(item)][1] <= marked:
+                    like[self.heads[id(item)][0]] = max(like[self.heads[id(item)][0]], item.size)
         looks = defaultdict(list)
         for line, size, large, before in candidates:
             if size and size not in levels:
                 continue
             level = levels[size] if size else lowest + 1
-            level = min(level + base if matched >= 3 and line.page > 0 else level, 6)
+            if marked > 2:  # as deep as the marked headings in letters of about this size
+                level = min(like, key=lambda k: (abs(like[k] - line.size), k))
+            else:
+                level = min(level + base if matched >= 3 and line.page > 0 else level, 6)
             if previous is not None and previous[0] is before and previous[1] == size and before is not None and \
                     before.column == line.column and before.y - line.y < 1.7 * max(line.size, 1) * 1.2:
                 pass  # the next line of the same heading
@@ -2639,12 +3198,19 @@ class PdfReader:
     # ---------- paragraphs ----------
     def is_break(self, a, b, para):
         """True if line b starts a new paragraph after line a."""
+        if id(b) in self.verse:
+            return True
+        told = self.told(a, b)
+        if told is not None:
+            return told
         if LEADERS.search(a.text):  # an entry of a printed table of contents ends here
             return True
         if abs(a.size - b.size) > 0.08 * max(a.size, b.size) + 0.3:
             return True
         if b in self.starts and (b.text[:1].isupper() or b.text[:1].isdigit()) and not a.text.endswith("-"):
             return True  # the first line of a block beside or under another
+        if id(b) in self.entries and a.text.endswith((*END, "]", ")", *"0123456789")):
+            return True  # links lead here, as to the entries of a list of literature
         size = b.size
         same = a.column == b.column
         first = para[0]
@@ -2681,6 +3247,31 @@ class PdfReader:
             if a.text.endswith(END) and not self.indents.get(b.column) and room > 0.3 * size and not b.text[:1].islower():
                 return True
         return False
+
+    def find_verse(self):
+        """Lines of verse: in a row of lines nearly all begin with a capital letter, and most of them end where there was
+        room for the next word. The longest ones reach the edge and would otherwise be taken for lines of a paragraph."""
+        self.verse = set()
+        lines = [i for page in self.pages for i in page.items if isinstance(i, Line) and id(i) not in self.heads]
+        pairs = []  # (line, begins with a capital letter, the line before ended early)
+        for a, b in zip(lines, lines[1:]):
+            start = re.search(r"[^\W\d_]", b.text)
+            word = b.words[0]
+            alike = abs(a.size - b.size) < 0.3 and not b.text.isupper()
+            pairs.append((b, alike and bool(start) and start.group().isupper(), alike and not a.text.endswith("-") and
+                          a.right - a.x1 > word.x1 - word.x0 + 0.6 * b.size))
+        capitals, early = [0], [0]
+        for _, capital, ended in pairs:
+            capitals.append(capitals[-1] + capital)
+            early.append(early[-1] + ended)
+        for n, (b, capital, _) in enumerate(pairs):
+            for first in (n - 7, n - 4, n):  # the eight pairs before, around and after
+                first = max(0, min(first, len(pairs) - 8))
+                last = min(len(pairs), first + 8)
+                if capital and last - first == 8 and capitals[last] - capitals[first] >= 7 and early[last] - early[first] >= 4:
+                    self.verse.add(id(b))
+        if len(self.verse) < 0.5 * len(lines):  # a book of verse; lists of names or of literature look much the same
+            self.verse = set()
 
     def hangs(self, line):
         """True in a column where most lines stand further to the right than the first line of each item."""
@@ -2800,7 +3391,7 @@ class PdfReader:
             return "-"
         if a == b or PREFIX.match(a) or a == "по" and re.search(r"(ски|цки|ому|ему|ьи)$", b):
             return "-"
-        if "://" in a or TENS.match(a + "-" + b):
+        if "://" in a or TENS.match(a + "-" + b) or COMPOUND.match(a + "-" + b):
             return "-"
         if a.isascii() and a.isalpha() and len(a) > 3 and SECOND_PART.match(b) and not NOT_FIRST.match(a) and not PREFIXES.match(a):
             return "-"  # long-term, health-related
@@ -2837,18 +3428,36 @@ class PdfReader:
                 elif out:
                     add(" ", out[-1][1] if out[-1][1][0] is None and not out[-1][1][1] else NO_FORM)
             for k, w in enumerate(line.words):
-                form = (self.refs.get(id(w)) and "#" + self.refs[id(w)] or w.link, w.raised,
-                        w.bold and not self.all_bold and not plain_text,
+                look = (w.raised, w.bold and not self.all_bold and not plain_text,
                         w.italic and not self.all_italic and not plain_text)
-                if form[0] and form[0].startswith("#note-"):
-                    form = (form[0], "", False, False)
-                if w.picture:
-                    form = ("img:" + w.picture, "", False, False)
+                if id(w) in self.refs:
+                    parts = [(w.text, ("#" + self.refs[id(w)], "", False, False))]
+                elif w.picture:
+                    parts = [(w.text, ("img:" + w.picture, "", False, False))]
+                else:
+                    parts = [(piece, (link, *look)) for piece, link in self.linked(w)]
                 if k and gap_between(line.words[k - 1], w):
-                    before = out[-1][1] if out else NO_FORM
+                    before, form = out[-1][1] if out else NO_FORM, parts[0][1]
                     add(" ", before if before == form or not before[0] and not before[1] else NO_FORM)
-                add(w.text, form)
-        return [(re.sub(r"(?<=…) (?=[»”),;:!?])", "", DOTS.sub("…", "".join(parts))), form) for parts, form in out]
+                for piece, form in parts:
+                    add(piece, form)
+        return [(re.sub(r"(?<=…) (?=[»”),;:!?])", "", SLAVONIC.sub(r"\2\1", DOTS.sub("…", "".join(parts)))), form) for parts, form in out]
+
+    def linked(self, w):
+        """[(part of the word w, address or None)]"""
+        def address(link):
+            return self.addresses.get(link) if isinstance(link, Goal) else link
+        if not isinstance(w.link, list):
+            if self.in_notes and isinstance(w.link, Goal) and BARE_MARK.match(w.text):
+                return [(w.text, None)]  # it would be taken for the number of the note itself
+            return [(w.text, address(w.link))]
+        out, at = [], 0
+        for first, last, link in w.link:
+            if self.in_notes and isinstance(link, Goal) and BARE_MARK.match(w.text[first:last]):
+                link = None
+            out += [(w.text[at:first], None), (w.text[first:last], address(link))]
+            at = last
+        return [part for part in [*out, (w.text[at:], None)] if part[0]]
 
     def write(self, parent, lines, plain_text=False):
         self.budget.spend()
@@ -2913,22 +3522,26 @@ class PdfReader:
         body = etree.Element("body", nsmap={"epub": EPUB_NS})
         self.budget = ElementBudget(self.src)
         flow = self.drop_contents(self.flow())
+        places = self.name_places(flow)
+        self.in_notes = False
         for part in flow:
             fb2_cancel.check()
+            place = places.get(id(part))
             if part[0] == "head":
-                el = etree.SubElement(body, f"h{min(max(part[1], 1), 6)}")
+                el = etree.SubElement(body, f"h{min(max(part[1], 1), 6)}", place)
                 self.write(el, part[2], plain_text=True)
             elif part[0] == "text":
-                self.write(etree.SubElement(body, "p"), part[1])
+                self.write(etree.SubElement(body, "p", place), part[1])
             elif part[0] == "table":
-                self.write_table(body, part[1])
+                self.write_table(body, part[1], place)
             else:
                 area = part[1]
-                p = etree.SubElement(body, "p")
+                p = etree.SubElement(body, "p", place)
                 img = etree.SubElement(p, "img", src=area.data)
                 img.set("alt", area.rows if part[0] == "formula" else "")
                 if area.number:
                     img.tail = " " + area.number
+        self.in_notes = True
         for key, lines in self.notes.items():
             aside = etree.SubElement(body, "aside", id=key)
             aside.set(f"{{{EPUB_NS}}}type", "footnote")
@@ -2947,9 +3560,25 @@ class PdfReader:
                 self.write(etree.SubElement(aside, "p"), lines)
         return body
 
-    def write_table(self, body, area):
+    def name_places(self, flow):
+        """Give the parts of the book that links lead to a name, and these links their address. {id of a part: {"id": name}}"""
+        self.addresses = {}
+        aimed = defaultdict(list)
+        for goal, item in self.goals.items():
+            if item is not None:
+                aimed[id(item)].append(goal)
+        places = {}
+        for part in flow if aimed else ():
+            goals = [g for item in (part[-1] if isinstance(part[-1], list) else [part[-1]]) for g in aimed.get(id(item), ())]
+            if goals:
+                name = f"p-{len(places) + 1}"  # a name that the reader of the page does not take for a note
+                places[id(part)] = {"id": name}
+                self.addresses.update(dict.fromkeys(goals, "#" + name))
+        return places
+
+    def write_table(self, body, area, place=None):
         count, rows = area.rows
-        table = etree.SubElement(body, "table")
+        table = etree.SubElement(body, "table", place)
         held = {}
         for row in rows:
             tr = etree.SubElement(table, "tr")
@@ -3020,10 +3649,13 @@ class PdfReader:
                                 f"to convert. Reading such pages needs text recognition (OCR), which Konvertum does not do.")
         self.measure()
         self.drop_headers()
+        self.weigh_marks()
+        self.find_goals()
         self.find_notes()
         self.measure()
         self.find_headings()
         self.column_styles()
+        self.find_verse()
         self.learn_words()
         info = self.details()
         body = self.body()
@@ -3034,7 +3666,9 @@ class PdfReader:
 
     def warnings(self):
         out = ["The PDF file is damaged: some of its text or pictures may be missing."] if self.damaged or self.notes_messages else []
-        out += ["Paragraphs, headings and notes are worked out from the look of the pages, because a PDF file does not "
+        out += ["The PDF file marks its headings, paragraphs or tables itself, and these marks were used. The rest is worked out "
+                "from the look of the pages: please look the result through." if self.marked or self.marked_breaks else
+                "Paragraphs, headings and notes are worked out from the look of the pages, because a PDF file does not "
                "hold them: please look the result through."]
         if self.dropped:
             out.append("Page numbers and repeated page headers were left out.")
@@ -3097,13 +3731,15 @@ def sure(likely):
 
 
 class SimpleFont:
-    __slots__ = ("name", "bold", "italic", "math", "symbol", "drawn", "shapes", "tex", "doubtful", "narrow", "told", "slanted")
+    __slots__ = ("name", "bold", "italic", "math", "symbol", "drawn", "shapes", "tex", "doubtful", "narrow", "told", "slanted", "junicode", "steps")
 
     def __init__(self, name, bold, italic, math, symbol):
         self.name, self.bold, self.italic, self.math, self.symbol = name, bold, italic, math, symbol
         self.drawn = False
+        self.junicode = "junicode" in name.lower()
         self.shapes = {}  # number of a letter -> the signs it looks like, see closest
         self.told = 0, False
+        self.steps = Counter()  # how far after a slanted f the next letter begins, in parts of the size
         self.narrow = {}  # the smallest width of the letters f and T
         self.slanted = None  # the same font for letters that are italic by their meaning
         found = re.match(r"(?:cm|lm|mt|bbm|euler)?(sy|mi|bsy|mib)\d|(msam)|(cmex|lmex|lmmathextension)\d", name, re.I)
@@ -3127,10 +3763,23 @@ class SimpleFont:
 
 
 class SimplePage:
-    __slots__ = ("width", "height", "items", "rules")
+    __slots__ = ("width", "height", "items", "rules", "frame")
 
-    def __init__(self, width, height, items, rules):
+    def __init__(self, width, height, items, rules, frame=(0, (0, 0), 0, 0)):
         self.width, self.height, self.items, self.rules = width, height, items, rules
+        self.frame = frame  # how places in the file become places on the page, see shown_at
+
+
+def shown_at(frame, x, y):
+    """A place in the measures of the file as a place on the page as it is read."""
+    turn, (w, h), dx, dy = frame
+    if turn == 90:
+        return y, w - x
+    if turn == 180:
+        return w - x, h - y
+    if turn == 270:
+        return h - y, x
+    return x - dx, y - dy
 
 
 ROMAN = {"i": 1, "v": 5, "x": 10, "l": 50, "c": 100}

@@ -490,10 +490,10 @@ def test_russian_window_texts(monkeypatch):
      "Рисунок «a.png» отсутствует в файле книги, поэтому он пропущен."),
     ('The book file had errors and was repaired: the file does not say its encoding; it was read as '
      'windows-1251; 2 stray "&" sign(s) were kept as text.',
-     "В файле книги были ошибки, они исправлены: в файле не указана кодировка; он прочитан как "
+     "В файле книги были ошибки, они исправлены: в файле не указана кодировка; он прочитан в кодировке "
      "windows-1251; лишние знаки «&» оставлены как текст: 2."),
     ("PDF output needs LibreOffice, which was not found. It is free: https://www.libreoffice.org/download/",
-     "Для формата PDF нужна программа LibreOffice, а она не найдена. Она бесплатная: "
+     "Для формата PDF нужна программа LibreOffice, а она не найдена. Её можно скачать бесплатно: "
      "https://www.libreoffice.org/download/"),
     ("x.fb2 is not a valid FB2 file: bad tag, line 3", "x.fb2 — повреждённый файл FB2: bad tag, line 3"),
     ("A text file can be converted to FB2, DOCX or Markdown; the result's name must end in .fb2, .docx or .md.",
@@ -1222,9 +1222,9 @@ def test_russian_pdf_messages(monkeypatch):
     assert fb2_i18n.message(
         "PDF output needs LibreOffice, which was not found. It is free: https://www.libreoffice.org/download/ "
         "Or let this program make the PDF file itself: --pdf-maker builtin (in the window: Settings).") == (
-        "Для формата PDF нужна программа LibreOffice, а она не найдена. Она бесплатная: "
-        "https://www.libreoffice.org/download/ Или пусть эта программа сама создаст файл PDF: --pdf-maker "
-        "builtin (в окне: «Настройки»).")
+        "Для формата PDF нужна программа LibreOffice, а она не найдена. Её можно скачать бесплатно: "
+        "https://www.libreoffice.org/download/ Кроме того, эта программа может создать файл PDF сама: "
+        "--pdf-maker builtin (в окне: «Настройки»).")
     assert fb2_i18n.message('The font "X" was not found on this computer, so Arial was used.') == (
         "Шрифт «X» не найден на этом компьютере, поэтому использован Arial.")
     assert fb2_i18n.message("3 different characters are not in the font Arial, so they show as empty boxes "

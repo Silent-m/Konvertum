@@ -145,9 +145,9 @@ def work(folder):
     job = json.loads((folder / "job.json").read_text(encoding="utf-8"))
     password = os.environ.pop(PASSWORD, None)
     limited = limit_memory()
-    watched = used_memory() is not None  # a second guard, and the only one where the system sets no limit
-    if watched:
-        threading.Thread(target=watch_memory, args=(folder, job["name"]), daemon=True).start()
+    blind = threading.Event()  # set when the memory in use cannot be measured
+    # a second guard, and the only one where the system sets no limit
+    threading.Thread(target=watch_memory, args=(folder, job["name"], blind), daemon=True).start()
     threading.Thread(target=end_with, args=(job["parent"],), daemon=True).start()
     try:
         result = read(job, folder, password)
@@ -160,7 +160,7 @@ def work(folder):
         from zip_limits import TooManyElements
         known = isinstance(exc, (DocumentError, TooManyElements))
         result = {"error": str(exc) if known else f"{job['name']} is not a valid PDF file: {type(exc).__name__}: {exc}"}
-    if not limited and not watched and "warnings" in result:
+    if not limited and (blind.is_set() or used_memory() is None) and "warnings" in result:
         result["warnings"].append("The memory that reading this PDF file may use could not be limited on this computer.")
     unfinished = folder / "result.part"
     unfinished.write_text(json.dumps(result), encoding="utf-8")
@@ -226,17 +226,18 @@ def used_memory():
         import resource
         most = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss  # the most it ever held
         return most if sys.platform == "darwin" else most * 1024
-    except (ImportError, OSError, ValueError, AttributeError, IndexError):
+    except (ImportError, OSError, ValueError, AttributeError, IndexError, MemoryError):
         return None
 
 
-def watch_memory(folder, name, pause=0.2):
-    """End this process, with a message for the program, once it holds more than MEMORY_LIMIT bytes."""
+def watch_memory(folder, name, blind, pause=0.2):
+    """End this process, with a message for the program, once it holds more than MEMORY_LIMIT bytes. The event blind is
+    set when the memory cannot be measured; the watch goes on, since that can pass."""
     while True:
         used = used_memory()
         if used is None:
-            return
-        if used > MEMORY_LIMIT:
+            blind.set()
+        elif used > MEMORY_LIMIT:
             try:
                 unfinished = Path(folder) / "result.memory"
                 unfinished.write_text(json.dumps(

@@ -41,9 +41,25 @@ KEPT_ATTRIBUTES = {"id", "href", "src", "alt", "title", "class", "style", "colsp
                    "lang", "start", "type", "value", "data-konvertum-label"}
 LOOK_ATTRIBUTES = {"width", "height", "color", "face", "size", "bgcolor",
                    fb2_math.FORMULA, "data-konvertum-mark", "data-konvertum-item"}  # for results that can show them
+# The tags of web pages. Some sites make up their own, such as <v> for a line of verse: see own_tags.
+HTML_TAGS = set("""
+a abbr acronym address applet area article aside audio b base basefont bdi bdo bgsound big blink blockquote body br
+button canvas caption center cite code col colgroup command content data datalist dd del details dfn dialog dir div
+dl dt element em embed fieldset figcaption figure font footer form frame frameset h1 h2 h3 h4 h5 h6 head header
+hgroup hr html i iframe image img input ins isindex kbd keygen label legend li link listing main map mark marquee
+math menu menuitem meta meter multicol nav nextid nobr noembed noframes noscript object ol optgroup option output p
+param picture plaintext portal pre progress q rb rp rt rtc ruby s samp script search section select shadow slot
+small source spacer span strike strong style sub summary sup svg table tbody td template textarea tfoot th thead
+time title tr track tt u ul var video wbr xmp
+""".split())
+MATH_TAGS = {"annotation", "semantics", "none"}  # these, and all that begin with "m", are not made up inside a formula
+BLOCK_TAGS = {"p", "div", "h1", "h2", "h3", "h4", "h5", "h6", "table", "ul", "ol", "dl", "blockquote", "pre", "section",
+              "article", "hr", "figure", "center"}
+VERSE_TAGS = {"v", "l", "line", "verse"}  # made-up tags that hold one line of a poem
 DROPPED = {"script", "style", "noscript", "template", "iframe", "frame", "frameset", "button", "input",
            "select", "textarea", "option", "svg", "canvas", "object", "embed", "video", "audio", "map", "head",
            "link", "meta", "title", "dialog", "source", "track"}
+MIN_TYPED = 200  # words from which on a page inside <pre> is read as a typed book
 FORM_TEXT = 200  # letters of a form that holds text to read, not only names of its fields
 HEADINGS = ("h1", "h2", "h3", "h4", "h5", "h6")
 TOC_TITLES = {"contents", "table of contents", "содержание", "оглавление", "зміст", "змест", "inhalt",
@@ -151,10 +167,15 @@ def utf16_without_mark(sample):
     return None
 
 
-def decode_text(raw, chosen=""):
+# Control characters that old programs left in texts, such as the end sign of DOS. \x14 and \x15 stay for the caller:
+# some libraries put them around the headings of a plain text.
+CONTROL = re.compile("[\x01-\x08\x0b\x0e-\x13\x16-\x1f\x7f\ufffe\uffff]")
+
+
+def decode_text(raw, chosen="", marks=False):
     """(text, encoding, notes) of a text file: read by its byte order mark, in the encoding chosen in the
     settings, or in the one that is guessed. notes tell of letters that could not be read, and of a guess
-    that may be wrong."""
+    that may be wrong. Control characters are left out, except \x14 and \x15 if marks is set."""
     notes = []
     if chosen and not raw.startswith((b"\xef\xbb\xbf", b"\xff\xfe", b"\xfe\xff")):
         codec = chosen
@@ -165,6 +186,10 @@ def decode_text(raw, chosen=""):
                          f"look wrong, choose the file's encoding in Settings, on the Advanced tab.")
     text, lost = fb2_encoding.decode(raw, codec)
     notes += fb2_encoding.replaced_note(lost, codec)
+    if "\x00" not in text:  # a file with these is no text, and is refused as such
+        text = CONTROL.sub("", text)
+        if not marks:
+            text = text.replace("\x14", "").replace("\x15", "")
     return text.lstrip("\ufeff"), codec, notes
 
 
@@ -313,6 +338,8 @@ def xhtml_copy(el, parent=None):
                         new.set(f"{{{EPUB_NS}}}type", clean(value) or "")
                     elif (local in KEPT_ATTRIBUTES or wanted() and local in LOOK_ATTRIBUTES) and "}" not in key and ":" not in key:
                         new.set(local, clean(value) or "")
+                if name == "a" and clean(child.get("name")) and new.get("id") is None:
+                    new.set("id", clean(child.get("name")))  # as old pages, and those that Word saves, name a place
                 copy(child, new)
                 if child.tail:
                     new.tail = clean(child.tail)
@@ -728,6 +755,177 @@ def tidy(body, info, pictures, stem=""):
     return body
 
 
+def own_tags(body):
+    """Read the tags that a site has made up, such as <z> for a paragraph and <v> for a line of verse, by the way they
+    are used: one that stands on lines of its own in the page's source holds a paragraph, one that stands in the middle
+    of a sentence is a part of it. Without this, a whole chapter becomes one paragraph."""
+    found = {}  # tag -> its elements with text
+    for el in body.iter():
+        name = tag(el)
+        if name and NAME.match(name) and name not in HTML_TAGS and name not in MATH_TAGS:
+            if any(tag(a) == "math" for a in el.iterancestors()):
+                continue
+            found.setdefault(name, []).append(el)
+
+    def empty(el):
+        return not isinstance(el.tag, str) or \
+            len(el) == 0 and not (el.text or "").strip() and tag(el) not in ("br", "img", "hr")
+
+    def alone(el):
+        """True if nothing but a new line, the edge of the parent or another tag stands before and behind el."""
+        after = el.tail or ""
+        following = el.getnext()
+        while following is not None and not after.strip() and empty(following):
+            after += following.tail or ""
+            following = following.getnext()
+        before = ""
+        previous = el.getprevious()
+        while previous is not None and empty(previous):
+            before = (previous.tail or "") + before
+            previous = previous.getprevious()
+        before = (previous.tail if previous is not None else el.getparent().text) or before
+        if after.strip() and "\n" not in after[:len(after) - len(after.lstrip())]:
+            return False
+        return not before.strip() or "\n" in before[len(before.rstrip()):]
+
+    blocks = set()
+    for name, elements in found.items():
+        full = [el for el in elements if text_of(el)]
+        standing = sum(1 for el in full if alone(el) and tag(el.getparent()) not in (*HEADINGS, "p", "li", "td", "a"))
+        if full and standing >= 0.8 * len(full):
+            blocks.update(full)
+    if not blocks:
+        return
+    holders = set()  # the elements around a block
+    for el in body.iter():
+        if el in blocks or tag(el) in BLOCK_TAGS:
+            around = el.getparent()
+            while around is not None and around not in holders:
+                holders.add(around)
+                around = around.getparent()
+    own = {el for elements in found.values() for el in elements}
+    for el in list(body.iter()):
+        if el in blocks and el not in holders:
+            if tag(el) in VERSE_TAGS:
+                el.set("class", "v")
+            el.tag = "p"
+        elif el in holders and (el in own or tag(el) == "span"):
+            verse = [c for c in el if not empty(c)]
+            if verse and all(c in blocks and tag(c) in VERSE_TAGS for c in verse) and not (el.text or "").strip():
+                el.set("class", "stanza")
+            el.tag = "div"
+
+
+def typed_pages(body, text, label):
+    """Make paragraphs of a page that is a plain text inside <pre>, as old libraries on the internet keep their books:
+    every line was one of the typed page, so that a book would become a few paragraphs of thousands of lines."""
+    import txt_to_fb2
+
+    opened = len(re.findall(r"<pre\b", text, re.I))
+    if not opened:
+        return
+    # A <pre> that is not closed goes on to the end of the page, also where the parser ends it at the next block.
+    left_open = opened > len(re.findall(r"</pre\b", text, re.I))
+    if not left_open and not all(tag(el) in ("pre", *DROPPED) for el in body):
+        return
+    own = [el for el in [body, *body.iter("pre", "ul", "div", "center")]
+           if el is body or tag(el) != "ul" or el.find("li") is None]
+    pieces = []  # (element, "text" or "tail") of the texts that stand in no block of their own
+    for el in own:
+        pieces += [(el, "text")] + [(child, "tail") for child in el]
+    loose = "".join(getattr(el, side) or "" for el, side in pieces)
+    if len(loose.split()) < MIN_TYPED or len(loose) < 0.6 * len(text_of(body)):
+        return
+    lines = txt_to_fb2.read_lines(loose, zip_limits.ElementBudget(label))
+    style = txt_to_fb2.layout(lines)
+    if style == "line" and not left_open:
+        return  # a listing or the like, whose lines stay as they are
+    headings = sum(1 for _ in body.iter(*HEADINGS)) > 2  # the page has its own
+    for el in own:
+        split_typed(el, style, headings)
+
+
+def join_broken(par, following):
+    """Take away the hyphen of a word broken at the end of the line, if the line after it goes on with a small letter."""
+    last = par[-1] if len(par) else None
+    text = (par.text if last is None else last.tail) or ""
+    if not following[0].islower() or not re.search(r"[^\W\d_]-$", text.rstrip()):
+        return False
+    text = text.rstrip()[:-1]
+    if last is None:
+        par.text = text
+    else:
+        last.tail = text
+    return True
+
+
+def split_typed(el, style, headings):
+    """Put the lines of text in el, with what stands in them, into paragraphs."""
+    import txt_to_fb2
+    from epub_to_fb2 import BLOCKS
+
+    children = list(el)
+    content = [el.text or ""]
+    for child in children:
+        content += [child, child.tail or ""]
+        child.tail = None
+        el.remove(child)
+    el.text = None
+    if tag(el) == "pre":
+        el.tag = "div"
+    par, blank = None, True  # the paragraph being written; whether an empty line came before
+
+    def add(text):
+        last = par[-1] if len(par) else None
+        if last is None:
+            par.text = (par.text or "") + text
+        else:
+            last.tail = (last.tail or "") + text
+
+    def begin():
+        return etree.SubElement(el, "p")
+
+    for piece in content:
+        if not isinstance(piece, str):
+            if tag(piece) in BLOCKS:
+                el.append(piece)
+                par, blank = None, True
+            else:
+                par = begin() if par is None else par
+                par.append(piece)
+                blank = False
+            continue
+        fb2_cancel.check()
+        for number, line in enumerate(piece.replace("\r\n", "\n").replace("\r", "\n").expandtabs(4).split("\n")):
+            words_of = line.strip()
+            if not words_of:
+                if number and par is not None and number < piece.count("\n"):
+                    par, blank = None, True
+                elif line and par is not None:
+                    add(" ")
+                continue
+            if number:  # not the rest of a line that began before an element
+                indent = len(line) - len(line.lstrip())
+                typed = txt_to_fb2.Line(words_of, indent)
+                typed.blank_before = typed.blank_after = 1 if blank else 0
+                kind = None if headings else txt_to_fb2.heading_kind(typed, 0)
+                if kind:
+                    etree.SubElement(el, f"h{kind + 1}").text = words_of
+                    par, blank = None, True
+                    continue
+                if par is None or blank or style == "line" or indent >= 2:
+                    par = begin()
+                elif not join_broken(par, words_of):
+                    add(" ")
+            elif par is None:
+                par = begin()
+            add(line.lstrip() if number else line)
+            blank = False
+    for p in list(el.iterchildren("p")):
+        if not text_of(p) and p.find(".//img") is None and p.find(".//*[@id]") is None and p.find(".//a[@name]") is None:
+            remove(p)
+
+
 def html_details(root, src):
     lang = (root.get("lang") or root.get("xml:lang") or "").strip()
     title_el = root.find(".//title")
@@ -763,6 +961,8 @@ def html_book(src, version="", labels=None, data=None):
     pictures = Pictures(None if data is not None else Path(src).parent)
     if wanted():
         pictures.css = "\n".join(style.text or "" for style in root.iter("style"))[:MAX_STYLES]
+    typed_pages(body, text, src)
+    own_tags(body)
     tidy(body, info, pictures, Path(src).stem)
     if not text_of(body) and not pictures.files:
         raise DocumentError(f"{src} has no text to convert.")

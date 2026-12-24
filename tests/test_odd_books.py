@@ -351,13 +351,13 @@ def test_odt_picture_linked_outside_the_file(tmp_path):
 # ---------- messages in Russian ----------
 @pytest.mark.parametrize("english,russian", [
     ("Parts of the book with names that FB2 does not have (<div>) were read as ordinary text.",
-     "Части книги с названиями, которых нет в FB2 (<div>), прочитаны как обычный текст."),
+     "Элементы книги, которых нет в формате FB2 (<div>), прочитаны как обычный текст."),
     ("Paragraphs inside paragraphs were made paragraphs of their own.",
-     "Абзацы внутри абзацев сделаны отдельными абзацами."),
+     "Абзацы, вложенные в другие абзацы, стали отдельными абзацами."),
     ("2 part(s) of the book's text are damaged, so some text is missing.",
      "Повреждённых частей текста книги: 2; часть текста пропала."),
     ('1 picture(s) are only linked to, outside the file, so they were left out: "a.png".',
-     'Рисунков, на которые файл только ссылается (они вне файла): 1; они пропущены: "a.png".'),
+     'Рисунки, на которые файл только ссылается (они хранятся вне файла), пропущены (всего: 1): "a.png".'),
 ])
 def test_messages_in_russian(monkeypatch, english, russian):
     monkeypatch.setattr(fb2_i18n, "language", "ru")

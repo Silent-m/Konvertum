@@ -812,7 +812,7 @@ class Builder:
         self.read_boxes()
 
     def read_boxes(self):
-        """Read the text boxes met since the last paragraph."""
+        """Read the text boxes met since the last paragraph or table."""
         boxes, self.waiting_boxes = self.waiting_boxes, []
         fields, self.fields = self.fields, []
         for start, end in boxes:
@@ -832,6 +832,9 @@ class Builder:
             mark = stop if stop < end else end - 1
             pp, istd = doc.paragraph_at(mark)
             _, style_chars, names = doc.style_props(istd)
+            in_table = main and pp.get("table") and stop < end and (text[stop] == "\x07" or pp.get("itap", 1) >= 1)
+            if main and not in_table:
+                self.end_table()  # before this paragraph is read, so that its text boxes stay with it
             segments = waiting + self.segments(cp, stop, style_chars)
             waiting = []
             if stop + 1 < end and text[stop] == "\r" and not pp.get("table") and not fb2_changes.kept() and \
@@ -848,21 +851,17 @@ class Builder:
                 pp = dict(pp, item=item, label=label)
             elif label and segments:
                 segments.insert(0, ("text", label, frozenset(), None))
-            if main and pp.get("table") and stop < end and text[stop] == "\x07":
+            if in_table and text[stop] == "\x07":
                 if pp.get("ttp") or pp.get("inner_ttp") and pp.get("itap", 1) > 1:
                     self.end_row(row_cells(pp) if not pp.get("inner_ttp") else None, pp.get("fills"))
                 else:
                     self.add_paragraph(segments, pp, names, self.cell, in_cell=True, raw=text[cp:stop])
                     self.end_cell()
-            elif main and pp.get("table") and pp.get("itap", 1) >= 1 and stop < end:
-                if self.table is None:
-                    self.table = []
+            elif in_table:
                 self.add_paragraph(segments, pp, names, self.cell, in_cell=True, raw=text[cp:stop])
             else:
-                if main:
-                    self.end_table()
                 self.add_paragraph(segments, pp, names, target, in_cell=not main, raw=text[cp:stop])
-            if main and self.waiting_boxes and self.table is None:
+            if main and self.waiting_boxes and not in_table:
                 self.read_boxes()
             cp = stop + 1
 
@@ -1152,6 +1151,7 @@ class Builder:
         self.table, self.row, self.cell, self.row_cells, self.cell_fills = None, [], [], [], {}
         if len(table):
             self.blocks.append(("table", table))
+        self.read_boxes()  # the text boxes of its cells come after the table
 
     def body(self):
         body = lxml_html.Element("body")

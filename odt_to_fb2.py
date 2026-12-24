@@ -126,7 +126,6 @@ class Reader:
         self.notes = []  # (number, [paragraph elements])
         self.deleted = {}  # change id -> the text deleted with Track Changes, if it is to be kept
         self.struck = False  # inside such text
-        self.other_pictures = 0
         self.depth = 0
         self.lang_counts = {}
         self.picture_names = {}
@@ -510,8 +509,6 @@ class Reader:
                 self.pictures.web += 1
             elif href and href not in self.zf.NameToInfo:  # a file outside the ODT file, which is not read
                 self.pictures.outside.append(posixpath.basename(href.replace("\\", "/")) or href)
-            elif href:  # in the file, but in a format that cannot be converted
-                self.other_pictures += 1
         else:
             self.box(box, dst, formats)
 
@@ -1041,7 +1038,17 @@ def xml(zf, name, src):
         return None
     check_elements(data, src, per_element=OFFICE_MARKS)
     try:
-        root = etree.fromstring(data, parser)
+        try:
+            root = etree.fromstring(data, parser)
+        except etree.XMLSyntaxError as exc:
+            if not str(exc).startswith("xml:id"):
+                raise
+            # Names of places such as xml:id="123": old versions of LibreOffice wrote them so, and still open them.
+            lenient = etree.XMLParser(resolve_entities=False, no_network=True, huge_tree=False, load_dtd=False,
+                                      remove_comments=True, remove_pis=True, recover=True)
+            root = etree.fromstring(data, lenient)
+            if any(error.type_name != "DTD_XMLID_VALUE" for error in lenient.error_log):
+                raise
     except etree.XMLSyntaxError as exc:
         if "depth" in str(exc).lower():  # the parser's own limit: more than 256 elements inside each other
             raise DocumentError(f"{src} is nested too deeply to convert.") from exc
@@ -1143,6 +1150,4 @@ def odt_book(src, version="", labels=None, data=None):
         el.attrib.pop("class", None)
     if not body.text_content().strip() and not pictures.files:
         raise DocumentError(f"{src} has no text to convert.")
-    if reader.other_pictures:
-        pictures.other += reader.other_pictures
     return page_book(src, body, info, pictures, version, labels, "ODT file")

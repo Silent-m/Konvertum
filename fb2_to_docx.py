@@ -61,8 +61,8 @@ from fb2_cancel import Cancelled  # noqa: F401 (the window takes it from here)
 from fb2_lang import XML_LANG, passages
 from zip_limits import RepeatedPictures, TooManyElements, check_elements, check_tree, open_zip
 
-__version__ = "0.28.2"
-__date__ = "2026-12-24"  # the release date of this version, shown in the About window and by --version
+__version__ = "0.29.0"
+__date__ = "2026-12-25"  # the release date of this version, shown in the About window and by --version
 MONTHS = ("January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
           "November", "December")
 
@@ -648,18 +648,22 @@ class Converter:
             self.styles[name] = self.doc.styles[name]
         return self.styles[name]
 
+    def place_anchors(self, p):
+        """Put the bookmarks that wait for the next paragraph into the paragraph p."""
+        for name in self.waiting_anchors:
+            for kind in ("bookmarkStart", "bookmarkEnd"):
+                mark = OxmlElement(f"w:{kind}")
+                mark.set(qn("w:id"), str(100000 + int(name.rsplit("_", 1)[-1])))
+                if kind == "bookmarkStart":
+                    mark.set(qn("w:name"), name)
+                p.append(mark)
+        self.waiting_anchors = []
+
     def new_par(self, style=None):
         """Append an empty paragraph to the body or to the footnote being written."""
         p = OxmlElement("w:p")
-        if self.target is None and self.waiting_anchors:
-            for name in self.waiting_anchors:
-                for kind in ("bookmarkStart", "bookmarkEnd"):
-                    mark = OxmlElement(f"w:{kind}")
-                    mark.set(qn("w:id"), str(100000 + int(name.rsplit("_", 1)[-1])))
-                    if kind == "bookmarkStart":
-                        mark.set(qn("w:name"), name)
-                    p.append(mark)
-            self.waiting_anchors = []
+        if self.target is None:
+            self.place_anchors(p)
         if self.target is None:
             # Document.add_paragraph searches the whole body for <w:sectPr> on every call,
             # which makes long books take quadratic time.
@@ -1094,6 +1098,8 @@ class Converter:
         places, cols = table_layout(rows)
         table = self.doc.add_table(rows=len(rows), cols=cols) if into is None else into.add_table(len(rows), cols)
         table.style = "Table Grid"
+        if self.waiting_anchors:
+            self.place_anchors(table._tbl.tr_lst[0].tc_lst[0].p_lst[0])
         if len(places) == sum(len(row_el) for row_el in rows) and \
                 not any(rowspan > 1 or colspan > 1 for _, _, _, rowspan, colspan in places):
             for row_el, row in zip(rows, table.rows):

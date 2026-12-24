@@ -1,6 +1,6 @@
 # The exact versions the program is built and tested with. Newer versions are taken in on purpose, one
-# version at a time, after the tests pass with them (python -m pip_audit -r requirements.txt shows known
-# security problems in the versions listed here).
+# version at a time, after the tests pass with them. To look for security problems that became known since then:
+# python -m pip_audit -r requirements.txt
 python-docx==1.2.0
 lxml==6.2.1  # used directly, not only through python-docx
 Pillow==13.0.0  # needs Python 3.11 or newer
