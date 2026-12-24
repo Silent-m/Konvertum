@@ -19,18 +19,20 @@ Konvertum is a free e-book and document converter for Windows and Linux. It work
 
 Every format can become every other one it writes. Inside, everything goes through FB2, the Russian e-book format the program started with: a file is first read into an FB2 book, and that book is then written in the chosen format, with the same settings for every format (table of contents, page breaks, font, paper size and others). Many books can be converted at once, from a list of files or a whole folder.
 
-What FB2 has no place for is kept on the way and reaches the formats that can show it:
+What a Word, ODT, RTF, EPUB or web page file holds and FB2 has no place for is kept on the way and reaches the formats that can show it (MD is Markdown):
 
-| From Word, ODT, RTF, web pages and EPUB | DOCX, ODT | RTF | EPUB, HTML | PDF | FB2, TXT, Markdown |
-|---|---|---|---|---|---|
-| Formulas | real formulas | text in one line | real formulas | real formulas | text in one line |
-| Underlining, centring, indents | yes | yes | yes | yes | no |
-| Lists | real lists | real lists | real lists | yes | bullets and numbers as text |
-| Paragraphs, lists and tables in table cells | yes | yes | yes | yes | as text |
-| Picture sizes | yes | yes | yes | yes | no |
-| Picture descriptions | yes | yes | yes | no | FB2, Markdown |
-| Comments, headers and footers | yes | yes | no | no | no |
-| Colours (also of table cells), fonts and text sizes, if chosen in Settings | yes | yes | yes | yes | no |
+| What is kept                 | DOCX, ODT | RTF     | EPUB, HTML | PDF | FB2, TXT, MD |
+| ---------------------------- | --------- | ------- | ---------- | --- | ------------ |
+| Formulas                     | yes       | as text | yes        | yes | as text      |
+| Underline, centring, indents | yes       | yes     | yes        | yes | no           |
+| Lists                        | yes       | yes     | yes        | yes | as text      |
+| Lists and tables in cells    | yes       | yes     | yes        | yes | as text      |
+| Picture sizes                | yes       | yes     | yes        | yes | no           |
+| Picture descriptions         | yes       | yes     | yes        | no  | FB2, MD      |
+| Comments, headers, footers   | yes       | yes     | no         | no  | no           |
+| Colours, fonts, text sizes   | yes       | yes     | yes        | yes | no           |
+
+"As text" means: a formula in one line of text, a list with its bullets and numbers as text, and the lists, tables and paragraphs in a table cell as plain text. Colours (also of table cells), fonts and text sizes are kept if that is chosen in Settings.
 
 The converter says how many comments were left out, and how many formulas were written as text.
 
@@ -39,7 +41,7 @@ The converter says how many comments were left out, and how many formulas were w
 Ready-to-run programs that need no Python are on the [Releases](https://github.com/Silent-m/Konvertum/releases) page, under **Assets**:
 
 - **Windows:** `Konvertum.exe`. It is not code-signed, so Windows SmartScreen may show "Windows protected your PC". Click **More info**, then **Run anyway**.
-- **Linux:** `Konvertum`. Make it executable once with `chmod +x Konvertum`, then start it.
+- **Linux:** `Konvertum`. Not every version has it: take the newest one that does. Make it executable once with `chmod +x Konvertum`, then start it.
 
 No other program is needed: this program makes DOCX, ODT, RTF, PDF, EPUB, TXT, HTML and Markdown files itself. [LibreOffice](https://www.libreoffice.org/) is needed only if you choose it in Settings to make RTF, PDF or EPUB files.
 
@@ -253,26 +255,30 @@ The executable runs on Linux systems as new as the one it was built on, or newer
 
 How the parts of an FB2 book become a Word (DOCX) document. ODT, RTF and PDF files made by the program look the same; EPUB, HTML, Markdown and TXT files follow the same plan as far as their format allows.
 
-| FB2 element                                         | DOCX result |
-| --------------------------------------------------- | ----------- |
-| `book-title`, `author`                              | Document properties; title page if the first body has no title |
-| `coverpage`                                         | Centered cover image followed by a page break |
-| `section` / `title`                                 | Headings, one level per nesting depth (max 9) |
-| (generated)                                         | Table of contents before the first chapter, listing three heading levels (or as chosen), if the book has at least two chapters |
-| `poem` / `stanza` title                             | Centered bold paragraph (not a heading), "Poem Title" style |
-| `p`, `v`                                            | Paragraphs; lines of verse in the "Verse" style ("Verse Quote" in quotes) |
-| `strong`, `emphasis`, `strikethrough`, `sup`, `sub` | Bold, italic, strikethrough, superscript, subscript |
-| `code`                                              | Courier New font |
-| `subtitle`                                          | Centered bold paragraph, "Section Subtitle" style |
-| `epigraph`, `cite`                                  | "Quote" paragraph style |
-| `poem`, `stanza`                                    | Verse lines, with a blank line after each stanza |
-| `text-author`, `date`                               | Right-aligned italic paragraph, "Text Author" style (in quotes, "Quote") |
-| `empty-line`                                        | Empty paragraph |
-| `image` (block)                                     | Centered picture, scaled down to fit the page |
-| `image` (inline)                                    | Small picture, 0.25 inches high |
-| `table` (`tr`, `th`, `td`)                          | Table with the "Table Grid" style; `th` cells are bold; `colspan` and `rowspan` join cells |
-| `a type="note"`                                     | Word footnote holding the note's text; a superscript marker if the note is not found |
-| Additional bodies (e.g. `notes`)                    | Notes that became footnotes are left out. Anything left is placed after a page break, under a "Notes" heading if the notes body has no title |
+| FB2 element                | DOCX result                                              |
+| -------------------------- | -------------------------------------------------------- |
+| `book-title`, `author`     | Document properties; title page if the body has no title |
+| `coverpage`                | Centered cover picture, then a page break                |
+| `section` / `title`        | Headings, one level per nesting depth (max 9)            |
+| (generated)                | Table of contents before the first chapter               |
+| `poem` / `stanza` title    | Centered bold paragraph, "Poem Title" style              |
+| `p`, `v`                   | Paragraphs; verse in "Verse" ("Verse Quote" in quotes)   |
+| `strong`, `emphasis`       | Bold, italic                                             |
+| `strikethrough`            | Strikethrough                                            |
+| `sup`, `sub`               | Superscript, subscript                                   |
+| `code`                     | Courier New font                                         |
+| `subtitle`                 | Centered bold paragraph, "Section Subtitle" style        |
+| `epigraph`, `cite`         | "Quote" paragraph style                                  |
+| `poem`, `stanza`           | Verse lines, with a blank line after each stanza         |
+| `text-author`, `date`      | Right-aligned italic, "Text Author" ("Quote" in quotes)  |
+| `empty-line`               | Empty paragraph                                          |
+| `image` (block)            | Centered picture, scaled down to fit the page            |
+| `image` (inline)           | Small picture, 0.25 inches high                          |
+| `table` (`tr`, `th`, `td`) | "Table Grid" style; `th` cells bold; joined cells kept   |
+| `a type="note"`            | Word footnote, or a raised mark if the note is missing   |
+| Other bodies, e.g. `notes` | After a page break, unless they became footnotes         |
+
+The table of contents is made if the book has at least two chapters, and lists three heading levels, or as many as chosen. `colspan` and `rowspan` join table cells. Notes that became footnotes are left out at the end; what is left there stands under a "Notes" heading if it has no title of its own. The titles of poems and stanzas are not headings.
 
 The file's declared encoding (for example UTF-8 or windows-1251) is respected.
 
@@ -295,7 +301,7 @@ The styles for verse, poem titles, authors and subtitles look like ordinary text
 - A result is first written into a new temporary folder (named `~konvertum-` and a few letters) inside the result's folder, which on Linux and macOS only you can open, and gets its real name only when it is complete; the temporary folder is then removed. A Markdown file's pictures that replace pictures of an earlier result are put back if anything goes wrong, so the earlier file and its pictures stay together. A pictures folder that is a link to another place is not used. If a conversion fails, no half-written file is left, and a file of the same name that was to be replaced stays as it was. When many books are converted, a result never takes the name of one of the books being converted. If such a temporary folder is left behind, for example after a power cut, the next conversion into that folder names it: it may hold an earlier version of a result, so the program never removes it itself.
 - Pictures in formats Word cannot show, such as WebP, are converted to PNG. A cut-off picture is shown as far as it goes. Pictures that are missing from the book file, damaged beyond use, or SVG drawings are left out; the converter says which ones and why (in the window, or as warnings on the command line).
 - The table of contents lists the chapters as clickable links, without page numbers. To add page numbers in Word, right-click the table and choose **Update Field**, or use **References > Update Table**, then save. EPUB files have no table of contents in the text, because e-book readers show their own. A TXT file has none either. In HTML and Markdown files the entries are links, without page numbers.
-- Old Word `.doc` files: pictures that float beside the text, drawings, text boxes, formulas and picture descriptions are left out (the converter says how many floating pictures), and a table inside a table cell becomes text. Files made by Word 6 or Word 95, and files protected with a password, cannot be read; the converter says so.
+- Old Word `.doc` files: pictures that float beside the text, drawings, formulas and picture descriptions are left out (the converter says how many floating pictures), and a table inside a table cell becomes text. Files made by Word 6 or Word 95, and files protected with a password, cannot be read; the converter says so.
 - Inside a zip archive FB2, EPUB and Kindle books are read; other files, such as Word files or pictures, are skipped. A web page, Markdown, text, RTF, ODT or PDF file is read from a zip archive only when it is the one such file there and the archive holds no books. A zip archive inside a zip archive is not opened.
 - PDF files are read by a second copy of the program, which may use at most 2 GB of memory, so that a damaged or harmful file cannot stop the program itself. Files with more than 5,000 pages, or more than 200,000 letters on one page, are refused.
 - RTF, PDF and EPUB files made by LibreOffice (when chosen in Settings) are created from the DOCX output, so their layout follows LibreOffice's rendering.

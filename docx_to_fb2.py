@@ -37,6 +37,11 @@ RT_ENDNOTES = "http://schemas.openxmlformats.org/officeDocument/2006/relationshi
 RT_COMMENTS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments"
 RT_NUMBERING = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering"
 CT_WITH_MACROS = "application/vnd.ms-word.document.macroEnabled.main+xml"  # the text of a .docm file
+OTHER_DOCUMENTS = (CT_WITH_MACROS, "application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml",
+                   "application/vnd.ms-word.template.macroEnabledTemplate.main+xml")  # a template named .docx, too
+WORD_PART = "application/vnd.openxmlformats-officedocument.wordprocessingml."
+PART_KINDS = {part: f"{part}+xml" for part in ("header", "footer", "footnotes", "endnotes", "comments", "styles",
+                                               "numbering", "settings")}
 MACRO_PART = "vbaproject.bin"  # the part of a Word file that holds its macros
 MACROS_MESSAGE = "This document contains macros (small programs). They were left out."
 HREF = "{%s}href" % XLINK
@@ -141,8 +146,8 @@ def drawing_parts(el):
     while todo:
         part = todo.pop()
         name = local(part.tag)
-        if name == "txbxContent":
-            boxes.append(part)
+        if name in ("txbxContent", "txBody"):
+            boxes.append(part if name == "txbxContent" else word_text(part))
             continue
         own.append(part)
         children = list(part)
@@ -150,6 +155,34 @@ def drawing_parts(el):
             children = [next(c for c in children if c.tag == "{%s}Choice" % MC)]
         todo += reversed(children)
     return own, boxes
+
+
+def word_text(body):
+    """The text of a shape in a drawing canvas (<a:txBody>) as paragraphs of Word."""
+    box = etree.Element(w("txbxContent"))
+    for par in body.iterfind("{%s}p" % A):
+        p = etree.SubElement(box, w("p"))
+        for piece in par:
+            kind = local(piece.tag)
+            if kind not in ("r", "fld", "br"):
+                continue
+            r = etree.SubElement(p, w("r"))
+            look = piece.find("{%s}rPr" % A)
+            props = etree.SubElement(r, w("rPr"))
+            for mark in ("b", "i"):
+                if look is not None and look.get(mark) in ("1", "true"):
+                    etree.SubElement(props, w(mark))
+            if kind == "br":
+                etree.SubElement(r, w("br"))
+            for text in piece.iterfind("{%s}t" % A):
+                etree.SubElement(r, w("t")).text = text.text
+    return box
+
+
+def raw_text(p):
+    """The text of the paragraph p with its tabs."""
+    return "".join("\t" if el.tag == w("tab") else el.text or "" for el in p.iter(w("t"), w("tab"))
+                   if el.getparent().tag == w("r"))
 
 
 def table_parts(el, kind):
@@ -160,6 +193,53 @@ def table_parts(el, kind):
             yield child
         elif local(child.tag) in ("sdt", "sdtContent", "customXml", "ins", "moveTo"):
             yield from table_parts(child, kind)
+
+
+def list_value(el, name):
+    """The number that the child of el called name gives, or None."""
+    found = el.find(w(name))
+    value = found.get(w("val")) if found is not None else None
+    return int(value) if is_number(value) and int(value) <= 32767 else None  # Word's most
+
+
+class ListLevel:
+    """The form of the numbers on one level of a list."""
+
+    def __init__(self, lvl=None):
+        def value(name, usual):
+            found = lvl.find(w(name)) if lvl is not None else None
+            return found.get(w("val")) or "" if found is not None else usual
+        self.kind = value("numFmt", "decimal")
+        self.text = value("lvlText", "" if lvl is not None else "%1.")[:MAX_LABEL]
+        self.after = "" if value("suff", "tab") == "nothing" else " "
+        self.style = value("pStyle", None)
+        self.start = self.restart = None
+        self.plain = self.hidden = False
+        if lvl is not None:
+            self.start, self.restart = list_value(lvl, "start"), list_value(lvl, "lvlRestart")
+            self.plain = on(lvl.find(w("isLgl")))  # every number in ordinary digits
+            self.hidden = on(lvl.find(f"{w('rPr')}/{w('vanish')}"))
+        if self.start is None:
+            self.start = 1 if lvl is None else 0
+
+
+class List:
+    """A list: its counter, its levels {"0": ListLevel} and the first numbers that it has of its own."""
+
+    def __init__(self, key, levels, starts):
+        self.key, self.levels, self.starts = key, levels, starts
+
+    def level_of(self, sid):
+        return next((ilvl for ilvl, level in self.levels.items() if level.style == sid), None)
+
+
+MAX_LABEL = 255  # characters of the text around a number
+LIST_KINDS = {"decimal": "decimal", "lowerLetter": "lower-alpha", "upperLetter": "upper-alpha",
+              "lowerRoman": "lower-roman", "upperRoman": "upper-roman"}
+MORE_KINDS = {**LIST_KINDS, "russianLower": "lower-russian", "russianUpper": "upper-russian", "decimalZero": "zero",
+              "none": "bullet", "bullet": "bullet"}
+NO_LEVEL = ListLevel()
+NO_LIST = List(None, {}, {})
 
 
 def with_part(address, part):
@@ -197,6 +277,7 @@ def safe_parser():
 
 PICTURE_ENDINGS = (".jpg", ".jpeg", ".png", ".gif", ".bmp", ".tif", ".tiff", ".emf", ".wmf", ".webp")
 PARAGRAPH_TAG = re.compile(rb"<(?:[A-Za-z][\w.-]*:)?p[\s/>]")
+MAX_PACKED_PICTURE = 32 * 1024 * 1024  # unpacked size of a picture up to which it may be packed to any size
 MAX_PART_ENTRIES = 200_000  # links and pictures that the parts name; each takes far more memory than a paragraph
 
 
@@ -212,7 +293,8 @@ def unpacked_size(src):
             if total > MAX_DOCX_SIZE:
                 return total
             for info in infos:
-                check_ratio(info, src)
+                if not info.filename.lower().endswith(PICTURE_ENDINGS) or info.file_size > MAX_PACKED_PICTURE:
+                    check_ratio(info, src)  # an ordinary drawing with much empty space can be packed very small
             marks = paragraphs = entries = 0
             for info in infos:
                 name = info.filename.lower()
@@ -262,16 +344,18 @@ def open_word(src):
     from docx.package import Package
     from docx.parts.document import DocumentPart
 
-    PartFactory.part_type_for[CT_WITH_MACROS] = DocumentPart
+    for kind in OTHER_DOCUMENTS:
+        PartFactory.part_type_for[kind] = DocumentPart
     part = Package.open(src).main_document_part
-    if part.content_type not in (CT.WML_DOCUMENT_MAIN, CT_WITH_MACROS):
+    if part.content_type not in (CT.WML_DOCUMENT_MAIN, *OTHER_DOCUMENTS):
         raise ValueError(f"file '{src}' is not a Word file, content type is '{part.content_type}'")
     return part.document
 
 
 def without_missing_parts(src):
     """A copy of the Word file src, as a file object, without the links between its parts that lead to
-    parts it does not hold, so that the Word reader can open the rest; None if there are none."""
+    parts it does not hold, and with the kind of the parts whose kind the list of contents does not say, so
+    that the Word reader can open the rest; None if there are none."""
     out = io.BytesIO()
     removed = 0
     with open_zip(src) as zf:
@@ -290,6 +374,24 @@ def without_missing_parts(src):
                             posixpath.normpath(posixpath.join(folder, target))
                         if name not in names:
                             root.remove(rel)
+                            removed += 1
+                    data = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
+                elif info.filename.lower() == "[content_types].xml":
+                    root = etree.fromstring(data, safe_parser())
+                    space = root.tag.rpartition("}")[0] + "}"
+                    known = {(el.get("Extension") or "").lower() for el in root}
+                    named = {(el.get("PartName") or "").lower() for el in root}
+                    for name in names:
+                        ending = posixpath.splitext(name)[1].lower()
+                        found = PART_KINDS.get(re.sub(r"\d*\.xml$", "", posixpath.basename(name).lower())) if \
+                            ending == ".xml" and name.startswith("word/") else None
+                        if found and "/" + name.lower() not in named and "xml" not in known:
+                            etree.SubElement(root, space + "Override", PartName="/" + name, ContentType=WORD_PART + found)
+                            removed += 1
+                        elif ending in PICTURE_ENDINGS and ending[1:] not in known and "/" + name.lower() not in named:
+                            kind = ending[1:].replace("jpg", "jpeg").replace("tiff", "tif").replace("tif", "tiff")
+                            etree.SubElement(root, space + "Default", Extension=ending[1:], ContentType="image/" + kind)
+                            known.add(ending[1:])
                             removed += 1
                     data = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
                 copy.writestr(info, data)
@@ -344,20 +446,13 @@ class Book:
         if has_macros(src):
             self.warnings.append(MACROS_MESSAGE)
         self.styles = {}  # style id -> lower-case style name
-        self.style_levels = {}  # style id -> outline level from the style
-        self.style_numbering = {}  # style id -> its list numbering, as in "List Bullet"
+        self.style_levels = {None: None}  # style id -> level of its headings (see style_level)
         self.style_els = {}  # style id -> the style itself
         for style in self.doc.styles.element.iterfind(w("style")):
             sid = style.get(w("styleId"))
             name = style.find(w("name"))
             self.styles[sid] = (name.get(w("val")) if name is not None else sid or "").lower()
             self.style_els[sid] = style
-            num = style.find(f"{w('pPr')}/{w('numPr')}")
-            if num is not None:
-                self.style_numbering[sid] = num
-            lvl = style.find(f"{w('pPr')}/{w('outlineLvl')}")
-            if lvl is not None and is_number(lvl.get(w("val"))):
-                self.style_levels[sid] = int(lvl.get(w("val"))) + 1
         self.binaries = {}  # picture part name -> (binary id, content type, bytes)
         self.notes = []  # (note number, [paragraph elements])
         self.note_numbers = {}  # ("footnote" or "endnote", Word id) -> number
@@ -372,9 +467,12 @@ class Book:
         self.style_props = {}  # (style id, "pPr" or "rPr") -> the style's properties, with those it is based on
         self.nested = 0  # tables inside the cells of tables
         self.numbering = self.read_numbering()
-        self.counters = {}  # list -> {level: the number reached}
+        self.counters = {}  # kind of list -> {level: the number reached}
+        self.lists_begun = set()
         self.in_toc = False  # inside Word's table of contents field
         body = self.doc.element.body
+        self.has_contents = any(re.match(r"\s*TOC\b", "".join(el.itertext())) for el in body.iter(w("instrText"))) or \
+            any(re.match(r"\s*TOC\b", el.get(w("instr")) or "") for el in body.iter(w("fldSimple")))
         self.struck = False  # inside deleted text, which is kept only if the user chose so
         if not fb2_changes.kept():
             leave_out_deleted(body)
@@ -576,45 +674,39 @@ class Book:
         return {}
 
     def read_numbering(self):
-        """(numId, level) -> number format, such as "bullet" or "decimal"."""
-        formats = {}
-        self.number_signs = {}  # (numId, level) -> the sign after a number, "." or ")"
-        self.number_starts = {}  # (numId, level) -> the first number, where it is not 1
+        """numId -> List: the lists of the document, with the form of the numbers of each level."""
+        lists = {}
         for rel in self.part.rels.values():
             if rel.reltype != RT_NUMBERING or rel.is_external:
                 continue
             root = etree.fromstring(rel.target_part.blob, safe_parser())
-            abstract, signs, starts = {}, {}, {}
-
-            def start(el, name):
-                """The first number that the child of el called name gives, or None."""
-                found = el.find(w(name))
-                value = found.get(w("val")) if found is not None else None
-                return int(value) if is_number(value) and int(value) <= 32767 else None  # Word's most
-
+            kinds, shared = {}, {}
             for ab in root.iterfind(w("abstractNum")):
-                abstract[ab.get(w("abstractNumId"))] = {
-                    lvl.get(w("ilvl")): (lvl.find(w("numFmt")).get(w("val"))
-                                         if lvl.find(w("numFmt")) is not None else "decimal")
-                    for lvl in ab.iterfind(w("lvl"))}
-                signs[ab.get(w("abstractNumId"))] = {
-                    lvl.get(w("ilvl")): ")" for lvl in ab.iterfind(w("lvl"))
-                    if lvl.find(w("lvlText")) is not None and (lvl.find(w("lvlText")).get(w("val")) or "").endswith(")")}
-                starts[ab.get(w("abstractNumId"))] = {
-                    lvl.get(w("ilvl")): start(lvl, "start") for lvl in ab.iterfind(w("lvl"))}
+                key = ab.get(w("abstractNumId"))
+                linked = ab.find(w("numStyleLink"))
+                kinds[key] = ({lvl.get(w("ilvl")): ListLevel(lvl) for lvl in ab.iterfind(w("lvl"))},
+                              linked.get(w("val")) if linked is not None else None)
+                named = ab.find(w("styleLink"))
+                if named is not None:
+                    shared[named.get(w("val"))] = key
             for num in root.iterfind(w("num")):
                 ref = num.find(w("abstractNumId"))
-                if ref is not None:
-                    for ilvl, fmt in abstract.get(ref.get(w("val")), {}).items():
-                        formats[(num.get(w("numId")), ilvl)] = fmt
-                    for ilvl, sign in signs.get(ref.get(w("val")), {}).items():
-                        self.number_signs[(num.get(w("numId")), ilvl)] = sign
-                    first = dict(starts.get(ref.get(w("val")), {}))
-                    first.update((over.get(w("ilvl")), start(over, "startOverride"))
-                                 for over in num.iterfind(w("lvlOverride")) if over.find(w("startOverride")) is not None)
-                    self.number_starts.update({(num.get(w("numId")), ilvl): n for ilvl, n in first.items()
-                                               if n is not None})
-        return formats
+                key = ref.get(w("val")) if ref is not None else None
+                if key not in kinds:
+                    continue
+                if not kinds[key][0] and kinds[key][1] in shared:  # a list style: its levels stand elsewhere
+                    key = shared[kinds[key][1]]
+                levels, starts = kinds[key][0], {}
+                for over in num.iterfind(w("lvlOverride")):
+                    ilvl = over.get(w("ilvl"))
+                    own = over.find(w("lvl"))
+                    if own is not None:
+                        levels = {**levels, ilvl: ListLevel(own)}
+                    first = list_value(over, "startOverride")
+                    if first is not None:
+                        starts[ilvl] = first
+                lists[num.get(w("numId"))] = List(key, levels, starts)
+        return lists
 
     def style_name(self, p):
         sid = p.find(f"{w('pPr')}/{w('pStyle')}")
@@ -628,46 +720,115 @@ class Book:
         lvl = p.find(f"{w('pPr')}/{w('outlineLvl')}")
         if lvl is not None and is_number(lvl.get(w("val"))) and int(lvl.get(w("val"))) < 9:
             return int(lvl.get(w("val"))) + 1
-        return self.style_levels.get(sid) if sid and self.style_levels.get(sid, 10) < 10 else None
+        return self.style_level(sid)
 
-    def list_prefix(self, p, sid):
-        """(the bullet or number of the paragraph p as text, its place in a list or None)."""
+    def style_level(self, sid):
+        """The level of the headings of the style sid, its own or that of the style it is based on; None if its
+        paragraphs are no headings."""
+        if sid not in self.style_levels:
+            found = None
+            for style in self.style_chain(sid):
+                lvl = style.find(f"{w('pPr')}/{w('outlineLvl')}")
+                m = re.fullmatch(r"heading (\d)", self.styles.get(style.get(w("styleId")), ""))
+                if lvl is not None and is_number(lvl.get(w("val"))):
+                    found = int(lvl.get(w("val"))) + 1
+                elif m:
+                    found = int(m.group(1))
+                if found is not None:
+                    break
+            self.style_levels[sid] = found if found is not None and found < 10 else None
+        return self.style_levels[sid]
+
+    def style_chain(self, sid):
+        """The style sid, the style it is based on, and so on."""
+        seen = set()
+        while sid in self.style_els and sid not in seen and len(seen) < 50:
+            seen.add(sid)
+            yield self.style_els[sid]
+            based = self.style_els[sid].find(w("basedOn"))
+            sid = based.get(w("val")) if based is not None else None
+
+    def list_place(self, p, sid):
+        """(numId, level) of the paragraph p, from its own properties or its style's; numId is None outside lists."""
         num = p.find(f"{w('pPr')}/{w('numPr')}")
-        style_num = self.style_numbering.get(sid)
-        if num is None:
-            num = style_num
-        if num is None:
-            return "", None
-        num_id = num.find(w("numId"))
-        if num_id is None and style_num is not None:
-            num_id = style_num.find(w("numId"))
-        ilvl = num.find(w("ilvl"))
-        num_id = num_id.get(w("val")) if num_id is not None else None
-        ilvl = ilvl.get(w("val")) if ilvl is not None else "0"
+        num_id, ilvl = (num.find(w("numId")), num.find(w("ilvl"))) if num is not None else (None, None)
+        if num_id is None:
+            for style in self.style_chain(sid):
+                num = style.find(f"{w('pPr')}/{w('numPr')}")
+                if num is None:
+                    continue
+                ilvl = num.find(w("ilvl")) if ilvl is None else ilvl
+                num_id = num.find(w("numId"))
+                if num_id is not None:
+                    if ilvl is None:  # then the list says which of its levels belongs to the style
+                        found = self.numbering.get(num_id.get(w("val")))
+                        ilvl = found.level_of(style.get(w("styleId"))) if found else None
+                    break
+        if num_id is None:
+            return None, 0
+        ilvl = ilvl if isinstance(ilvl, str) or ilvl is None else ilvl.get(w("val"))
+        return num_id.get(w("val")), int(ilvl) if is_number(ilvl) else 0
+
+    def list_prefix(self, p, sid, heading=False):
+        """(the bullet or number of the paragraph p as text, its place in a list or None)."""
+        num_id, level = self.list_place(p, sid)
         if not num_id or num_id == "0":
             return "", None
-        fmt = self.numbering.get((num_id, ilvl), "decimal")
-        level = int(ilvl) if is_number(ilvl) else 0
-        counters = self.counters.setdefault(num_id, {})
-        for deeper in [k for k in counters if k > level]:
-            del counters[deeper]  # a higher item starts the deeper levels again
-        n = counters[level] = counters.get(level, self.number_starts.get((num_id, ilvl), 1) - 1) + 1
-        indent = " " * 4 * level
-        if level == 0:  # "List Bullet 2" is the second level by its name only
-            deeper = re.fullmatch(r"list (?:bullet|number) ([2-5])", self.styles.get(sid, ""))
-            level = int(deeper[1]) - 1 if deeper else 0
+        if on(p.find(f"{w('pPr')}/{w('rPr')}/{w('vanish')}")) and not any(
+                on(r.find(f"{w('rPr')}/{w('vanish')}")) is False for r in p.iter(w("r"))):
+            return "", None  # Word does not count a hidden paragraph
+        found = self.numbering.get(num_id) or NO_LIST
+        form = found.levels.get(str(level)) or NO_LEVEL
+        n = self.count(num_id, found, level)
         name = f"w{num_id}" if re.fullmatch(r"\w{1,18}", num_id) else "w"
-        if fmt == "bullet":
-            return indent + "• ", extras.Item("bullet", level, name=name)
-        if fmt == "none":
-            return indent, None
-        sign = self.number_signs.get((num_id, ilvl), ".")
-        if fmt in ("lowerLetter", "upperLetter"):
-            letter = chr(ord("a") + (n - 1) % 26)
-            return (indent + (letter.upper() if fmt == "upperLetter" else letter) + ") ",
-                    extras.Item("upper-alpha" if fmt == "upperLetter" else "lower-alpha", level, n, sign, name))
-        kind = {"lowerRoman": "lower-roman", "upperRoman": "upper-roman"}.get(fmt, "decimal")
-        return indent + f"{n}. ", extras.Item(kind, level, n, sign, name)
+        if form.kind == "bullet":
+            if heading:
+                return "", None
+            place = level
+            if level == 0:  # "List Bullet 2" is the second level by its name only
+                deeper = re.fullmatch(r"list (?:bullet|number) ([2-5])", self.styles.get(sid, ""))
+                place = int(deeper[1]) - 1 if deeper else 0
+            return " " * 4 * level + "• ", extras.Item("bullet", place, name=name)
+        if form.hidden:
+            return "", None
+        if not heading and form.kind in LIST_KINDS and form.text in (f"%{level + 1}.", f"%{level + 1})") and not form.plain:
+            place = level
+            if level == 0:
+                deeper = re.fullmatch(r"list (?:bullet|number) ([2-5])", self.styles.get(sid, ""))
+                place = int(deeper[1]) - 1 if deeper else 0
+            item = extras.Item(LIST_KINDS[form.kind], place, n, form.text[-1], name)
+            return " " * 4 * level + extras.label_text(item) + " ", item
+        # A number of another form, such as "2.1.4", "(a)" or "Chapter 1:", is written as text.
+        counts = self.counters[found.key]
+
+        def number(m):
+            at = int(m[1]) - 1
+            other = found.levels.get(str(at)) or NO_LEVEL
+            return extras.counted(counts.get(at, other.start), "decimal" if form.plain else
+                                  MORE_KINDS.get(other.kind, "decimal"))
+        label = re.sub(r"%([1-9])", number, form.text).strip()
+        return (label + form.after if label else ""), None
+
+    def count(self, num_id, found, level):
+        """Count a paragraph on this level of a list; the number it gets. Lists of one kind go on counting together,
+        except where one of them has a first number of its own."""
+        counts = self.counters.setdefault(found.key, {})
+        if num_id not in self.lists_begun:
+            self.lists_begun.add(num_id)
+            for ilvl in found.starts:
+                counts.pop(int(ilvl) if is_number(ilvl) else 0, None)
+        for deeper in [k for k in counts if k > level]:
+            after = (found.levels.get(str(deeper)) or NO_LEVEL).restart
+            if after is None or level < after:
+                del counts[deeper]  # a higher item starts the deeper levels again
+        for higher in range(level):  # a deeper item that comes first takes the higher levels as begun
+            if higher not in counts:
+                counts[higher] = found.starts.get(str(higher), (found.levels.get(str(higher)) or NO_LEVEL).start)
+        if level in counts:
+            counts[level] += 1
+        else:
+            counts[level] = found.starts.get(str(level), (found.levels.get(str(level)) or NO_LEVEL).start)
+        return counts[level]
 
     def fb2_id(self, name):
         if name not in self.ids:
@@ -759,6 +920,8 @@ class Book:
                     out.close_link()
                 else:
                     self.runs(child, out)
+            elif child.tag == w("tbl"):  # a table inside a paragraph, as some programs write it
+                self.pending.append([child])
             elif child.tag == w("bookmarkStart"):
                 if child.get(w("name")) in self.targets:
                     out.anchors.append(self.fb2_id(child.get(w("name"))))
@@ -884,6 +1047,8 @@ class Book:
                     choice = child.find("{%s}Fallback" % MC)
                 if choice is not None:
                     self.run_content(list(choice), fmt, out, signs)
+            elif child.tag == w("r"):  # some programs put a run into a run
+                self.run(child, out)
             elif tag == "ruby":  # as in web pages: the text without the small signs above it
                 base = child.find(w("rubyBase"))
                 if base is not None:
@@ -933,10 +1098,14 @@ class Book:
             elif el.tag == w("tbl"):
                 if not self.in_toc:
                     items.append(("table", self.table(el)))
+                    items += self.boxes()
             elif el.tag == w("sdt"):
                 gallery = el.find(f"{w('sdtPr')}/{w('docPartObj')}/{w('docPartGallery')}")
                 if gallery is not None and "contents" in (gallery.get(w("val")) or "").lower():
-                    continue  # Word's table of contents
+                    content = el.find(w("sdtContent"))
+                    if content is not None and any(self.contents_entry(child) for child in content):
+                        items += self.after_contents(content)
+                        continue
                 content = el.find(w("sdtContent"))
                 if content is not None:
                     items += self.blocks(content)
@@ -946,8 +1115,31 @@ class Book:
                 items += self.blocks(el[0])
         return items
 
+    def after_contents(self, content):
+        """The blocks that stand after the table of contents in its content control, where some documents hold
+        the text of whole chapters too. The table of contents itself is left out."""
+        found = []
+        for el in content if content is not None else ():
+            inside = self.in_toc
+            made = self.blocks([el])
+            if inside or self.in_toc or not found and not made or self.contents_entry(el):
+                found = [[]]
+            elif found:
+                found.append(made)
+        return [item for made in found for item in made]
+
+    def contents_entry(self, el):
+        """True if el is a line of a table of contents: in one of its styles, or with a field of its own."""
+        name = self.style_name(el)[1] if el.tag == w("p") else ""
+        return name.startswith("toc") or name in ("table of contents", "table of figures") or any(
+            re.match(r"\s*(TOC|PAGEREF)\b", "".join(i.itertext())) for i in el.iter(w("instrText")))
+
     def paragraph(self, p):
-        items = self.paragraph_items(p)
+        return self.paragraph_items(p) + self.boxes()
+
+    def boxes(self):
+        """The blocks in the text boxes met since the last time."""
+        items = []
         while self.pending:
             box = self.pending.pop(0)
             items += self.blocks(box)
@@ -957,15 +1149,19 @@ class Book:
         sid, name = self.style_name(p)
         was_in_toc = self.in_toc
         out = Inline(self)
-        if name.startswith("toc") or name == "table of contents" or name.startswith("table of figures"):
+        contents = (name.startswith("toc") or name == "table of contents" or name.startswith("table of figures")) and (
+            was_in_toc or self.has_contents or extras.contents_line(raw_text(p)))  # else the style is used for headings
+        if contents:
             out.field_skip = 1  # entries of a table of contents are left out
         out.in_toc_field = self.in_toc
         level = self.heading_level(p, sid, name)
-        prefix, item = ("", None) if level else self.list_prefix(p, sid)
+        prefix, item = self.list_prefix(p, sid, heading=bool(level))
+        if level and not re.search(r"[^\W\d_]{3}", prefix) and not any((t.text or "").strip() for t in p.iter(w("t"))):
+            prefix = ""  # an empty line in the look of a heading makes no chapter
         self.start_look(p, out, sid, prefix, item, heading=level is not None or name == "title")
         self.runs(p, out)
         self.in_toc = out.in_toc_field
-        if was_in_toc or name.startswith("toc") or name == "table of contents" or out.toc_seen:
+        if was_in_toc or contents or out.toc_seen:
             return []
         align = p.find(f"{w('pPr')}/{w('jc')}")
         align = align.get(w("val")) if align is not None else ""
@@ -1039,8 +1235,6 @@ class Book:
                 continue
             sid, _ = self.style_name(el)
             prefix, item = self.list_prefix(el, sid)
-            if item is None:
-                prefix = ""  # as before: only a real list shows its numbers in a table cell
             cell_look = out.look
             self.start_look(el, out, sid)
             if first:
@@ -1062,6 +1256,18 @@ class Book:
                 yield from el.iter(w("p"))
             elif local(el.tag) in ("sdt", "sdtContent", "customXml", "ins", "moveTo"):
                 yield from self.cell_blocks(el)
+
+    def cell_lines(self, tc):
+        """The paragraphs of a cell, with those of the tables in it; text boxes come after the table."""
+        for el in self.cell_blocks(tc):
+            if el.tag == w("p"):
+                yield el
+                continue
+            self.nested += 1
+            for tr in table_parts(el, "tr"):
+                for inner in table_parts(tr, "tc"):
+                    yield from self.cell_lines(inner)
+            self.nested -= 1
 
     def table(self, tbl):
         table = etree.Element(fb("table"))
@@ -1096,11 +1302,12 @@ class Book:
                     if fill and extras.look_wanted():
                         cell.set(extras.FILL, fill)
                 else:
-                    first = True
-                    for p in tc.iter(w("p")):
-                        if not first:
+                    for n, p in enumerate(self.cell_lines(tc)):
+                        if n:
                             out.text(" ")
-                        first = False
+                        prefix = self.list_prefix(p, self.style_name(p)[0])[0].lstrip()
+                        if prefix:
+                            out.text(prefix)
                         self.runs(p, out)
                 out.finish_cell()
                 if merge is not None:

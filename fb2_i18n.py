@@ -491,6 +491,10 @@ ERRORS = [
      r"\1 внутри \2: слишком большой файл, конвертировать нельзя"),
     (r"(.+) could not be replaced, and its earlier contents could not be put back; they are kept in (.+)",
      r"Файл \1 не удалось заменить, а его прежнее содержимое не удалось вернуть; оно сохранено в \2"),
+    (r"The book shows the same pictures so many times that the (.+) file would become far too large\. "
+     r"Choose another format, such as DOCX or EPUB\.",
+     r"Одни и те же рисунки повторяются в книге так часто, что файл \1 получился бы слишком большим. "
+     r"Выберите другой формат, например DOCX или EPUB."),
     (r"(.+) is too large to convert: the computer ran out of memory\.",
      r"\1: слишком большой файл, конвертировать нельзя — не хватило памяти компьютера."),
     (r"(.+) is too large to convert", r"\1: слишком большой файл, конвертировать нельзя"),

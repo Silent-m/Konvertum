@@ -280,6 +280,20 @@ def label_text(item):
     return (text.upper() if item.kind.startswith("upper") else text) + item.sign
 
 
+RUSSIAN_LETTERS = "абвгдежзиклмнопрстуфхцчшщэюя"  # the letters that office programs count with
+
+
+def counted(n, kind):
+    """The number n without a sign after it, as kind asks: one of KINDS, "lower-russian", "upper-russian" or "zero"
+    (01, 02, ...)."""
+    if kind in ("lower-russian", "upper-russian"):
+        text = RUSSIAN_LETTERS[(n - 1) % 28] * min((n - 1) // 28 + 1, 20) if n else "0"
+        return text.upper() if kind == "upper-russian" else text
+    if kind == "zero":
+        return f"{n:02d}"
+    return "" if kind == "bullet" else label_text(Item(kind, 0, n, ""))
+
+
 def take_label(p):
     """Take the bullet or number out of the paragraph p, which a real list shows by itself."""
     first = p[0] if len(p) else None
@@ -391,6 +405,14 @@ class Extras:
                     line.set("align", "center" if align == "center" else "right")
                 for piece in pieces:
                     etree.SubElement(line, FIELD, kind=piece[0]) if isinstance(piece, tuple) else add_text(line, clean(piece))
+
+
+CONTENTS_LINE = re.compile(r"(?:\t|\.{3,}|…)\s*(?:\d{1,4}|[ivxlc]{1,7})\s*$", re.I)
+
+
+def contents_line(text):
+    """True if text looks like a line of a table of contents: something, then a page number after a tab or dots."""
+    return CONTENTS_LINE.search(text) is not None
 
 
 def clean(text):

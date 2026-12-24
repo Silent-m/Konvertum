@@ -8,7 +8,9 @@ lists, footnotes and endnotes, comments, headers, footers, and pictures that sit
 keywords come from the document's properties. A table of contents made by Word is left out,
 because the converted book makes its own.
 
-Not kept: formulas, pictures that float beside the text, drawings and text boxes.
+The text of text boxes comes after the paragraph that they are fastened to.
+
+Not kept: formulas, pictures that float beside the text and drawings.
 Word 6 and Word 95 files and password-protected files cannot be read.
 
 The page is then built as for a web page and read in the same way (see html_to_fb2).
@@ -346,7 +348,8 @@ class Document:
         cb = struct.unpack_from("<H", word, i)[0]
         pairs = struct.unpack_from(f"<{cb * 2}I", word, i + 2)
         self.fclcb = [(pairs[k * 2], pairs[k * 2 + 1]) for k in range(cb)]
-        self.ccp = {"text": lw[3], "ftn": lw[4], "hdd": lw[5], "mcr": lw[6], "atn": lw[7], "edn": lw[8]}
+        self.ccp = {"text": lw[3], "ftn": lw[4], "hdd": lw[5], "mcr": lw[6], "atn": lw[7], "edn": lw[8],
+                    "txbx": lw[9] if cslw > 9 else 0}
         self.read_pieces()
         self.read_styles()
         self.read_lists()
@@ -715,6 +718,9 @@ class Builder:
         self.other_pictures = 0
         self.floating = 0
         self.lines = ()  # places of drawings that are only a line
+        self.boxes = {}  # place of a drawing -> [(start, end)] of the text in it
+        self.waiting_boxes = []  # those met since the last paragraph
+        self.has_contents = False
         self.lang_counts = {}
         self.table = None  # rows of cells of paragraphs
         self.row = []
@@ -785,6 +791,8 @@ class Builder:
 
     def run(self):
         self.lines = drawn_lines(self.doc)
+        self.boxes, last_boxes = text_boxes(self.doc)
+        self.has_contents = re.search("\x13\\s*TOC\\b", self.doc.text) is not None
         doc = self.doc
         main_end = min(doc.ccp["text"], len(doc.text))
         ftn_start = doc.ccp["text"]
@@ -799,6 +807,17 @@ class Builder:
         self.read_beyond()
         self.read_range(0, main_end, self.blocks, main=True)
         self.end_table()
+        self.waiting_boxes += last_boxes + [box for at in sorted(self.boxes) for box in self.boxes[at]]
+        self.boxes = {}
+        self.read_boxes()
+
+    def read_boxes(self):
+        """Read the text boxes met since the last paragraph."""
+        boxes, self.waiting_boxes = self.waiting_boxes, []
+        fields, self.fields = self.fields, []
+        for start, end in boxes:
+            self.read_range(start, end, self.blocks)
+        self.fields = fields
 
     def read_range(self, start, end, target, main=False):
         """Read the paragraphs from cp start to end into target."""
@@ -833,16 +852,18 @@ class Builder:
                 if pp.get("ttp") or pp.get("inner_ttp") and pp.get("itap", 1) > 1:
                     self.end_row(row_cells(pp) if not pp.get("inner_ttp") else None, pp.get("fills"))
                 else:
-                    self.add_paragraph(segments, pp, names, self.cell, in_cell=True)
+                    self.add_paragraph(segments, pp, names, self.cell, in_cell=True, raw=text[cp:stop])
                     self.end_cell()
             elif main and pp.get("table") and pp.get("itap", 1) >= 1 and stop < end:
                 if self.table is None:
                     self.table = []
-                self.add_paragraph(segments, pp, names, self.cell, in_cell=True)
+                self.add_paragraph(segments, pp, names, self.cell, in_cell=True, raw=text[cp:stop])
             else:
                 if main:
                     self.end_table()
-                self.add_paragraph(segments, pp, names, target, in_cell=not main)
+                self.add_paragraph(segments, pp, names, target, in_cell=not main, raw=text[cp:stop])
+            if main and self.waiting_boxes and self.table is None:
+                self.read_boxes()
             cp = stop + 1
 
     def paragraph_end(self, cp, end):
@@ -915,7 +936,9 @@ class Builder:
                     out.append(("img", name, self.picture_size(props.get("pic")), ""))
                 continue
             if ch == "\x08" and props.get("spec"):
-                if cp not in self.lines:
+                if cp in self.boxes:
+                    self.waiting_boxes += self.boxes.pop(cp)
+                elif cp not in self.lines:
                     self.floating += 1
                 continue
             if ch == "(" and props.get("spec") and props.get("sign"):
@@ -980,15 +1003,15 @@ class Builder:
             return None
         return self.pictures.add(found, "picture")  # None for a format it cannot take, which it counts
 
-    def add_paragraph(self, segments, pp, names, target, in_cell=False):
+    def add_paragraph(self, segments, pp, names, target, in_cell=False, raw=None):
         p = paragraph_element(joined_text(segments), pp.get("label", ""), pp.get("item"), self.budget)
         if p is None:
             return
         kind = "p"
         level = None
         for name in names:
-            if TOC_STYLE.match(name):
-                return  # a table of contents left behind without its field
+            if TOC_STYLE.match(name) and (self.has_contents or raw is None or extras.contents_line(raw)):
+                return  # a table of contents left behind without its field; else the style is used for headings
             if TITLE_STYLE.match(name):
                 kind = "title"
                 break
@@ -1245,6 +1268,42 @@ def shapes(data, start, end, depth=0):
             yield found
         elif ver_inst & 0x0F == 0x0F:
             yield from shapes(data, body, i, depth + 1)
+
+
+def text_boxes(doc):
+    """({place of a drawing in the text: [(start, end)] of the text of the boxes in it}, [the same of boxes whose
+    place is not known])."""
+    texts, places = doc.part(56), doc.part(40)
+    first = sum(doc.ccp[key] for key in ("text", "ftn", "hdd", "mcr", "atn", "edn"))
+    count, drawings = (len(texts) - 4) // 26, max(0, (len(places) - 4) // 30)
+    if doc.ccp["txbx"] <= 0 or count <= 0 or max(count, drawings) > MAX_NOTES:
+        return {}, []
+    anchors = {struct.unpack_from("<I", places, (drawings + 1) * 4 + k * 26)[0]: struct.unpack_from("<I", places, k * 4)[0]
+               for k in range(drawings)}
+    found, others = {}, []
+    end_of_all = min(first + doc.ccp["txbx"], len(doc.text))
+    before = 0
+    for k in range(count):
+        start, end = struct.unpack_from("<2I", texts, k * 4)
+        unused, shape = struct.unpack_from("<H4xI", texts, (count + 1) * 4 + k * 22 + 8)
+        if start < before or end < start:
+            break  # damaged: the boxes do not share text
+        before = end
+        box = first + start, min(first + end, end_of_all)
+        if unused or box[1] <= box[0] or not doc.text[box[0]:box[1]].strip():
+            continue
+        if shape in anchors:
+            found.setdefault(anchors[shape], []).append(box)
+        else:
+            others.append((k, box))
+    # A box in a group of shapes is not named with its place, only the group is: groups and boxes go in the same order.
+    free = sorted(set(anchors.values()) - set(found) - drawn_lines(doc))
+    for (_, box), at in zip(others, free if len(free) == 1 else free[:len(others)]):
+        found[at] = [box]
+    if len(free) == 1 and len(others) > 1:
+        found[free[0]] = [box for _, box in others]
+        return found, []
+    return found, [box for _, box in others[len(free):]]
 
 
 def drawn_lines(doc):

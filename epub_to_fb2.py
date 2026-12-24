@@ -23,9 +23,11 @@ import book_extras as extras
 import fb2_cancel
 import fb2_math
 from zip_limits import AttributeCount, TooManyElements, ZipTooLarge, check_attributes, check_elements, is_number, open_zip
+from html_to_fb2 import NOTE_TITLES
 from office_math import from_text
 from docx_to_fb2 import (
-    FB, HREF, KEPT_PICTURES, NOTES_TITLES, XLINK, Book, Inline, fb, fix_section, has_content, local, strip_unused_ids)
+    FB, HREF, KEPT_PICTURES, NOTES_TITLES, XLINK, Book, Inline, fb, fix_section, has_content, local, set_text_after,
+    strip_unused_ids)
 
 MAX_STYLES = 4 * 1024 * 1024  # bytes of the book's style sheets that are read, all together
 MAX_EPUB_SIZE = 512 * 1024 * 1024  # all files of the book together, unpacked
@@ -40,15 +42,29 @@ WRAPPERS = {"span", "font", "a", "b", "strong", "i", "em", "u", "big", "small", 
 WRAPPED = set(HEADINGS) | {"table", "ul", "ol", "pre"}
 SKIPPED = {"script", "style", "head", "title", "meta", "link", "noscript", "template", "rt", "rp",
            "object", "embed", "iframe", "video", "audio", "math", "button", "input", "select", "textarea"}
+TERMS = ("cite", "var", "dfn")  # italic unless a style sheet says not; em and the like mean stress in any look
+STYLED_TAGS = {"html", "body", "p", *TERMS}  # elements whose style sheet rules are read
 BOLD = ("bold", "bolder", "600", "700", "800", "900")  # values of font-weight
 OWN_LOOK = {"subtitle", "subheading", "subhead", "cite", "quote", "blockquote", "epigraph", "poem", "stanza", "verse",
             "author", "signature", "text-author", "date", "sign"}  # classes of parts that have a look of their own
 MARK = "data-konvertum-mark"  # attribute: the place of a comment, in pages that the readers of ODT and RTF make
+SHOWN = "data-konvertum-label"  # attribute: the number of a list item as the file shows it
 ITEM = "data-konvertum-item"  # attribute: the place of a paragraph in a list, in pages of the same kind
 FONT_SIZES = {"1": 7.5, "2": 10, "3": 12, "4": 13.5, "5": 18, "6": 24, "7": 36}  # <font size="4">
 WHITESPACE = re.compile(r"[ \t\r\n\f]+")  # not \s, which would also swallow non-breaking spaces
-NOTE_LABEL = re.compile(r"^\s*[\[(]?(\d{1,4}|[*†‡]{1,3}|[a-z])[\])]?\s*$", re.I)
+NOTE_LABEL = re.compile(r"^\s*[\[({]?(\d{1,4}|[*†‡]{1,3}|[a-z])[\])}]?\s*$", re.I)
 NOTE_CLASS = re.compile(r"foot-?note|end-?note|\bnote\b|\bfn\d*\b", re.I)
+BACK_CLASS = re.compile(r"(?:^|[-_])back(?:[-_]?(?:ref|link))?$", re.I)  # such as "footnote-backref", which Markdown writes
+BULLETS = ("•", "◦", "▪", "‣", "●", "■", "–", "—", "·")
+# Names of places that a number can link to although they are no notes: where a printed page begins, a picture, ...
+PLACE_ID = re.compile(r"^(?:page|pg|p|seite|стр)[-_.]?(?:\d+|[ivxlc]+)$|"
+                      r"^(?:fig|ill|im|img|image|plate|table|tab|eq|рис|илл|табл)[a-zа-я]*[-_.]?\d+[a-z]?$", re.I)
+PICTURE_CLASS = re.compile(r"^(?:fig|illus|image|caption)", re.I)
+CAPTION = re.compile(r"^\s*(?:fig|figure|ill|plate|table|рис|илл|табл)\b[.\s]*\d", re.I)
+NOTE_WORDS = re.compile(r"\s*((?!(?:note|footnote|fn|прим|примечание|сноска)(?![^\W\d_]))(?=(?:[\W\d_]*[^\W\d_]){3}).*?)"
+                        r"(?:[\[{]\d{1,4}[\]}]|\d{1,4}|[*†‡]+)?\s*$", re.S | re.I)
+LIST_TITLE = re.compile(r"(?:(?:list|liste|table) (?:of|des) )?(?:illustrations?|figures|maps|cartes|gravures|tables|tableaux"
+                        r"|abbildungen)$|(?:список )?(?:иллюстраци[ий]|рисунк(?:и|ов)|таблиц[ы]?|карт[ы]?)$", re.I)
 EXTERNAL = re.compile(r"^(https?|ftp|mailto|tel):", re.I)
 SERIES_SUBJECT = re.compile(r"^(.+), (?:book|книга|кніга) (\S+)$")
 ISBN = re.compile(r"(?:urn:)?isbn:?\s*([0-9Xx-]{10,17})$", re.I)
@@ -75,6 +91,24 @@ def web_codes(data):
     return data if fixed == data else fixed
 
 
+def keep_codes(root):
+    """Put the characters of codes that the parser left as they are, such as &rsquo; in a page saved as UTF-16, into
+    the text; an unknown code stays as it is written."""
+    import html
+    for parent in {code.getparent(): None for code in root.iter(etree.Entity)}:  # each parent once, however many it holds
+        last, pieces = None, [parent.text or ""]
+        for child in list(parent):
+            if child.tag is etree.Entity:
+                pieces += [html.unescape(child.text), child.tail or ""]
+                child.tail = None
+                parent.remove(child)
+                continue
+            set_text_after(parent, last, pieces)
+            last, pieces = child, [child.tail or ""]
+        set_text_after(parent, last, pieces)
+    return root
+
+
 def is_plain_html(data):
     """True for a page written as an ordinary web page rather than as XHTML: no XML declaration and no
     XHTML namespace at its start. Such a page is read by the web page reader, with its own encoding."""
@@ -83,6 +117,8 @@ def is_plain_html(data):
         and not start.startswith(b"<?xml") and b"http://www.w3.org/1999/xhtml" not in start
 
 
+MAX_FORMULA = 200  # characters of the description of a picture that can take its place in a sentence
+MAX_CELL = 3000  # characters of a table cell with headings from which on it is a part of the book
 MAX_TITLE = 300  # characters of a paragraph that can be the title of a chapter
 
 
@@ -165,6 +201,22 @@ def style_value(el, prop, lower=True):
 def is_note_block(el):
     kinds = words(attr(el, "type")) | words(el.get("role")) | {w.replace("doc-", "") for w in words(el.get("role"))}
     return bool(kinds & {"footnote", "endnote", "rearnote", "note"})
+
+
+def holds_blocks(el):
+    """True if el is an inline element, such as <span>, with paragraphs in it: some programs put a chapter or a note
+    into one that has the id."""
+    return tag(el) in ("span", "a", "font") and not el.get("href") and any(tag(c) in BLOCKS for c in el)
+
+
+def first_text(el):
+    """The text of the first paragraph in el that has any."""
+    for block in el.iter():
+        if tag(block) in BLOCKS and not any(tag(c) in BLOCKS for c in block):
+            text = "".join(block.itertext()).strip()
+            if text:
+                return text
+    return ""
 
 
 def rstrip_line(el):
@@ -277,7 +329,7 @@ class Epub:
     def xml(self, name):
         data = self.read(name)
         self.marks = check_elements(data, self.src, self.marks)
-        return etree.fromstring(data, self.parser())
+        return keep_codes(etree.fromstring(web_codes(data), self.parser()))
 
     def page(self, name):
         """The XHTML page name, parsed leniently: broken pages are read as far as possible. Tags nested
@@ -298,20 +350,18 @@ class Epub:
             root = parse_html(decode_html(data), notes, self.src, self.attributes)
             self.warnings += [f'Page "{posixpath.basename(name)}": {note}' for note in notes]
             return root
+        # Codes such as &nbsp; or &rsquo;, which only web pages know, first: in a page that names its document type
+        # they are no error for the parser, but no text either.
+        data = web_codes(data)
         for huge in (False, True):  # huge: deeper than 256 levels, or a paragraph over 10 MB (size checked above)
             try:
-                return etree.fromstring(data, etree.XMLParser(resolve_entities=False, no_network=True, huge_tree=huge))
+                return keep_codes(etree.fromstring(
+                    data, etree.XMLParser(resolve_entities=False, no_network=True, huge_tree=huge)))
             except etree.XMLSyntaxError:
                 pass
-        named = web_codes(data)  # such as &nbsp; or &mdash;, which only web pages know
-        if named is not data:
-            try:
-                return etree.fromstring(named, self.parser())
-            except etree.XMLSyntaxError:
-                data = named
         root = None
         try:
-            root = etree.fromstring(data, self.parser(recover=True))
+            root = keep_codes(etree.fromstring(data, self.parser(recover=True)))
         except etree.XMLSyntaxError:
             pass
         if root is None or not any(tag(el) == "body" for el in root.iter()):
@@ -562,7 +612,7 @@ class Epub:
                     m = re.fullmatch(r"\s*(?:[a-z0-9]+)?\.([\w-]+)\s*", selector, re.I)
                     if m:
                         self.css.setdefault(m.group(1), {}).update(decls)
-                    elif selector.strip().lower() in ("html", "body", "p"):
+                    elif selector.strip().lower() in STYLED_TAGS:
                         self.tag_css.setdefault(selector.strip().lower(), {}).update(decls)
 
     def style(self, el, prop):
@@ -643,6 +693,8 @@ class Epub:
                 name = tag(el)
                 if name in WRAPPED or name in BLOCKS and "poem" in roles(el.get("class")):
                     self.wrap(el)
+                elif el.get("id") and holds_blocks(el):
+                    self.wrap(next(c for c in el if tag(c) in BLOCKS))
 
     def wrap(self, el):
         """Have the inline elements around el read as blocks."""
@@ -677,6 +729,8 @@ class Epub:
                     continue
                 target = self.resolve(name, a.get("href"))
                 candidates.append((name, a, target, self.note_target(a, by_id.get(target))))
+        self.ways_back = set()  # <a> elements in notes
+        self.settle_pairs(candidates)
         # A link from a note back to its reference is no note itself.
         refs = set()
         for name, a, target, note in candidates:
@@ -686,6 +740,8 @@ class Epub:
                     refs.add((name, node.get("id")))
                 node = node.getparent()
         for name, a, target, note in candidates:
+            if a in self.ways_back:
+                continue
             if target in refs:
                 self.backlinks.add(target)
                 continue
@@ -693,6 +749,59 @@ class Epub:
                 self.note_of_link[a] = note
             else:
                 self.targets.add(target)
+
+    @staticmethod
+    def marked_as_way_back(a):
+        """True if the class or role of the link a says that it leads from a note back to the text."""
+        return bool({"backlink", "doc-backlink"} & (words(a.get("role")) | words(attr(a, "type")))) or \
+            any(BACK_CLASS.search(c) for c in words(a.get("class")))
+
+    @staticmethod
+    def begins_block(a):
+        """True if no text stands before the link a in its paragraph."""
+        while a is not None and tag(a) not in BLOCKS:
+            before = a.getprevious()
+            while before is not None:
+                if (before.tail or "").strip() or isinstance(before.tag, str) and "".join(before.itertext()).strip():
+                    return False
+                before = before.getprevious()
+            a = a.getparent()
+            if a is not None and (a.text or "").strip():
+                return False
+        return True
+
+    def settle_pairs(self, candidates):
+        """Two numbers that link to each other's paragraphs can both look like links to a note: a number in the text
+        and the one at the start of its note. Only one of the two is: the one with text before it, else the one that
+        comes first. The other one is a way back. A link that the book itself marks as a way back is no note link."""
+        for k, (name, a, target, note) in enumerate(candidates):
+            if note is not None and self.marked_as_way_back(a):
+                candidates[k] = (name, a, target, None)
+                self.ways_back.add(a)
+
+        def around(a):
+            found = []
+            while a is not None and len(found) < 12:
+                found.append(a)
+                a = a.getparent()
+            return found
+
+        def holder(note):
+            return note[0] if isinstance(note, tuple) else note
+        links = [(k, a, holder(note), around(a)) for k, (name, a, target, note) in enumerate(candidates)
+                 if note is not None]
+        pairs = {}  # (a note, an element around a link to it) -> the first such link
+        for k, a, note, parents in links:
+            for el in parents:
+                pairs.setdefault((note, el), (k, a))
+        for k, a, note, parents in links:
+            other = next((pairs[el, note] for el in parents if (el, note) in pairs), None)
+            if other is None or other[0] == k:
+                continue
+            first, other_first = self.begins_block(a), self.begins_block(other[1])
+            if first and not other_first or first == other_first and other[0] < k:
+                candidates[k] = (*candidates[k][:3], None)
+                self.ways_back.add(a)
 
     def lengths(self, el):
         """(characters of el's text, the same with its spaces joined), counted once for each element: a page can
@@ -710,6 +819,8 @@ class Epub:
         label = "".join(a.itertext())
         explicit = bool(flags & {"noteref", "doc-noteref", "footnote-ref", "noteref"}) or \
             any(NOTE_CLASS.search(c) for c in flags)
+        if holds_blocks(target):
+            return target if explicit or self.is_whole_note(a, label, target) else None
         block = target
         while block is not None and tag(block) not in BLOCKS:
             block = block.getparent()
@@ -726,6 +837,15 @@ class Epub:
         if not explicit:
             if not NOTE_LABEL.match(label) or self.lengths(holder)[0] < 2:
                 return None
+            if PLACE_ID.match(target.get("id") or "") or target is not block and not self.begins_block(target) or \
+                    CAPTION.match("".join(holder.itertext())[:100]) or \
+                    any(PICTURE_CLASS.match(c) for c in words(holder.get("class"))):
+                return None  # such as the number of a page in a table of contents or an index
+            cell = a.getparent()
+            while cell is not None and tag(cell) not in BLOCKS and tag(cell) not in ("td", "th"):
+                cell = cell.getparent()
+            if cell is not None and tag(cell) in ("td", "th") and "".join(cell.itertext()).strip() == label.strip():
+                return None  # a cell with nothing but the number
             if tag(holder) in ("section", "body", "article", "main"):
                 return None
         if tag(holder) in ("section", "body") and not is_note_block(holder):
@@ -738,6 +858,19 @@ class Epub:
                 holder = (holder, following)
         return holder
 
+    def is_whole_note(self, a, label, target):
+        """True if the inline element target, which has paragraphs in it, is the note for the link a with the text
+        label, and not a chapter or a part of one."""
+        if not NOTE_LABEL.match(label) or PLACE_ID.match(target.get("id") or ""):
+            return False
+        label = label.strip()
+        if label[0] in "[({*†‡" and not self.begins_block(a):
+            return True
+        # A bare number, or one that begins a line, can lead to a chapter: only a numbered part among others will do.
+        return first_text(target).strip("[](){}.") == label.strip("[](){}.") and \
+            a.getroottree().getroot() is not target.getroottree().getroot() and \
+            sum(1 for c in target.getparent() if c.get("id") and holds_blocks(c)) > 1
+
     def note_number(self, note):
         if note not in self.note_numbers:
             self.note_numbers[note] = len(self.notes) + 1
@@ -747,7 +880,7 @@ class Epub:
         return self.note_numbers[note]
 
     def is_backlink(self, a, page):
-        if "backlink" in words(a.get("role")) | words(attr(a, "type")) or "footnote-back" in words(a.get("class")):
+        if a in self.ways_back or "backlink" in words(a.get("role")) | words(attr(a, "type")) or "footnote-back" in words(a.get("class")):
             return True
         if not a.get("href") or EXTERNAL.match(a.get("href")):
             return False
@@ -789,6 +922,9 @@ class Epub:
                 return
         if name == "a":
             if el in self.note_of_link:
+                words_before = NOTE_WORDS.match("".join(el.itertext()))
+                if words_before:  # the link is on words of the text, not only on a mark
+                    out.text(self.clean(words_before.group(1)), fmt)
                 out.note(self.note_number(self.note_of_link[el]))
                 return
             if self.is_backlink(el, page):
@@ -818,6 +954,8 @@ class Epub:
             bid = self.picture(picture) if picture else None
             if bid:
                 out.image(extras.Picture(bid, el.get("alt") or "", *self.picture_size(el)))
+            elif picture and out.has_text() and len(el.get("alt") or "") <= MAX_FORMULA:
+                out.text(self.clean(el.get("alt")), fmt)  # such as a formula drawn as SVG in the middle of a sentence
             return
         if name == "svg":
             for img in el.iter():
@@ -931,12 +1069,14 @@ class Epub:
         cls = words(el.get("class"))
         name = tag(el)
         weight, slant = self.style(el, "font-weight"), self.style(el, "font-style")
+        if name in TERMS:
+            slant = slant or self.tag_css.get(name, {}).get("font-style", "italic")
         fmt = set(fmt)
         if name in ("b", "strong") or weight in BOLD or cls & {"bold", "strong"}:
             fmt.add("strong")
         elif weight in ("normal", "400"):
             fmt.discard("strong")
-        if name in ("i", "em", "cite", "var", "dfn") or slant in ("italic", "oblique") \
+        if name in ("i", "em") or slant in ("italic", "oblique") \
                 or cls & {"italic", "emphasis", "italics"}:
             fmt.add("emphasis")
         elif slant == "normal":
@@ -1151,14 +1291,18 @@ class Epub:
         return parent is not None and tag(parent) in ("body", "div", "section", "figure", "article", "main")
 
     def only_notes(self, el):
-        """True if el holds notes and nothing else but headings and rules."""
+        """True if el holds notes and nothing else but headings and rules: no other text and no picture."""
         consumed = self.consumed
         if not any(e in consumed for e in el.iter()):
             return False
 
         def rest(node):
-            if node in consumed or tag(node) in HEADINGS or tag(node) in SKIPPED:
+            if node in consumed or tag(node) in HEADINGS or tag(node) in SKIPPED or \
+                    tag(node) in ("p", "div") and node.getparent() is el and \
+                    "".join(node.itertext()).strip().lower().strip(":") in NOTE_TITLES:
                 return ""
+            if tag(node) in ("img", "image") and tag(node.getparent()) != "a":
+                return "picture"
             text = node.text or "" if tag(node) != "a" or not self.is_backlink(node, "") else ""
             return text + "".join(rest(c) + (c.tail or "") for c in node if isinstance(c.tag, str))
         return not rest(el).strip()
@@ -1199,6 +1343,12 @@ class Epub:
             out = self.new_inline()
             self.inline_child(el, out, page, frozenset())
             return [("image", out.images)] if out.images else []
+        if name == "table" and self.holds_chapters(el):
+            items = []
+            for cell in el.iter():
+                if tag(cell) in ("td", "th", "caption") and self.owner_table(cell) is el:
+                    items += self.blocks(cell, page, ctx)
+            return items
         if name == "table":
             above = [item for c in el if tag(c) == "caption" for item in self.block(c, page, ctx)]
             return [item for item in above if item[0] != "empty"] + [("table", self.table(el, page))]
@@ -1385,9 +1535,10 @@ class Epub:
     def paragraph_item(self, out, ctx, align):
         self.finish(out)
         if not out.has_text():
+            self.pending_anchors += out.anchors  # links lead to the next paragraph with text
             if out.images:
                 return [("image", out.images)]
-            return [("empty",)] if not out.anchors else [("empty",)]
+            return [("empty",)]
         if ctx.get("cite") or ctx.get("subtitle"):  # these have a look of their own in every format
             out.look = extras.par_look("center" if align == "center" and ctx.get("cite") else "")
         if ctx.get("subtitle") and not ctx.get("cite"):
@@ -1418,9 +1569,14 @@ class Epub:
                 number = int(li.get("value"))
             prefix = "• " if tag(el) == "ul" else f"{self.list_label(number, kind)} "
             item = extras.from_label(prefix, level, name, {"i": "roman", "a": "alpha"}.get(kind.lower()))
+            if prefix == "• " and "".join(li.itertext()).lstrip()[:1] in BULLETS:
+                prefix, item = "", None  # it brings its own
             if li.get(ITEM) and extras.wanted() and extras.list_item(li.get(ITEM)):
                 item = extras.list_item(li.get(ITEM))
                 prefix = extras.label_text(item) + " "
+            if li.get(SHOWN) is not None:  # from an ODT file
+                prefix = li.get(SHOWN) + " " if li.get(SHOWN) else ""
+                item = item if li.get(ITEM) else None
             number += 1
             if li.get("id") and (page, li.get("id")) in self.targets:
                 self.pending_anchors.append(self.fb2_id((page, li.get("id"))))
@@ -1497,6 +1653,12 @@ class Epub:
         drop_empty_rows(table)
         return table if len(table) else None
 
+    def holds_chapters(self, table):
+        """True for a table that only lays out the page, with chapters in a cell: a book in two columns, or in one."""
+        return not self.document and any(
+            sum(1 for el in td.iter() if tag(el) in HEADINGS) > 1 and self.lengths(td)[1] > MAX_CELL
+            for td in table.iter() if tag(td) == "td" and self.owner_table(td) is table)
+
     def cell_look(self, td, cell):
         """Give the new cell the look of the page's cell td; return the formats of its text."""
         if not extras.wanted():
@@ -1531,11 +1693,34 @@ class Epub:
         links = [a for a in body.iter() if tag(a) == "a" and a.get("href")]
         inside = [a for a in links if self.resolve(name, a.get("href"))[0] in self.spine
                   and self.resolve(name, a.get("href"))[0] != name]
-        if len(inside) < 3:
+        if len(inside) < 3 or LIST_TITLE.match(next((" ".join("".join(el.itertext()).split()) for el in body.iter()
+                                                      if tag(el) in HEADINGS), "")):
             return False
         total = len(" ".join("".join(body.itertext()).split()))
         linked = sum(len(" ".join("".join(a.itertext()).split())) for a in inside)
         return linked >= 0.6 * total
+
+    def around_links(self, root, info):
+        """The blocks with text before the first and after the last link on a page with a table of contents, such as
+        the name of the printer: they are no part of it. Its heading, the last block before the links, is left out."""
+        links = [a for a in root.iter() if tag(a) == "a" and a.get("href")]
+
+        def beside(el, before):
+            found = []
+            while el is not None and tag(el) != "body":
+                around = el.getparent()
+                if around is None or tag(around) in ("body", "div", "section", "article", "main"):
+                    found += [b for b in el.itersiblings(preceding=before)
+                              if self.is_block(b) and " ".join("".join(b.itertext()).split())]
+                el = around
+            return found
+        if not links:
+            return []
+        before = beside(links[0], True)[1:][::-1]
+        if all(tag(b) in HEADINGS or " ".join("".join(b.itertext()).lower().split()) == info["title"].lower()
+               for b in before):
+            before = []  # the title of the book once more
+        return before + beside(links[-1], False)
 
     def is_title_page(self, root, info):
         """True for a title page that only repeats the book's details: title, authors, publisher."""
@@ -1716,6 +1901,9 @@ class Epub:
             if cover_name and self.cover_page(root, name, cover_name):
                 continue
             if self.is_toc_page(root, name):
+                for el in self.around_links(root, info):
+                    items += self.block(el, name, {})
+                self.pending_anchors = []
                 continue
             if position < 3 and self.is_title_page(root, info):
                 heading = next((el for el in root.iter() if tag(el) in HEADINGS), None)
@@ -1870,7 +2058,7 @@ class Epub:
             if NOTE_LABEL.match(text):
                 items.pop(0)
                 continue
-            m = re.match(r"^\s*(?:[\[(]?%d[\])]?[.)]?|[.):])\s+" % number, text)
+            m = re.match(r"^\s*(?:[\[({]?%d[\])}]?[.)]?|[.):])\s+" % number, text)
             if m:
                 first = out.line_els[0]
                 strip_start(first, m.end())

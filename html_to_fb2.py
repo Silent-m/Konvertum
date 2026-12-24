@@ -38,8 +38,8 @@ MAX_PICTURE_SIZE = 64 * 1024 * 1024  # one picture next to a web page or inside 
 MAX_PICTURES_TOTAL = 512 * 1024 * 1024
 NAME = re.compile(r"^[a-z][a-z0-9]*$")
 KEPT_ATTRIBUTES = {"id", "href", "src", "alt", "title", "class", "style", "colspan", "rowspan", "align", "role",
-                   "lang"}
-LOOK_ATTRIBUTES = {"width", "height", "color", "face", "size", "bgcolor", "start", "type", "value",
+                   "lang", "start", "type", "value", "data-konvertum-label"}
+LOOK_ATTRIBUTES = {"width", "height", "color", "face", "size", "bgcolor",
                    fb2_math.FORMULA, "data-konvertum-mark", "data-konvertum-item"}  # for results that can show them
 DROPPED = {"script", "style", "noscript", "template", "iframe", "frame", "frameset", "button", "input",
            "select", "textarea", "option", "svg", "canvas", "object", "embed", "video", "audio", "map", "head",
@@ -978,12 +978,12 @@ def cbz_book(src, version="", labels=None, data=None):
         info = {}
         pictures = Pictures()
         body = lxml_html.Element("body")
-        for item in infos:
-            if posixpath.basename(item.filename).lower() == "comicinfo.xml" and item.file_size < 1024 * 1024:
-                try:
-                    info = comic_details(zf.read(item))
-                except ZipTooLarge:
-                    pass
+        about = [i for i in infos if posixpath.basename(i.filename).lower() == "comicinfo.xml" and i.file_size < 1024 * 1024]
+        if about:  # a comic book has one; of several, the one nearest to the top is read
+            try:
+                info = comic_details(zf.read(min(about, key=lambda i: i.filename.count("/"))))
+            except ZipTooLarge:
+                pass
         pages = sorted((i for i in infos if re.search(r"\.(jpe?g|png|gif|webp|bmp|tiff?)$", i.filename, re.I)),
                        key=lambda i: natural_key(i.filename))
         for item in pages:

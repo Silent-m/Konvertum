@@ -12,7 +12,8 @@ from pathlib import Path
 
 import fb2_cancel
 from fb2_epub import EpubWriter, span_attr
-from fb2_to_docx import INFO_LABELS, TOC_LABELS, WEB_LINK, book_info, clean, find, full_name, local, plain_text
+from fb2_to_docx import INFO_LABELS, TOC_LABELS, WEB_LINK, book_info, clean, find, full_name, is_mark, local, \
+    plain_text, title_text
 
 NOTE_HEADINGS = {"ru": "Примечания", "uk": "Примітки", "be": "Заўвагі"}
 INLINE = {"strong": "**", "emphasis": "*", "strikethrough": "~~"}
@@ -125,7 +126,7 @@ class MarkdownWriter:
             elif tag == "a":
                 href = next((v for k, v in child.attrib.items() if local(k) == "href"), "") or ""
                 if href.startswith("#") and href[1:] in self.notes:
-                    parts.append(f"<sup>{self.notes[href[1:]]}</sup>")
+                    parts.append(("" if is_mark(child) else self.html_inline(child)) + f"<sup>{self.notes[href[1:]]}</sup>")
                 elif href.startswith("#") and href[1:] in self.targets:
                     parts.append(f'<a href="#{self.targets[href[1:]]}">{self.html_inline(child)}</a>')
                 elif WEB_LINK.match(href) and not re.search(r"[\s<>]", href):
@@ -142,7 +143,7 @@ class MarkdownWriter:
     def link(self, el):
         href = next((v for k, v in el.attrib.items() if local(k) == "href"), "") or ""
         if href.startswith("#") and href[1:] in self.notes:
-            return f"[^{self.notes[href[1:]]}]"
+            return ("" if is_mark(el) else self.inline(el)) + f"[^{self.notes[href[1:]]}]"
         text = self.inline(el)
         if href.startswith("#") and href[1:] in self.targets and text.strip():
             return f"[{text}](#{self.targets[href[1:]]})"
@@ -156,8 +157,7 @@ class MarkdownWriter:
             self.add([before + escape_start(text) + after], prefix)
 
     def heading(self, title_el, level, prefix=""):
-        texts = [plain_text(p) for p in title_el if local(p.tag) == "p"]
-        text = " ".join(t for t in texts if t)
+        text = title_text(title_el)
         if not text:
             return
         anchor = slug(text, self.slugs)

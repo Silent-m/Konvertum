@@ -16,6 +16,7 @@ import book_extras as extras
 import fb2_cancel
 from docx_extras import MARKERS
 from fb2_to_docx import web_address
+from zip_limits import PictureCopies
 
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 R = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
@@ -132,6 +133,7 @@ class RtfWriter:
         self.bookmarks = {}  # bookmark id -> name
         self.footnotes = {}
         self.props_cache = {}
+        self.copies = PictureCopies("RTF")
         self.theme_fonts = self.read_theme()
         self.font(self.theme_fonts["minor"])  # font 0, the default
         styles_el = doc.styles.element
@@ -613,9 +615,11 @@ class RtfWriter:
             return ""
         rid = blip.get(R + "embed")
         try:
-            data = self.links_part.related_parts[rid].blob
+            part = self.links_part.related_parts[rid]
         except KeyError:
             return ""
+        data = part.blob
+        self.copies.add(str(part.partname), len(data))
         size = png_size(data)
         kind = r"\pngblip"
         if size is None and data[:2] == b"\xff\xd8":
@@ -626,8 +630,8 @@ class RtfWriter:
             if png is None:
                 return ""
             data, size = png, png_size(png)
-        width = int(extent.get("cx", "0")) // EMU_PER_TWIP
-        height = int(extent.get("cy", "0")) // EMU_PER_TWIP
+        width = max(1, int(extent.get("cx", "0")) // EMU_PER_TWIP)
+        height = max(1, int(extent.get("cy", "0")) // EMU_PER_TWIP)
         hexdata = data.hex()
         lines = "\n".join(hexdata[i:i + 128] for i in range(0, len(hexdata), 128))
         alt = text(self.description(drawing))

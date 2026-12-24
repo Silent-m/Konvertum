@@ -49,8 +49,9 @@ import fb2_formula
 import fb2_math
 import office_math
 from fb2_to_docx import (
-    ConversionError, INFO_LABELS, PAPER_SIZES, TOC_LABELS, book_info, clean, find, full_name, get_href, local,
-    TOO_MANY_PIXELS, WEB_LINK, loads_fully, plain_text, table_layout, to_png, too_many_pixels)
+    ConversionError, INFO_LABELS, PAPER_SIZES, TOC_LABELS, book_info, clean, find, full_name, get_href, is_mark, local,
+    TOO_MANY_PIXELS, WEB_LINK, loads_fully, plain_text, table_layout, title_text, to_png,
+    too_many_pixels)
 
 NOTE_HEADINGS = {"ru": "Примечания", "uk": "Примітки", "be": "Заўвагі"}
 INLINE = {"strong": ("<b>", "</b>"), "emphasis": ("<i>", "</i>"), "strikethrough": ("<strike>", "</strike>"),
@@ -291,18 +292,42 @@ class BookCanvas(Canvas):
     """A canvas that draws formulas among the words of a paragraph, where paragraphs otherwise have pictures."""
     current_text = None
 
+    def __init__(self, *args, **kw):
+        super().__init__(*args, **kw)
+        self.drawn = {}  # the names of the pictures already in the file
+
     def beginText(self, *args, **kw):
         self.current_text = super().beginText(*args, **kw)
         return self.current_text
 
     def drawImage(self, image, x, y, *args, **kw):
         if not isinstance(image, Piece):
-            return super().drawImage(image, x, y, *args, **kw)
+            return self.draw_picture(image, x, y, *args, **kw)
         text = self.current_text
         size = image.size * image.scale
         fb2_formula.draw(self, text, image.box, x + image.before, y + image.box.d * size, size, image.frag.textColor)
         text._code.append("1 0 0 1 %.4f %.4f Tm" % (text._x0, text.XtraState.cur_y))
         return image.box.w, image.box.h
+
+    def draw_picture(self, image, x, y, width=None, height=None, mask=None):
+        """Draw a picture. ReportLab unpacks a picture again at each of its places, only to see that it has it already."""
+        path = getattr(image, "fileName", None)
+        key = (path, str(mask)) if isinstance(path, str) else None
+        if key in self.drawn and width is not None and height is not None:
+            name, size = self.drawn[key]
+            self._currentPageHasImages = 1
+            self.saveState()
+            self.translate(x, y)
+            self.scale(width, height)
+            self._code.append(f"/{self._doc.getXObjectName(name)} Do")
+            self.restoreState()
+            self._formsinuse.append(name)
+            return size
+        found = {"name": None}
+        size = super().drawImage(image, x, y, width, height, mask=mask, extraReturn=found)
+        if key:
+            self.drawn[key] = found["name"], size
+        return size
 
 
 BLANK = re.compile("([ \t\n\r\f\v\u1680\u2000-\u200b\u2028\u2029\u202f\u205f\u3000]+)")
@@ -950,6 +975,8 @@ class PdfWriter:
             room = self.text_w / 2 if self.in_cell else self.text_w
             scale = min(1, room / shown[0], self.text_h * 0.5 / shown[1])
             width, height = shown[0] * scale, shown[1] * scale
+        elif width > self.text_w:  # a very wide one would leave the page
+            width, height = self.text_w, height * self.text_w / width
         return f'<img src="{escape(path)}" width="{width:.1f}" height="{height:.1f}" valign="middle"/>'
 
     # ---------- inline content ----------
@@ -1054,7 +1081,8 @@ class PdfWriter:
             if height <= self.text_h * MAX_NOTE_SHARE:
                 self.footnoted[target] = number
                 self.pending.append(Note(number, flows))
-                return (f'<a name="fbref{number}"/><super><a href="#fbfn{number}">{number}</a></super>')
+                words = "" if is_mark(el) else self.inline(el)
+                return (words + f'<a name="fbref{number}"/><super><a href="#fbfn{number}">{number}</a></super>')
             self.long_notes.add(target)
         self.in_link += 1  # a drawing could not be clicked on
         text = self.inline(el)
@@ -1062,7 +1090,7 @@ class PdfWriter:
         if target is not None and target in self.ids:
             if target in self.footnoted:
                 n = self.footnoted[target]
-                return f'<super><a href="#fbfn{n}">{n}</a></super>'
+                return ("" if is_mark(el) else text) + f'<super><a href="#fbfn{n}">{n}</a></super>'
             mark = f'<a href="#{self.ids[target]}">{text}</a>'
             if is_note:
                 ref = self.new_key()
@@ -1218,7 +1246,7 @@ class PdfWriter:
     # ---------- blocks ----------
     def heading(self, title_el, level, in_toc=True, anchor=None):
         lines = [self.inline(p).strip() for p in title_el if local(p.tag) == "p"]
-        text = " ".join(plain_text(p) for p in title_el if local(p.tag) == "p")
+        text = title_text(title_el)
         if not text:
             return []
         out = []

@@ -21,7 +21,7 @@ import book_extras as extras
 import fb2_cancel
 import fb2_changes
 import symbol_fonts
-from epub_to_fb2 import ITEM, MARK
+from epub_to_fb2 import ITEM, MARK, SHOWN
 
 from html_to_fb2 import EPUB_NS, MAX_PICTURE_SIZE, DocumentError, Pictures, looks_like_names, page_book, split_names, tidy
 from zip_limits import OFFICE_MARKS, ElementBudget, ZipTooLarge, check_elements, is_number, open_zip
@@ -48,8 +48,8 @@ SUBTITLE_STYLE = re.compile(r"^(?:(?:section )?subtitle|подзаголовок
 POEM_STYLES = {"verse": ("verse", False), "verse quote": ("verse", True), "poem title": ("poemtitle",),
                "text author": ("textauthor",)}
 QUOTE_STYLE = re.compile(r"quot|epigraph|цитата|эпиграф|zitat|citation", re.I)
-SKIPPED = {"table-of-content", "alphabetical-index", "illustration-index", "table-index", "object-index",
-           "user-index", "sequence-decls", "variable-decls", "user-field-decls",
+SKIPPED = {"table-of-content", "illustration-index", "table-index", "object-index",
+           "sequence-decls", "variable-decls", "user-field-decls",
            "tracked-changes", "soft-page-break", "bookmark-end", "reference-mark-end", "annotation",
            "annotation-end", "change", "change-start", "change-end", "toc-mark", "alphabetical-index-mark",
            "page-number", "page-count", "page-variable-get", "page-continuation", "forms", "dde-connection-decls",
@@ -84,6 +84,37 @@ class Style:
         self.list_numbered = None
 
 
+class ListLevel:
+    """The form of the bullet or the numbers on one level of a list."""
+
+    def __init__(self, el=None):
+        def value(ns, name):
+            return (el.get(q(ns, name)) or "")[:MAX_LABEL] if el is not None else ""
+        form = value(STYLE, "num-format")
+        self.numbered = el is not None and local_name(el) in ("list-level-style-number", "outline-level-style")
+        self.kind = "bullet" if not form or not self.numbered else NUMBER_KINDS.get(form, "decimal") if form[0] not in "аА" \
+            else "lower-russian" if form[0] == "а" else "upper-russian"
+        self.before, self.after = value(STYLE, "num-prefix"), value(STYLE, "num-suffix")
+        self.pattern = value(LOEXT, "num-list-format")  # such as "%1%.%2%.", in files by newer versions of LibreOffice
+        shown = value(TEXT, "display-levels")
+        self.shown = max(1, min(int(shown), 10)) if is_number(shown) else 1
+        start = value(TEXT, "start-value")
+        self.start = int(start) if is_number(start) and len(start) < 7 else 1
+
+    def plain(self, level):
+        """True for a bullet and for a number of the usual form, such as "1." or "a)"."""
+        if not self.numbered:
+            return True
+        if self.pattern and self.pattern not in (f"%{level}%.", f"%{level}%)"):
+            return False
+        return self.kind in extras.KINDS[1:] and self.shown == 1 and not self.before and self.after in (".", ")")
+
+
+OUTLINE = "\0outline"  # the name of the list style with the numbers of headings
+MAX_LABEL = 255
+NO_LEVEL = ListLevel()
+
+
 class Reader:
     def __init__(self, zf, pictures, budget):
         self.zf = zf
@@ -91,8 +122,7 @@ class Reader:
         self.budget = budget  # an ElementBudget, charged for what is made
         self.spaces = 0  # spaces written as a number so far
         self.styles = {}  # (family, name) -> Style
-        self.list_styles = {}  # name -> {level: True for numbers, False for bullets}
-        self.list_sorts = {}  # name -> {level: (kind, sign after the number, first number)}
+        self.list_styles = {None: {}}  # name -> {level: ListLevel}; OUTLINE: the numbers of headings
         self.notes = []  # (number, [paragraph elements])
         self.deleted = {}  # change id -> the text deleted with Track Changes, if it is to be kept
         self.struck = False  # inside such text
@@ -102,7 +132,8 @@ class Reader:
         self.picture_names = {}
         self.default_lang = ""
         self.fonts = {}  # name of a font declaration -> name of the font
-        self.numbers = {}  # list style -> (name of the last list with it, the number it reached)
+        self.numbers = {}  # list style or id of a list -> (name of the last such list, {level: the number reached})
+        self.outline_counts = {}
         self.list_count = 0
         self.ended_comments = set()  # names of the comments whose text has an end of its own
         self.comment_numbers = {}
@@ -168,21 +199,13 @@ class Reader:
                     lang = text.get(q(FO, "language")) if text is not None else None
                     if lang and lang not in ("zxx", "none"):
                         self.default_lang = lang.lower()
-                elif el.tag == q(TEXT, "list-style"):
+                elif el.tag in (q(TEXT, "list-style"), q(TEXT, "outline-style")):
                     levels = {}
-                    sorts = self.list_sorts[el.get(q(STYLE, "name"))] = {}
                     for level in el:
-                        try:
-                            n = int(level.get(q(TEXT, "level"), "1"))
-                        except ValueError:
-                            continue
-                        levels[n] = level.tag == q(TEXT, "list-level-style-number") and \
-                            bool(level.get(q(STYLE, "num-format")))
-                        start = level.get(q(TEXT, "start-value"))
-                        sorts[n] = (NUMBER_KINDS.get(level.get(q(STYLE, "num-format")), "decimal") if levels[n] else "bullet",
-                                    ")" if level.get(q(STYLE, "num-suffix")) == ")" else ".",
-                                    int(start) if is_number(start) else 1)
-                    self.list_styles[el.get(q(STYLE, "name"))] = levels
+                        n = level.get(q(TEXT, "level"), "1")
+                        if is_number(n) and isinstance(level.tag, str):
+                            levels[int(n)] = ListLevel(level)
+                    self.list_styles[el.get(q(STYLE, "name")) if el.tag == q(TEXT, "list-style") else OUTLINE] = levels
 
     def prop(self, family, name, key):
         """A property of a style, from the style itself or the styles it is based on."""
@@ -500,7 +523,7 @@ class Reader:
                     self.frame(part, dst, formats)
                 elif isinstance(part.tag, str) and part.tag.startswith(f"{{{DRAW}}}"):
                     self.inline_child(part, dst, formats)
-        elif any(p.tag.startswith(f"{{{TEXT}}}") and ("".join(p.itertext()).strip() or len(p)) for p in el
+        elif any(p.tag.startswith((f"{{{TEXT}}}", f"{{{TABLE}}}")) and ("".join(p.itertext()).strip() or len(p)) for p in el
                  if isinstance(p.tag, str)):  # most shapes hold an empty paragraph
             self.box(el, dst, formats)
 
@@ -616,6 +639,8 @@ class Reader:
             tag = el.tag
             if tag in (q(TEXT, "p"), q(TEXT, "h")):
                 kind, p = self.paragraph(el)
+                if kind[0] == "h" and not in_note:
+                    self.put_label(p, self.heading_label(el))
                 if not in_note:
                     poem, quote, done = self.poem_part(kind, p, poem, titles, out, quote)
                     if done:
@@ -643,9 +668,7 @@ class Reader:
                 quote = None
                 flush_titles()
                 poem = None
-                lst = self.list(el, 1, el.get(q(TEXT, "style-name")))
-                if lst is not None:
-                    out.append(lst)
+                out.extend(self.list(el, 1, el.get(q(TEXT, "style-name")), in_note))
             elif tag == q(TABLE, "table"):
                 quote = None
                 flush_titles()
@@ -656,7 +679,8 @@ class Reader:
                     out.extend(table)
                 elif table is not None:
                     out.append(table)
-            elif tag in (q(TEXT, "section"), q(TEXT, "index-body"), q(OFFICE, "text"), q(TEXT, "list-item"),
+            elif tag in (q(TEXT, "section"), q(TEXT, "index-body"), q(TEXT, "alphabetical-index"), q(TEXT, "user-index"),
+                         q(OFFICE, "text"), q(TEXT, "list-item"),
                          q(TEXT, "list-header"), q(TEXT, "numbered-paragraph"), q(TEXT, "bibliography"),
                          q(TEXT, "index-title")):
                 flush_titles()
@@ -742,34 +766,101 @@ class Reader:
         finally:
             self.depth -= 1
 
-    def list(self, el, level, style):
+    @staticmethod
+    def put_label(p, label):
+        """Write the number label at the start of the heading p, unless the heading is empty."""
+        if label and text_or_picture(p):
+            p.text = f"{label} {p.text or ''}"
+
+    def heading_label(self, el):
+        """The number that the heading el, which is in no list, gets from the numbering of the chapters."""
+        levels = self.list_styles.get(OUTLINE)
+        level = el.get(q(TEXT, "outline-level"))
+        if not levels or not is_number(level) or el.get(q(TEXT, "is-list-header")) == "true" or \
+                self.prop("paragraph", el.get(q(TEXT, "style-name")), "list") == "":
+            return ""
+        return self.count(self.outline_counts, levels, int(level), el.get(q(TEXT, "start-value")) or (
+            levels.get(int(level), NO_LEVEL).start if el.get(q(TEXT, "restart-numbering")) == "true" else None))
+
+    @staticmethod
+    def count(counts, levels, level, start=None):
+        """Count an item on this level of a list with the counts {level: number}; the number as the file shows it."""
+        form = levels.get(level, NO_LEVEL)
+        for deeper in [k for k in counts if k > level]:
+            del counts[deeper]
+        for higher in range(1, min(level, 11)):
+            counts.setdefault(higher, levels.get(higher, NO_LEVEL).start)
+        if is_number(start) and len(str(start)) < 7:
+            counts[level] = int(start)
+        else:
+            counts[level] = counts[level] + 1 if level in counts else form.start
+        if not form.numbered:
+            return ""
+
+        def number(k):
+            return extras.counted(counts.get(k, 1), levels.get(k, NO_LEVEL).kind)
+        if form.pattern:
+            return re.sub(r"%(\d{1,2})%", lambda m: number(int(m[1])), form.pattern).strip()
+        if form.kind == "bullet":
+            return (form.before + form.after).strip()
+        numbers = [number(k) for k in range(max(1, level - form.shown + 1), level + 1)]
+        return (form.before + ".".join(n for n in numbers if n) + form.after).strip()
+
+    def list(self, el, level, style, in_note=False):
+        """The blocks of a list: the list itself (an <ol> or <ul>) and the headings that stand in it, which office
+        programs write as items of a list when they have a number."""
         self.depth += 1
         try:
             if self.depth > MAX_DEPTH:
                 raise RecursionError
             style = el.get(q(TEXT, "style-name")) or style
-            numbered = self.list_styles.get(style, {}).get(level, False)
-            lst = lxml_html.Element("ol" if numbered else "ul")
-            kind, sign, number = self.list_sorts.get(style, {}).get(level, ("bullet", ".", 1))
-            goes_on = level == 1 and style in self.numbers and (
-                el.get(q(TEXT, "continue-numbering")) == "true" or el.get(q(TEXT, "continue-list")))
-            if goes_on:
-                self.list_name, number = self.numbers[style]
-            elif level == 1:
-                self.list_count += 1
-                self.list_name = f"o{self.list_count}"
+            if style is None:  # then the paragraphs say it
+                first = next(el.iter(q(TEXT, "p"), q(TEXT, "h")), None)
+                style = self.prop("paragraph", first.get(q(TEXT, "style-name")), "list") if first is not None else None
+            chapters = style == "Outline" and style not in self.list_styles  # the name LibreOffice gives to them
+            levels = self.list_styles.get(OUTLINE if chapters else style, {})
+            form = levels.get(level, NO_LEVEL)
+            if level == 1:
+                continued = el.get(q(TEXT, "continue-list"))
+                before = self.numbers.get(("id", continued)) or self.numbers.get(style) if \
+                    continued or el.get(q(TEXT, "continue-numbering")) == "true" else None
+                if chapters:
+                    before = "chapters", self.outline_counts
+                elif before is None:
+                    self.list_count += 1
+                    before = f"o{self.list_count}", {}
+                self.list_name, self.counts = self.numbers[style] = before
+                own = el.get("{http://www.w3.org/XML/1998/namespace}id")
+                if own:
+                    self.numbers["id", own] = before
+            blocks, lst = [], None
+
+            def put(li):
+                nonlocal lst
+                if len(li) or (li.text or "").strip():
+                    if lst is None:
+                        lst = lxml_html.Element("ol" if form.numbered else "ul")
+                        blocks.append(lst)
+                    lst.append(li)
             for item in el:
                 if item.tag not in (q(TEXT, "list-item"), q(TEXT, "list-header")):
                     continue
-                li = lxml_html.Element("li")
-                if extras.wanted():
-                    start = item.get(q(TEXT, "start-value"))
-                    number = int(start) if is_number(start) and len(start) < 7 else number
-                    li.set(ITEM, str(extras.Item(kind, level - 1, number, sign, self.list_name)))
-                    number += item.tag == q(TEXT, "list-item")
+                label = None
+                if any(part.tag in (q(TEXT, "p"), q(TEXT, "h")) for part in item):  # else it only holds a deeper list
+                    label = "" if item.tag == q(TEXT, "list-header") else \
+                        self.count(self.counts, levels, level, item.get(q(TEXT, "start-value")))
+                li = self.list_item(form, level, label)
                 for part in item:
                     if part.tag in (q(TEXT, "p"), q(TEXT, "h")):
-                        _, p = self.paragraph(part)
+                        kind, p = self.paragraph(part)
+                        if kind[0] == "h" and not in_note:
+                            self.put_label(p, label)
+                            if text_or_picture(p):
+                                put(li)
+                                blocks.append(p)
+                                lst, label = None, ""
+                                li = self.list_item(form, level, label)
+                            continue
                         if text_or_picture(p):
                             if len(li) or (li.text or "").strip():
                                 li.append(lxml_html.Element("br"))
@@ -778,16 +869,29 @@ class Reader:
                                 li.append(lxml_html.Element("span", style=look))
                             move_into(p, li[-1] if look else li)
                     elif part.tag == q(TEXT, "list"):
-                        inner = self.list(part, level + 1, style)
-                        if inner is not None:
-                            li.append(inner)
-                if len(li) or (li.text or "").strip():
-                    lst.append(li)
-            if level == 1:
-                self.numbers[style] = self.list_name, number
-            return lst if len(lst) else None
+                        for inner in self.list(part, level + 1, style, in_note):
+                            if inner.tag in ("ol", "ul"):
+                                li.append(inner)
+                            else:
+                                put(li)
+                                blocks.append(inner)
+                                lst, label = None, ""
+                                li = self.list_item(form, level, label)
+                put(li)
+            return blocks
         finally:
             self.depth -= 1
+
+    def list_item(self, form, level, label):
+        """An empty <li> with the number label; label is None where the item has no text of its own."""
+        li = lxml_html.Element("li")
+        if form.numbered and label is not None:
+            li.set(SHOWN, label)
+        if extras.wanted() and form.plain(level) and label != "":
+            kind = form.kind if form.numbered else "bullet"
+            li.set(ITEM, str(extras.Item(kind, level - 1, self.counts.get(level, 1) if form.numbered else 1,
+                                         form.after or (form.pattern[-1:] if form.numbered else "."), self.list_name)))
+        return li
 
     def table(self, el, in_note=False):
         """An HTML table; in a note (FB2 notes hold no tables) the paragraphs of its cells."""
@@ -1002,6 +1106,9 @@ def odt_book(src, version="", labels=None, data=None):
                                 f"which cannot be converted.")
         try:
             content = xml(zf, "content.xml", src)
+            for el in content.iter(f"{{{LOEXT}}}*") if content is not None else ():
+                if local_name(el).startswith("table") or local_name(el) == "covered-table-cell":
+                    el.tag = q(TABLE, local_name(el))  # LibreOffice's own name for a table inside a shape
             styles = xml(zf, "styles.xml", src)
             meta = xml(zf, "meta.xml", src)
         except etree.XMLSyntaxError as exc:

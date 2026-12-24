@@ -4,6 +4,30 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses [Semantic Versioning](https://semver.org/).
 
+## [0.28.2] - 2026-12-24
+
+### Fixed
+- EPUB and Kindle books: footnote numbers lead to their notes again, also in books that keep each note in an unusual way. Page and figure numbers are no longer taken for footnotes.
+- FB2 books: notes with unusual links work in EPUB files.
+- Notes in chapter titles become footnotes in DOCX, ODT and RTF files, and the table of contents no longer shows their numbers.
+- A word that leads to a note, instead of a number, stays in the text.
+- Word files: text in the same block as the table of contents is kept.
+- Word and ODT files: automatic numbers such as 1.2, (a) or "Chapter 1:" are kept, and numbered ODT headings become chapters.
+- ODT files: alphabetical indexes and lists of sources are kept.
+- Old Word files (.doc): the text of text boxes is read.
+- Word, old Word and RTF files: ordinary paragraphs in a "contents" style are kept.
+- EPUB books: lines next to the table of contents are kept.
+- RTF files: some files that were refused are read, and fonts such as "Arial Cyr" give the right letters.
+- Word files: some slightly faulty files are read instead of refused.
+- Comic books with thousands of description files are read quickly.
+- Pictures shown many times are unpacked only once. A book whose repeated pictures would fill the disk is refused with a message when the result is RTF or HTML.
+- Very wide pictures inside a line of text fit the page.
+- EPUB books: apostrophes, dashes and quotation marks written as codes are kept, and so are chapters with such signs in their titles.
+- EPUB books: notes marked like {1} become footnotes.
+- EPUB books: a book laid out inside one large table gets its chapters.
+- EPUB books: text that the book's style sets in ordinary letters is no longer turned into italics.
+- EPUB books: lists of illustrations are kept.
+
 ## [0.28.1] - 2026-12-24
 
 ### Fixed

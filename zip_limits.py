@@ -24,6 +24,7 @@ RATIO_FROM = 1024 * 1024  # files smaller than this unpacked are never refused f
 MAX_ELEMENTS = 1_000_000  # elements (paragraphs, words in italics, ...) in one book: about 70 times a long novel
 MAX_ALL_ATTRIBUTES = 3 * MAX_ELEMENTS  # attributes of all tags of a web page together
 MAX_ATTRIBUTES = 1000  # attributes of one tag of a web page: real pages have a few dozen at most
+MAX_REPEATED_PICTURES = 512 * 1024 * 1024  # bytes of pictures written once more into the same result
 OFFICE_MARKS = 10  # markup signs per element of the book in Word and OpenDocument files, which describe each paragraph in detail
 
 
@@ -33,6 +34,25 @@ class ZipTooLarge(zipfile.BadZipFile):
 
 class TooManyElements(Exception):
     """A book has more elements than can be converted safely."""
+
+
+class RepeatedPictures(Exception):
+    """The same pictures stand so often in a book that the result would fill the disk."""
+
+
+class PictureCopies:
+    """Counts the pictures written into a result that holds a picture again at each of its places (RTF and HTML)."""
+
+    def __init__(self, kind):
+        self.kind, self.seen, self.repeated = kind, set(), 0
+
+    def add(self, name, size):
+        if name in self.seen:
+            self.repeated += size
+            if self.repeated > MAX_REPEATED_PICTURES:
+                raise RepeatedPictures(f"The book shows the same pictures so many times that the {self.kind} file would become "
+                                       "far too large. Choose another format, such as DOCX or EPUB.")
+        self.seen.add(name)
 
 
 def directory_size(fp):

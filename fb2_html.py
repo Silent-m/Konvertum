@@ -11,6 +11,7 @@ from xml.sax.saxutils import escape
 
 from fb2_epub import EpubWriter, attr, nested
 from fb2_to_docx import DEFAULT_FONT_SIZE, TOC_LABELS, full_name
+from zip_limits import PictureCopies
 
 STYLE = """\
 body { max-width: 42em; margin: 2em auto; padding: 0 1em; line-height: 1.45; %FONT% }
@@ -124,6 +125,9 @@ def write_html(root, out, options):
     writer = HtmlWriter(root, options)
     text = writer.page()
     pictures = {name: (media_type, data) for name, media_type, data in writer.image_files}
+    copies = PictureCopies("HTML")
+    for mark in PICTURE_MARK.finditer(text):  # before anything is written
+        copies.add(mark.group(1), len(pictures[mark.group(1)][1]))
     with open(out, "w", encoding="utf-8", newline="\r\n") as f:
         pos = 0
         for mark in PICTURE_MARK.finditer(text):

@@ -59,9 +59,9 @@ import fb2_changes
 import fb2_encoding
 from fb2_cancel import Cancelled  # noqa: F401 (the window takes it from here)
 from fb2_lang import XML_LANG, passages
-from zip_limits import TooManyElements, check_elements, check_tree, open_zip
+from zip_limits import RepeatedPictures, TooManyElements, check_elements, check_tree, open_zip
 
-__version__ = "0.28.1"
+__version__ = "0.28.2"
 __date__ = "2026-12-24"  # the release date of this version, shown in the About window and by --version
 MONTHS = ("January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
           "November", "December")
@@ -188,6 +188,30 @@ def clean(text):
 
 def plain_text(el):
     return clean("".join(el.itertext())).strip(" ")
+
+
+NOTE_MARK = re.compile(r"\s*[\[({]?\s*(?:(?:note|footnote|fn|прим|примечание|сноска|сн)(?![^\W\d_])\.?\s*)?"
+                       r"(?:\d{1,4}(?:[.-]\d{1,3})?|[*†‡§]+|[¹²³⁰⁴-⁹]+|\w|[ivxlc]{1,6})?\s*[\])}]?\.?\s*$", re.I)
+
+
+MARK_PLACE = re.compile(r"\[\0\]|\(\0\)|\0")  # where title_text left out a mark, with brackets that hold only it
+
+
+def is_mark(link):
+    """True if the text of a link to a note is only its mark, such as [1] or *, which a footnote number replaces.
+    Words that lead to a note stay in the text."""
+    return NOTE_MARK.match("".join(link.itertext())) is not None
+
+
+def title_text(title):
+    """The text of a title in one line, without the marks of its notes: for tables of contents."""
+    def text(el):
+        if local(el.tag) == "a" and el.get("type") == "note" and is_mark(el):
+            return "\0"
+        return (el.text or "") + "".join(text(c) + (c.tail or "") for c in el)
+    lines = [p for p in title if local(p.tag) == "p"]
+    return " ".join(t for t in (clean(MARK_PLACE.sub("", text(p))).strip(" ") for p in lines) if t) or \
+        " ".join(plain_text(p) for p in lines)
 
 
 def find(el, *path):
@@ -546,6 +570,7 @@ class Converter:
         self.comments = docx_extras.Comments(self.doc, root)
         self.warnings = []  # problems the user should know about, in plain words
         self.warned = set()
+        self.sound = set()  # pictures already unpacked once and found whole
 
     def warn(self, href, problem):
         """Record a problem with a picture, once per picture and problem."""
@@ -567,6 +592,9 @@ class Converter:
             size = {"width": int(Pt(width) * scale), "height": int(Pt(height) * scale)}
         href = get_href(el) or "(no name)"
         shape = self.picture_shape(run, href, size)
+        if shape is not None and size and shape.width > self.max_image_width:  # a very wide one would leave the page
+            shape.height = max(1, int(shape.height * self.max_image_width / shape.width))
+            shape.width = int(self.max_image_width)
         if shape is not None and el.get("alt"):
             shape._inline.docPr.set("descr", clean(el.get("alt")))
         return shape
@@ -591,7 +619,8 @@ class Converter:
         if data.startswith(b"\xff\xd8") and too_many_pixels(data):
             self.warn(href, TOO_MANY_PIXELS)
             return None
-        if data.startswith(b"\xff\xd8") or loads_fully(data):  # Word shows a cut-off JPEG as far as it goes
+        if data.startswith(b"\xff\xd8") or href in self.sound or loads_fully(data):  # Word shows a cut-off JPEG as far as it goes
+            self.sound.add(href)
             try:
                 return self.shape(run, data, size)
             except Exception:
@@ -649,8 +678,9 @@ class Converter:
         return par
 
     def heading(self, text, level, title=None):
-        """Add a heading. title: the <title> element of the text, for formulas and comments in it."""
-        if title is not None and not any(el.tag in (extras.MATH, extras.COMMENT) for el in title.iter()):
+        """Add a heading. title: the <title> element of the text, for formulas, comments and notes in it."""
+        if title is not None and not any(el.tag in (extras.MATH, extras.COMMENT) or
+                                         local(el.tag) == "a" and self.is_note(el) for el in title.iter()):
             title = None
 
         def add_text(par):
@@ -685,12 +715,14 @@ class Converter:
         return par
 
     def add_title_runs(self, par, el):
-        """The text of a heading without the looks of its parts, but with formulas and comments."""
+        """The text of a heading without the looks of its parts, but with formulas, comments and footnotes."""
         if el.text:
             par.add_run(clean(el.text))
         for child in el:
             if child.tag == extras.COMMENT:
                 self.comments.place(par, child)
+            elif local(child.tag) == "a" and self.is_note(child) and self.footnote(par, child):
+                pass
             elif child.tag != extras.MATH or not self.formula(par, child):
                 self.add_title_runs(par, child)
             if child.tail:
@@ -727,7 +759,7 @@ class Converter:
         for child in el:
             if local(child.tag) == "section":
                 title = find(child, "title")
-                text = " ".join(plain_text(p) for p in title if local(p.tag) == "p") if title is not None else ""
+                text = title_text(title) if title is not None else ""
                 if text and depth + 1 <= self.toc_levels:
                     entries.append((depth + 1, text))
                 entries += self.toc_entries(child, depth + 1)
@@ -798,8 +830,9 @@ class Converter:
             self.footnotes_part = part
         return self.footnotes
 
-    def footnote(self, par, link):
-        """Turn a note link into a Word footnote; return False if it cannot be one."""
+    def footnote(self, par, link, fmt=None):
+        """Turn a note link into a Word footnote; return False if it cannot be one. fmt: the look of words that
+        lead to the note, None in a heading."""
         sec = self.notes.get(get_href(link))
         if sec is None or self.target is not None or sec in self.used_notes:
             # unknown target, a note inside a note, or a note that already has its footnote
@@ -830,8 +863,13 @@ class Converter:
             anchor.addnext(footnote_mark_run("footnoteRef"))
         ref = footnote_mark_run("footnoteReference")
         ref[-1].set(qn("w:id"), fn.get(qn("w:id")))
-        par._p.append(ref)
         self.used_notes.add(sec)
+        if not is_mark(link):
+            if fmt is None:
+                self.add_title_runs(par, link)
+            else:
+                self.add_runs(par, link, fmt)
+        par._p.append(ref)
         return True
 
     def fully_used(self, el):
@@ -919,7 +957,7 @@ class Converter:
                 run = par.add_run()
                 if self.add_picture(run, child, height=Inches(0.25)) is None:
                     run._r.getparent().remove(run._r)
-            elif tag == "a" and self.is_note(child) and self.footnote(par, child):
+            elif tag == "a" and self.is_note(child) and self.footnote(par, child, fmt):
                 pass  # the link text, such as [1], is replaced by Word's footnote number
             elif tag == "a" and not self.is_note(child) and not self.in_link and web_address(get_href(child)):
                 self.web_link(par, child, fmt)
@@ -2030,6 +2068,20 @@ def find_soffice():
     return None
 
 
+def own_links(root):
+    """Some programs write a link inside the book with the name of a file before it, such as "fb2://1/#n1": leave
+    only "#n1", which every format understands."""
+    links = [(a, key, value) for a in root.iter() if local(a.tag) == "a" for key, value in a.attrib.items()
+             if local(key) == "href" and "#" in value.strip()[1:] and not WEB_LINK.match(value.strip())]
+    if not links:
+        return
+    ids = {el.get("id") for el in root.iter() if el.get("id")}
+    for a, key, value in links:
+        place = value.strip().partition("#")[2]
+        if place in ids:
+            a.set(key, "#" + place)
+
+
 def load_book(src, report=None):
     """Read and parse src (.fb2 or .fb2.zip); return the XML root."""
     try:
@@ -2038,6 +2090,7 @@ def load_book(src, report=None):
         root = parse_fb2(raw, report)
         check_tree(root, src)  # a short tag such as <empty-line/> has one "<" sign only
         extras.drop(root)
+        own_links(root)
         flatten_cells(root)
         for message in tidy_blocks(root):
             print(f"Warning: {message}", file=sys.stderr)
@@ -2501,6 +2554,8 @@ def write_result(src, out, options, report, root, final=None):
             warnings = write(root, out, options)
         except RecursionError as exc:
             raise ConversionError(f"{src} is nested too deeply to convert.") from exc
+        except RepeatedPictures as exc:
+            raise ConversionError(str(exc)) from exc
         for message in warnings:
             print(f"Warning: {message}", file=sys.stderr)
         if report is not None:
@@ -2524,7 +2579,10 @@ def write_result(src, out, options, report, root, final=None):
         return out
     if fmt == "rtf" and options.rtf_maker == "builtin":
         from fb2_rtf import write_rtf
-        write_rtf(doc, out)
+        try:
+            write_rtf(doc, out)
+        except RepeatedPictures as exc:
+            raise ConversionError(str(exc)) from exc
         return out
 
     soffice = find_soffice()

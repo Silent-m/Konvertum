@@ -20,7 +20,7 @@ import fb2_cancel
 import office_math
 from fb2_to_docx import (
     INFO_LABELS, TOC_LABELS, TOO_MANY_PIXELS, WEB_LINK, book_info, clean, find, full_name, get_href, local, loads_fully,
-    own_lang, plain_text, to_png, too_many_pixels)
+    own_lang, plain_text, title_text, to_png, too_many_pixels)
 from fb2_lang import passages
 
 NOTE_HEADINGS = {"ru": "Примечания", "uk": "Примітки", "be": "Заўвагі"}
@@ -365,7 +365,7 @@ class EpubWriter:
 
     # ---------- blocks ----------
     def heading(self, title_el, level, in_toc=True):
-        text = " ".join(plain_text(p) for p in title_el if local(p.tag) == "p")
+        text = title_text(title_el)
         if not text:
             return ""
         hid = self.new_id()
@@ -547,7 +547,7 @@ class EpubWriter:
                 section = elements[0]
                 html = f"<section{self.anchor(section)}>{self.block(section, depth)}</section>"
                 title_el = find(section, "title")
-                title = " ".join(plain_text(p) for p in title_el if local(p.tag) == "p") if title_el is not None else ""
+                title = title_text(title_el) if title_el is not None else ""
             self.pages.append((name, title or self.details["title"], html))
         for name, body, html in notes_pages:  # after the text, so every reference is known
             self.current = name

@@ -27,6 +27,10 @@ from zip_limits import MAX_ELEMENTS, ElementBudget, TooManyElements, too_many
 from html_to_fb2 import (
     EPUB_NS, DocumentError, Pictures, looks_like_names, page_book, read_document, split_names, tidy)
 
+CONTROL = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]")
+# Old programs name a font with the letters it has at the end, such as "Arial Cyr", and give no number for them.
+FONT_LETTERS = {"cyr": "cp1251", "ce": "cp1250", "greek": "cp1253", "tur": "cp1254", "baltic": "cp1257",
+                "(hebrew)": "cp1255", "(arabic)": "cp1256", "(vietnamese)": "cp1258"}
 CHARSETS = {0: "cp1252", 77: "mac_roman", 128: "cp932", 129: "cp949", 130: "johab", 134: "gb2312", 136: "big5",
             161: "cp1253", 162: "cp1254", 163: "cp1258", 177: "cp1255", 178: "cp1256", 186: "cp1257",
             204: "cp1251", 222: "cp874", 238: "cp1250", 255: "cp437"}
@@ -158,6 +162,11 @@ def joined_text(segments):
         else:
             joined.add(kind, *rest)
     return joined.take()
+
+
+def joined_plain(segments):
+    """The text of the segments without its looks."""
+    return "".join(seg[1] for seg in segments if seg[0] == "text")
 
 
 def paragraph_element(segments, label="", item=None, budget=None):
@@ -322,6 +331,7 @@ class Reader:
         # What goes beyond FB2, read only if the result can hold it.
         self.wanted, self.looks = extras.wanted(), extras.look_wanted()
         self.font_names = {}  # font number -> name
+        self.has_contents = False  # True once a table of contents was met
         self.colors, self.color_now = [], None
         self.look_counts = {}  # (font number, size) -> letters, to find the look of ordinary text
         self.inner = []  # the tables inside the cell being read, the innermost last: [rows, row, cell]
@@ -421,8 +431,17 @@ class Reader:
         self.lost += lost
         return text
 
+    def codec_of(self, font):
+        """The encoding of the letters of a font."""
+        if font not in self.fonts:
+            words = self.font_names.get(font, "").strip().rstrip(";").lower().split()
+            if not words:
+                return self.codepage
+            self.fonts[font] = FONT_LETTERS.get(words[-1]) if len(words) > 1 else None
+        return self.fonts[font] or self.codepage or "cp1252"
+
     def font_codec(self):
-        return self.fonts.get(self.state["font"], self.codepage) if self.state["font"] is not None else \
+        return self.codec_of(self.state["font"]) if self.state["font"] is not None else \
             self.fonts.get(self.default_font, self.codepage)
 
     def flush_bytes(self):
@@ -504,7 +523,7 @@ class Reader:
             self.pictures.comments += 1
         elif word.lower() == "momath":  # a formula made in Word
             self.pictures.lost_formulas += 1
-        if word in SKIPPED or star and word not in ("shppict", "bkmkstart", "fldinst", "footnote"):
+        if word in SKIPPED or star and word not in ("shppict", "bkmkstart", "fldinst", "footnote", "cs", "ds"):
             state["skip"] = True
             return
         if dest == "fonttbl" or dest == "fonttbl-entry":
@@ -1016,7 +1035,7 @@ class Reader:
                 target += "#" + sub.group(1)
             field.link = target
         elif re.match(r"^TOC\b", inst, re.I):
-            field.toc = True
+            field.toc = self.has_contents = True
         elif re.match(r"^(PAGE|NUMPAGES)\b", inst, re.I):
             field.page = "pages" if inst[:3].upper() == "NUM" else "page"
 
@@ -1052,6 +1071,8 @@ class Reader:
         dest = state["dest"]
         if state["skip"]:
             return
+        if CONTROL.search(text):  # signs that no text has: they come from damaged files
+            text = CONTROL.sub("", text)
         if self.high is not None:  # the first half of a character, never followed by its second half
             self.high = None
             text = "\ufffd" + text
@@ -1133,8 +1154,9 @@ class Reader:
         if self.state["discard"]:
             return
         name, outline = self.style_of()
-        if TOC_STYLE.match(name or ""):
-            return
+        if TOC_STYLE.match(name or "") and (self.has_contents or re.search(
+                r"\s(?:\d{1,4}|[ivxlc]{1,7})\s*$", joined_plain(segments), re.I)):
+            return  # without a table of contents, the style may be used for headings
         label, item = self.list_label(segments)
         el = paragraph_element(segments, label, item, self.budget)
         if el is None:
