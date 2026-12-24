@@ -1,6 +1,8 @@
 """Reading PDF files: the text comes back as paragraphs, headings and notes, and bad files do no harm."""
+import json
 import os
 import re
+import subprocess
 import sys
 import threading
 import time
@@ -189,11 +191,14 @@ def test_the_messages_have_russian_versions(monkeypatch):
     from pdf_to_fb2 import PdfReader
     reader = object.__new__(PdfReader)
     reader.__dict__.update(damaged=True, dropped=1, locked=True, contents=4, unread=[1, 2], unknown=0, scans=2, hidden=1, table_pictures=3,
-                           formula_pictures=5, sideways=9, notes_messages=[7])
+                           formula_pictures=5, sideways=9, notes_messages=[7], unknown_signs=4, crowded=[3], many_links=[5, 5])
     messages = reader.warnings()
     reader.unread, reader.unknown = [], 20
     messages += [w for w in reader.warnings() if "\ufffd" in w]
-    assert len(messages) == 13
+    reader.unknown = 0
+    messages += [w for w in reader.warnings() if "\ufffd" in w]
+    messages.append("The memory that reading this PDF file may use could not be limited on this computer.")
+    assert len(messages) == 17
     monkeypatch.setattr(fb2_i18n, "language", "ru")
     name = "C:\\books\\a.pdf "
     messages += [name + end for end in (
@@ -298,3 +303,42 @@ def test_note_and_page_number_of_a_single_page(tmp_path):
     m.convert_file(tmp_path / "a.pdf", tmp_path / "a.txt")
     text = (tmp_path / "a.txt").read_text(encoding="utf-8")
     assert "loud.[1] Then" in text and text.rstrip().endswith("[1] The wind is described in the second volume.")
+
+
+def test_the_reader_watches_its_own_memory(tmp_path):
+    assert pdf_process.used_memory() > 1_000_000
+    code = ("import sys; sys.path.insert(0, sys.argv[1]); import pdf_process; pdf_process.MEMORY_LIMIT = 1000; "
+            "pdf_process.watch_memory(sys.argv[2], 'big.pdf'); print('went on')")
+    done = subprocess.run([sys.executable, "-c", code, str(Path(pdf_process.__file__).parent), str(tmp_path)],
+                          capture_output=True, text=True, timeout=60)
+    assert done.returncode == 1 and "went on" not in done.stdout
+    assert "big.pdf needs too much memory" in json.loads((tmp_path / "result.json").read_text(encoding="utf-8"))["error"]
+
+
+def alive(number):
+    """True while the process with this number runs."""
+    if sys.platform == "win32":
+        found = subprocess.run(["tasklist", "/FI", f"PID eq {number}", "/NH", "/FO", "CSV"], capture_output=True, text=True)
+        return f'"{number}"' in found.stdout
+    state = Path(f"/proc/{number}/stat")
+    if state.exists():
+        return state.read_text().split()[2] != "Z"
+    return subprocess.run(["ps", "-p", str(number)], capture_output=True).returncode == 0
+
+
+def test_the_reader_ends_when_its_program_is_gone():
+    code = ("import os, subprocess, sys\n"
+            "inner = 'import sys, time; sys.path.insert(0, sys.argv[1]); import pdf_process; "
+            "pdf_process.end_with(int(sys.argv[2])); time.sleep(60)'\n"
+            "print(subprocess.Popen([sys.executable, '-c', inner, sys.argv[1], str(os.getpid())], "
+            "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).pid)\n")
+    program = subprocess.Popen([sys.executable, "-c", code, str(Path(pdf_process.__file__).parent)], stdout=subprocess.PIPE, text=True)
+    reader = int(program.stdout.readline())
+    program.wait(timeout=30)
+    for _ in range(50):
+        if not alive(reader):
+            return
+        time.sleep(0.2)
+    if sys.platform != "win32":
+        os.kill(reader, 9)
+    raise AssertionError("the reader stayed behind")

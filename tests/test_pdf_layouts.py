@@ -1,5 +1,8 @@
 """Reading PDF files: tables with and without lines, letters and forms, formulas inside a line, letters in disguise."""
+import math
+import re
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -325,3 +328,97 @@ def test_a_sentence_goes_on_under_a_picture(tmp_path):
         grid(p, [[line] for line in under], (60,), y - 140, 14, 11)
     found = paragraphs(m.fb2_source(drawn(tmp_path / "t.pdf", [page]))[0])
     assert " ".join(above + under) in found and "Figure 3. A grey picture." in found
+
+
+def leaning(degrees, x, y, words):
+    """A line of text turned by so many degrees, as a piece of a page."""
+    turn = math.radians(degrees)
+    return b"BT /F1 11 Tf %.5f %.5f %.5f %.5f %d %d Tm (%s) Tj ET\n" % (
+        math.cos(turn), math.sin(turn), -math.sin(turn), math.cos(turn), x, y, words)
+
+
+def test_lines_that_lean_are_read(tmp_path):
+    src = raw_pdf(tmp_path / "lean.pdf", b"BT /F1 11 Tf 72 740 Td (A straight line of ordinary words.) Tj ET\n" +
+                  leaning(5, 72, 640, b"This line climbs by five degrees.") +
+                  leaning(-5, 72, 500, b"This line falls by five degrees.") +
+                  leaning(20, 72, 300, b"This line climbs by twenty degrees."), b"/Font<</F1 4 0 R>>")
+    root, warnings = m.fb2_source(src)
+    assert paragraphs(root) == ["A straight line of ordinary words.", "This line climbs by five degrees.",
+                                "This line falls by five degrees.", "This line climbs by twenty degrees."]
+    assert not any("sideways" in w for w in warnings)
+
+
+def test_a_page_that_leans_as_a_whole(tmp_path):
+    turn = math.radians(2)
+    rows = [b"The first paragraph of a page that was put", b"a little askew into its file, as scanned pages",
+            b"often are, and that is read all the same.", b"   A second paragraph begins here and goes on",
+            b"for three lines, so that the lines must be", b"joined again in the right order."]
+    text_lines = b"".join(b"BT /F1 11 Tf %d %d Td (%s) Tj ET\n" % (72, 700 - 30 * n, row) for n, row in enumerate(rows))
+    src = raw_pdf(tmp_path / "askew.pdf", b"q %.5f %.5f %.5f %.5f 20 -10 cm\n" % (
+        math.cos(turn), math.sin(turn), -math.sin(turn), math.cos(turn)) + text_lines + b"Q\n", b"/Font<</F1 4 0 R>>")
+    said = " ".join(paragraphs(m.fb2_source(src)[0]))
+    assert "put a little askew into its file, as scanned pages often are, and that is read all the same." in said
+    assert "begins here and goes on for three lines, so that the lines must be joined again in the right order." in said
+
+
+def test_a_page_of_very_many_short_lines_is_read_quickly(tmp_path):
+    import pdf_to_fb2
+    count = 12000
+    contents = b"".join(b"BT /F1 2.1 Tf 50 %.2f Td (ab) Tj 30 0 Td (cd) Tj ET\n" % (10 + n * 0.6) for n in range(count))
+    src = raw_pdf(tmp_path / "many.pdf", contents, b"/Font<</F1 4 0 R>>")
+    src.write_bytes(src.read_bytes().replace(b"/MediaBox[0 0 612 792]", b"/MediaBox[0 0 612 7400]"))
+    reader = pdf_to_fb2.PdfReader("many.pdf", src.read_bytes())
+    begin = time.monotonic()
+    reader.read_page(0)
+    assert time.monotonic() - begin < 20  # it took minutes when every word was compared with every line
+    found = [i for i in reader.pages[0].items if isinstance(i, pdf_to_fb2.Line)]
+    assert len(found) > 0.9 * count and all(line.text.split() == ["ab", "cd"] for line in found)
+
+
+def test_a_raised_sign_in_a_very_long_line(tmp_path):
+    contents = b"".join(b"BT /F1 10 Tf %d 300 Td (x) Tj ET BT /F1 6 Tf %d 304 Td (%d) Tj ET\n" % (20 + n * 14, 26 + n * 14, n % 10)
+                        for n in range(40))
+    root, _ = m.fb2_source(raw_pdf(tmp_path / "powers.pdf", contents, b"/Font<</F1 4 0 R>>"))
+    assert len(root.findall(".//{*}sup")) == 40
+
+
+def test_words_of_other_languages_are_known_as_words():
+    from collections import Counter
+
+    from pdf_to_fb2 import like_words
+    polish = ("Stary latarnik mieszkał na małej wyspie daleko od brzegu i każdego wieczoru zapalał wielkie światło dla statków, "
+              "które płynęły przez ciemne morze do portu. Rano schodził po krętych schodach, karmił mewy okruchami chleba i "
+              "zapisywał w grubym zeszycie pogodę, kierunek wiatru oraz nazwy łodzi widzianych na horyzoncie. Zimą burze "
+              "trwały długo, fale uderzały o skały, a wiatr gwizdał w szczelinach starych okien wieży. Wtedy siadał przy "
+              "piecu, czytał listy od córki z miasta i odpowiadał na nie powoli, starannym pismem.")
+    greek = ("Ο γέρος φαροφύλακας ζούσε σε ένα μικρό νησί μακριά από την ακτή και κάθε βράδυ άναβε το μεγάλο φως για τα πλοία "
+             "που περνούσαν τη σκοτεινή θάλασσα προς το λιμάνι. Το πρωί κατέβαινε τη στριφογυριστή σκάλα, τάιζε τους γλάρους "
+             "με ψίχουλα και έγραφε σε ένα χοντρό τετράδιο τον καιρό, την κατεύθυνση του ανέμου και τα ονόματα των σκαφών "
+             "στον ορίζοντα. Τον χειμώνα οι καταιγίδες κρατούσαν πολύ, τα κύματα χτυπούσαν τους βράχους και ο άνεμος "
+             "σφύριζε στις χαραμάδες των παλιών παραθύρων.")
+    for words in (polish, greek):
+        counted = Counter(re.findall(r"[^\W\d_]+", (words * 4).lower()))
+        assert like_words(counted)
+        moved = Counter({"".join(chr(ord(c) + 30) for c in word): times for word, times in counted.items()})
+        assert not like_words(moved)  # the same letters under wrong numbers
+    assert not like_words(Counter({"brzdk": 90, "grmpf": 90, "tszcz": 90}))
+
+
+def test_more_links_or_drawn_parts_than_are_read_get_a_message(tmp_path, monkeypatch):
+    import pdf_to_fb2
+
+    def draw(page):
+        for n in range(6):
+            page.drawString(72, 700 - 20 * n, f"address{n}")
+            page.linkURL(f"https://example.org/{n}", (70, 698 - 20 * n, 130, 710 - 20 * n))
+            page.rect(300, 700 - 20 * n, 40, 10)
+    src = drawn(tmp_path / "links.pdf", [draw])
+    reader = pdf_to_fb2.PdfReader("links.pdf", src.read_bytes())
+    body, _, _, warnings = reader.read()
+    assert len(body.findall(".//{*}a")) == 6 and not any("too many" in w for w in warnings)
+    monkeypatch.setattr(pdf_to_fb2, "MAX_PAGE_LINKS", 3)
+    monkeypatch.setattr(pdf_to_fb2, "MAX_PAGE_OBJECTS", 4)
+    body, _, _, warnings = pdf_to_fb2.PdfReader("links.pdf", src.read_bytes()).read()
+    assert len(body.findall(".//{*}a")) == 3
+    assert any("too many links" in w and w.endswith(": 1.") for w in warnings)
+    assert any("too many drawn parts" in w and w.endswith(": 1.") for w in warnings)

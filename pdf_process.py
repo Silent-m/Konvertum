@@ -144,7 +144,10 @@ def work(folder):
     folder = Path(folder)
     job = json.loads((folder / "job.json").read_text(encoding="utf-8"))
     password = os.environ.pop(PASSWORD, None)
-    limit_memory()
+    limited = limit_memory()
+    watched = used_memory() is not None  # a second guard, and the only one where the system sets no limit
+    if watched:
+        threading.Thread(target=watch_memory, args=(folder, job["name"]), daemon=True).start()
     threading.Thread(target=end_with, args=(job["parent"],), daemon=True).start()
     try:
         result = read(job, folder, password)
@@ -157,6 +160,8 @@ def work(folder):
         from zip_limits import TooManyElements
         known = isinstance(exc, (DocumentError, TooManyElements))
         result = {"error": str(exc) if known else f"{job['name']} is not a valid PDF file: {type(exc).__name__}: {exc}"}
+    if not limited and not watched and "warnings" in result:
+        result["warnings"].append("The memory that reading this PDF file may use could not be limited on this computer.")
     unfinished = folder / "result.part"
     unfinished.write_text(json.dumps(result), encoding="utf-8")
     unfinished.replace(folder / "result.json")
@@ -179,7 +184,8 @@ def read(job, folder, password=None):
 
 
 def limit_memory():
-    """Let this process use at most MEMORY_LIMIT bytes, and end without a system message if it fails."""
+    """Let this process use at most MEMORY_LIMIT bytes, and end without a system message if it fails.
+    True if the system took the limit."""
     try:
         if sys.platform == "win32":
             limit_memory_windows()
@@ -187,8 +193,58 @@ def limit_memory():
             import resource
             resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
             resource.setrlimit(resource.RLIMIT_AS, (MEMORY_LIMIT, MEMORY_LIMIT))
-    except (ImportError, OSError, ValueError):
-        pass  # without the limit the file is still read apart from the program
+            return sys.platform != "darwin"  # macOS takes the limit and does not keep it
+        return True
+    except (ImportError, OSError, ValueError, AttributeError):
+        return False  # watch_memory() is then the guard
+
+
+def used_memory():
+    """The memory this process holds now, in bytes, or None if the system does not tell."""
+    try:
+        if sys.platform == "win32":
+            import ctypes
+            from ctypes import wintypes
+
+            class Counters(ctypes.Structure):
+                _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD)] + \
+                           [(name, ctypes.c_size_t) for name in (
+                               "PeakWorkingSetSize", "WorkingSetSize", "QuotaPeakPagedPoolUsage", "QuotaPagedPoolUsage",
+                               "QuotaPeakNonPagedPoolUsage", "QuotaNonPagedPoolUsage", "PagefileUsage", "PeakPagefileUsage")]
+
+            kernel = ctypes.WinDLL("kernel32")
+            kernel.GetCurrentProcess.restype = wintypes.HANDLE
+            kernel.K32GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD]
+            counters = Counters()
+            counters.cb = ctypes.sizeof(counters)
+            if not kernel.K32GetProcessMemoryInfo(kernel.GetCurrentProcess(), ctypes.byref(counters), counters.cb):
+                return None
+            return max(counters.PagefileUsage, counters.WorkingSetSize)
+        if sys.platform.startswith("linux"):
+            with open("/proc/self/statm", encoding="ascii") as handle:
+                return int(handle.read().split()[1]) * os.sysconf("SC_PAGE_SIZE")
+        import resource
+        most = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss  # the most it ever held
+        return most if sys.platform == "darwin" else most * 1024
+    except (ImportError, OSError, ValueError, AttributeError, IndexError):
+        return None
+
+
+def watch_memory(folder, name, pause=0.2):
+    """End this process, with a message for the program, once it holds more than MEMORY_LIMIT bytes."""
+    while True:
+        used = used_memory()
+        if used is None:
+            return
+        if used > MEMORY_LIMIT:
+            try:
+                unfinished = Path(folder) / "result.memory"
+                unfinished.write_text(json.dumps(
+                    {"error": f"{name} needs too much memory to read, so it was refused for safety."}), encoding="utf-8")
+                unfinished.replace(Path(folder) / "result.json")
+            finally:
+                os._exit(1)
+        time.sleep(pause)
 
 
 def limit_memory_windows():
@@ -229,15 +285,21 @@ def end_with(parent):
     if sys.platform == "win32":
         import ctypes
         from ctypes import wintypes
-        kernel = ctypes.WinDLL("kernel32")
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
         kernel.OpenProcess.restype = wintypes.HANDLE
         kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
         kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
         handle = kernel.OpenProcess(0x00100000, False, parent)  # the right to wait for its end
-        if not handle or kernel.WaitForSingleObject(handle, 0xFFFFFFFF) != 0:
+        if not handle:
+            if ctypes.get_last_error() != 87:  # 87: there is no such process, so the program is gone already
+                return
+        elif kernel.WaitForSingleObject(handle, 0xFFFFFFFF) != 0:
             return
     else:
+        own = os.getppid() == parent  # then a change of the parent also tells that it is gone
         while True:
+            if own and os.getppid() != parent:
+                break
             try:
                 os.kill(parent, 0)
             except ProcessLookupError:

@@ -29,6 +29,8 @@ from symbol_fonts import sign
 from zip_limits import ElementBudget
 
 MAX_PAGES = 5000
+MAX_PAGE_LINKS = 5000
+CELL = 2.0  # points: the height of the strips in which the lines of a page are looked up
 MAX_PAGE_LETTERS = 200_000  # letters on one page: a dense newspaper page has about 20,000
 MAX_LETTERS = 20_000_000  # letters in the whole file
 MAX_PAGE_OBJECTS = 200_000  # lines, pictures and pieces of text on one page
@@ -61,6 +63,7 @@ DRAWN_CODES = {127: "-", 0x2104: "]"}  # signs of fonts without a name
 FALSE_SIGNS = {"¼": "=", "½": "[", "þ": "+", "ð": "(", "Þ": ")"}
 COMMON_WORDS = ("the of and to in that is was for with le la les de des et un une que est der die das und ist nicht "
                 "и в не на что с как это он el los las y por il che di per una").split()
+VOWELS = frozenset("aeiouyæøœıαεηιουωаеёиоуыэюяіїє")
 DISGUISED = re.compile(r"^adv", re.I)  # fonts of a typesetting program that give their signs the numbers of other letters
 DINGBATS = re.compile(r"(wingdings|webdings)[ -]?([23]?)", re.I)
 SYMBOL_FONT = re.compile(r"(?:^|_)(symbol|wingdings|webdings|zapfdingbats)", re.I)
@@ -359,11 +362,15 @@ class PdfReader:
         self.plain_codes = None  # whether the letters of fonts without a name can be believed; not known yet
         self.russian_codes = False  # letters of such fonts have the numbers of Windows-1251
         self.turned_once = self.beside_text = False
+        self.skew = None  # the slant of a whole page that is being read again, in degrees
+        self.slants = Counter()
         self.starts = set()  # the first lines of blocks that stand side by side
         self.checks = 0  # pages drawn to look at the shapes of letters
         self.pages = []  # for each page: (width, height, items)
         self.letters = 0
         self.unknown = 0  # letters without a known meaning
+        self.unknown_signs = 0  # signs without a known meaning that the result shows
+        self.crowded, self.many_links = [], []  # pages with more drawn parts or links than are read
         self.sideways = 0
         self.scans = 0  # pages that are only a picture
         self.hidden = 0  # pages with invisible text laid over a scan
@@ -445,6 +452,7 @@ class PdfReader:
         charbox = raw.FPDFText_GetCharBox
         left, right, low, high = (ctypes.c_double() for _ in range(4))
         places = Counter()  # how many letters begin at a point
+        slants, pivots = self.slants, {}
         wide = []  # letters f and T: (width, left, right, run, number, font, code, object, place in the run)
         doubts = []  # letters to be told by their shape: (run, place in it, number in the page, font)
         unicode_of, origin, loose = raw.FPDFText_GetUnicode, raw.FPDFText_GetCharOrigin, raw.FPDFText_GetLooseCharBox
@@ -461,7 +469,9 @@ class PdfReader:
                 raw.FPDFText_GetMatrix(textpage, n, matrix)
                 scale = (matrix.c ** 2 + matrix.d ** 2) ** 0.5 or 1
                 size = raw.FPDFText_GetFontSize(textpage, n) * scale
-                angle = (round(math.degrees(math.atan2(-matrix.b, matrix.a))) + turn) % 360
+                exact = math.degrees(math.atan2(-matrix.b, matrix.a)) + turn
+                slant = (exact + 45) % 90 - 45  # how far the line leans from the nearest of the four directions
+                slant = round(slant, 1) if abs(slant) >= 0.7 else 0
                 hidden = bool(obj) and raw.FPDFTextObj_GetTextRenderMode(obj) == 3
                 font = self.font(textpage, n)
                 if abs(size) < 2 and obj:  # a font of drawn letters, whose size is known only from the letters
@@ -470,10 +480,10 @@ class PdfReader:
                     font.drawn = True
                 elif 0.12 < abs(matrix.c) < 0.6 * abs(matrix.d) and abs(matrix.b) < 0.01 * abs(matrix.a) and not font.italic:
                     font = self.slanted(font)  # upright letters pushed over
-                known = (font, abs(size), (round(angle / 90) * 90 % 360 or 360) if 3 < angle < 357 else 0, hidden, bool(obj) and self.cut_off(obj))
+                known = (font, abs(size), round(exact / 90) * 90 % 360, hidden, bool(obj) and self.cut_off(obj), slant)
                 if key:
                     objects[key] = known
-            font, size, sideways, hidden, cut = known
+            font, size, sideways, hidden, cut, slant = known
             code = unicode_of(textpage, n)
             if cut:
                 self.seen_objects.add(key)
@@ -502,6 +512,15 @@ class PdfReader:
             x0, x1 = min(box.left, box.right), max(box.left, box.right)
             if turn:
                 x, y, x0, x1 = self.turned(turn, x, y, box)
+            if slant:  # a line that leans is laid flat: a whole leaning page around its middle, a single label where it begins
+                slants[slant] += code > 32
+                whole = self.skew is not None and abs(slant - self.skew) < 1.5
+                px, py = (self.width / 2, self.height / 2) if whole else pivots.setdefault(key, (x, y))
+                lean = math.radians(slant)
+                dx, dy, across = x - px, y - py, x1 - x0
+                x, y = px + dx * math.cos(lean) - dy * math.sin(lean), py + dx * math.sin(lean) + dy * math.cos(lean)
+                x0 = x
+                x1 = x + max(0.0, across - size * abs(math.sin(lean))) / math.cos(lean)
             if code in (0x02, 0xAD, 0x2010):
                 char = "-"
             elif code in LIGATURES:
@@ -723,7 +742,7 @@ class PdfReader:
             usual = sum(words[w] for w in COMMON_WORDS)
             russian = sum(times for w, times in words.items() if re.fullmatch("[à-ÿ]{3,}", w))
             self.russian_codes = russian > 20 and russian > 0.3 * total
-            self.plain_codes = total > 0 and (usual > 0.08 * total or self.russian_codes)
+            self.plain_codes = total > 0 and (usual > 0.08 * total or self.russian_codes or like_words(words))
         return self.plain_codes
 
     def turned(self, turn, x, y, box):
@@ -784,6 +803,8 @@ class PdfReader:
             for n in range(count):
                 left[0] -= 1
                 if left[0] < 0:
+                    if left[0] == -1:
+                        self.crowded.append(self.page_number + 1)
                     return
                 if n % 2000 == 0:
                     fb2_cancel.check()
@@ -944,6 +965,7 @@ class PdfReader:
     def read_page(self, number):
         raw = self.raw
         page = self.doc[number]
+        self.page_number = number
         self.turn = page.get_rotation()
         self.width, self.height = page.get_size()
         self.raw_size = (self.height, self.width) if self.turn in (90, 270) else (self.width, self.height)
@@ -953,8 +975,17 @@ class PdfReader:
         textpage = page.get_textpage()
         lying = self.sideways
         counted = self.letters, self.unknown
-        self.lying = Counter()
+        self.lying, self.slants = Counter(), Counter()
         words = self.read_words(page, textpage, self.turn)
+        slant, leaning = self.slants.most_common(1)[0] if self.slants else (0, 0)
+        if leaning > 20 and leaning > 0.5 * sum(len(w.text) for w in words) and not self.lying:
+            # The whole page leans, as a scanned page does: lay all of it flat at once.
+            self.letters, self.unknown = counted
+            self.seen_objects, self.silent, self.slants, self.skew = set(), [], Counter(), slant
+            try:
+                words = self.read_words(page, textpage, self.turn)
+            finally:
+                self.skew = None
         way, count = self.lying.most_common(1)[0] if self.lying else (0, 0)
         if count > 300 and count > 2 * sum(len(w.text) for w in words) and not self.turned_once:
             # Most of the page, such as a wide table, is printed sideways: read it like that.
@@ -987,7 +1018,7 @@ class PdfReader:
         area = self.width * self.height
         full = [i for i in images if (i[0][2] - i[0][0]) * (i[0][3] - i[0][1]) > 0.75 * area]
         items = []
-        if self.page_letters and self.page_bad > 0.12 * self.page_letters and self.page_letters > 20:
+        if self.page_letters and self.page_bad > 0.12 * self.page_letters and self.page_letters > 20 or len(self.silent) > 5000:
             self.unread.append(number + 1)
             name = self.render(page, (0, 0, self.width, self.height), 2)
             if name:
@@ -1037,8 +1068,7 @@ class PdfReader:
     def keep_silent(self, page, words):
         """Signs that have no meaning in the file, as formulas made in Word often have, become small pictures
         in the line where they stand."""
-        if not self.silent or len(self.silent) > 5000:
-            self.unknown += len(self.silent)
+        if not self.silent:
             return words
         out, gone = [], set()
         usual = median([w.size for w in words]) if words else 10
@@ -1208,7 +1238,10 @@ class PdfReader:
         pos, link = ctypes.c_int(0), raw.FPDF_LINK()
         rect = raw.FS_RECTF()
         found = []
-        while raw.FPDFLink_Enumerate(page, pos, link) and len(found) < 5000:
+        while raw.FPDFLink_Enumerate(page, pos, link):
+            if len(found) >= MAX_PAGE_LINKS:
+                self.many_links.append(self.page_number + 1)
+                break
             action = raw.FPDFLink_GetAction(link)
             if not action or raw.FPDFAction_GetType(action) != raw.PDFACTION_URI:
                 continue
@@ -1220,9 +1253,20 @@ class PdfReader:
             address = buf.value.decode("utf-8", "replace")
             if re.match(r"^(https?|ftp|mailto):", address, re.I):
                 found.append((rect.left, min(rect.bottom, rect.top), rect.right, max(rect.bottom, rect.top), address))
+        if not found:
+            return
+        ordered = sorted(words, key=lambda w: w.y + 0.2 * w.size)  # so that only the words at the height of a link are tried
+        levels = [w.y + 0.2 * w.size for w in ordered]
+        tried = 0
         for x0, y0, x1, y1, address in found:
-            for w in words:
-                if y0 - 2 <= w.y + 0.2 * w.size <= y1 + 1 and x0 - 1 <= (w.x0 + w.x1) / 2 <= x1 + 1:
+            first, last = bisect_left(levels, y0 - 2), bisect_right(levels, y1 + 1)
+            tried += last - first
+            if tried > 20 * MAX_PAGE_LETTERS:  # links laid over each other without end
+                self.many_links.append(self.page_number + 1)
+                break
+            fb2_cancel.check()
+            for w in ordered[first:last]:
+                if x0 - 1 <= (w.x0 + w.x1) / 2 <= x1 + 1:
                     w.link = address
 
     @staticmethod
@@ -2067,20 +2111,50 @@ class PdfReader:
         usual = Counter(round(w.size * 2) / 2 for w in words for _ in w.text).most_common(1)[0][0]
         order = sorted(words, key=lambda w: (-w.size, -w.y))
         tries = Counter()
-        for w in order:  # small letters that touch nothing yet are put at the end of the list and tried again
+        # So that a page of very many short lines is not slow, the lines are looked up by their height on the page
+        # and the words of a line by their place in it.
+        levels = defaultdict(list)  # a strip of the page, CELL high -> the lines that reach into it
+
+        def close(w):
+            """The lines that may take the word w, in the order in which they were begun."""
+            reach = 0.12 * w.size + 0.3
+            found = {}
+            for strip in range(int((w.y - reach) // CELL), int((w.y + reach) // CELL) + 1):
+                for row in levels.get(strip, ()):
+                    found[row[5]] = row
+            return [found[n] for n in sorted(found)]
+
+        def beside(row, w):
+            """The words of the line that stand near the ends of the word w."""
+            step = row[2]
+            found = {}
+            for strip in range(int((w.x0 - 0.5 * step) // step), int((w.x1 + 0.5 * step) // step) + 1):
+                for o in row[6].get(strip, ()):
+                    found[id(o)] = o
+            return found.values()
+
+        def put(row, w):
+            step = row[2]
+            for strip in range(int(w.x0 // step), int(w.x1 // step) + 1):
+                row[6][strip].append(w)
+
+        for count, w in enumerate(order):  # small letters that touch nothing yet are put at the end of the list and tried again
+            if count % 2000 == 0:
+                fb2_cancel.check()
             # Large words first; smaller ones are attached to the line that they touch.
             best = None
-            for row in rows:
-                y, size, a, b = row[1], row[2], row[3], row[4]
+            near = close(w)
+            for row in near:
+                y, size = row[1], row[2]
                 if abs(w.y - y) < 0.12 * max(size, w.size) + 0.3:
                     if best is None or abs(w.y - y) < best[0]:
                         best = (abs(w.y - y), row)
             if best is None and w.text.strip():
-                for row in rows:
-                    y, size, a, b = row[1], row[2], row[3], row[4]
+                for row in near:
+                    y, size = row[1], row[2]
                     if w.size < 0.87 * size and y - 0.55 * size < w.y < y + 0.75 * size and size < 2.2 * w.size and \
                             any(-0.4 * size < w.x0 - o.x1 < 0.45 * size or -0.4 * size < o.x0 - w.x1 < 0.35 * size
-                                for o in row[0] if o.size > w.size * 1.1 or abs(o.y - w.y) < 0.5):
+                                for o in beside(row, w) if o.size > w.size * 1.1 or abs(o.y - w.y) < 0.5):
                         distance = abs(w.y - y)
                         if best is None or distance < best[0]:
                             best = (distance, row)
@@ -2088,8 +2162,8 @@ class PdfReader:
                     y, size = best[1][1], best[1][2]
                     w.raised = "sup" if w.y > y + 0.12 * size else "sub" if w.y < y - 0.06 * size else ""
                 else:  # a letter set a little lower inside a word, as in the names of TeX
-                    row = next((row for row in rows if len(w.text) < 3 and abs(w.size - row[2]) < 0.3 and 0 < row[1] - w.y < 0.3 * w.size and
-                                any(-0.3 * w.size < w.x0 - o.x1 < 0.05 * w.size for o in row[0])), None)
+                    row = next((row for row in near if len(w.text) < 3 and abs(w.size - row[2]) < 0.3 and 0 < row[1] - w.y < 0.3 * w.size and
+                                any(-0.3 * w.size < w.x0 - o.x1 < 0.05 * w.size for o in beside(row, w))), None)
                     best = row and (0, row)
             elif w.size < 0.8 * best[1][2]:
                 w.raised = "sup" if w.y > best[1][1] + 0.08 * best[1][2] else "sub" if w.y < best[1][1] - 0.04 * best[1][2] else ""
@@ -2098,11 +2172,16 @@ class PdfReader:
                 order.append(w)
                 continue
             if best is None:
-                rows.append([[w], w.y, w.size, w.x0, w.x1])
+                row = [[w], w.y, w.size, w.x0, w.x1, len(rows), defaultdict(list)]
+                rows.append(row)
+                reach = 0.75 * w.size + 0.3
+                for strip in range(int((w.y - reach) // CELL), int((w.y + reach) // CELL) + 1):
+                    levels[strip].append(row)
             else:
                 row = best[1]
                 row[0].append(w)
                 row[3], row[4] = min(row[3], w.x0), max(row[4], w.x1)
+            put(row, w)
         out = []
         for row in rows:
             row[0].sort(key=lambda w: w.x0)
@@ -2110,10 +2189,17 @@ class PdfReader:
             out.append(Line(row[0], number))
         out.sort(key=lambda n: (-n.y, n.x0))
         # A large first letter that reaches over two or more lines belongs to the first of them.
-        for n, line in enumerate(list(out)):
-            if len(line.text) <= 2 and line.text.strip("«“\"—").isalpha():
-                beside = [m for m in out if m is not line and line.y - 2 <= m.y <= line.y + line.size and
-                          0 <= m.x0 - line.x1 < 1.2 * m.size and line.size > 1.7 * m.size]
+        short = [line for line in out if len(line.text) <= 2 and line.text.strip("«“\"—").isalpha()]
+        if short:
+            levels = defaultdict(list)
+            for m in out:
+                levels[int(m.y // CELL)].append(m)
+            gone = set()
+            for line in short:
+                beside = [m for strip in range(int((line.y - 2) // CELL), int((line.y + line.size) // CELL) + 1)
+                          for m in levels.get(strip, ()) if m is not line and id(m) not in gone and
+                          line.y - 2 <= m.y <= line.y + line.size and 0 <= m.x0 - line.x1 < 1.2 * m.size and
+                          line.size > 1.7 * m.size]
                 if len(beside) >= 1:
                     first = max(beside, key=lambda m: m.y)
                     size = first.size
@@ -2125,7 +2211,8 @@ class PdfReader:
                     for m in beside:
                         if m is not first:
                             m.x0 = line.x0
-                    out.remove(line)
+                    gone.add(id(line))
+            out = [line for line in out if id(line) not in gone]
         return out
 
     @staticmethod
@@ -2940,6 +3027,7 @@ class PdfReader:
         self.learn_words()
         info = self.details()
         body = self.body()
+        self.unknown_signs = sum(text.count("\ufffd") for text in body.itertext())
         warnings = self.warnings()
         self.doc.close()
         return body, info, self.pictures, warnings
@@ -2967,11 +3055,35 @@ class PdfReader:
             out.append(f"{self.table_pictures} table(s) could not be read and are kept as pictures.")
         if self.formula_pictures:
             out.append(f"{self.formula_pictures} formula(s) are kept as pictures.")
+        if self.unknown_signs and not self.unread and self.unknown <= 10:  # else one of the messages above tells it
+            out.append(f"{self.unknown_signs} sign(s) have no meaning in the file and are shown as \ufffd.")
+        if self.crowded:
+            pages = sorted(set(self.crowded))
+            out.append(f"Page(s) with too many drawn parts to read them all, so pictures or drawings may be missing: "
+                       f"{', '.join(map(str, pages[:10]))}{' …' if len(pages) > 10 else ''}.")
+        if self.many_links:
+            pages = sorted(set(self.many_links))
+            out.append(f"Page(s) with too many links to keep them all: {', '.join(map(str, pages[:10]))}{' …' if len(pages) > 10 else ''}.")
         if self.sideways > 5:
             out.append(f"{self.sideways} letter(s) of text written sideways were left out.")
         if self.notes_messages:
             out.append(f"Damaged page(s) could not be read: {', '.join(map(str, self.notes_messages[:10]))}.")
         return out
+
+
+def like_words(words):
+    """True if the Counter of words looks like text of some language written with Latin, Greek or Cyrillic letters:
+    nearly every word has a vowel and the words are of usual length. Letters under wrong numbers do not pass."""
+    long = {w: times for w, times in words.items() if len(w) >= 3}
+    total = sum(long.values())
+    if total < 150 or len(long) < 40:
+        return False
+    plain = {w: unicodedata.normalize("NFD", w) for w in long}
+    voiced = sum(times for w, times in long.items() if any(c in VOWELS for c in plain[w]))
+    mean = sum(len(w) * times for w, times in long.items()) / total
+    vowels = sum(times * sum(c in VOWELS for c in plain[w]) for w, times in long.items())
+    letters = sum(times * sum(c.isalpha() for c in plain[w]) for w, times in long.items())
+    return voiced > 0.97 * total and 4 <= mean <= 9.5 and 0.3 < vowels / max(1, letters) < 0.6
 
 
 def sure(likely):

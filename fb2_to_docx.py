@@ -61,7 +61,7 @@ from fb2_cancel import Cancelled  # noqa: F401 (the window takes it from here)
 from fb2_lang import XML_LANG, passages
 from zip_limits import TooManyElements, check_elements, check_tree, open_zip
 
-__version__ = "0.28.0"
+__version__ = "0.28.1"
 __date__ = "2026-12-24"  # the release date of this version, shown in the About window and by --version
 MONTHS = ("January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
           "November", "December")
@@ -2909,8 +2909,9 @@ def main():
                     help="make RTF files with this program's own writer (builtin, the default), which "
                          "needs no LibreOffice, or with LibreOffice")
     ap.add_argument("--pdf-password", metavar="PASSWORD",
-                    help="password of the protected PDF files. The terminal keeps it in its history: without this "
-                         "option the program asks for it instead, and does not save it")
+                    help="password of the protected PDF files. The terminal keeps it in its history, and other "
+                         "programs on this computer can see it while the conversion runs: without this option "
+                         "the program asks for it instead, and does not save it")
     args = ap.parse_args()
 
     import pdf_process

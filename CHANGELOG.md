@@ -4,6 +4,16 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses [Semantic Versioning](https://semver.org/).
 
+## [0.28.1] - 2026-12-24
+
+### Fixed
+- PDF files with slightly turned text or leaning pages are read.
+- PDF pages with very many short lines or links are read quickly.
+- Reading a PDF file has a second memory guard, and the copy of the program that reads it ends when Konvertum is gone.
+- A message says so when a page has more drawn parts or links than are read, or when signs of formulas could not be told.
+- PDF files with fonts without a name are read in more languages.
+- The help text of `--pdf-password` says that other programs on the computer can see a password given there.
+
 ## [0.28.0] - 2026-12-24
 
 ### New
