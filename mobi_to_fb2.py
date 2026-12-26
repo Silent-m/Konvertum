@@ -1001,10 +1001,13 @@ def kf8_pages(book, package, pictures):
     else:
         parts = [(0, main)]
     # Style sheets are the other flows of the text.
-    css = {}
+    css, drawings = {}, {}
     for n, (start, end) in enumerate(flows[1:], 1):
         data = raw[start:end]
         if b"<svg" in data[:200] or b"<" in data[:20]:
+            if b"<svg" in data[:1000]:  # a drawing, such as a formula, that a page shows as a picture
+                drawings[n] = f"images/s{n:05d}.svg"
+                package.files[drawings[n]] = (data, "image/svg+xml")
             continue
         data = re.sub(rb"""url\(\s*["']?kindle:embed:([0-9A-Va-v]+)[^)]*\)""", rb"none", data)
         css[n] = f"styles/s{n:04d}.css"
@@ -1062,7 +1065,8 @@ def kf8_pages(book, package, pictures):
         body = body_of(text)
         body = re.sub(r"kindle:pos:fid:[0-9A-Va-v]+:off:[0-9A-Va-v]+", link, body)
         body = re.sub(r"kindle:embed:([0-9A-Va-v]+)(?:\?mime=[\w/+.-]+)?", image, body)
-        body = re.sub(r"kindle:flow:[0-9A-Va-v]+\?mime=[\w/+.-]+", "", body)
+        body = re.sub(r"kindle:flow:([0-9A-Va-v]+)\?mime=[\w/+.-]+",
+                      lambda m: drawings.get(base32(m.group(1)), ""), body)
         # An empty href left from a link that could not be followed would point to the page itself.
         package.pages.append((name, xhtml_page(body, lxml_html.fromstring(title.group(1)).text_content()
                                                if title and title.group(1).strip() else "", sheets,

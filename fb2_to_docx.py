@@ -61,8 +61,8 @@ from fb2_cancel import Cancelled  # noqa: F401 (the window takes it from here)
 from fb2_lang import XML_LANG, passages
 from zip_limits import RepeatedPictures, TooManyElements, check_elements, check_tree, open_zip
 
-__version__ = "0.29.0"
-__date__ = "2026-12-25"  # the release date of this version, shown in the About window and by --version
+__version__ = "0.30.0"
+__date__ = "2026-12-26"  # the release date of this version, shown in the About window and by --version
 MONTHS = ("January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
           "November", "December")
 
@@ -71,13 +71,13 @@ def release_date(months=MONTHS):
     """The release date in words, such as "19 December 2026"."""
     year, month, day = (int(part) for part in __date__.split("-"))
     return f"{day} {months[month - 1]} {year}"
-FORMATS = ("docx", "odt", "rtf", "pdf", "epub", "txt", "html", "md")
+FORMATS = ("docx", "odt", "rtf", "pdf", "epub", "azw3", "txt", "html", "md")
 WORD_SUFFIXES = (".docx", ".docm")  # .docm: a Word file with macros, which are left out
 # What an EPUB book can become: an FB2 book (the first choice) or the formats an FB2 book can become.
-EPUB_FORMATS = ("fb2", "docx", "odt", "rtf", "pdf", "txt", "html", "md")
-KINDLE_FORMATS = ("fb2", "docx", "odt", "rtf", "pdf", "epub", "txt", "html", "md")
+EPUB_FORMATS = ("fb2", "docx", "odt", "rtf", "pdf", "azw3", "txt", "html", "md")
+KINDLE_FORMATS = ("fb2", "docx", "odt", "rtf", "pdf", "epub", "txt", "html", "md")  # what a Kindle book can become
 KINDLE_SUFFIXES = (".mobi", ".prc", ".azw", ".azw3")
-ALL_FORMATS = KINDLE_FORMATS  # every format the program writes
+ALL_FORMATS = ("fb2",) + FORMATS  # every format the program writes
 # Other files that are read into an FB2 book: web pages, Markdown, plain text and RTF.
 DOCUMENT_KINDS = {".html": "html", ".htm": "html", ".xhtml": "html", ".md": "md", ".markdown": "md",
                   ".txt": "txt", ".rtf": "rtf", ".cbz": "cbz", ".odt": "odt", ".pdf": "pdf",
@@ -117,6 +117,7 @@ LANG_TAGS = {
     "es": "es-ES", "it": "it-IT", "pl": "pl-PL", "bg": "bg-BG", "cs": "cs-CZ", "kk": "kk-KZ",
     "pt": "pt-PT", "nl": "nl-NL", "fi": "fi-FI", "sv": "sv-SE", "lv": "lv-LV", "lt": "lt-LT",
     "et": "et-EE", "he": "he-IL", "ja": "ja-JP", "zh": "zh-CN",
+    "hu": "hu-HU", "da": "da-DK", "no": "nb-NO", "nb": "nb-NO", "nn": "nn-NO", "el": "el-GR", "ro": "ro-RO", "ko": "ko-KR",
 }
 FOOTNOTES_XML = (
     f"<w:footnotes {nsdecls('w')}>"
@@ -135,12 +136,20 @@ FOOTNOTE_STYLES_XML = (
     '<w:name w:val="footnote reference"/><w:basedOn w:val="DefaultParagraphFont"/>'
     '<w:uiPriority w:val="99"/><w:unhideWhenUsed/><w:rPr><w:vertAlign w:val="superscript"/></w:rPr></w:style>',
 )
-TOC_LABELS = {"ru": "Содержание", "uk": "Зміст", "be": "Змест"}
+TOC_LABELS = {"ru": "Содержание", "uk": "Зміст", "be": "Змест", "fr": "Table des matières", "de": "Inhalt",
+              "es": "Índice", "it": "Indice", "pl": "Spis treści"}
+NOTE_HEADINGS = {"ru": "Примечания", "uk": "Примітки", "be": "Заўвагі", "fr": "Notes", "de": "Anmerkungen", "es": "Notas",
+                 "it": "Note", "pl": "Przypisy"}
 INFO_LABELS = {  # the book information page, in the book's own language
     "en": {"series": "Series", "book": "book", "translator": "Translated by", "publisher": "Published by"},
     "ru": {"series": "Серия", "book": "книга", "translator": "Перевод", "publisher": "Издание"},
     "uk": {"series": "Серія", "book": "книга", "translator": "Переклад", "publisher": "Видання"},
     "be": {"series": "Серыя", "book": "кніга", "translator": "Пераклад", "publisher": "Выданне"},
+    "fr": {"series": "Série", "book": "tome", "translator": "Traduit par", "publisher": "Éditeur"},
+    "de": {"series": "Reihe", "book": "Band", "translator": "Übersetzt von", "publisher": "Verlag"},
+    "es": {"series": "Serie", "book": "libro", "translator": "Traducción de", "publisher": "Editorial"},
+    "it": {"series": "Serie", "book": "libro", "translator": "Traduzione di", "publisher": "Editore"},
+    "pl": {"series": "Seria", "book": "tom", "translator": "Przekład", "publisher": "Wydawca"},
 }
 TOC_LEVELS = 3  # heading levels listed in the table of contents by default
 ALL_LEVELS = 9  # "all": Word headings go down to level 9
@@ -1240,7 +1249,7 @@ class Converter:
                 continue  # every note became a footnote
             self.page_break()
             if find(body, "title") is None and body.get("name") == "notes":
-                self.heading("Notes", 1)
+                self.heading(NOTE_HEADINGS.get((self.lang or "").split("-")[0].lower(), "Notes"), 1)
             self.block(body, 1, headings=False)
         self.comments.finish()
         docx_extras.add_heads(self.doc, self.root)
@@ -1943,8 +1952,8 @@ def formats_for(src):
     kind = kind_of(src)
     if kind is None:
         return FORMATS
-    if kind == "kindle":
-        return KINDLE_FORMATS
+    if kind == "kindle":  # an older one can become a newer one
+        return KINDLE_FORMATS if Path(src).suffix.lower() == ".azw3" else ALL_FORMATS
     own = {"word": "docx", "epub": "epub"}.get(kind, kind)
     return tuple(f for f in ALL_FORMATS if f != own)
 
@@ -2243,7 +2252,73 @@ def fb2_source(src):
         check_tree(root, src)  # a plain text or RTF file, for example, has no markup to count first
     except TooManyElements as exc:
         raise ConversionError(str(exc)) from exc
+    if not is_epub(src) and not is_kindle(src):  # e-books name their authors themselves
+        details_from_file_name(root, src)
     return root, warnings
+
+
+FILE_NAME_PARTS = re.compile(r"^(.+?)\s+[-–—]\s+(.+)$")
+NAME_WORD = re.compile(r"^(?:[A-ZÀ-ÞА-ЯЁІЇЄЎ][\w'’-]*\.?|[A-ZА-ЯЁ]\.(?:[A-ZА-ЯЁ]\.)*)$")
+SURNAME_END = re.compile(r"(?:ов|ова|ев|ева|ёв|ин|ина|ын|ский|ская|цкий|цкая|ой|ых|их|енко|ук|юк)$")
+GIVEN_NAMES = set("""Лев Иван Пётр Петр Александр Сергей Николай Михаил Фёдор Федор Антон Владимир Борис Алексей Андрей
+    Дмитрий Юрий Виктор Василий Константин Евгений Максим Аркадий Илья Леонид Олег Павел Георгий Григорий Игорь Осип
+    Даниил Вениамин Валентин Виталий Станислав Ярослав Вячеслав Генрих Эдуард Корней Самуил Венедикт Варлам Велимир
+    Анна Мария Марина Анастасия Ольга Татьяна Елена Наталья Людмила Ирина Екатерина Светлана Зинаида Вера Надежда
+    Любовь Галина Валентина Нина Белла Агния Лидия Дина Виктория Юлия Ксения""".split())
+
+
+def authors_in(text):
+    """The person names in text such as "Лев Толстой", "Толстой Лев", "Doyle, Arthur Conan" or "Ильф И., Петров Е.",
+    as "First Last"; [] unless every part reads as a name of two to four words."""
+    parts = [p.strip() for p in re.split(r";|&| и | and ", text) if p.strip()]
+    if len(parts) == 1 and text.count(",") == 1 and len(text.split(",")[0].split()) == 1:
+        last, first = (p.strip() for p in text.split(","))  # "Doyle, Arthur Conan"
+        parts = [f"{first} {last}"]
+    else:
+        parts = [q.strip() for p in parts for q in p.split(",") if q.strip()]
+    names = []
+    for part in parts:
+        words = part.split()
+        if not 2 <= len(words) <= 4 or not all(NAME_WORD.match(w) for w in words):
+            return []
+        given_last = words[-1] in GIVEN_NAMES and words[0] not in GIVEN_NAMES
+        surname_first = SURNAME_END.search(words[0].lower()) and not SURNAME_END.search(words[-1].lower()) \
+            and words[0] not in GIVEN_NAMES
+        if given_last or surname_first or all(w.endswith(".") for w in words[1:]):  # "Толстой Лев", "Ильф И."
+            words = words[1:] + words[:1]
+        names.append(" ".join(words))
+    return names
+
+
+def details_from_file_name(root, src):
+    """Authors and title from a file name such as "Лев Толстой - Анна Каренина.docx", the way this program names
+    its own results and many libraries name their files, when the file itself names no author and its title is
+    only the file name."""
+    info = find(root, "description", "title-info")
+    title = find(info, "book-title") if info is not None else None
+    if title is None or (title.text or "").strip() != Path(src).stem.strip():
+        return
+    people = [p for p in info if local(p.tag) == "author"]
+    if any(plain_text(p).strip() not in ("", "Unknown") for p in people):
+        return
+    match = FILE_NAME_PARTS.match(Path(src).stem.strip())
+    names = authors_in(match.group(1)) if match else []
+    if not names or not match.group(2).strip():
+        return
+    ns = root.tag[:root.tag.index("}") + 1] if root.tag.startswith("{") else ""
+    at = list(info).index(people[0]) if people else 0
+    for p in people:
+        info.remove(p)
+    for n, name in enumerate(names):
+        words = name.split()
+        author = info.makeelement(ns + "author", {})
+        for tag, value in (("first-name", words[0]), ("middle-name", " ".join(words[1:-1])), ("last-name", words[-1])):
+            if value:
+                part = author.makeelement(ns + tag, {})
+                part.text = value
+                author.append(part)
+        info.insert(at + n, author)
+    title.text = match.group(2).strip()
 
 
 def convert_file(src, out, footnotes=True, toc=True, report=None, options=None, root=None):
@@ -2531,14 +2606,16 @@ def write_result(src, out, options, report, root, final=None):
             return out
     if fmt not in FORMATS:
         raise ConversionError(f"Unsupported output format {out.suffix!r}; use .docx, .odt, .rtf, .pdf, .epub, "
-                              ".txt, .html or .md")
+                              ".azw3, .txt, .html or .md")
     if root is None:
         root = load_book(src, report)
     tidy_pictures(root)
-    if (fmt in ("txt", "html", "md") or (fmt == "epub" and options.epub_maker == "builtin")
+    if (fmt in ("azw3", "txt", "html", "md") or (fmt == "epub" and options.epub_maker == "builtin")
             or (fmt == "pdf" and options.pdf_maker == "builtin")):
         if fmt == "txt":
             from fb2_text import write_text as write
+        elif fmt == "azw3":
+            from fb2_kindle import write_kindle as write
         elif fmt == "html":
             from fb2_html import write_html as write
         elif fmt == "md":
@@ -2902,8 +2979,8 @@ def ask_password(given, name, wrong):
 
 def main():
     ap = argparse.ArgumentParser(
-        description="Convert FB2 books to DOCX, ODT, RTF, PDF, EPUB, TXT, HTML or Markdown, and Word (.docx) "
-                    "files, EPUB and Kindle (.mobi, .prc, .azw, .azw3) books, ODT files, web pages (.html), "
+        description="Convert FB2 books to DOCX, ODT, RTF, PDF, EPUB, Kindle (.azw3), TXT, HTML or Markdown, "
+                    "and Word (.docx) files, EPUB and Kindle (.mobi, .prc, .azw, .azw3) books, ODT files, web pages (.html), "
                     "Markdown (.md), plain text (.txt) and RTF files to FB2 or, through FB2, to the other formats",
         epilog="One book: fb2_to_docx.py book.fb2 [output.docx]. Many books: give several files "
                "or folders, and optionally -o FOLDER and --names PATTERN.")
@@ -2913,7 +2990,7 @@ def main():
                          "Kindle book(s) (.mobi, .prc, .azw, .azw3), ODT (.odt) files, web pages (.html, .htm), "
                          "Markdown (.md), plain text (.txt), RTF (.rtf), comic book (.cbz) or PDF (.pdf) files; "
                          "for one book, an output file may follow, whose extension (.docx, .odt, .rtf, .pdf, .epub, "
-                         ".txt, .html, .md or .fb2) sets the format")
+                         ".azw3, .txt, .html, .md or .fb2) sets the format")
     ap.add_argument("-f", "--format", choices=FORMATS + ("fb2",), default=None,
                     help="output format when no output file is given (default: docx for FB2 books, fb2 for all "
                          "other files; fb2 is not for FB2 books)")

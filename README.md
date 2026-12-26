@@ -6,7 +6,7 @@ Konvertum is a free e-book and document converter for Windows and Linux. It work
 | ------------------------------------------------- | ----- | ------ |
 | FB2 e-books (`.fb2`, `.fb2.zip`)                  | yes   | yes    |
 | EPUB e-books (`.epub`)                            | yes   | yes    |
-| Kindle e-books (`.mobi`, `.prc`, `.azw`, `.azw3`) | yes   | —      |
+| Kindle e-books (`.mobi`, `.prc`, `.azw`, `.azw3`) | yes   | yes    |
 | Word (`.docx`; `.docm` is read too)               | yes   | yes    |
 | Old Word (`.doc`, Word 97 to 2003)                | yes   | —      |
 | OpenDocument text (`.odt`, LibreOffice)           | yes   | yes    |
@@ -43,7 +43,7 @@ Ready-to-run programs that need no Python are on the [Releases](https://github.c
 - **Windows:** `Konvertum.exe`. It is not code-signed, so Windows SmartScreen may show "Windows protected your PC". Click **More info**, then **Run anyway**.
 - **Linux:** `Konvertum`. Make it executable once with `chmod +x Konvertum`, then start it.
 
-No other program is needed: this program makes DOCX, ODT, RTF, PDF, EPUB, TXT, HTML and Markdown files itself. [LibreOffice](https://www.libreoffice.org/) is needed only if you choose it in Settings to make RTF, PDF or EPUB files.
+No other program is needed: this program makes DOCX, ODT, RTF, PDF, EPUB, Kindle (AZW3), TXT, HTML and Markdown files itself. [LibreOffice](https://www.libreoffice.org/) is needed only if you choose it in Settings to make RTF, PDF or EPUB files.
 
 ## Requirements
 
@@ -92,6 +92,7 @@ python fb2_to_docx.py novel.epub             # EPUB book to novel.fb2
 python fb2_to_docx.py novel.epub novel.docx  # EPUB book to Word (or .rtf, .pdf, .txt, .html, .md)
 python fb2_to_docx.py novel.mobi             # Kindle book (.mobi, .prc, .azw, .azw3) to novel.fb2
 python fb2_to_docx.py novel.prc novel.epub   # Kindle book to EPUB (or .docx, .rtf, .pdf, .txt, .html, .md)
+python fb2_to_docx.py book.fb2 book.azw3      # FB2 book to a Kindle book
 python fb2_to_docx.py -f rtf book.fb2         # writes book.rtf
 python fb2_to_docx.py --no-footnotes book.fb2  # notes stay a section at the end
 python fb2_to_docx.py --no-toc book.fb2        # no table of contents
@@ -179,6 +180,8 @@ A Kindle e-book (`.mobi`, `.prc`, `.azw` or `.azw3`) is converted in the same wa
 - The chapters come from the book's headings or, in older books that have none, from the big-letter chapter titles and the book's own table of contents.
 - Notes, pictures, links inside the book, bold and italic text, the cover and the book's details (title, authors, language, annotation, publisher, keywords, date and ISBN) are kept.
 
+A Kindle book made by this program is an `.azw3` file. Copy it with a USB cable to the `documents` folder of the Kindle. Send to Kindle does not accept this format: make an EPUB for it. Kindles that cannot read KF8 books (the first two and the Kindle DX) cannot open it. Formulas are written in one line of text.
+
 #### Web pages, Markdown, text, RTF and ODT files
 
 A web page (`.html`, `.htm`), a Markdown text (`.md`), a plain text file (`.txt`), an RTF document (`.rtf`) or an ODT document (`.odt`) is converted like an EPUB book: to an FB2 book named like the file, unless another format is chosen (any format except its own). A file of one of these kinds that is alone in a zip archive is read too. No other program is needed.
@@ -213,7 +216,7 @@ The pattern fields are `{title}`, `{author}` (last and first name of the first a
 python fb2_gui.py
 ```
 
-Choose the input file and the output format (DOCX, ODT, RTF, PDF, EPUB, TXT, HTML or MD, which is Markdown). Then pick where to save the result, or keep the suggested path, and click **Convert**. Every other kind of file can be chosen too: a Word file (`.docx`, `.docm` or old `.doc`), an ODT file (`.odt`), an EPUB book (`.epub`), a Kindle book (`.mobi`, `.prc`, `.azw`, `.azw3`), a web page (`.html`, `.htm`), a Markdown file (`.md`), a text file (`.txt`), an RTF file (`.rtf`), a comic book (`.cbz`) or a PDF file (`.pdf`). The FB2 button is then chosen for you, and you can pick any other format instead, except the file's own (for an EPUB book, EPUB cannot be picked either). The line under the buttons says what the chosen file can become. The FB2 button can be chosen for every file except FB2 books.
+Choose the input file and the output format (DOCX, ODT, RTF, PDF, EPUB, AZW3, TXT, HTML or MD, which is Markdown). Then pick where to save the result, or keep the suggested path, and click **Convert**. Every other kind of file can be chosen too: a Word file (`.docx`, `.docm` or old `.doc`), an ODT file (`.odt`), an EPUB book (`.epub`), a Kindle book (`.mobi`, `.prc`, `.azw`, `.azw3`), a web page (`.html`, `.htm`), a Markdown file (`.md`), a text file (`.txt`), an RTF file (`.rtf`), a comic book (`.cbz`) or a PDF file (`.pdf`). The FB2 button is then chosen for you, and you can pick any other format instead, except the file's own (for an EPUB book, EPUB cannot be picked either). The line under the buttons says what the chosen file can become. The FB2 button can be chosen for every file except FB2 books.
 
 To convert many books at once, choose several files with **Files…**, or a whole folder with **Folder…**, then choose the output folder. A folder is searched for every kind of file this program reads, except PDF files, which can be ticked in Settings. Files that are in the chosen format already, such as the results of an earlier conversion, are left as they are. If there are 20 or more files to convert, the program says how many of each kind it found and asks whether to convert them. The **Advanced** tab in Settings has the choices for folders: which kinds of files to look for; whether to include subfolders (they are left out at first), and then whether to keep the folder structure in the output folder (otherwise all results go into one folder); and the largest number of files to convert at once: 1000 at first, at most 5000. If more are found, the search stops and nothing is converted. This number also counts for files chosen with **Files…**. If some results already exist, the program asks whether to replace them or keep them.
 

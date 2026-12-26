@@ -21,8 +21,9 @@ from lxml import etree
 
 import book_extras as extras
 import fb2_cancel
+from fb2_genres import genre_codes
 import fb2_math
-from fb2_lang import book_language
+from fb2_lang import LONG_CODES, book_language
 from zip_limits import AttributeCount, TooManyElements, ZipTooLarge, check_attributes, check_elements, is_number, open_zip
 from html_to_fb2 import NOTE_TITLES
 from office_math import from_text
@@ -55,6 +56,7 @@ FONT_SIZES = {"1": 7.5, "2": 10, "3": 12, "4": 13.5, "5": 18, "6": 24, "7": 36} 
 WHITESPACE = re.compile(r"[ \t\r\n\f]+")  # not \s, which would also swallow non-breaking spaces
 NOTE_LABEL = re.compile(r"^\s*[\[({]?(\d{1,4}|[*†‡]{1,3}|[a-z])[\])}]?\s*$", re.I)
 ROMAN_LABEL = re.compile(r"^\s*[\[({]?(?=[ivxl])(?:x{0,3}|xl|l)(?:ix|iv|v?i{0,3})[\])}]?\s*$", re.I)  # ii, (iv), [xii]
+SHORT_LABEL = re.compile(r"^\s*[\[({]?[^\W\d_]{1,3}[ .]?\d{1,4}[\])}]?\s*$")  # n9, k87, [A12]: scholarly books
 BACK_LABEL = re.compile(r"^\s*[\[({]?\s*[←↑]\s*\d{1,4}\s*[\])}]?\s*$")  # [←12], which Calibre writes before a note
 NOTE_CLASS = re.compile(r"foot-?note|end-?note|\bnote\b|\bfn\d*\b", re.I)
 BACK_CLASS = re.compile(r"(?:^|[-_])back(?:[-_]?(?:ref|link))?$", re.I)  # such as "footnote-backref", which Markdown writes
@@ -752,6 +754,7 @@ class Epub:
                 candidates.append((name, a, target, self.note_target(a, by_id.get(target))))
         self.ways_back = set()  # <a> elements in notes
         self.settle_pairs(candidates)
+        self.part_same_places(candidates)
         # A link from a note back to its reference is no note itself.
         refs = set()
         for name, a, target, note in candidates:
@@ -779,17 +782,38 @@ class Epub:
 
     @staticmethod
     def begins_block(a):
-        """True if no text stands before the link a in its paragraph."""
+        """True if no text stands before the link a in its paragraph, except a bracket around the link."""
+        def is_text(text):
+            return bool((text or "").strip(" \t\r\n\f\xa0[({"))
+
         while a is not None and tag(a) not in BLOCKS:
             before = a.getprevious()
             while before is not None:
-                if (before.tail or "").strip() or isinstance(before.tag, str) and "".join(before.itertext()).strip():
+                if is_text(before.tail) or isinstance(before.tag, str) and is_text("".join(before.itertext())):
                     return False
                 before = before.getprevious()
             a = a.getparent()
-            if a is not None and (a.text or "").strip():
+            if a is not None and is_text(a.text):
                 return False
         return True
+
+    def is_answered(self, a, label, target):
+        """True if the link a, whose text is label, leads to a link with the same text at the start of a paragraph,
+        which leads back to it: the mark of a note, however it is written."""
+        label = label.strip()
+        if not SHORT_LABEL.match(label) or self.begins_block(a):
+            return False
+        back = target if tag(target) == "a" else next((el for el in target.iter() if tag(el) == "a"), None)
+        if back is None or not (back.get("href") or "").count("#") or "".join(back.itertext()).strip() != label or \
+                not self.begins_block(back):
+            return False
+        place = back.get("href").rpartition("#")[2]
+        around = a
+        while around is not None and tag(around) not in BLOCKS:
+            if place in (around.get("id"), around.get("name")):
+                return True
+            around = around.getparent()
+        return False
 
     def settle_pairs(self, candidates):
         """Two numbers that link to each other's paragraphs can both look like links to a note: a number in the text
@@ -824,6 +848,36 @@ class Epub:
                 candidates[k] = (*candidates[k][:3], None)
                 self.ways_back.add(a)
 
+    def part_same_places(self, candidates):
+        """Some books put together from parts start their notes again in each part and use the same places for them,
+        so that every "9" leads to the first note 9. If there are as many notes 9 leading back to one place as there
+        are marks leading to one note, they belong together in the order in which they stand."""
+        marks, notes = {}, {}  # (a note, label) -> candidates; (a place, label) -> links that begin a note
+        for k, (name, a, target, note) in enumerate(candidates):
+            label = "".join(a.itertext()).strip(" \n[](){}.")
+            if not label.isdigit():
+                continue
+            if note is not None and not isinstance(note, tuple) and not self.begins_block(a):
+                marks.setdefault((note, label), []).append(k)
+            elif self.begins_block(a):
+                notes.setdefault((target, label), []).append((k, a))
+        places = {(self.block_of(a), label): found for (_, label), found in notes.items() for _, a in found}
+        for (note, label), those in marks.items():
+            answers = places.get((note, label), ())
+            if len(those) < 2 or len(answers) != len(those):
+                continue
+            for k, (_, back) in zip(those, answers):
+                name, a, target, _ = candidates[k]
+                own = self.note_target(a, back)
+                candidates[k] = (name, a, target, note if own is None else own)
+            self.ways_back.update(back for _, back in answers)
+
+    @staticmethod
+    def block_of(el):
+        while el is not None and tag(el) not in BLOCKS:
+            el = el.getparent()
+        return el
+
     def lengths(self, el):
         """(characters of el's text, the same with its spaces joined), counted once for each element: a page can
         have thousands of links into one long paragraph."""
@@ -856,7 +910,8 @@ class Epub:
                 break
             node = node.getparent()
         if not explicit:
-            if not NOTE_LABEL.match(label) and not self.is_roman_mark(a, label) or self.lengths(holder)[0] < 2:
+            if not NOTE_LABEL.match(label) and not self.is_roman_mark(a, label) and \
+                    not self.is_answered(a, label, target) or self.lengths(holder)[0] < 2:
                 return None
             if self.begins_block(a) and any(tag(el) in HEADINGS for el in holder.iter()):
                 return None  # a number that begins a line of a table of contents and leads to a chapter
@@ -1783,7 +1838,7 @@ class Epub:
     def around_links(self, root, name, info):
         """The blocks with text before the first and after the last link on a page with a table of contents, such as
         the name of the printer: they are no part of it. Its heading, the last block before the links, is left out."""
-        links = [a for a in root.iter() if tag(a) == "a" and a.get("href")
+        links = [a for a in root.iter() if tag(a) == "a" and a.get("href") and not EXTERNAL.match(a.get("href"))
                  and self.resolve(name, a.get("href"))[0] in self.spine]  # not an address on the internet
 
         def beside(el, before):
@@ -1896,6 +1951,37 @@ class Epub:
             elif at == 0 and not levels:
                 toc_titles.setdefault(name, (title, depth))
 
+    def linked_titles(self, pages):
+        """A table of contents, in the form of self.toc, made from the links of a book that has neither one nor
+        headings: links in a row, each with the text of the paragraph that it leads to."""
+        if sum(1 for root in pages.values() for el in root.iter() if tag(el) in HEADINGS) > 1:
+            return []
+
+        def letters(text):
+            return "".join(c for c in text.lower() if c.isalnum())
+        found, leaves = [], {}
+        for name, root in pages.items():
+            for a in root.iter():
+                text = " ".join("".join(a.itertext()).split()) if tag(a) == "a" and a.get("href") else ""
+                if not text or len(text) > MAX_TITLE or a in self.note_of_link or a in self.ways_back or \
+                        EXTERNAL.match(a.get("href")):
+                    continue
+                target = self.resolve(name, a.get("href"))
+                place = self.by_id.get(target)
+                if place is None or not letters(text):
+                    continue
+                if target[0] not in leaves:
+                    leaves[target[0]] = self.leaves(pages[target[0]])
+                paragraphs, places, order = leaves[target[0]]
+                at = bisect_left(places, order.get(place, 0))
+                around = self.block_of(place)
+                if at and paragraphs[at - 1] is around:
+                    at -= 1
+                start = "".join(letters("".join(p.itertext())) for p in paragraphs[at:at + 3])
+                if start.startswith(letters(text)) and paragraphs[at:at + 1] and self.block_of(a) is not paragraphs[at]:
+                    found.append((*target, text, 1))
+        return found if len(found) >= 3 else []
+
     @staticmethod
     def leaves(root):
         """(the paragraphs of the page root that have text, their places, {element: its place})."""
@@ -1969,6 +2055,8 @@ class Epub:
         for name, frag, title, depth in self.toc:
             if not frag and name not in toc_titles and title:
                 toc_titles[name] = (title, depth)
+        if len(self.toc) < 2:
+            self.toc += self.linked_titles(pages)
         self.find_chapters(pages, toc_titles)
         headed = {name for name, root in pages.items() if any(tag(el) in HEADINGS for el in root.iter())}
 
@@ -2056,7 +2144,8 @@ class Epub:
                 root.set(name, str(value))
         desc = etree.SubElement(root, fb("description"))
         title_info = etree.SubElement(desc, fb("title-info"))
-        etree.SubElement(title_info, fb("genre")).text = "unrecognised"
+        for code in genre_codes(info["subjects"]) or ["unrecognised"]:
+            etree.SubElement(title_info, fb("genre")).text = code
         for name in info["authors"] or ["Unknown"]:
             self.person(title_info, "author", name)
         etree.SubElement(title_info, fb("book-title")).text = title
@@ -2147,7 +2236,7 @@ class Epub:
             if is_label(text) or re.fullmatch(r"\s*(?:\[\s*\]|\(\s*\))\s*", text):  # brackets without their number
                 items.pop(0)
                 continue
-            m = re.match(r"^\s*(?:[\[({]?%d[\])}]?[.)]?|[.):])\s+" % number, text)
+            m = re.match(r"^\s*(?:(?:[\[({]?%d[\])}]?[.)]?|[.):])\s+|(?:\[\s*\]|\(\s*\))[.:]?\s*)" % number, text)
             if m:
                 first = out.line_els[0]
                 strip_start(first, m.end())
@@ -2158,6 +2247,7 @@ class Epub:
 
     def language(self, lang, items):
         lang = (lang or "").split("-")[0].lower()
+        lang = LONG_CODES.get(lang, lang)
         sample = " ".join((i[2] if i[0] == "heading" else i[1]).plain()
                           for i in items[:200] if i[0] in ("p", "heading", "cite"))
         cyrillic = len(re.findall("[а-яё]", sample, re.I))

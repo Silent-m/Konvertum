@@ -13,7 +13,8 @@ TEXT_ENCODINGS = {  # name in Settings and on the command line: Python codec, by
     "koi8-r": ("koi8_r", False),
     "utf-16": ("utf-16", False),  # Python writes the byte order mark itself
 }
-NOTE_HEADINGS = {"ru": "Примечания", "uk": "Примітки", "be": "Заўвагі"}
+NOTE_HEADINGS = {"ru": "Примечания", "uk": "Примітки", "be": "Заўвагі", "fr": "Notes", "de": "Anmerkungen", "es": "Notas",
+                 "it": "Note", "pl": "Przypisy"}
 
 
 class TextWriter:

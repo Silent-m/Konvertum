@@ -15,7 +15,8 @@ from fb2_epub import EpubWriter, span_attr
 from fb2_to_docx import INFO_LABELS, TOC_LABELS, WEB_LINK, book_info, clean, find, full_name, is_mark, local, \
     plain_text, title_text
 
-NOTE_HEADINGS = {"ru": "Примечания", "uk": "Примітки", "be": "Заўвагі"}
+NOTE_HEADINGS = {"ru": "Примечания", "uk": "Примітки", "be": "Заўвагі", "fr": "Notes", "de": "Anmerkungen", "es": "Notas",
+                 "it": "Note", "pl": "Przypisy"}
 INLINE = {"strong": "**", "emphasis": "*", "strikethrough": "~~"}
 HTML_INLINE = {"strong": "strong", "emphasis": "em", "strikethrough": "del", "code": "code", "sup": "sup",
                "sub": "sub"}

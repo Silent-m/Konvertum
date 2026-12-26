@@ -86,15 +86,15 @@ def test_links_stay_in_every_format(tmp_path, ending):
     if ending == "docx":
         text = zipfile.ZipFile(out).read("word/document.xml").decode()
         names = re.findall(r'<w:hyperlink w:anchor="(_Fb2Link_\d+)"', text)
-        assert len(set(names)) == 2 and all(f'w:name="{name}"' in text for name in names)
+        assert len(set(names)) == 3 and all(f'w:name="{name}"' in text for name in names)
     elif ending == "odt":
         text = zipfile.ZipFile(out).read("content.xml").decode()
         names = re.findall(r'xlink:href="#(_Fb2Link_\d+)"', text)
-        assert len(set(names)) == 2 and all(f'text:name="{name}"' in text for name in names)
+        assert len(set(names)) == 3 and all(f'text:name="{name}"' in text for name in names)
     elif ending == "rtf":
         text = out.read_text("ascii")
         names = re.findall(r'\\\\l "(_Fb2Link_\d+)"', text)
-        assert len(set(names)) == 2 and all(rf"\bkmkstart {name}" in text for name in names)
+        assert len(set(names)) == 3 and all(rf"\bkmkstart {name}" in text for name in names)
     elif ending == "epub":
         book = zipfile.ZipFile(out)
         text = "".join(book.read(n).decode() for n in book.namelist() if n.endswith(".xhtml"))

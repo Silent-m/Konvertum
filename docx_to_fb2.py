@@ -50,7 +50,8 @@ MAX_DOCX_SIZE = 512 * 1024 * 1024  # for the file itself and for all its parts t
 WEB_LINK = re.compile(r"^(https?|ftp|mailto|tel):", re.I)  # the only links carried into the FB2 book
 KEPT_PICTURES = {"image/jpeg": "jpg", "image/png": "png"}
 CONVERTIBLE_PICTURES = ("image/gif", "image/bmp", "image/tiff", "image/webp", "image/x-ms-bmp")
-NOTES_TITLES = {"ru": "Примечания", "uk": "Примітки", "be": "Заўвагі"}
+NOTES_TITLES = {"ru": "Примечания", "uk": "Примітки", "be": "Заўвагі", "fr": "Notes", "de": "Anmerkungen", "es": "Notas",
+                "it": "Note", "pl": "Przypisy"}
 HIGHLIGHTS = {  # Word's marker colours
     "yellow": "#ffff00", "green": "#00ff00", "cyan": "#00ffff", "magenta": "#ff00ff", "blue": "#0000ff",
     "red": "#ff0000", "darkBlue": "#000080", "darkCyan": "#008080", "darkGreen": "#008000",

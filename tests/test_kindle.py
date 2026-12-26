@@ -161,8 +161,9 @@ def mobi6_book(**kwargs):
     return kindle_file(html, pictures=[png(30, 20), png(60, 80)], exth=exth, ncx=ncx, cover=1, **kwargs)
 
 
-def kf8_book():
-    """A KF8 book (.azw3) of two pages, with a note link, a link to page 2, a picture and a style sheet."""
+def kf8_book(drawing=b""):
+    """A KF8 book (.azw3) of two pages, with a note link, a link to page 2, a picture and a style sheet; drawing is an
+    SVG picture for a sentence of page 2."""
     css = b".b { font-weight: bold }"
     skeleton = (b'<?xml version="1.0" encoding="utf-8"?><html xmlns="http://www.w3.org/1999/xhtml"><head>'
                 b'<title>Part</title><link href="kindle:flow:0001?mime=text/css" rel="stylesheet" '
@@ -174,6 +175,8 @@ def kf8_book():
         '<h1 aid="3">Вторая глава</h1><p aid="4">Конец.</p>'
         '<aside id="fn1" epub:type="footnote" xmlns:epub="http://www.idpf.org/2007/ops"><p>Сноска.</p></aside>',
     ]
+    if drawing:
+        bodies[1] += '<p>Here <img alt="a + b" src="kindle:flow:0002?mime=image/svg+xml"/> is a sum.</p>'
     insert_at = skeleton.index(b"</body>")
     parts = [b"", b""]  # the pages as put together, for checking
     # the note sits in the second fragment, after "Конец.</p>"
@@ -201,7 +204,11 @@ def kf8_book():
         assembled += len(skeleton) + len(body)
     flow0 = len(raw)
     raw += css
-    fdst = b"FDST" + struct.pack(">LL", 12, 2) + struct.pack(">LLLL", 0, flow0, flow0, len(raw))
+    flows = [0, flow0, flow0, len(raw)]
+    if drawing:
+        raw += drawing
+        flows += [flows[-1], len(raw)]
+    fdst = b"FDST" + struct.pack(">LL", 12, len(flows) // 2) + struct.pack(f">{len(flows)}L", *flows)
     skel = index_records(skel_entries, [(1, 1, 1), (6, 2, 2)])
     frag = index_records(frag_entries, [(2, 1, 1), (3, 1, 2), (4, 1, 4), (6, 2, 8)])
     ncx = index_records([(b"00", {3: "Первая глава", 4: [0], 6: [0, 0]}),
@@ -369,7 +376,8 @@ def test_kindle_to_other_formats(tmp_path):
         out = m.convert_file(src, m.default_output(src, fmt))
         assert out.stat().st_size > 0
     assert "Текст сноски" in (tmp_path / "Книга.txt").read_text(encoding="utf-8")
-    assert m.formats_for(src) == m.KINDLE_FORMATS
+    assert m.formats_for(src) == m.ALL_FORMATS  # also a newer Kindle book
+    assert m.formats_for(tmp_path / "Книга.azw3") == m.KINDLE_FORMATS
     assert m.output_format(src, "docx") == "docx" and m.default_output(src).suffix == ".fb2"
 
 

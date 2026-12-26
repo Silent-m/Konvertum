@@ -373,12 +373,12 @@ def shown_buttons(app):
 
 def test_every_format_is_shown_at_first(start):
     app = start()
-    assert shown_buttons(app) == ["docx", "odt", "rtf", "pdf", "epub", "txt", "html", "md", "fb2"]
+    assert shown_buttons(app) == ["docx", "odt", "rtf", "pdf", "epub", "azw3", "txt", "html", "md", "fb2"]
 
 
 def test_formats_never_used_can_be_hidden_and_this_is_remembered(start, tmp_path):
     app = start()
-    for fmt in ("odt", "rtf", "txt", "html", "md"):
+    for fmt in ("odt", "rtf", "azw3", "txt", "html", "md"):
         app.shown[fmt].set(False)
     assert shown_buttons(app) == ["docx", "pdf", "epub", "fb2"]
     saved = json.loads((tmp_path / "Konvertum" / "settings.json").read_text(encoding="utf-8"))["settings"]
@@ -386,6 +386,14 @@ def test_formats_never_used_can_be_hidden_and_this_is_remembered(start, tmp_path
     again = start()
     assert shown_buttons(again) == ["docx", "pdf", "epub", "fb2"]
     assert again.options() == Options()  # hiding buttons changes nothing in the books themselves
+
+
+def test_a_format_that_is_new_in_the_program_is_shown(start):
+    fb2_i18n.save_settings(settings={"formats": ["docx", "pdf"]})  # saved before AZW3 could be made
+    app = start()
+    assert shown_buttons(app) == ["docx", "pdf", "azw3"]
+    app.shown["azw3"].set(False)
+    assert shown_buttons(start()) == ["docx", "pdf"]
 
 
 def test_a_hidden_format_is_no_longer_chosen(start, tmp_path):

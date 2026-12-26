@@ -17,13 +17,15 @@ from lxml import etree
 
 import book_extras as extras
 import fb2_cancel
+from fb2_genres import genre_name
 import office_math
 from fb2_to_docx import (
     INFO_LABELS, TOC_LABELS, TOO_MANY_PIXELS, WEB_LINK, book_info, clean, find, full_name, get_href, local, loads_fully,
-    own_lang, plain_text, title_text, to_png, too_many_pixels)
+    XML_LANG, own_lang, plain_text, title_text, to_png, too_many_pixels)
 from fb2_lang import passages
 
-NOTE_HEADINGS = {"ru": "Примечания", "uk": "Примітки", "be": "Заўвагі"}
+NOTE_HEADINGS = {"ru": "Примечания", "uk": "Примітки", "be": "Заўвагі", "fr": "Notes", "de": "Anmerkungen", "es": "Notas",
+                 "it": "Note", "pl": "Przypisy"}
 IMAGE_TYPES = ((b"\xff\xd8", "image/jpeg", "jpg"), (b"\x89PNG", "image/png", "png"), (b"GIF8", "image/gif", "gif"))
 INLINE = {"strong": "strong", "emphasis": "em", "strikethrough": "s", "sup": "sup", "sub": "sub", "code": "code"}
 LANG_CODE = re.compile(r"^[a-z]{2,3}(-[A-Za-z0-9]{2,8})*$")
@@ -93,7 +95,7 @@ class EpubWriter:
         self.ids = {}  # FB2 id: (page file, id in the page)
         self.note_ids = set()  # FB2 ids of notes, which become pop-up footnotes
         self.id_owners = {}  # FB2 id: the element that has it
-        self.refs = {}  # FB2 note id: (page file, id) of its first reference, for the way back
+        self.refs = {}  # FB2 note id: (page file, id, text) of its first reference, for the way back
         self.pages = []  # (file name, title, XHTML body)
         self.toc = []  # (level, text, file name, id)
         self.counter = 0
@@ -151,33 +153,37 @@ class EpubWriter:
     # ---------- planning: which page holds which id ----------
     def plan(self):
         bodies = [b for b in self.root if local(b.tag) == "body"]
-        pages = []  # (file name, kind, elements, depth)
+        planned = []  # (kind, elements, depth)
         if bodies:
             main = bodies[0]
             front = []
-            n = 0
             for child in main:
                 if local(child.tag) == "section":
                     if front:
-                        pages.append((f"text{n}.xhtml", "front", front, 0))
-                        n += 1
+                        planned.extend(("front", group, 0) for group in runs(front))
                         front = []
-                    pages.append((f"text{n}.xhtml", "chapter", [child], 1))
-                    n += 1
+                    planned.extend(split_section(child, 1))
                 else:
                     front.append(child)
             if front:
-                pages.append((f"text{n}.xhtml", "front", front, 0))
+                planned.extend(("front", group, 0) for group in runs(front))
+        pages = []  # (file name, kind, elements, depth)
+        for kind, elements, depth in planned:
+            pages.append((f"text{len(pages)}.xhtml", kind, elements, depth))
         for i, body in enumerate(bodies[1:], 1):
-            pages.append((f"notes{i}.xhtml", "notes", [body], 0))
+            groups = runs(list(body))
+            if len(groups) == 1:
+                pages.append((f"notes{i}.xhtml", "notes", [body], 0))
+                continue
+            for k, group in enumerate(groups):  # very many notes: in several pages
+                pages.append((f"notes{i}.xhtml" if k == 0 else f"notes{i}_{k}.xhtml", "notes", [body, group, k == 0], 0))
         for name, kind, elements, _ in pages:
-            for el in elements:
-                for node in el.iter():
-                    if node.get("id") and node.get("id") not in self.ids:
-                        self.ids[node.get("id")] = (name, self.new_id())
-                        self.id_owners[node.get("id")] = node  # a book may give the same id twice: the first has it
-                        if kind == "notes" and local(node.tag) == "section":
-                            self.note_ids.add(node.get("id"))
+            for node in owned(kind, elements):
+                if node.get("id") and node.get("id") not in self.ids:
+                    self.ids[node.get("id")] = (name, self.new_id())
+                    self.id_owners[node.get("id")] = node  # a book may give the same id twice: the first has it
+                    if kind == "notes" and local(node.tag) == "section":
+                        self.note_ids.add(node.get("id"))
         return pages
 
     # ---------- inline content ----------
@@ -343,7 +349,7 @@ class EpubWriter:
             target_href = attr(("" if target == self.current else target) + "#" + target_id)
             if el.get("type") == "note" or href[1:] in self.note_ids:
                 ref_id = self.new_id()
-                self.refs.setdefault(href[1:], (self.current, ref_id))
+                self.refs.setdefault(href[1:], (self.current, ref_id, plain_text(el)))
                 return f'<a class="noteref" epub:type="noteref" id="{ref_id}" href={target_href}>{text}</a>'
             return f"<a href={target_href}>{text}</a>"
         if WEB_LINK.match(href):
@@ -471,6 +477,8 @@ class EpubWriter:
         label = " ".join(plain_text(p) for p in title if local(p.tag) == "p") if title is not None else ""
         back = self.refs.get(section.get("id"))
         head = ""
+        if not label and back:  # a note without a title gets the mark of its reference, as the way back
+            label = back[2].strip().strip("[](){}*").strip() or "↩"
         if label:
             mark = escape(label)
             if back:
@@ -533,16 +541,22 @@ class EpubWriter:
             if kind == "notes":
                 body = elements[0]
                 html = ""
-                if find(body, "title") is None:
+                if find(body, "title") is None and (len(elements) == 1 or elements[2]):
                     heading = NOTE_HEADINGS.get(self.short_lang, "Notes") if body.get("name") == "notes" else ""
                     if heading:
                         html = f"<h1>{escape(heading)}</h1>"
                         self.toc.append((1, heading, name, ""))
-                notes_pages.append((name, body, html))
+                notes_pages.append((name, body if len(elements) == 1 else _Wrap(body, elements[1]), html))
                 continue
             if kind == "front":
                 html = self.block(_Wrap(bodies[0], elements), 0)
                 title = self.details["title"]
+            elif kind == "part":  # a piece of a chapter too large for one page
+                section, children, first = elements
+                html = (f"<section{self.anchor(section) if first else ''}>"
+                        f"{self.block(_Wrap(section, children), depth)}</section>")
+                title_el = find(section, "title")
+                title = title_text(title_el) if title_el is not None else ""
             else:
                 section = elements[0]
                 html = f"<section{self.anchor(section)}>{self.block(section, depth)}</section>"
@@ -639,7 +653,7 @@ class EpubWriter:
         for genre in (g for g in (info if info is not None else ()) if local(g.tag) == "genre"):
             code = plain_text(genre)
             if code and code != "unrecognised":
-                meta.append(f"<dc:subject>{escape(code)}</dc:subject>")
+                meta.append(f"<dc:subject>{escape(genre_name(code, self.lang))}</dc:subject>")
         keywords = find(info, "keywords")
         for word in re.split(r"[,;]", plain_text(keywords)) if keywords is not None else ():
             if word.strip():
@@ -711,11 +725,99 @@ class _Wrap(list):
     def __init__(self, el, children=None):
         super().__init__(children if children is not None else [c for c in el if local(c.tag) != "title"])
         self.tag = el.tag
+        self.lang = el.get(XML_LANG)
+
+    def get(self, key, default=None):
+        """The element's language, which applies to these children too; it has no other attributes here."""
+        return (self.lang or default) if key == XML_LANG else default
+
+
+# Old e-readers (those built on Adobe's reading engine) cannot show a page of a book larger than about 300 KB,
+# and others become slow with large pages; so a long chapter is put into several pages. The size is
+# estimated from the text and the number of elements, before the page is written.
+PAGE_LIMIT = 200_000
+
+
+def weight(el):
+    """About how many bytes el takes in a page of the e-book."""
+    return sum(40 + len((node.text or "").encode("utf-8")) + len((node.tail or "").encode("utf-8"))
+               for node in el.iter())
+
+
+def runs(elements, limit=PAGE_LIMIT):
+    """elements cut into runs that each fit in one page; [elements] when they all fit. An element is never cut."""
+    groups, group, size = [], [], 0
+    for el in elements:
+        w = weight(el)
+        if group and size + w > limit:
+            groups.append(group)
+            group, size = [], 0
+        group.append(el)
+        size += w
+    if group or not groups:
+        groups.append(group)
+    return groups
+
+
+def split_section(section, depth):
+    """(kind, elements, depth) of the pages for a chapter: one page when it fits, otherwise its own text in
+    pieces ("part": the section, the children on that page, whether the page starts the chapter) and its
+    smaller chapters in pages of their own."""
+    if weight(section) <= PAGE_LIMIT:
+        return [("chapter", [section], depth)]
+    pages, group, first = [], [], True
+    has_sections = any(local(child.tag) == "section" for child in section)
+    for child in section:
+        if has_sections and local(child.tag) == "section":
+            if first and group and {local(el.tag) for el in group} <= {"title", "image", "empty-line"} \
+                    and weight(child) + sum(map(weight, group)) <= PAGE_LIMIT:
+                # the chapter's heading stays on one page with its first smaller chapter, so that a page never
+                # holds a heading alone (readers take such a page for a title page and leave the heading out)
+                pages.append(("part", [section, group + [child], True], depth))
+                first, group = False, []
+                continue
+            if group or (first and section.get("id")):  # the chapter's own id needs a place too
+                pages.extend(("part", [section, part, first and n == 0], depth) for n, part in enumerate(runs(group)))
+                first, group = False, []
+            pages.extend(split_section(child, depth + 1))
+        else:
+            group.append(child)
+    if group:
+        pages.extend(("part", [section, part, first and n == 0], depth) for n, part in enumerate(runs(group)))
+    return pages
+
+
+def owned(kind, elements):
+    """The elements whose ids lead to a page planned as (kind, elements)."""
+    if kind == "chapter" or (kind == "notes" and len(elements) == 1):
+        yield from elements[0].iter()
+        return
+    if kind in ("part", "notes"):
+        parent, children, first = elements
+        if first:
+            yield parent
+    else:
+        children = elements
+    for el in children:
+        yield from el.iter()
+
+
+def depths(levels):
+    """The levels of the entries of a table of contents made into depths that start at 1 and go down one step at
+    a time: a book whose chapters stand at level 2, followed by notes at level 1, still gets one list."""
+    found, open_levels = [], []
+    for level in levels:
+        while open_levels and open_levels[-1] >= level:
+            open_levels.pop()
+        found.append(len(open_levels) + 1)
+        open_levels.append(level)
+    return found
 
 
 def nested(entries, href):
     """A nested <ol> list from (level, text, file, id) entries."""
     out, stack = [], []
+    entries = [(depth,) + tuple(entry[1:]) for depth, entry in zip(depths([e[0] for e in entries]), entries)]
     for level, text, name, hid in entries:
         while stack and stack[-1] > level:
             out.append("</li></ol>")

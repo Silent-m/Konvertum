@@ -29,6 +29,7 @@ LCIDS = {
     "fr-FR": 1036, "es-ES": 3082, "it-IT": 1040, "pl-PL": 1045, "bg-BG": 1026, "cs-CZ": 1029,
     "kk-KZ": 1087, "pt-PT": 2070, "nl-NL": 1043, "fi-FI": 1035, "sv-SE": 1053, "lv-LV": 1062,
     "lt-LT": 1063, "et-EE": 1061, "he-IL": 1037, "ja-JP": 1041, "zh-CN": 2052,
+    "hu-HU": 1038, "da-DK": 1030, "nb-NO": 1044, "nn-NO": 2068, "el-GR": 1032, "ro-RO": 1048, "ko-KR": 1042,
 }
 FONT_FAMILIES = {  # RTF font family of well-known fonts; others are \fnil
     "calibri": "swiss", "arial": "swiss", "verdana": "swiss", "segoe ui": "swiss", "tahoma": "swiss",

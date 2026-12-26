@@ -4,6 +4,28 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses [Semantic Versioning](https://semver.org/).
 
+## [0.30.0] - 2026-12-26
+
+### New
+- Kindle books (AZW3) can be made. Copy them to a Kindle with a USB cable; for Send to Kindle, make an EPUB.
+- A file named "Author - Title" gives the book its author and title when the file itself names none.
+- Genres are kept: as names in EPUB books, and as FB2 genres when EPUB and Kindle books become FB2.
+- French, German, Spanish, Italian and Polish books get "Contents", "Notes" and the book information page in their own language.
+
+### Fixed
+- PDF files: pages with three to five narrow columns are read in the right order.
+- PDF files: a table that runs over several pages becomes one table; tables without lines and tables printed sideways are read.
+- PDF files: notes at the end of a chapter or of the book become notes, and the numbers in the text lead to the list of literature.
+- PDF files: a poem inside a prose book keeps its lines, words such as "anti-apoptotic" keep their hyphen at a line end, captions no longer cut a paragraph, and the same small picture at the top or foot of every page is left out.
+- PDF files: Greek letters and signs of some journal fonts are read.
+- EPUB books: long chapters are divided into smaller pages, so that older e-readers can show them.
+- EPUB books: a note without a title of its own has a link back to the text, and the table of contents is valid when the first chapters stand one level lower than later ones.
+- EPUB books, Kindle books and web pages: notes marked n9, k87 or [1], and notes of books whose parts number them again, become footnotes.
+- EPUB books and web pages without headings get their chapters from the table of contents.
+- Text files: chapters, acts and scenes in more languages, numbered headings, titles of several lines; repeated page headers are left out.
+- Text files in Japanese, Korean, Chinese, Hungarian, Polish and Czech are read without choosing the encoding, and 14 more languages are recognised.
+- Kindle books: drawings such as formulas keep their description, or a message says that they were left out.
+
 ## [0.29.0] - 2026-12-25
 
 ### New

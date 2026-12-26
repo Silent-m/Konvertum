@@ -85,8 +85,8 @@ def test_unreferenced_notes_stay_at_the_end(tmp_path):
              '<section id="n2"><title><p>2</p></title><p>Unused.</p></section>')
     doc, _ = convert(tmp_path, fb2(body, notes))
     tail = [t for _, t in texts(doc)][-3:]
-    assert tail == ["Notes", "2", "Unused."]
-    assert ("Heading 1", "Notes") in texts(doc)
+    assert tail == ["Примечания", "2", "Unused."]  # the heading is in the book's language (Russian here)
+    assert ("Heading 1", "Примечания") in texts(doc)
     assert ("Normal", "2") in texts(doc)  # note titles are not headings
 
 
@@ -745,7 +745,8 @@ def test_builtin_epub_library_details(tmp_path):
                         '<date value="2001-05-03">2001</date><book-title>', 1)
     zf, _ = epub(tmp_path, text)
     opf = zf.read("OEBPS/content.opf").decode()
-    assert "<dc:subject>sf_fantasy</dc:subject>" in opf and "unrecognised" not in opf
+    # the genre's code (sf_fantasy) is written as its name, in the book's language
+    assert re.search(r"<dc:subject>(Fantasy|Фэнтези)</dc:subject>", opf) and "unrecognised" not in opf
     assert "<dc:date>2001-05-03</dc:date>" in opf
     assert '<reference type="cover"' in opf
 
@@ -925,8 +926,8 @@ def test_word_file_becomes_fb2_or_another_format(tmp_path):
     assert m.default_output(src) == tmp_path / "doc.fb2"
     assert m.default_output(src, "pdf") == tmp_path / "doc.pdf"
     assert m.default_output(src, "docx") == tmp_path / "doc.fb2"  # not its own format
-    with pytest.raises(m.ConversionError, match="A Word file can be converted to FB2, ODT, RTF, PDF, EPUB, TXT, HTML or "
-                                                "Markdown"):
+    with pytest.raises(m.ConversionError, match="A Word file can be converted to FB2, ODT, RTF, PDF, EPUB, AZW3, TXT, HTML "
+                                                "or Markdown"):
         m.convert_file(src, tmp_path / "copy.docx")
 
 
@@ -1084,7 +1085,7 @@ def test_epub_formats(tmp_path):
     assert m.default_output(src) == tmp_path / "tale.fb2"
     assert m.default_output(src, "docx") == tmp_path / "tale.docx"
     assert m.default_output(src, "epub") == tmp_path / "tale.fb2"  # an EPUB book is not made again
-    with pytest.raises(m.ConversionError, match="can be converted to FB2, DOCX, ODT, RTF, PDF, TXT, HTML or Markdown"):
+    with pytest.raises(m.ConversionError, match="can be converted to FB2, DOCX, ODT, RTF, PDF, AZW3, TXT, HTML or Markdown"):
         m.convert_file(src, tmp_path / "again.epub")
     plan = m.plan_batch(m.find_books([src]), tmp_path / "out", "pdf")
     assert [out.name for _, out, _ in plan] == ["tale.pdf"]

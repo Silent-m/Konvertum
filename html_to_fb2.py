@@ -15,6 +15,7 @@ import base64
 import binascii
 import posixpath
 import re
+from difflib import SequenceMatcher
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
@@ -27,6 +28,7 @@ import fb2_math
 import zip_limits
 from book_extras import Extras, wanted
 from docx_to_fb2 import comments_note
+from fb2_lang import book_language
 from zip_limits import TooManyElements, ZipTooLarge, check_attributes, check_elements, open_zip, too_many
 
 XHTML = "http://www.w3.org/1999/xhtml"
@@ -63,10 +65,12 @@ MIN_TYPED = 200  # words from which on a page inside <pre> is read as a typed bo
 FORM_TEXT = 200  # letters of a form that holds text to read, not only names of its fields
 HEADINGS = ("h1", "h2", "h3", "h4", "h5", "h6")
 TOC_TITLES = {"contents", "table of contents", "содержание", "оглавление", "зміст", "змест", "inhalt",
-              "inhaltsverzeichnis", "table des matières", "sommaire", "índice", "indice", "spis treści", "obsah"}
+              "inhaltsverzeichnis", "table des matières", "sommaire", "índice", "indice", "spis treści", "obsah",
+              "tartalom", "innehåll", "innhold", "indhold", "inhoud", "sisällys"}
 NOTE_TITLES = {"notes", "footnotes", "endnotes", "примечания", "сноски", "комментарии", "примітки", "заўвагі",
                "anmerkungen", "fußnoten", "remarques"}
-PERSON = re.compile(r"^[A-ZА-ЯЁІЇЄЎ][\w'’.-]*(?:\s+[A-ZА-ЯЁІЇЄЎ][\w'’.-]*){0,3}$")
+PERSON = re.compile(r"^[A-ZА-ЯЁІЇЄЎ][\w'’.-]*(?:(?:\s+(?:de|da|do|dos|du|von|van|der|del|della|di|af|av|la|le)){0,2}"
+                    r"\s+[A-ZА-ЯЁІЇЄЎ][\w'’.-]*){0,3}$")
 
 
 class DocumentError(Exception):
@@ -128,6 +132,9 @@ def guess(raw):
         if exc.start >= len(sample) - 4 and len(sample) < len(raw):
             return "utf-8", True  # the sample merely ends inside a letter
     high = sum(1 for b in sample if b >= 0x80) or 1
+    eastern = eastern_encoding(sample, len(sample) < len(raw))
+    if eastern:
+        return eastern, True
     scores = []
     for codec in ("cp1251", "koi8_r", "cp866"):
         decoded = sample.decode(codec, errors="replace")
@@ -135,14 +142,49 @@ def guess(raw):
     scores.sort(key=lambda s: s[0], reverse=True)
     score, best, text = scores[0]
     if score < 0.4 * high:
-        return "cp1252", True
+        return western_encoding(sample), True
     # Western text read as Russian gives words of mixed letters, such as "Cafй".
     words = re.findall(r"[^\W\d_]+", text)
     mixed = sum(1 for w in words if re.search(r"[a-zA-Z]", w) and re.search(r"[а-яА-ЯёЁ]", w))
     russian = sum(1 for w in words if re.fullmatch(r"[а-яА-ЯёЁ]+", w))
     if mixed > russian:
-        return "cp1252", True
+        return western_encoding(sample), True
     return best, scores[1][0] < 0.8 * score and high >= 20
+
+
+def western_encoding(sample):
+    """The one-byte encoding of a text in Latin letters: Central European for Hungarian, Polish and Czech."""
+    if book_language(sample.decode("cp1252", errors="replace")) not in ("hu", "pl", "cs"):
+        return "cp1252"
+    # The two encodings of these languages keep some letters at other places: here those of ISO 8859-2 alone.
+    own = sum(sample.count(bytes([b])) for b in (0xA1, 0xA6, 0xA9, 0xAB, 0xAE, 0xB1, 0xB6, 0xB9, 0xBB, 0xBC, 0xBE))
+    windows = sum(sample.count(bytes([b])) for b in range(0x80, 0xA0)) + sample.count(b"\xb9")
+    return "iso8859_2" if own > 0 and not windows else "cp1250"
+
+
+# Signs that every longer text in the language has in plenty.
+EASTERN = (("cp932", re.compile("[\u3041-\u3096]"), 0.2), ("euc_jp", re.compile("[\u3041-\u3096]"), 0.2),
+           ("cp949", re.compile("[이다는을의에가고도한그나지]"), 0.15),
+           ("gb18030", re.compile("[的一是不了在人有我他这来说着就道你那上子]"), 0.08),
+           ("big5", re.compile("[的一是不了在人有我他這來說著就道你那上子]"), 0.08))
+
+
+def eastern_encoding(sample, cut=False):
+    """The encoding of Japanese, Korean or Chinese text without a mark, or None. Two bytes stand for a sign there, and
+    the bytes of a text in another encoding hardly ever give the usual signs of these languages."""
+    if sum(1 for b in sample if b >= 0x80) < 0.25 * len(sample):
+        return None
+    for codec, usual, share in EASTERN:
+        try:
+            text = sample.decode(codec)
+        except UnicodeDecodeError as exc:
+            if not cut or exc.start < len(sample) - 4:
+                continue
+            text = sample[:exc.start].decode(codec)
+        signs = sum(1 for ch in text if ch >= "\u0400")
+        if signs >= 20 and len(usual.findall(text)) >= share * signs:
+            return codec
+    return None
 
 
 UNUSUAL_CONTROLS = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]")
@@ -576,6 +618,42 @@ def is_toc_list(el):
     return linked >= 0.9 * letters(el)
 
 
+def listed_titles(body, contents):
+    """Make headings of the paragraphs that the list contents, a table of contents, names, where they are none."""
+    places = {}
+    for el in body.iter():
+        for name in (el.get("id"), el.get("name") if tag(el) == "a" else None) if isinstance(el.tag, str) else ():
+            if name:
+                places.setdefault(name, el)
+
+    def letters(text):
+        return "".join(c for c in text.lower() if c.isalnum())
+
+    def alike(one, other):  # "Tredie akt" in the list can be "TREDJE AKT." over the text
+        return one == other or len(other) > 5 and SequenceMatcher(None, one, other, autojunk=False).ratio() > 0.8
+
+    def inner(el):  # has other paragraphs in it
+        return any(tag(c) in ("p", "div", "section", "table", "ul", "ol", "blockquote", *HEADINGS)
+                   for c in el.iterdescendants() if isinstance(c.tag, str))
+
+    for a in contents.iter("a"):
+        el = places.get((a.get("href") or "").removeprefix("#"))
+        if el is None or not letters(text_of(a)):
+            continue
+        while el is not None and tag(el) not in ("p", "div", "section", *HEADINGS):
+            el = el.getparent()
+        if el is not None and tag(el) in ("div", "section") and inner(el):  # the whole chapter: take its first line
+            el = next((c for c in el.iterdescendants()
+                       if tag(c) in ("p", "div", *HEADINGS) and not inner(c) and text_of(c)), None)
+        if el is None or tag(el) not in ("p", "div") or inner(el) or len(text_of(el)) > 200 or \
+                not alike(letters(text_of(el)), letters(text_of(a))) or \
+                any(tag(b) in (*HEADINGS, "table", "li", "blockquote") for b in el.iterancestors()):
+            continue
+        depth = sum(1 for b in a.iterancestors()
+                    if tag(b) in ("ul", "ol") and (b is contents or contents in b.iterancestors()))
+        el.tag = HEADINGS[min(depth, 6) - 1]
+
+
 def is_name_line(el):
     """A paragraph in bold only (the authors under the title in the program's own Markdown files)."""
     if tag(el) != "p" or len(el) != 1 or tag(el[0]) not in ("strong", "b"):
@@ -728,6 +806,7 @@ def tidy(body, info, pictures, stem=""):
         if prev is not None and tag(prev) in HEADINGS and text_of(prev).lower().strip(":") in TOC_TITLES:
             remove(prev)
         if not any(tag(a) in ("ul", "ol") and is_toc_list(a) for a in el.iterancestors()):
+            listed_titles(body, el)
             remove(el)
 
     # A "Notes" heading over nothing but the notes: the notes are found by their links.
@@ -926,11 +1005,20 @@ def split_typed(el, style, headings):
             remove(p)
 
 
+GUTENBERG = re.compile(r"^(?:The )?Project Gutenberg(?:'s|’s)? (?:(?:e-?book|e-?text) of )?|"
+                       r"\W*(?:A |The )?Project Gutenberg(?: e-?book| e-?text)?\W*$", re.I)
+
+
 def html_details(root, src):
     lang = (root.get("lang") or root.get("xml:lang") or "").strip()
     title_el = root.find(".//title")
     title = text_of(title_el) if title_el is not None else ""
     authors = []
+    if "Project Gutenberg" in title:  # "The Project Gutenberg eBook of <title>, by <author>"
+        title = GUTENBERG.sub("", title).strip(" .|—-")
+        found = re.match(r"(.+?),? (?:by|par|von|por|di|door|af|av) ([^,]+)$", title)
+        if found and looks_like_names(found.group(2)):
+            title, authors = found.group(1), split_names(found.group(2))
     for el in root.iter("meta"):
         if (el.get("name") or el.get("property") or "").lower() in ("author", "dc.creator", "book:author") and \
                 (el.get("content") or "").strip():

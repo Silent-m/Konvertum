@@ -16,7 +16,7 @@ from lxml import html as lxml_html
 import fb2_cancel
 import fb2_encoding
 from html_to_fb2 import (
-    EPUB_NS, NOTE_TITLES, DocumentError, Pictures, decode_text, looks_like_names, page_book, read_document,
+    EPUB_NS, NOTE_TITLES, TOC_TITLES, DocumentError, Pictures, decode_text, looks_like_names, page_book, read_document,
     split_names)
 from zip_limits import ElementBudget
 
@@ -31,11 +31,36 @@ NUMBER = (r"(?:\d{1,4}|[IVXLCDM]{1,8}|первая|вторая|третья|ч�
 HEADING_1 = re.compile(rf"^{WORDS_1}\s+{NUMBER}\b.*$", re.I)
 HEADING_2 = re.compile(rf"^{WORDS_2}\s+{NUMBER}\b.*$", re.I)
 HEADING_ALONE = re.compile(rf"^{WORDS_ALONE}\b[^.!?]*[.!?]?$", re.I)
+# Chapter titles in other languages, and acts and scenes of plays. They count only between empty lines.
+FOREIGN_1 = r"(?:livre|partie|tome|libro|parte|tomo|livro|buch|teil|band|bok|del|część|księga|díl|kniha|rész)"
+FOREIGN_2 = (r"(?:chapitre|chant|cap[ií]tulo|capitolo|canto|kapitel|kapitlet|gesang|kapittel|hoofdstuk|rozdział|kapitola|"
+             r"fejezet|luku|runo|act|acte|acto|atto|ato|akt|aufzug|scene|scène|escena|scena|auftritt|stave|akten|scenen|"
+             r"песнь|акт|действие|явление|выход|сцена|картина)")
+ORDINAL = (r"(?:premi(?:er|ère)|second[eo]?|[^\W\d_]+ième|dernier|dernière|primer[oa]?|segund[oa]|tercer[oa]?|cuart[oa]|"
+           r"quint[oa]|sext[oa]|s[eé][pt]?tim[oa]|decim[oa]|o[ci]tav[oa]|ottav[oa]|noven[oa]|non[oa]|décim[oa]|"
+           r"primeir[oa]|terceir[oa]|quart[oa]|prim[oa]|"
+           r"terz[oa]|(?:erst|zweit|dritt|viert|fünft|sechst|siebent|siebt|acht|neunt|zehnt)e[rs]?|første|första|"
+           r"anden|andet|annen|andre|andra|tred[ij]e|fj[eä]rde|fj[aä]rde|femte|sjette|sjätte|"
+           r"last|fourth|fifth|sixth|seventh|eighth|ninth|tenth)")
+OWN_NAMES = r"(?:kapitel|kapitlet|kapittel|hoofdstuk|rozdział|kapitola|fejezet|luku|runo|aufzug|auftritt|akten|scenen)"
+OTHER = {level: re.compile(
+    rf"^(?:{names}\s+(?:{NUMBER}|{ORDINAL})(?:\s*[.:—–-].*)?|(?:{ORDINAL}|\d{{1,3}}\.|[IVXLC]+\.)\s+{names}[.:]?"
+    rf"|[^\W\d_]+\s+{OWN_NAMES}[.:]?)$", re.I) for level, names in ((1, FOREIGN_1), (2, FOREIGN_2))}
 ROMAN_OR_NUMBER = re.compile(r"^(?:[IVXLCDM]{1,8}|\d{1,3})\.?$")
 SEPARATOR = re.compile(r"^(?:[*⁂~#=•·-]\s*){3,}$|^⁂$")
 NOTE_LINE = re.compile(r"^\[(\d{1,4})\]\s*(.*)$")
 NOTE_MARK = re.compile(r"\[(\d{1,4})\]")
 MAX_HEADING = 100
+NUMBERED = re.compile(r"^(\d{1,2}(?:\.\d{1,3}){0,4})\.?\s+([^\W\d_a-zа-яё].*)$")  # "2.1. Scope", as in reports
+LEADERS = re.compile(r"\.{4}|(?:\. ){3}|\s\d+$")  # a line of a table of contents
+MARKER = re.compile(r"^\*{3}\s*START OF (?:THE|THIS) PROJECT GUTENBERG .*\*{3}$", re.I)
+BY = re.compile(r"^(?:by|por|par|von|di|av|af|door|автор:?)\s+(.+)$", re.I)
+OF_NAMES = re.compile(r"\s(?:de|da|do|dos|du|von|van|der|del|della|di|af|av)\s")
+DETAIL = re.compile(r"^(Title|Author|Language|Translator):\s*(\S.*)$")  # as Project Gutenberg begins its texts
+LANGUAGES = {"english": "en", "french": "fr", "german": "de", "italian": "it", "spanish": "es", "portuguese": "pt",
+             "dutch": "nl", "swedish": "sv", "danish": "da", "norwegian": "no", "finnish": "fi", "hungarian": "hu",
+             "polish": "pl", "czech": "cs", "russian": "ru", "chinese": "zh", "japanese": "ja", "greek": "el",
+             "latin": "la", "esperanto": "eo", "catalan": "ca", "hebrew": "he", "bulgarian": "bg", "icelandic": "is"}
 
 
 class Line:
@@ -49,12 +74,59 @@ class Line:
         self.blank_after = 0
 
 
+def without_page_lines(text):
+    """text without the line at the top and at the foot of each page, such as "Report 12  May 1998" and "[Page 7]",
+    in a text typed page by page with form feeds between the pages. A paragraph that goes on over a page stays one."""
+    pages = [page.split("\n") for page in text.replace("\r\n", "\n").replace("\r", "\n").split("\f")]
+    if len(pages) < 3 or len(pages) > 20000:
+        return text
+
+    def edge(page, last):
+        order = range(len(page) - 1, -1, -1) if last else range(len(page))
+        return next((n for n in order if page[n].strip()), None)
+
+    def same(last):
+        """{page number: line number} for the lines at one edge of the pages that repeat."""
+        kinds = {}
+        for number, page in enumerate(pages):
+            n = edge(page, last)
+            line = " ".join(page[n].split()) if n is not None else ""
+            if not line or len(line) > 120 or HEADING_1.match(line) or HEADING_2.match(line):
+                continue
+            digits = re.findall(r"\d+", line)
+            # The last number on the line counts the pages, or the whole line is always the same.
+            kinds.setdefault(line, set()).add((number, n))
+            if digits and len(digits[-1]) < 6:
+                before, _, after = line.rpartition(digits[-1])
+                kinds.setdefault((before, after, int(digits[-1]) - number), set()).add((number, n))
+        best = max(kinds.values(), key=len, default=())
+        return dict(best) if len(best) >= max(2, 0.6 * (len(pages) - 1)) else {}
+    heads, feet = same(False), same(True)
+    if not feet and not heads:
+        return text
+    for places in (heads, feet):
+        for number, n in places.items():
+            pages[number][n] = ""
+    whole = []
+    for number, page in enumerate(pages):
+        while page and not page[-1].strip():
+            page.pop()
+        if number and whole:
+            while page and not page[0].strip():
+                page.pop(0)
+            goes_on = page and page[0].strip()[:1].islower() and not re.search(r"[.!?:]$", whole[-1])
+            if not goes_on:
+                whole.append("")
+        whole += page
+    return "\n".join(whole)
+
+
 def read_lines(text, budget=None):
     """The non-empty lines with their indent and the count of empty lines around them. Each line becomes
     at most one paragraph, so budget (an ElementBudget) is charged one element for each, and the reading
     stops as soon as the book would have too many. Runs of empty lines are skipped without being split
     into a list, so a file of nothing but line breaks costs no memory."""
-    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    text = without_page_lines(text).replace("\r\n", "\n").replace("\r", "\n")
     lines, blanks, end = [], 0, None
     for found in re.finditer(r"[^\n]+", text):
         if end is not None:
@@ -125,6 +197,10 @@ def heading_kind(line, lines_count):
         return 1
     if HEADING_2.match(text) and not text.endswith((",", ";")):
         return 2
+    if line.blank_before and text[:1] == text[:1].upper():
+        for level, title in OTHER.items():
+            if title.match(text) and (line.blank_after or len(text) > 45 and re.match(r"\S+ \S+(?:[.:]| ?[—–-])", text)):
+                return level
     if line.marked or HEADING_ALONE.match(text) and len(text) <= 40:
         return 2
     if ROMAN_OR_NUMBER.match(text) and (line.blank_before or line.blank_after):
@@ -139,8 +215,63 @@ class TextBook:
         self.info = {}
         self.notes = {}  # number -> list of paragraphs
 
+    def details(self):
+        """The title, author and language that lines such as "Title: ..." at the start name."""
+        found = {}
+        for n, line in enumerate(self.lines[:60]):
+            m = DETAIL.match(line.text)
+            if m:
+                value = m.group(2)
+                for more in self.lines[n + 1:n + 4]:  # a long title goes on, set in
+                    if more.blank_before or more.indent < 2 or DETAIL.match(more.text):
+                        break
+                    value += " " + more.text
+                found.setdefault(m.group(1), value)
+            elif MARKER.match(line.text):
+                break
+        if "Title" not in found or "Author" not in found and "Language" not in found:
+            return
+        self.info["title"] = found["Title"]
+        if found.get("Author", "Various").lower() not in ("various", "anonymous", "unknown"):
+            self.info["authors"] = split_names(found["Author"])
+        language = LANGUAGES.get(found.get("Language", "").lower())
+        if language:
+            self.info["language"] = language
+
+    def title_and_by(self):
+        """How many lines a title with "by" and its author takes at the start, None if the text does not begin so. If
+        more stands between the two, nothing of it is taken out of the text."""
+        for n, line in enumerate(self.lines[:8]):
+            if len(line.text) > 80 or n > 1 and heading_kind(line, 0) or line.text.endswith((",", ";", ":")):
+                return None
+            by = BY.match(line.text.rstrip("."))
+            if by and n and line.blank_after and looks_like_names(by.group(1)):
+                title = [self.lines[0].text]
+                while not self.lines[len(title) - 1].blank_after and len(title) < n:
+                    title.append(self.lines[len(title)].text)
+                if 1 < len(title) < n and looks_like_names(title[-1]) and \
+                        split_names(title[-1]) == split_names(by.group(1)):
+                    return None  # title and author already stand together above
+                self.info["title"] = re.sub(r"(?<=\w\w)\.$", "", " ".join(title))
+                self.info["authors"] = split_names(by.group(1))
+                return n + 1 if len(title) == n else 0
+        return None
+
     def title_lines(self):
-        """The title and authors at the start: up to three short lines before a gap of empty lines."""
+        """The title and authors at the start: up to three short lines before a gap of empty lines, or a title and,
+        after an empty line, "by" and the author."""
+        self.details()
+        if self.info.get("title"):
+            return 0
+        if self.lines and MARKER.match(self.lines[0].text):
+            del self.lines[0]  # it only says where the book begins
+            if self.lines and self.lines[0].text == "[Illustration]":
+                del self.lines[0]
+            if self.lines:
+                self.lines[0].blank_before = 9
+        count = self.title_and_by()
+        if count is not None:
+            return count
         head = []
         for line in self.lines[:4]:
             if len(line.text) > 80 or heading_kind(line, 0) and (head or not line.marked):
@@ -159,7 +290,8 @@ class TextBook:
                     following is not None and heading_kind(following, 0)):
                 return 0
             self.info["title"] = texts[0]
-        elif looks_like_names(texts[0]) and not looks_like_names(texts[1]):
+        elif looks_like_names(texts[0]) and (
+                not looks_like_names(texts[1]) or OF_NAMES.search(texts[0]) and not OF_NAMES.search(texts[1])):
             self.info["authors"] = split_names(texts[0])
             self.info["title"] = " ".join(texts[1:])
         else:
@@ -222,9 +354,50 @@ class TextBook:
         """Headings as this program's own text files write them: two empty lines before and one after."""
         found = [i for i, line in enumerate(self.lines)
                  if line.blank_before >= 2 and len(line.text) <= MAX_HEADING and line.blank_after >= 1
+                 and not line.text.startswith("***")
                  and (not line.text.endswith((".", ",", ";", ":", "!", "?", "…", "»", '"'))
                       or heading_kind(line, 0))]
         return set(found) if len(found) >= 2 else set()
+
+    def listed_headings(self, start):
+        """{line number: level} for the lines that a table of contents at the start names, where they stand alone."""
+        def letters(text):
+            return "".join(c for c in LEADERS.sub("", text).lower() if c.isalnum())
+        first = next((i for i, line in enumerate(self.lines[:300])
+                      if line.text.lower().strip("*+=-: ") in TOC_TITLES), None)
+        if first is None:
+            return {}
+        listed, last = set(), first
+        for i, line in enumerate(self.lines[first + 1:first + 400], first + 1):
+            if line.blank_before > 2 and i > first + 1 or len(line.text) > MAX_HEADING:
+                break
+            if letters(line.text) in listed:
+                break  # the first chapter
+            listed.add(letters(line.text))
+            last = i
+        listed.discard("")
+        found, seen = {}, set()
+        for i, line in enumerate(self.lines[last + 1:], last + 1):
+            if line.blank_before and line.blank_after and len(line.text) <= MAX_HEADING and i >= start:
+                name = letters(line.text)
+                if name in listed and name not in seen:
+                    seen.add(name)
+                    found[i] = 1
+        return found if len(seen) >= 5 and len(seen) >= 0.6 * len(listed) else {}
+
+    def numbered_headings(self, start):
+        """{line number: level} for headings such as "2.1. Scope", if the text has a row of them."""
+        found = {}
+        for i, line in enumerate(self.lines[start:], start):
+            alone = line.blank_before and line.blank_after and len(line.text) <= MAX_HEADING
+            m = NUMBERED.match(line.text) if alone else None
+            if m and not LEADERS.search(line.text) and not line.text.endswith((".", ",", ";", ":")):
+                found[i] = tuple(int(n) for n in m.group(1).split("."))
+        numbers = list(found.values())
+        rising = sum(1 for a, b in zip(numbers, numbers[1:]) if a < b)
+        if len(numbers) < 5 or sum(1 for n in numbers if len(n) > 1) < 3 or rising < 0.8 * (len(numbers) - 1):
+            return {}
+        return {i: min(len(number), 5) for i, number in found.items()}
 
     def paragraphs(self, start):
         """Items: ("h", level, [lines]), ("p", text), ("quote", text), ("sep",)."""
@@ -236,10 +409,30 @@ class TextBook:
         reach = reach[int(len(reach) * 0.98)]
         own = self.own_headings()
         kinds = [heading_kind(line, len(self.lines)) for line in self.lines]
+        for i, line in enumerate(self.lines[:-1]):  # a list of acts or parts, one in each line, is no heading
+            if kinds[i] and not line.blank_after and all(
+                    any(title.match(self.lines[n].text) for title in OTHER.values()) for n in (i, i + 1)):
+                kinds[i] = None
+        numbered = self.numbered_headings(start) or self.listed_headings(start)
+        stanzas = [i for i, line in enumerate(self.lines)
+                   if kinds[i] == 2 and line.text.strip(".").isdigit() and not line.blank_after]
+        if verse and len(stanzas) > 100:  # a poem that numbers its stanzas, not its parts
+            for i in stanzas:
+                kinds[i] = None
         has_parts = any(k == 1 for k in kinds[start:])
 
         def level_of(kind):
             return 2 if kind == 2 and has_parts else 1
+
+        def whole_title(first):
+            """How many lines a long title takes that goes on over the end of the line, 0 if this is none."""
+            for n in range(first, min(first + 4, len(self.lines))):
+                line = self.lines[n]
+                if line.blank_after:
+                    return n - first + 1 if n > first and len(line.text) < 0.9 * width else 0
+                if len(line.text) < 0.7 * width:
+                    return 0
+            return 0
 
         items = []  # the text of "p" and "quote" as a list of pieces until the end
         current = None
@@ -250,6 +443,11 @@ class TextBook:
             fb2_cancel.check()
             line = self.lines[i]
             kind = kinds[i]
+            if i in numbered and not (kind and i not in own):
+                items.append(("h", numbered[i], [line.text.strip("*+= ") or line.text]))
+                current = None
+                i += 1
+                continue
             if i in own and line.blank_before >= 2:
                 block = [line.text]
                 while i + 1 < len(self.lines) and self.lines[i].blank_after == 0 and len(block) < 4 \
@@ -264,7 +462,13 @@ class TextBook:
                     continue
                 i -= len(block) - 1
                 line = self.lines[i]
-            if kind is not None and (line.blank_before or line.blank_after or style != "line" or kind):
+            # "book three of the" at the start of a line inside a paragraph is no heading.
+            apart = line.blank_before or line.blank_after or line.marked
+            long_title = whole_title(i) if kind and line.blank_before and not line.blank_after and style != "line" else 0
+            if kind and not line.blank_after and not long_title and len(line.text) > 45 and style != "line" and \
+                    not HEADING_1.match(line.text) and not HEADING_2.match(line.text):
+                kind = None  # a paragraph that begins so
+            if kind is not None and (apart or (style == "line" if kind else style != "line")):
                 if kind == 0:
                     items.append(("sep",))
                 else:
@@ -277,6 +481,9 @@ class TextBook:
                             not nxt.text.endswith((".", ",", ";", ":")) and len(line.text) <= 20:
                         block.append(nxt.text)
                         i += 1
+                    elif long_title:
+                        block = [" ".join(more.text for more in self.lines[i:i + long_title])]
+                        i += long_title - 1
                     items.append(("h", level, block))
                 current = None
                 i += 1

@@ -53,7 +53,8 @@ from fb2_to_docx import (
     TOO_MANY_PIXELS, WEB_LINK, loads_fully, plain_text, table_layout, title_text, to_png,
     too_many_pixels)
 
-NOTE_HEADINGS = {"ru": "Примечания", "uk": "Примітки", "be": "Заўвагі"}
+NOTE_HEADINGS = {"ru": "Примечания", "uk": "Примітки", "be": "Заўвагі", "fr": "Notes", "de": "Anmerkungen", "es": "Notas",
+                 "it": "Note", "pl": "Przypisy"}
 INLINE = {"strong": ("<b>", "</b>"), "emphasis": ("<i>", "</i>"), "strikethrough": ("<strike>", "</strike>"),
           "sup": ("<super>", "</super>"), "sub": ("<sub>", "</sub>"), "code": ('<font face="FbMono">', "</font>")}
 QUOTES = {'"': "&quot;", "'": "&#39;"}  # so a link cannot add attributes of its own to the markup

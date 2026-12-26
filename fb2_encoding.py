@@ -11,6 +11,8 @@ NAMES = {
     "windows-1251": "Windows-1251", "cp1251": "Windows-1251", "koi8-r": "KOI8-R", "koi8_r": "KOI8-R",
     "koi8-u": "KOI8-U", "cp866": "DOS 866", "iso-8859-5": "ISO 8859-5", "mac-cyrillic": "Mac Cyrillic",
     "windows-1252": "Windows-1252", "cp1252": "Windows-1252", "windows-1250": "Windows-1250", "cp850": "DOS 850",
+    "cp1250": "Windows-1250", "iso8859_2": "ISO 8859-2", "cp932": "Shift JIS", "euc_jp": "EUC-JP", "cp949": "EUC-KR",
+    "gb18030": "GB18030", "big5": "Big5",
 }
 
 # The encoding chosen for the conversion that runs now (set by convert_file and plan_batch); "" if none.

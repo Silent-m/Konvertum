@@ -27,7 +27,7 @@ from fb2_i18n import LANGUAGES, message, tr
 import fb2_dialogs as messagebox  # own windows: the system's boxes ignore the chosen language
 from fb2_dialogs import Tick, Words, group
 from fb2_to_docx import (
-    ALL_LEVELS, DEFAULT_FONT_SIZE, FORMATS, KINDLE_FORMATS, IN_PROGRESS, LIBREOFFICE_URL, Cancelled, Options,
+    ALL_LEVELS, DEFAULT_FONT_SIZE, ALL_FORMATS, FORMATS, IN_PROGRESS, LIBREOFFICE_URL, Cancelled, Options,
     MONTHS, __version__, convert_file, release_date, batch_notes, books_for, convert_many, default_output, find_books, find_soffice, formats_for, holds_books,
     is_other, kind_of, name_from_pattern, output_format, plan_batch,
     remove_part, TooManyFiles)
@@ -38,19 +38,19 @@ DESCRIPTION = ("A free e-book and document converter. It converts books and docu
                "DOCX, ODT, RTF, PDF, TXT, HTML and Markdown, keeping their chapters, footnotes, pictures, tables "
                "and table of contents. It works offline and needs no other program.")
 READY = {  # the line under the buttons once a file of each kind is chosen
-    "word": "Ready. A Word file can become an FB2 or EPUB book or an ODT, RTF, PDF, TXT, HTML or Markdown file.",
-    "epub": "Ready. An EPUB book can become an FB2 book or a DOCX, ODT, RTF, PDF, TXT, HTML or Markdown file.",
+    "word": "Ready. A Word file can become an FB2, EPUB or Kindle book or an ODT, RTF, PDF, TXT, HTML or Markdown file.",
+    "epub": "Ready. An EPUB book can become an FB2 or Kindle book or a DOCX, ODT, RTF, PDF, TXT, HTML or Markdown file.",
     "kindle": "Ready. A Kindle book can become an FB2 or EPUB book or a DOCX, ODT, RTF, PDF, TXT, HTML or Markdown "
               "file.",
-    "html": "Ready. A web page can become an FB2 or EPUB book or a DOCX, ODT, RTF, PDF, TXT or Markdown file.",
-    "md": "Ready. A Markdown file can become an FB2 or EPUB book or a DOCX, ODT, RTF, PDF, TXT or HTML file.",
-    "txt": "Ready. A text file can become an FB2 or EPUB book or a DOCX, ODT, RTF, PDF, HTML or Markdown file.",
-    "cbz": "Ready. A comic book can become an FB2 or EPUB book or a DOCX, ODT, RTF, PDF, TXT, HTML or Markdown file.",
-    "pdf": "Ready. A PDF file can become an FB2 or EPUB book or a DOCX, ODT, RTF, TXT, HTML or Markdown file.",
-    "rtf": "Ready. An RTF file can become an FB2 or EPUB book or a DOCX, ODT, PDF, TXT, HTML or Markdown file.",
-    "doc": "Ready. An old Word document can become an FB2 or EPUB book or a DOCX, ODT, RTF, PDF, TXT, HTML or "
+    "html": "Ready. A web page can become an FB2, EPUB or Kindle book or a DOCX, ODT, RTF, PDF, TXT or Markdown file.",
+    "md": "Ready. A Markdown file can become an FB2, EPUB or Kindle book or a DOCX, ODT, RTF, PDF, TXT or HTML file.",
+    "txt": "Ready. A text file can become an FB2, EPUB or Kindle book or a DOCX, ODT, RTF, PDF, HTML or Markdown file.",
+    "cbz": "Ready. A comic book can become an FB2, EPUB or Kindle book or a DOCX, ODT, RTF, PDF, TXT, HTML or Markdown file.",
+    "pdf": "Ready. A PDF file can become an FB2, EPUB or Kindle book or a DOCX, ODT, RTF, TXT, HTML or Markdown file.",
+    "rtf": "Ready. An RTF file can become an FB2, EPUB or Kindle book or a DOCX, ODT, PDF, TXT, HTML or Markdown file.",
+    "doc": "Ready. An old Word document can become an FB2, EPUB or Kindle book or a DOCX, ODT, RTF, PDF, TXT, HTML or "
            "Markdown file.",
-    "odt": "Ready. An ODT file can become an FB2 or EPUB book or a DOCX, RTF, PDF, TXT, HTML or Markdown file.",
+    "odt": "Ready. An ODT file can become an FB2, EPUB or Kindle book or a DOCX, RTF, PDF, TXT, HTML or Markdown file.",
 }
 TOC_CHOICES = {"1": 1, "2": 2, "3": 3, "All": ALL_LEVELS}
 BREAK_CHOICES = {
@@ -302,9 +302,12 @@ class App:
         self.file_limit.set(str(self.last_limit))
         self.file_limit.trace_add("write", lambda *_: self.limit() != self.last_limit and self.save_choices())
         shown = saved.get("formats")
+        # A format that came with a newer version than the one that saved the choices is shown.
+        known = saved.get("formats_known")
+        known = known if isinstance(known, list) else [fmt for fmt in SHOWN_FORMATS if fmt != "azw3"]
         if isinstance(shown, list) and len({f for f in shown if f in self.shown}) >= MIN_SHOWN:
             for fmt, var in self.shown.items():
-                var.set(fmt in shown)
+                var.set(fmt in shown or fmt not in known)
         for var in self.shown.values():
             var.trace_add("write", lambda *_: self.shown_changed())
         kinds = saved.get("file_kinds")
@@ -337,6 +340,7 @@ class App:
             values[name] = bool(value) if choices is None else choices[value]
         values["own_name"] = self.own_name.get()
         values["formats"] = [fmt for fmt, var in self.shown.items() if var.get()]
+        values["formats_known"] = list(SHOWN_FORMATS)
         values["file_limit"] = self.last_limit = self.limit()
         values["file_kinds"] = list(self.folder_kinds())
         fb2_i18n.save_settings(settings=values)
@@ -786,7 +790,7 @@ class App:
             if self.other_kinds() and len(sources) == 1 and sources[0].is_dir():
                 return FORMATS + ("fb2",)  # the folder's other files become FB2; its FB2 books stay as they are
             return FORMATS
-        allowed = KINDLE_FORMATS
+        allowed = ALL_FORMATS
         for src in self.chosen():
             allowed = tuple(f for f in allowed if f in formats_for(src))
         return allowed
