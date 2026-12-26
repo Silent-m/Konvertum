@@ -64,6 +64,14 @@ def test_message_button_is_russian(root, monkeypatch):
     assert answer is None and labels == [fb2_i18n.RU["OK"]] and labels != ["OK"]
 
 
+def press(widget, key):
+    """Press Ctrl and a key in the window. Another program's window may be the active one while the tests run,
+    and Tk drops keys then, so the widget, which must have the window's focus already, takes the focus first."""
+    assert widget.winfo_toplevel().focus_lastfor() is widget
+    widget.focus_force()
+    widget.event_generate(f"<Control-Key-{key}>")
+
+
 def test_message_text_can_be_copied(root, monkeypatch):
     monkeypatch.setattr(fb2_i18n, "language", "en")
     seen = {}
@@ -76,28 +84,73 @@ def test_message_text_can_be_copied(root, monkeypatch):
             return
         box = next(w for w in walk(win) if isinstance(w, tk.Text))
         buttons = {str(b.cget("text")): b for b in walk(win) if isinstance(b, ttk.Button)}
-        box.insert("1.0", "typed")  # the text cannot be changed
-        seen["last line shown"] = box.dlineinfo("end-1c") is not None and box.yview() == (0.0, 1.0)
-        seen["menus"] = [w for w in walk(win) if isinstance(w, tk.Menu)]
-        # Keys go to the window that has the focus, which may be another program's window while the tests
-        # run, so the keys are handed to the text's own key handler, the one its Ctrl key binding calls.
-        words = box.master
-        seen["keys bound"] = bool(box.bind("<Control-KeyPress>"))
-        root.clipboard_clear()
-        root.clipboard_append("something copied before")
-        for keysym, keycode in (("a", 65), ("c", 67)):
-            words.ctrl_key(type("Key", (), {"keysym": keysym, "keycode": keycode})())
-        seen["all"] = root.clipboard_get()
-        box.tag_remove("sel", "1.0", "end")
-        box.tag_add("sel", "1.0", "1.5")
-        box.event_generate("<Button-3>", x=5, y=5)
-        seen["selected"] = root.clipboard_get()
-        seen["buttons"] = list(buttons)
-        buttons["OK"].invoke()
+        try:
+            box.insert("1.0", "typed")  # the text cannot be changed
+            seen["last line shown"] = box.dlineinfo("end-1c") is not None and box.yview() == (0.0, 1.0)
+            seen["menus"] = [w for w in walk(win) if isinstance(w, tk.Menu)]
+            root.clipboard_clear()
+            root.clipboard_append("something copied before")
+            box.event_generate("<Button-1>", x=2, y=2)
+            box.event_generate("<ButtonRelease-1>", x=2, y=2)
+            seen["focus"] = win.focus_lastfor() is box
+            press(box, "a")
+            press(box, "c")
+            seen["all"] = root.clipboard_get()
+            box.tag_remove("sel", "1.0", "end")
+            box.tag_add("sel", "1.0", "1.5")
+            box.event_generate("<Button-3>", x=5, y=5)
+            seen["selected"] = root.clipboard_get()
+            seen["buttons"] = list(buttons)
+        finally:  # a window left open would keep the tests waiting
+            buttons["OK"].invoke()
 
     root.after(50, look)
     fb2_dialogs.showwarning("Title", text, parent=root)
-    assert seen == {"last line shown": True, "keys bound": True, "all": text, "selected": "First", "buttons": ["OK"], "menus": []}
+    assert seen == {"last line shown": True, "focus": True, "all": text, "selected": "First", "buttons": ["OK"], "menus": []}
+
+
+def key(keysym, keycode=0, char=""):
+    return type("Key", (), {"keysym": keysym, "keycode": keycode, "char": char})()
+
+
+def test_shortcuts_are_known_on_a_russian_keyboard(monkeypatch):
+    letters = {"c": "c", "V": "v", "Cyrillic_es": "c", "Cyrillic_em": "v", "Cyrillic_che": "x", "Cyrillic_EF": "a",
+               "k": None, "Cyrillic_ka": None}
+    for system in ("linux", "win32"):
+        monkeypatch.setattr(fb2_dialogs.sys, "platform", system)
+        assert {name: fb2_dialogs.shortcut(key(name)) for name in letters} == letters
+    assert fb2_dialogs.shortcut(key("??", 67, "\x03")) == "c"  # Windows: any layout, by the code of the key
+    assert fb2_dialogs.shortcut(key("cacute", 67, "\u0107")) is None  # the right Alt key and C on a Polish keyboard
+    monkeypatch.setattr(fb2_dialogs.sys, "platform", "linux")
+    assert fb2_dialogs.shortcut(key("??", 67)) is None  # the codes are others there
+
+
+def test_keys_of_another_layout_work_in_text_fields(root, monkeypatch):
+    monkeypatch.setattr(fb2_dialogs, "RUSSIAN_KEYS", {"j": "a", "g": "c", "l": "v", "m": "x"})  # keys Tk leaves free
+    win = tk.Toplevel(root)
+    try:
+        fb2_dialogs.keys_in_every_layout(win)
+        for kind in (ttk.Entry, tk.Text):
+            field = kind(win)
+            field.pack()
+            win.update()
+
+            def text():
+                return (field.get() if kind is ttk.Entry else field.get("1.0", "end")).strip()
+            field.insert("end", "word")
+            field.focus_set()
+            press(field, "j")
+            press(field, "g")
+            assert text() == root.clipboard_get().strip() == "word"
+            press(field, "m")
+            assert text() == "" and root.clipboard_get().strip() == "word"
+            root.clipboard_clear()
+            root.clipboard_append("word")
+            press(field, "l")
+            press(field, "v")  # known to Tk itself: pasted once
+            assert text() == "wordword"
+    finally:
+        win.destroy()
 
 
 def test_window_uses_own_dialogs():

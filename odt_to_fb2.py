@@ -13,6 +13,7 @@ import posixpath
 import re
 import zipfile
 from pathlib import Path
+from urllib.parse import unquote
 
 from lxml import etree
 from lxml import html as lxml_html
@@ -22,7 +23,7 @@ import fb2_bidi
 import fb2_cancel
 import fb2_changes
 import symbol_fonts
-from epub_to_fb2 import ITEM, MARK, SHOWN
+from epub_to_fb2 import FIGURE, ITEM, MARK, SHOWN
 
 from html_to_fb2 import EPUB_NS, MAX_PICTURE_SIZE, DocumentError, Pictures, looks_like_names, page_book, split_names, tidy
 from zip_limits import OFFICE_MARKS, ElementBudget, ZipTooLarge, check_elements, is_number, open_zip
@@ -49,8 +50,7 @@ SUBTITLE_STYLE = re.compile(r"^(?:(?:section )?subtitle|подзаголовок
 POEM_STYLES = {"verse": ("verse", False), "verse quote": ("verse", True), "poem title": ("poemtitle",),
                "text author": ("textauthor",)}
 QUOTE_STYLE = re.compile(r"quot|epigraph|цитата|эпиграф|zitat|citation", re.I)
-SKIPPED = {"table-of-content", "illustration-index", "table-index", "object-index",
-           "sequence-decls", "variable-decls", "user-field-decls",
+SKIPPED = {"table-of-content", "sequence-decls", "variable-decls", "user-field-decls",
            "tracked-changes", "soft-page-break", "bookmark-end", "reference-mark-end", "annotation",
            "annotation-end", "change", "change-start", "change-end", "toc-mark", "alphabetical-index-mark",
            "page-number", "page-count", "page-variable-get", "page-continuation", "forms", "dde-connection-decls",
@@ -64,6 +64,9 @@ MAX_SPACES = 100_000  # spaces written as a number (text:c) in one file, all tog
 
 def q(ns, name):
     return f"{{{ns}}}{name}"
+
+
+FIGURE_LISTS = q(TEXT, "illustration-index"), q(TEXT, "table-index"), q(TEXT, "object-index")
 
 
 def local_name(el):
@@ -139,6 +142,7 @@ class Reader:
         self.comment_numbers = {}
         self.in_cell = False
         self.boxes = []  # text boxes with lists or tables, waiting for the end of the paragraph they are in
+        self.beside = None  # pictures beside the text of the paragraph being read; None where they stay in the text
 
     # ---------- styles ----------
     def read_styles(self, root):
@@ -421,6 +425,8 @@ class Reader:
                 href = "#" + bookmark_id(href[1:])
             a = lxml_html.Element("a", href=href) if href and not href.lower().startswith("javascript:") \
                 else lxml_html.Element("span")
+            if child.get(FIGURE):
+                a.set(FIGURE, "1")
             dst.append(a)
             self.inline(child, a, formats)
         elif tag in (q(TEXT, "bookmark"), q(TEXT, "bookmark-start"), q(TEXT, "reference-mark"),
@@ -453,6 +459,15 @@ class Reader:
             self.comment(child, dst)
         elif tag == q(OFFICE, "annotation-end"):
             self.comment_end(child, dst)
+        elif tag == q(TEXT, "ruby"):  # a word with a reading mark over it
+            base, reading = child.find(q(TEXT, "ruby-base")), child.find(q(TEXT, "ruby-text"))
+            if base is not None:
+                dst.append(lxml_html.Element("ruby"))
+                word = lxml_html.Element("rb")
+                dst[-1].append(word)
+                self.inline(base, word, formats)
+                dst[-1].append(lxml_html.Element("rt"))
+                dst[-1][-1].text = "".join(reading.itertext()) if reading is not None else ""
         elif local_name(child) in SKIPPED:
             return
         elif tag.startswith((f"{{{TEXT}}}", f"{{{LOEXT}}}")):
@@ -505,7 +520,10 @@ class Reader:
                 size = [f"{side}: {frame.get(q(SVG, side))}" for side in ("width", "height") if frame.get(q(SVG, side))]
                 if size and extras.wanted():
                     img.set("style", "; ".join(size))
-                dst.append(img)
+                if self.beside is not None and frame.get(q(TEXT, "anchor-type"), "as-char") != "as-char":
+                    self.beside.append(img)
+                else:
+                    dst.append(img)
             elif re.match(r"^(https?|ftp):", href, re.I):  # a picture on the internet, which is not fetched
                 self.pictures.web += 1
             elif href and href not in self.zf.NameToInfo:  # a file outside the ODT file, which is not read
@@ -624,20 +642,32 @@ class Reader:
                 titles.clear()
 
         def put_boxes():
-            """The text boxes with lists and tables, after the paragraph that they are in."""
+            """The text boxes with lists and tables and the pictures beside the text, after the paragraph that they are
+            in."""
             nonlocal poem, quote
             if self.boxes:
                 boxes, self.boxes = self.boxes, []
                 flush_titles()
                 poem = quote = None
                 for box in boxes:
-                    self.nested_blocks(box, out, in_note)
+                    if box.tag == "p":  # a picture, read already
+                        out.append(box)
+                    else:
+                        self.nested_blocks(box, out, in_note)
 
         for el in container:
             put_boxes()
             tag = el.tag
             if tag in (q(TEXT, "p"), q(TEXT, "h")):
+                around, self.beside = self.beside, None if in_note else []
                 kind, p = self.paragraph(el)
+                pictures, self.beside = self.beside or [], around
+                if text_or_picture(p):
+                    for picture in pictures:
+                        self.boxes.append(lxml_html.Element("p"))
+                        self.boxes[-1].append(picture)
+                else:
+                    p.extend(pictures)
                 if kind[0] == "h" and not in_note:
                     self.put_label(p, self.heading_label(el))
                 if not in_note:
@@ -678,7 +708,7 @@ class Reader:
                     out.extend(table)
                 elif table is not None:
                     out.append(table)
-            elif tag in (q(TEXT, "section"), q(TEXT, "index-body"), q(TEXT, "alphabetical-index"), q(TEXT, "user-index"),
+            elif tag in (*FIGURE_LISTS, q(TEXT, "section"), q(TEXT, "index-body"), q(TEXT, "alphabetical-index"), q(TEXT, "user-index"),
                          q(OFFICE, "text"), q(TEXT, "list-item"),
                          q(TEXT, "list-header"), q(TEXT, "numbered-paragraph"), q(TEXT, "bibliography"),
                          q(TEXT, "index-title")):
@@ -948,6 +978,7 @@ class Reader:
                 if found is not None:
                     name = region.get(q(TEXT, "id")) or region.get("{http://www.w3.org/XML/1998/namespace}id")
                     self.deleted[name] = [el for el in found if el.tag != q(OFFICE, "change-info")]
+        figure_lists(text)
         if extras.look_wanted():
             body.set("style", self.base_css())
         if extras.holds("comments"):
@@ -1002,6 +1033,63 @@ def with_signs(text, font):
     if not text or not font:
         return text
     return "".join((symbol_fonts.sign(font, ord(c)) or c) if "\uf020" <= c <= "\uf0ff" else c for c in text)
+
+
+def figure_lists(text):
+    """Prepare the lists of figures, tables and objects in the text: their page numbers are left out, because the new
+    book has pages of its own, and what their lines lead to gets a bookmark."""
+    links = {}  # (kind, name) -> the address that leads there
+    for index in text.iter(*FIGURE_LISTS):
+        for p in index.iter(q(TEXT, "p")):
+            fb2_cancel.check()
+            for a in p.iter(q(TEXT, "a")):
+                a.set(FIGURE, "1")
+                href = unquote(a.get(q(XLINK, "href")) or "")
+                name, _, kind = href[1:].rpartition("|")
+                if href.startswith("#") and kind in ("sequence", "graphic", "table", "frame", "ole"):
+                    a.set(q(XLINK, "href"), href)
+                    links[kind, name] = href[1:]
+            leave_out_page_number(p)
+    counts = {}
+    for el in list(text.iter(q(TEXT, "sequence"), q(DRAW, "frame"), q(TABLE, "table"))) if links else ():
+        if el.tag == q(TEXT, "sequence"):  # the number in the caption of a figure
+            name = el.get(q(TEXT, "name"))
+            counts[name] = counts.get(name, -1) + 1
+            found = links.pop(("sequence", f"{name}!{counts[name]}"), None)
+        else:
+            name = el.get(q(TABLE if el.tag == q(TABLE, "table") else DRAW, "name"))
+            found = next((links.pop((kind, name)) for kind in ("table", "graphic", "frame", "ole") if (kind, name) in links), None)
+        if found is None:
+            continue
+        mark = etree.Element(q(TEXT, "bookmark"))
+        mark.set(q(TEXT, "name"), found)
+        if el.tag == q(TABLE, "table"):
+            cell = next(el.iter(q(TEXT, "p")), None)
+            if cell is not None:
+                mark.tail, cell.text = cell.text, None
+                cell.insert(0, mark)
+        elif el.getparent().tag != q(OFFICE, "text"):  # there it is in no paragraph
+            el.addprevious(mark)
+
+
+def leave_out_page_number(p):
+    """Take the page number after the last tab out of p, a line of a list of figures."""
+    tab = next(reversed(list(p.iter(q(TEXT, "tab")))), None)
+    if tab is None:
+        return
+    tail = tab.tail
+    tab.tail = "\ue000" + (tail or "")
+    texts = p.xpath(".//text()")
+    at = next(n for n, piece in enumerate(texts) if piece.is_tail and piece.getparent() is tab)
+    after = texts[at + 1:]
+    tab.tail = tail
+    if extras.PAGE_NUMBER.fullmatch((tail or "") + "".join(after)):
+        tab.tail = None
+        for piece in after:
+            if piece.is_tail:
+                piece.getparent().tail = None
+            else:
+                piece.getparent().text = None
 
 
 def bookmark_id(name):

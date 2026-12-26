@@ -13,22 +13,76 @@ from fb2_i18n import tr
 WRAP = 460  # width of the text, in pixels
 
 
-class Words(ttk.Frame):
-    """Text that looks like a label, but can be selected with the mouse and copied (Ctrl+C or a right click,
-    which shows nothing, so that no menu covers the text)."""
+SHORTCUTS = {"c": "<<Copy>>", "v": "<<Paste>>", "x": "<<Cut>>", "a": "<<SelectAll>>"}
+RUSSIAN_KEYS = {"cyrillic_es": "c", "cyrillic_em": "v", "cyrillic_che": "x", "cyrillic_ef": "a"}  # the same keys
+WINDOWS_KEYS = {67: "c", 86: "v", 88: "x", 65: "a"}  # the codes of the keys C, V, X and A on Windows
 
-    def __init__(self, parent, text="", wraplength=None, foreground="", cursor="xterm"):
+
+def shortcut(event):
+    """The letter "c", "v", "x" or "a" of a key pressed together with Ctrl, or None for another key. The keyboard
+    may be set to Russian or, on Windows, to any other language."""
+    key = event.keysym.lower()
+    if key in SHORTCUTS:
+        return key
+    if sys.platform != "win32":
+        return RUSSIAN_KEYS.get(key)
+    if event.char and event.char.isprintable() and key not in RUSSIAN_KEYS:
+        return None  # the right Alt key, which Windows reports as Ctrl+Alt, types letters such as the Polish "ć"
+    return RUSSIAN_KEYS.get(key) or WINDOWS_KEYS.get(event.keycode)
+
+
+def keys_in_every_layout(root):
+    """Ctrl+C, Ctrl+V, Ctrl+X and Ctrl+A in every text field also while the keyboard is set to Russian: Tk
+    knows them only by their Latin letters."""
+    def pressed(event):
+        letter = shortcut(event)
+        if letter is None or event.keysym.lower() in SHORTCUTS:
+            return None  # another key, or one that Tk's own bindings know
+        event.widget.event_generate(SHORTCUTS[letter])
+        return "break"
+    for kind in ("Text", "Entry", "TEntry", "TSpinbox", "TCombobox"):
+        root.bind_class(kind, "<Control-KeyPress>", pressed, add="+")
+
+
+def copy_selected(box):
+    """Copy what is selected in a text box."""
+    if box.tag_ranges("sel"):
+        box.clipboard_clear()
+        box.clipboard_append(box.get("sel.first", "sel.last"))
+
+
+def let_copy(box):
+    """Make the text of a box that cannot be typed in ready to be selected and copied: with Ctrl+C or a right
+    click, which shows nothing, so that no menu covers the text. Ctrl+A selects everything."""
+    def ctrl_key(event):
+        letter = shortcut(event)
+        if letter == "c":
+            copy_selected(box)
+        elif letter == "a":
+            box.tag_add("sel", "1.0", "end-1c")
+        else:
+            return None
+        return "break"
+    box.configure(inactiveselectbackground=box.cget("selectbackground"))  # the selection always shows
+    box.bind("<Button-1>", lambda event: box.focus_set())  # so that Ctrl+C copies what is selected
+    box.bind("<Control-KeyPress>", ctrl_key)
+    box.bind("<Button-3>", lambda event: copy_selected(box))
+
+
+class Words(ttk.Frame):
+    """Text that looks like a label, but can be selected with the mouse and copied (see let_copy)."""
+
+    def __init__(self, parent, text="", wraplength=None, foreground="", cursor="xterm", font="TkDefaultFont"):
         super().__init__(parent)
         self.wraplength = wraplength
+        self.font = font
         style = ttk.Style(parent)
         background = style.lookup("TFrame", "background") or self.winfo_toplevel().cget("background")
         self.box = box = tk.Text(
-            self, wrap="word" if wraplength else "none", width=1, height=1, font="TkDefaultFont", relief="flat",
+            self, wrap="word" if wraplength else "none", width=1, height=1, font=font, relief="flat",
             borderwidth=0, highlightthickness=0, padx=0, pady=0, background=background,
             foreground=foreground or "#000000", cursor=cursor, takefocus=False)
-        box.bind("<Button-1>", lambda event: box.focus_set())  # so that Ctrl+C copies what is selected
-        box.bind("<Control-KeyPress>", self.ctrl_key)
-        box.bind("<Button-3>", lambda event: self.copy())
+        let_copy(box)
         self.winfo_toplevel().bind("<Button-1>", self.clicked, add="+")
         self.set(text)
 
@@ -40,8 +94,8 @@ class Words(ttk.Frame):
         box.delete("1.0", "end")
         box.insert("1.0", text)
         box.configure(state="disabled")  # it cannot be changed by typing
-        label = ttk.Label(self, text=text, wraplength=self.wraplength or 0, justify="left")  # only to measure it
-        width, height = label.winfo_reqwidth() + 2, label.winfo_reqheight()  # a little more than it needs
+        label = ttk.Label(self, text=text, wraplength=self.wraplength or 0, justify="left", font=self.font)
+        width, height = label.winfo_reqwidth() + 2, label.winfo_reqheight()  # only to measure it; a little more
         label.destroy()
         box.place(x=0, y=0, width=width, height=height)
         if self.wraplength:  # the lines may be divided differently than in a label
@@ -51,23 +105,14 @@ class Words(ttk.Frame):
             box.place(height=height)
         self.config(width=width, height=height)
 
-    def copy(self):
+    def on_click(self, action):
+        """Call action when the text is clicked, but not when the mouse was dragged over it to select it."""
         box = self.box
-        if box.tag_ranges("sel"):
-            box.clipboard_clear()
-            box.clipboard_append(box.get("sel.first", "sel.last"))
 
-    def ctrl_key(self, event):
-        """Ctrl+C and Ctrl+A, also while the keyboard is set to Russian letters."""
-        key = event.keysym.lower()
-        windows = sys.platform == "win32"
-        if key in ("c", "cyrillic_es") or windows and event.keycode == 67:
-            self.copy()
-        elif key in ("a", "cyrillic_ef") or windows and event.keycode == 65:
-            self.box.tag_add("sel", "1.0", "end-1c")
-        else:
-            return None
-        return "break"
+        def released(event):
+            if not box.tag_ranges("sel") and 0 <= event.x < box.winfo_width() and 0 <= event.y < box.winfo_height():
+                action()
+        box.bind("<ButtonRelease-1>", released)
 
     def clicked(self, event):
         """A click anywhere else in the window: nothing stays selected here."""
@@ -86,7 +131,7 @@ class Tick(ttk.Frame):
         self.words = Words(self, text, cursor="arrow")
         self.words.pack(side="left")
         box = self.words.box
-        box.bind("<ButtonRelease-1>", self.released)
+        self.words.on_click(self.button.invoke)
         box.bind("<Double-Button-1>", lambda event: self.button.invoke())  # takes back the first click: a
         box.bind("<Triple-Button-1>", lambda event: None)  # double click selects a word
 
@@ -94,11 +139,6 @@ class Tick(ttk.Frame):
         """Make the tick box usable, or grey."""
         self.button.state(["!disabled" if on else "disabled"])
         self.words.box.configure(foreground="#000000" if on else "gray")
-
-    def released(self, event):
-        box = self.words.box
-        if not box.tag_ranges("sel") and 0 <= event.x < box.winfo_width() and 0 <= event.y < box.winfo_height():
-            self.button.invoke()
 
 
 def group(parent, text, padding):

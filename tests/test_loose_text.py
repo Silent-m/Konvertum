@@ -83,7 +83,7 @@ def test_rows_and_cells_in_content_controls(tmp_path):
         f"<w:p {W}><w:r><w:ruby><w:rt><w:r><w:t>small</w:t></w:r></w:rt><w:rubyBase><w:r><w:t>base</w:t></w:r>"
         "</w:rubyBase></w:ruby></w:r></w:p>"))
     doc.save(tmp_path / "a.docx")
-    assert lines(fb2_of(tmp_path / "a.docx")) == ["first", "1", "2", "base"]
+    assert lines(fb2_of(tmp_path / "a.docx")) == ["first", "1", "2", "base (small)"]
 
 
 def test_last_row_of_an_rtf_table_without_its_end(tmp_path):

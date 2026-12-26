@@ -1,6 +1,7 @@
 """Writes what the book in memory holds beyond FB2 (see book_extras) into a Word document: real lists, looks of text
 and paragraphs, comments, headers and footers. The class Converter of fb2_to_docx uses it."""
 import copy
+import re
 from pathlib import Path
 
 import docx
@@ -13,6 +14,7 @@ from docx.parts.comments import CommentsPart
 from docx.package import ImageParts
 from docx.parts.hdrftr import FooterPart, HeaderPart
 from docx.shared import Pt, RGBColor
+from docx.text.run import Run
 
 import book_extras as extras
 import fb2_bidi
@@ -120,6 +122,31 @@ def set_text_look(run, text):
         pr.append(shading(back)) if after is None else after.addprevious(shading(back))
 
 
+KANA = re.compile("[\u3041-\u30ff\uff66-\uff9f]")
+
+
+def ruby(runs, marks, size, lang):
+    """The runs with the marks over them as Word's phonetic guide, in a run of its own. size: of the runs, in points."""
+    half = max(2, round(size))  # half points: the marks are half as large as the word
+    ruby = element("ruby")
+    props = element("rubyPr")
+    reading = "".join(t.text or "" for run in marks for t in run.iter(qn("w:t")))
+    align = "distributeSpace" if all(extras.CJK.match(char) or char.isspace() for char in reading) else "center"
+    for name, value in (("rubyAlign", align), ("hps", half), ("hpsRaise", max(2, round(size * 2 - 2))),
+                        ("hpsBaseText", round(size * 2)), ("lid", lang)):
+        props.append(element(name, val=value))
+    text, word = element("rt"), element("rubyBase")
+    text.extend(marks)
+    word.extend(runs)
+    for run in marks:
+        run = Run(run, None)
+        run.font.size = Pt(half / 2)
+    ruby.extend((props, text, word))
+    outer = element("r")
+    outer.append(ruby)
+    return outer
+
+
 def set_par_look(par, text):
     look = extras.looks(text)
     if "margin-left" in look:
@@ -206,6 +233,7 @@ def mark_runs(p, rtl):
         for child in list(r):
             if child is not props:
                 r.remove(child)
+        before = r  # the first piece stays in r, each further one goes into a new run after the one before it
         for n, (right, children) in enumerate(pieces):
             run = r
             if n:

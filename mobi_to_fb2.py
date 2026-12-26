@@ -24,7 +24,7 @@ from lxml import etree, html as lxml_html
 import fb2_cancel
 import fb2_encoding
 from epub_to_fb2 import EpubError, epub_book
-from zip_limits import check_attributes, check_elements
+from zip_limits import check_elements
 
 KINDLE_SUFFIXES = (".mobi", ".prc", ".azw", ".azw3")
 MAX_TEXT_SIZE = 256 * 1024 * 1024  # the unpacked text of a book
@@ -695,13 +695,16 @@ def font_headings(body):
         body.remove(block)
 
 
-def xhtml_page(body_html, title="", css=(), find_headings=False, label="The page"):
-    """A whole XHTML page (bytes) around the HTML of a body; label names the book in messages."""
-    check_attributes(body_html, label)
-    try:
-        body = lxml_html.fragment_fromstring(body_html or " ", create_parent="body")
-    except etree.ParserError:
+def xhtml_page(body_html, title="", css=(), find_headings=False, label="The page", notes=None):
+    """A whole XHTML page (bytes) around the HTML of a body; label names the book in messages;
+    messages about missing text are added to the list notes, if given."""
+    from html_to_fb2 import parse_html
+    root = parse_html(f"<html><body>{body_html}</body></html>", notes, label)
+    body = root.find("body")
+    if body is None:
         body = lxml_html.fragment_fromstring(" ", create_parent="body")
+    elif body.getparent() is not None:
+        body.getparent().remove(body)
     clean_tree(body)
     move_anchors(body)
     if find_headings and not any(el.tag in ("h1", "h2", "h3", "h4", "h5", "h6") for el in body.iter()):
@@ -910,7 +913,7 @@ def mobi6_pages(book, package, pictures):
         text, lost = fb2_encoding.decode(raw, "cp1252")
         book.lost += lost
         body = "".join(f"<p>{escape(line.strip())}</p>" for line in text.splitlines() if line.strip())
-        package.pages.append(("p0000.xhtml", xhtml_page(body, h["title"])))
+        package.pages.append(("p0000.xhtml", xhtml_page(body, h["title"], notes=book.warnings)))
         return
     links = [int(m.group(1)) for m in re.finditer(rb"""filepos\s*=\s*["']?0*(\d{1,10})""", raw, re.I)]
     toc = book.toc(h["encoding"])
@@ -947,7 +950,8 @@ def mobi6_pages(book, package, pictures):
         name = f"p{n:04d}.xhtml"
         piece = re.sub(r'href="#k(\d+)"', lambda m: 'href="%s#%s"' % anchors.get(int(m.group(1)),
                                                                                 (name, "k" + m.group(1)))[:2], piece)
-        package.pages.append((name, xhtml_page(piece, h["title"], find_headings=True, label=book.src)))
+        package.pages.append((name, xhtml_page(piece, h["title"], find_headings=True, label=book.src,
+                                              notes=book.warnings)))
     place_toc(package, toc, anchors)
 
 
@@ -1070,7 +1074,7 @@ def kf8_pages(book, package, pictures):
         # An empty href left from a link that could not be followed would point to the page itself.
         package.pages.append((name, xhtml_page(body, lxml_html.fromstring(title.group(1)).text_content()
                                                if title and title.group(1).strip() else "", sheets,
-                                               label=book.src)))
+                                               label=book.src, notes=book.warnings)))
     place_toc(package, toc, anchors)
 
 
@@ -1090,7 +1094,7 @@ def mobi_epub(src, data=None):
     info = book.details()
     cover = info["cover"]
     cover_name = f"images/{cover:05d}.{pictures[cover][1]}" if cover in pictures else None
-    return package.epub(info, cover_name), fb2_encoding.replaced_note(book.lost) + book.warnings
+    return package.epub(info, cover_name), fb2_encoding.replaced_note(book.lost) + list(dict.fromkeys(book.warnings))
 
 
 def read_kindle(src, data=None):

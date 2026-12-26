@@ -1,6 +1,6 @@
 """What the book in memory holds beyond FB2, for results that can show it: real formulas, underlining, centring,
-indents, lists, paragraphs and tables in table cells, picture sizes, comments, headers and footers, and (if the user
-chooses so) colours, fonts and text sizes.
+indents, lists, paragraphs and tables in table cells, picture sizes, comments, headers and footers, the small reading
+marks over Japanese and Chinese words, and (if the user chooses so) colours, fonts and text sizes.
 
 The book stays an FB2 tree. The additions are elements and attributes with a name space of their own (K). An element
 wraps or stands next to the plain FB2 form of the same thing, so a writer that does not know it simply writes the
@@ -15,6 +15,7 @@ MATH = "{%s}math" % K  # a formula: its text in one line, and its MathML in the 
 LABEL = "{%s}label" % K  # the bullet or number at the start of a list item
 PAR = "{%s}par" % K  # in a table cell: a new paragraph starts here (holds a space)
 TABLE, ROW, CELL = "{%s}table" % K, "{%s}tr" % K, "{%s}td" % K  # a table inside a table cell
+RUBY = "{%s}ruby" % K  # a word with a reading mark over it, which the attribute reading holds
 COMMENT = "{%s}comment" % K  # the place of a comment; at="start", "end" or "" and the comment's number
 STYLE = "{%s}style" % K  # attribute: the look of a paragraph, a cell's first paragraph
 FILL = "{%s}fill" % K  # attribute: the background of a table cell
@@ -28,16 +29,18 @@ HOLDS = {  # what each kind of result can hold beyond underlining, alignment, li
     "docx": {"math", "comments", "heads"}, "odt": {"math", "comments", "heads"}, "rtf": {"comments", "heads"},
     "epub": {"math"}, "kepub": {"math"}, "html": {"math"}, "pdf": {"math"}, "libreoffice": {"heads"},
 }
+WITH_READINGS = {"docx", "odt", "epub", "kepub", "azw3", "html", "pdf"}  # results that show reading marks over the words
 MAX_LEVEL = 8  # list levels are counted from 0, as in Word
 MAX_NESTED = 8  # tables inside each other; deeper ones become text
-NOW = contextvars.ContextVar("book_extras", default=(None, False))  # (kind of result, keep colours and fonts)
+# (kind of result, keep colours and fonts, show reading marks)
+NOW = contextvars.ContextVar("book_extras", default=(None, False, False))
 
 
 class using:
     """with using("docx", look=False): ... reads what a result of that kind can hold."""
 
     def __init__(self, result, look=False):
-        self.value = (result if result in HOLDS else None, bool(look))
+        self.value = (result if result in HOLDS else None, bool(look), result in WITH_READINGS)
 
     def __enter__(self):
         self.token = NOW.set(self.value)
@@ -60,6 +63,45 @@ def holds(what):
 def look_wanted():
     """True if colours, fonts and text sizes are kept."""
     return wanted() and NOW.get()[1]
+
+
+# ---------- reading marks ----------
+CJK = re.compile("[\u2e80-\u303f\u3041-\u30ff\u3105-\u312f\u31a0-\u31ff\u3400-\u9fff\uac00-\ud7af\uf900-\ufaff\uff00-\uffef"
+                 "\U00020000-\U0003ffff]")
+DOTS = re.compile(r"^[\s・･·•●○◎◉﹅﹆、﹑,.*△▲\u25e6]+$")  # signs over each letter that only stress the word
+MAX_READING = 1000  # characters
+# Word keeps older reading marks in a field: EQ \* jc2 \* "Font:MS Mincho" \* hps10 \o\ad(\s\up 9(かんじ),漢字)
+READING_FIELD = re.compile(r"^EQ\b[^(]{0,300}\\o\s*(?:\\a[a-z]\s*)?\(\s*\\s\s*\\up\s*\d+\s*\(([^\\()]*)\)\s*[,;]([^\\]*)\)\s*$", re.I)
+
+
+def shows_readings():
+    """True if the result can show reading marks over the words; otherwise they follow the word in brackets."""
+    return NOW.get()[2]
+
+
+def brackets(word):
+    """The brackets for a reading that follows word: wide ones after a Chinese character or a Japanese letter."""
+    return ("（", "）") if CJK.match(word.rstrip()[-1:]) else (" (", ")")
+
+
+def joined_readings(readings):
+    """The readings of the parts of a word as one: かん and じ are かんじ, but zhōng and guó stay apart."""
+    text = ""
+    for reading in readings:
+        text += (" " if text and not (CJK.match(text[-1]) and CJK.match(reading)) else "") + reading
+    return text
+
+
+def is_plain_word(el):
+    """True if the RUBY element el holds only text and its looks, so that a reading can be drawn over it."""
+    return all(isinstance(child.tag, str) and child.tag.rsplit("}", 1)[-1] not in ("a", "image", "math", "comment", "ruby")
+               for child in el.iterdescendants()) and bool("".join(el.itertext()).strip())
+
+
+def reading_field(instruction):
+    """(word, reading) of a Word field that shows a reading mark over a word, or None."""
+    m = READING_FIELD.match(instruction.strip()) if len(instruction) <= 5000 else None
+    return (m.group(2), m.group(1)) if m and m.group(2).strip() else None
 
 
 # ---------- looks ----------
@@ -413,6 +455,17 @@ CONTENTS_LINE = re.compile(r"(?:\t|\.{3,}|…)\s*(?:\d{1,4}|[ivxlc]{1,7})\s*$", 
 def contents_line(text):
     """True if text looks like a line of a table of contents: something, then a page number after a tab or dots."""
     return CONTENTS_LINE.search(text) is not None
+
+
+# What the page number of a line in a list of figures looks like: "12", "xii", "A-3".
+PAGE_NUMBER = re.compile(r"\s*(?:(?:[A-Z]|\d{1,3})[-.–])?(?:\d{1,5}|[ivxlc]{1,8})\s*", re.I)
+
+
+def lists_figures(instruction):
+    """True if the TOC field with this instruction is a list of figures, tables or the like, not a table of contents."""
+    switches = re.sub(r'"[^"]*"', "", instruction)
+    return re.match(r"\s*TOC\b", switches, re.I) is not None and re.search(r"\\[ac]\b", switches, re.I) is not None \
+        and not re.search(r"\\[ou]\b", switches, re.I)
 
 
 def clean(text):

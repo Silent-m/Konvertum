@@ -69,7 +69,7 @@ class Marks:
         skipped = None  # the element that is being passed over
         for event, el in list(etree.iterwalk(body, events=("start", "end"))):
             if event == "start" and skipped is None:
-                if local(el.tag) in UNMARKED:
+                if local(el.tag) in UNMARKED or el.tag == "ruby":
                     skipped = el
                     continue
                 self.new_part = self.new_part or el.tag in NEW_PART
@@ -84,7 +84,7 @@ class Marks:
                 if el is body:
                     continue
                 parent, tail, last = el.getparent(), el.tail, el
-                if el.tag == "img":
+                if el.tag in ("img", "ruby"):
                     el.tail = None
                     last = self.mark()
                     parent.replace(el, last)

@@ -8,6 +8,7 @@ details. Copy-protected (DRM) books cannot be read.
 import base64
 import datetime
 import io
+import itertools
 import posixpath
 import re
 import uuid
@@ -25,7 +26,7 @@ import fb2_cancel
 from fb2_genres import genre_codes
 import fb2_math
 from fb2_lang import LONG_CODES, book_language
-from zip_limits import AttributeCount, TooManyElements, ZipTooLarge, check_attributes, check_elements, is_number, open_zip
+from zip_limits import AttributeCount, TooManyElements, ZipTooLarge, check_elements, is_number, open_zip
 from html_to_fb2 import NOTE_TITLES
 from office_math import from_text
 from docx_to_fb2 import (
@@ -45,6 +46,10 @@ WRAPPERS = {"span", "font", "a", "b", "strong", "i", "em", "u", "big", "small", 
 WRAPPED = set(HEADINGS) | {"table", "ul", "ol", "pre"}
 SKIPPED = {"script", "style", "head", "title", "meta", "link", "noscript", "template", "rt", "rp",
            "object", "embed", "iframe", "video", "audio", "math", "button", "input", "select", "textarea"}
+RUBY_TAGS = {"ruby", "rb", "rt", "rp", "rbc", "rtc"}  # a word with a reading mark, and its parts
+TABLE_TAGS = {"tr", "td", "th", "tbody", "thead", "tfoot"}
+MAX_READING = 200  # letters of the reading of one word; a longer one is text after a mark that was not closed
+LETTERS = re.compile(r"[^\W_]")
 TERMS = ("cite", "var", "dfn")  # italic unless a style sheet says not; em and the like mean stress in any look
 STYLED_TAGS = {"html", "body", "p", *TERMS}  # elements whose style sheet rules are read
 BOLD = ("bold", "bolder", "600", "700", "800", "900")  # values of font-weight
@@ -52,6 +57,7 @@ OWN_LOOK = {"subtitle", "subheading", "subhead", "cite", "quote", "blockquote", 
             "author", "signature", "text-author", "date", "sign"}  # classes of parts that have a look of their own
 MARK = "data-konvertum-mark"  # attribute: the place of a comment, in pages that the readers of ODT and RTF make
 SHOWN = "data-konvertum-label"  # attribute: the number of a list item as the file shows it
+FIGURE = "data-konvertum-figure"  # attribute: a link in a list of figures, which leads to no chapter
 ITEM = "data-konvertum-item"  # attribute: the place of a paragraph in a list, in pages of the same kind
 FONT_SIZES = {"1": 7.5, "2": 10, "3": 12, "4": 13.5, "5": 18, "6": 24, "7": 36}  # <font size="4">
 WHITESPACE = re.compile(r"[ \t\r\n\f]+")  # not \s, which would also swallow non-breaking spaces
@@ -115,6 +121,27 @@ def keep_codes(root):
     return root
 
 
+VOID_TAGS = rb"(?:area|br|col|hr|img|input|link|meta)"  # these never hold text
+VOID_START = re.compile(rb"<(" + VOID_TAGS + rb"(?=[\s/>])(?:[^<>\"']|\"[^\"<]*\"|'[^'<]*')*)>", re.I)
+VOID_END = re.compile(rb"</" + VOID_TAGS + rb"\s*>", re.I)
+
+
+def as_web_page(data):
+    """The text of an XHTML page for the reader of web pages, which does not know <a/> for an empty element."""
+    from html_to_fb2 import decode_html
+    declared = re.match(rb"""\s*<\?xml[^>]*encoding\s*=\s*["']([\w.-]+)""", data)
+    text = None
+    if declared:
+        try:
+            text = data.decode(declared.group(1).decode("ascii"))
+        except (LookupError, UnicodeDecodeError):
+            pass
+    if text is None:
+        text = decode_html(data)
+    return re.sub(r"<(?!(?:area|br|col|hr|img|input|link|meta)\b)(\w[\w:.-]*)((?:[^<>\"']|\"[^\"<]*\"|'[^'<]*')*)/>",
+                  r"<\1\2></\1>", text)
+
+
 def is_plain_html(data):
     """True for a page written as an ordinary web page rather than as XHTML: no XML declaration and no
     XHTML namespace at its start. Such a page is read by the web page reader, with its own encoding."""
@@ -135,6 +162,116 @@ def plain_title(out):
         if len(line) == 1 and local(line[0].tag) == "strong" and not (line.text or "").strip() \
                 and not (line[0].tail or "").strip():
             etree.strip_tags(line, fb("strong"))
+
+
+def words_with_readings(ruby):
+    """[([texts and elements of a word], its reading)] of a <ruby> element. A page may give each letter its reading
+    (<ruby>漢<rt>かん</rt>字<rt>じ</rt></ruby>), all letters first and then all readings (<rb>漢</rb><rb>字</rb>
+    <rt>かん</rt><rt>じ</rt>), or a word of several parts with one reading."""
+    found = []  # ("word", [texts and elements], stands in a <rb>) and ("reading", text), in the order of the page
+
+    def text(value):
+        value = value or ""
+        if "\n" in value[:len(value) - len(value.lstrip())]:  # not the line breaks between the marks
+            value = value.lstrip()
+        if "\n" in value[len(value.rstrip()):]:
+            value = value.rstrip()
+        if value:
+            if found and found[-1][0] == "word" and not found[-1][2]:
+                found[-1][1].append(value)
+            else:
+                found.append(("word", [value], False))
+
+    def reading(el):
+        """The text of el without the brackets that stand there for programs that do not know such marks."""
+        return (el.text or "") + "".join(("" if tag(c) in ("rp", "rt") else reading(c)) + (
+            "" if tag(c) == "rt" else c.tail or "") for c in el if isinstance(c.tag, str))
+
+    def walk(el):
+        for child in el:
+            name = tag(child)
+            if name in ("rt", "rp"):
+                if name == "rt":
+                    found.append(("reading", reading(child)))
+                walk_marks(child)  # a page may leave out the end of a mark, so that the next one stands in it
+            elif name == "rb" and not any(tag(c) == "rt" for c in child.iter()):
+                found.append(("word", ([child.text] if child.text else []) + [
+                    part for c in child for part in (c, c.tail) if part is not None], True))
+            elif name in ("rtc", "rbc", "rb") or name and name != "ruby" and any(tag(c) == "rt" for c in child.iter()) and \
+                    next(child.iter("{*}ruby"), None) is None:
+                if name == "rtc" and (child.text or "").strip():
+                    found.append(("reading", child.text))
+                elif name != "rtc":
+                    text(child.text)
+                walk(child)
+            elif name:
+                if found and found[-1][0] == "word" and not found[-1][2]:
+                    found[-1][1].append(child)
+                else:
+                    found.append(("word", [child], False))
+            text(child.tail if name != "rtc" else None)
+
+    def walk_marks(el):
+        for child in el:
+            if tag(child) == "rt":
+                found.append(("reading", reading(child)))
+            walk_marks(child)
+    text(ruby.text)
+    walk(ruby)
+    words = []
+    for is_word, group in itertools.groupby(found, lambda part: part[0] == "word"):
+        group = list(group)
+        if is_word:
+            words += [[parts, "", single] for _, parts, single in group]
+            size = len(list(itertools.takewhile(lambda part: part[2], reversed(group)))) or 1
+            continue
+        readings = [text for _, text in group]
+        if not words:
+            words, size = [[[], "", False]], 1
+        last = words[-size:]
+        if size > 1 and len(readings) % size == 0 and all(single for _, _, single in last):
+            for n, word in enumerate(last):
+                word[1] = " ".join(filter(None, (" ".join(text.split()) for text in readings[n::size])))
+        else:
+            words[-size:] = [[[part for word in last for part in word[0]], extras.joined_readings(
+                list(filter(None, (" ".join(text.split()) for text in readings)))), False]]
+    return [(parts, reading) for parts, reading, _ in words]
+
+
+def free_false_readings(root):
+    """Make ordinary text of the reading marks of a page that would hide some of its text: those that stand outside a
+    word, and those that were never closed, so that the text of the page after them is inside them."""
+    def letters(texts):
+        return sum(len(LETTERS.findall(text)) for text in texts)
+
+    def shown(el):
+        """The texts of el, a part of a word, without marks that stand in it: those are not read."""
+        yield el.text or ""
+        for child in el:
+            if tag(child) not in ("rt", "rp"):
+                yield from shown(child)
+            yield child.tail or ""
+
+    def free(el):
+        el.tag = el.tag[:-len(tag(el))] + "span"
+
+    marked = [el for el in root.iter() if tag(el) in RUBY_TAGS]
+    for ruby in reversed(marked):  # a word inside another one first
+        if tag(ruby) != "ruby":
+            continue
+        fb2_cancel.check()
+        good = ruby is not root and tag(ruby.getparent()) not in ("ul", "ol") and not any(  # a word in no item of its list
+            tag(el) == "ruby" or tag(el) in BLOCKS or tag(el) in TABLE_TAGS for el in ruby.iterdescendants())
+        if good:
+            found = words_with_readings(ruby)
+            kept = [text for parts, reading in found for part in [reading, *parts]
+                    for text in ([part] if isinstance(part, str) else () if tag(part) in ("rt", "rp") else shown(part))]
+            good = letters(kept) == letters(ruby.itertext()) and all(len(reading) <= MAX_READING for _, reading in found)
+        if not good:
+            free(ruby)
+    for el in marked:
+        if tag(el) in RUBY_TAGS and tag(el) != "ruby" and not any(tag(above) == "ruby" for above in el.iterancestors()):
+            free(el)
 
 
 class EpubError(Exception):
@@ -348,18 +485,20 @@ class Epub:
     def page(self, name):
         """The XHTML page name, parsed leniently: broken pages are read as far as possible. Tags nested
         more than MAX_DEPTH levels deep are taken away, their text kept."""
-        from html_to_fb2 import flatten_deep
+        from html_to_fb2 import flatten_deep, free_table_text
         data = self.read(name)
         self.marks = check_elements(data, self.src, self.marks)  # all pages of the book together
         root = self.parsed_page(name, data)
         flatten_deep(root)
+        free_table_text(root)
+        free_false_readings(root)
         self.built_formulas += fb2_math.write_out(root)
         drop_page_numbers(root)
         return root
 
     def parsed_page(self, name, data):
+        from html_to_fb2 import MOST_LEVELS, cut_short, decode_html, deeper_than, parse_html
         if is_plain_html(data):  # an old web page: unclosed tags, its encoding only in a <meta> tag
-            from html_to_fb2 import decode_html, parse_html
             notes = []
             root = parse_html(decode_html(data), notes, self.src, self.attributes)
             self.warnings += [f'Page "{posixpath.basename(name)}": {note}' for note in notes]
@@ -369,19 +508,29 @@ class Epub:
         data = web_codes(data)
         for huge in (False, True):  # huge: deeper than 256 levels, or a paragraph over 10 MB (size checked above)
             try:
-                return keep_codes(etree.fromstring(
-                    data, etree.XMLParser(resolve_entities=False, no_network=True, huge_tree=huge)))
+                root = etree.fromstring(data, etree.XMLParser(resolve_entities=False, no_network=True, huge_tree=huge))
             except etree.XMLSyntaxError:
-                pass
+                continue
+            if not deeper_than(root, MOST_LEVELS):
+                return keep_codes(root)
+        # What follows an open <br> would be inside it.
+        data = VOID_END.sub(b"", VOID_START.sub(lambda m: b"<" + m.group(1).rstrip(b"/ \t\r\n") + b"/>", data))
         root = None
+        parser = etree.XMLParser(resolve_entities=False, no_network=True, recover=True, huge_tree=True)
         try:
-            root = keep_codes(etree.fromstring(data, self.parser(recover=True)))
+            root = etree.fromstring(data, parser)
         except etree.XMLSyntaxError:
             pass
+        if cut_short(parser) or root is not None and deeper_than(root, MOST_LEVELS):
+            # Some versions of the parser drop the text after more than 2,048 levels: read as a web page.
+            notes = []
+            root = parse_html(as_web_page(data), notes, self.src, self.attributes)
+            self.warnings += [f'Page "{posixpath.basename(name)}": {note}' for note in notes]
+            return root
+        if root is not None:
+            root = keep_codes(root)
         if root is None or not any(tag(el) == "body" for el in root.iter()):
-            from lxml import html
-            check_attributes(data, self.src, self.attributes)
-            root = html.fromstring(data)
+            root = parse_html(as_web_page(data), None, self.src, self.attributes)
         else:
             body = next((el for el in root if tag(el) == "body"), None)
             if body is not None:  # text that a broken tag left outside the body is put back into it
@@ -419,20 +568,26 @@ class Epub:
                 self.manifest[el.get("id")] = item
                 self.by_name[name] = item
         self.spine = []
+        absent = []  # pages that the book lists, but does not hold
         ncx = None
         for el in self.opf.iter():
             if tag(el) == "spine":
                 ncx = el.get("toc")
             elif tag(el) == "itemref" and el.get("idref") in self.manifest:
                 name, media, _ = self.manifest[el.get("idref")]
-                if ("html" in media or name.lower().endswith((".xhtml", ".html", ".htm"))) and name in self.names:
-                    if name not in self.spine:
-                        self.spine.append(name)
+                if "html" in media or name.lower().endswith((".xhtml", ".html", ".htm")):
+                    pages = self.spine if name in self.names else absent
+                    if name not in pages:
+                        pages.append(name)
         if not self.spine:
             raise EpubError(f"{self.src} is not a valid EPUB book: it has no pages")
         self.nav_name = next((n for n, m, p in self.manifest.values() if "nav" in p), None)
         self.ncx_name = self.manifest[ncx][0] if ncx in self.manifest else next(
             (n for n, m, p in self.manifest.values() if m == "application/x-dtbncx+xml"), None)
+        absent = [posixpath.basename(name) for name in absent if name != self.nav_name]
+        if absent:
+            self.warnings.append(f"{len(absent)} page(s) are not stored in the book, so their text is missing: "
+                                 f"{', '.join(absent[:10])}{' …' if len(absent) > 10 else ''}.")
         self.toc = self.read_toc()  # [(file, fragment, title, depth)]
 
     def read_toc(self):
@@ -566,9 +721,11 @@ class Epub:
         """Plain lines from a description, which may hold HTML."""
         if "<" in value:
             try:
-                from lxml import html
-                check_attributes(value, "The description")
-                frag = html.fragment_fromstring(value, create_parent="div")
+                from html_to_fb2 import parse_html
+                root = parse_html(f"<html><body><div>{value}</div></body></html>", None, "The description")
+                frag = root.find("body")
+                if frag is None:
+                    frag = root
                 lines = []
                 for el in frag.iter():
                     if el.tag in ("p", "div", "li") or el is frag:
@@ -1051,7 +1208,15 @@ class Epub:
                     self.inline_child(img, out, page, fmt)
             return
         if name == "ruby":
-            out.text(self.clean("".join(t for c in [el] for t in self.ruby_base(c))), fmt)
+            for parts, reading in words_with_readings(el):
+                def write(fmt, parts=parts):
+                    for part in parts:
+                        if isinstance(part, str):
+                            out.text(self.clean(part), fmt)
+                        else:
+                            self.inline_child(part, out, page, fmt)
+                out.ruby("".join(part if isinstance(part, str) else "".join(part.itertext()) or "\ufffc" for part in parts),
+                         write, reading, fmt)
             return
         if name == "pre":
             self.pre_lines(el, out, fmt)
@@ -1275,15 +1440,6 @@ class Epub:
                 else:
                     self.inline_child(child, out, page, fmt)
                 out.text(self.clean(child.tail), fmt)
-
-    def ruby_base(self, el):
-        if el.text:
-            yield el.text
-        for c in el:
-            if tag(c) not in ("rt", "rp"):
-                yield from self.ruby_base(c)
-            if c.tail:
-                yield c.tail
 
     def pre_lines(self, el, out, fmt):
         text = "".join(el.itertext()).strip("\n")
@@ -1967,7 +2123,7 @@ class Epub:
             for a in root.iter():
                 text = " ".join("".join(a.itertext()).split()) if tag(a) == "a" and a.get("href") else ""
                 if not text or len(text) > MAX_TITLE or a in self.note_of_link or a in self.ways_back or \
-                        EXTERNAL.match(a.get("href")):
+                        a.get(FIGURE) or EXTERNAL.match(a.get("href")):
                     continue
                 target = self.resolve(name, a.get("href"))
                 place = self.by_id.get(target)
@@ -2082,7 +2238,8 @@ class Epub:
                     items += self.block(el, name, {})
                 self.pending_anchors = []
                 continue
-            if position < 3 and self.is_title_page(root, info):
+            if position < 3 and self.is_title_page(root, info) and not (
+                    len(pages) == 1 and any(tag(el) in ("img", "image") for el in root.iter())):
                 heading = next((el for el in root.iter() if tag(el) in HEADINGS), None)
                 if heading is not None and title_page is None:
                     title_page = self.finish(self.new_inline())

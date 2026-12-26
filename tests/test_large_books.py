@@ -336,8 +336,8 @@ def test_comments_that_share_their_text_are_refused():
 def test_lines_are_not_looked_for_among_too_many_drawings(monkeypatch):
     monkeypatch.setattr(doc_to_fb2, "shapes", lambda *args: pytest.fail("looked for"))
     places = bytes(30 * (doc_to_fb2.MAX_NOTES + 1) + 4)
-    assert doc_to_fb2.drawn_lines(old_document({40: places, 50: bytes(100)})) == set()
-    assert doc_to_fb2.drawn_lines(old_document({40: bytes(34)})) == set()
+    assert doc_to_fb2.drawings(old_document({40: places, 50: bytes(100)})) == {}
+    assert list(doc_to_fb2.drawings(old_document({40: bytes(34)}))) == [0]
 
 
 def test_endless_fields_and_line_breaks_of_old_word_documents_are_refused(monkeypatch):

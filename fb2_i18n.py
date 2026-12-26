@@ -143,7 +143,7 @@ RU = {
         "В настройках указано, что файлы RTF создаёт LibreOffice, но на этом компьютере он не установлен.\n\n"
         "Создавать файлы RTF средствами самой программы? LibreOffice для этого не нужен.",
     "When converting many files at once": "При конвертировании сразу нескольких файлов",
-    "What to look for in a folder:": "Какие файлы искать в папке:",
+    "Files to look for:": "Какие файлы искать:",
     "Web pages": "Веб-страницы",
     "Text": "Текст",
     "Comics (CBZ)": "Комиксы (CBZ)",
@@ -214,6 +214,7 @@ RU = {
     "Choose one or more books or documents": "Выберите один или несколько файлов",
     "FictionBook files": "Книги FictionBook",
     "All books and documents": "Все книги и документы",
+    "Kinds ticked in Settings": "Виды файлов, отмеченные в настройках",
     "Web pages": "Веб-страницы",
     "Markdown files": "Файлы Markdown",
     "Text files": "Текстовые файлы",
@@ -281,6 +282,7 @@ RU = {
     "Converting {total} files…": "Конвертирование файлов: {total}…",
     "Saved {path}": "Сохранено: {path}",
     "Saved {path} (see the notes)": "Сохранено: {path} (см. замечания)",
+    "Saved {path} (some text is missing)": "Сохранено: {path} (часть текста пропала)",
     "Conversion failed.": "Конвертирование не удалось.",
     "Nothing was converted.": "Ничего не конвертировано.",
     "Cancelling…": "Отмена…",
@@ -328,6 +330,15 @@ RU = {
     "{count} files could not be converted:": "Не удалось конвертировать файлы ({count}):",
     "The file was converted, with these notes:": "Файл конвертирован. Замечания:",
     "…and {count} more.": "…и ещё {count}.",
+    "The file was converted, but some text is missing:": "Файл конвертирован, но часть текста пропала:",
+    "Text is also missing in {count} more places.": "Есть и другие места, где пропал текст: {count}.",
+    "Other notes:": "Другие замечания:",
+    "Some text is missing in 1 file:": "Часть текста пропала в 1 файле:",
+    "Some text is missing in {count} files:": "Часть текста пропала в нескольких файлах ({count}):",
+    "Text is also missing in {count} more files.": "Есть и другие файлы, где пропал текст: {count}.",
+    "Notes about the converted files:": "Замечания о конвертированных файлах:",
+    "Files with notes that are not shown here: {count}.": "Файлы с замечаниями, которые здесь не показаны: {count}.",
+    "(+{count} more)": "(и ещё замечаний: {count})",
     "Yes": "Да",
     "No": "Нет",
     "Cancel": "Отмена",
@@ -459,10 +470,10 @@ ERRORS = [
     (r"This document contains macros \(small programs\)\. They were left out\.",
      "Документ содержит макросы (небольшие программы). Они пропущены."),
     (r"the names of the files inside are damaged", "имена файлов внутри повреждены"),
-    (r"The page is nested more than 2,048 levels deep, which no reader of web pages can follow, so the text after "
-     r"that point is missing\.",
-     "Вложенность страницы больше 2048 уровней — такую не может разобрать ни одна программа чтения веб-страниц, "
-     "поэтому текст после этого места пропал."),
+    (r"Only the main text of the page was converted; other text around it was left out\.",
+     "Конвертирован только основной текст страницы, остальной текст вокруг него пропущен."),
+    (r"A part of the page is too large to be read, so some of its text may be missing\.",
+     "Часть страницы слишком велика, её не удалось прочитать, поэтому часть текста могла пропасть."),
     (r"(\d+) character\(s\) could not be read as (.+?) and were replaced with the sign \ufffd\.",
      "Символов, которые не удалось прочитать в кодировке \\2: \\1; они заменены знаком \ufffd."),
     (r"(\d+) character\(s\) could not be read and were replaced with the sign \ufffd\.",
@@ -594,8 +605,8 @@ ERRORS = [
      r"\1 — это новый документ Word (.docx) с неверным расширением. Переименуйте его в .docx и конвертируйте снова."),
     (r"(\d+) sign\(s\) from a font with signs of its own are not known, so they show as \ufffd\.",
      "Неизвестных знаков из специальных шрифтов: \\1; вместо них показан знак \ufffd."),
-    (r"(\d+) picture\(s\) or drawing\(s\) float beside the text in the Word document, so they were left out\.",
-     r"Рисунки и фигуры, расположенные рядом с текстом документа Word, пропущены: \1."),
+    (r"(\d+) drawing\(s\) made in Word cannot be converted, so they were left out\.",
+     r"Фигуры и схемы, нарисованные в Word, конвертировать нельзя, поэтому они пропущены: \1."),
     (r"Old Word \.doc files cannot be read\. Open the file in Word and save it as \.docx first\.",
      "Старые файлы Word .doc не читаются. Откройте файл в Word и сохраните его как .docx."),
     (r"A chart or shape drawn in Word cannot be converted, so it was left out\.",
@@ -638,6 +649,8 @@ ERRORS = [
      "Текст, стоявший в книге вне абзацев, помещён в отдельные абзацы."),
     (r"Paragraphs inside paragraphs were made paragraphs of their own\.",
      "Абзацы, вложенные в другие абзацы, стали отдельными абзацами."),
+    (r"(\d+) page\(s\) are not stored in the book, so their text is missing: (.*)\.",
+     r"Некоторые страницы в файле книги отсутствуют (всего: \1), поэтому их текст пропал: \2."),
     (r"(\d+) part\(s\) of the book's text are damaged, so some text is missing\.",
      r"Повреждённых частей текста книги: \1; часть текста пропала."),
     (r'Page "(.*)" unpacks to far more than its size, so it was left out for safety\.',
@@ -696,6 +709,9 @@ def message(text):
         for pattern, ru in REPAIRS:
             fixes = re.sub(pattern, ru, fixes)
         return "В файле книги были ошибки, они исправлены: " + fixes + "."
+    m = re.fullmatch(r'Page "([^"]*)": (.*)', text, re.S)
+    if m:
+        return f"Страница «{m.group(1)}»: {message(m.group(2))}"
     for pattern, ru in ERRORS:
         if re.fullmatch(pattern, text, re.S):
             return re.sub(pattern, ru, text, count=1, flags=re.S)

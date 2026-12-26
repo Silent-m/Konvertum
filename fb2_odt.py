@@ -92,6 +92,7 @@ class OdtWriter(RtfWriter):
         self.pictures = {}  # part name -> name in the ODT file
         self.files = {}  # name in the ODT file -> (bytes, media type)
         self.formulas = 0
+        self.has_ruby = False  # words with reading marks
         self.note_count = 0
         self.table_count = 0
         self.field = []  # stack of fields: True while their instruction is read, False in their result
@@ -553,6 +554,16 @@ class OdtWriter(RtfWriter):
                 parts.append("\u2011")
             elif tag == W + "softHyphen":
                 parts.append("\u00ad")
+            elif tag == W + "ruby":
+                flush()
+                word = []
+                self.inline(child.find(W + "rubyBase"), word, base, base_odf)
+                align = child.find(f"{W}rubyPr/{W}rubyAlign")
+                style = "RuC" if align is not None and align.get(W + "val") == "center" else "Ru"
+                self.has_ruby = True
+                reading = escape(clean("".join(t.text or "" for t in child.find(W + "rt").iter(W + "t"))))
+                out.append(f'<text:ruby text:style-name="{style}"><text:ruby-base>{"".join(word)}</text:ruby-base>'
+                           f'<text:ruby-text text:style-name="Rubies">{reading}</text:ruby-text></text:ruby>')
             elif tag == W + "footnoteRef":
                 pass  # the note's own number: ODF puts it in by itself
             elif tag == W + "footnoteReference":
@@ -860,6 +871,9 @@ class OdtWriter(RtfWriter):
                       'text:citation-style-name="Footnote_20_Symbol" '
                       'text:citation-body-style-name="Footnote_20_anchor" style:num-format="1" '
                       'text:start-value="0" text:footnotes-position="page" text:start-numbering-at="document"/>')
+        if self.has_ruby:
+            styles.append('<style:style style:name="Rubies" style:family="text"><style:text-properties fo:font-size="50%" '
+                          'style:font-size-asian="50%" style:font-size-complex="50%"/></style:style>')
         fonts = "".join(f'<style:font-face style:name={quoteattr(f)} svg:font-family={quoteattr(font_family(f))}/>'
                         for f in self.font_faces)
         return (f'<?xml version="1.0" encoding="UTF-8"?>\n<office:document-styles {NS_DECL} office:version="1.3">'
@@ -896,6 +910,10 @@ class OdtWriter(RtfWriter):
     def write(self, out, generator="Konvertum"):
         body = self.joined(self.body())
         styles = self.styles_xml()  # after the text, which decides the styles that are used
+        if self.has_ruby:
+            for name, align in (("Ru", "distribute-space"), ("RuC", "center")):
+                self.auto_xml.append(f'<style:style style:name="{name}" style:family="ruby"><style:ruby-properties '
+                                     f'style:ruby-position="above" style:ruby-align="{align}"/></style:style>')
         content = (f'<?xml version="1.0" encoding="UTF-8"?>\n<office:document-content {NS_DECL} office:version="1.3">'
                    "<office:font-face-decls>"
                    + "".join(f'<style:font-face style:name={quoteattr(f)} svg:font-family={quoteattr(font_family(f))}/>'

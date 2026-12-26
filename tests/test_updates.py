@@ -116,6 +116,7 @@ def app(monkeypatch, tmp_path):
     tk = pytest.importorskip("tkinter")
     import fb2_gui
     import fb2_i18n
+    monkeypatch.setattr(fb2_i18n, "language", "en")  # another test may have left Russian
     monkeypatch.setenv("APPDATA", str(tmp_path))
     monkeypatch.setattr(fb2_i18n, "_settings_to_read", fb2_i18n.settings_file)
     try:
@@ -174,6 +175,78 @@ def test_about_has_program_and_ism_tabs(app):
     about = [w for w in app.root.winfo_children() if isinstance(w, tk.Toplevel)][-1]
     assert [about.tabs.tab(i, "text") for i in range(about.tabs.index("end"))] == ["Konvertum", "ISM"]
     about.destroy()
+
+
+def every_box(widget):
+    import tkinter as tk
+    if isinstance(widget, tk.Text):
+        yield widget
+    for child in widget.winfo_children():
+        yield from every_box(child)
+
+
+def open_help(app, show):
+    import tkinter as tk
+    show()
+    win = [w for w in app.root.winfo_children() if isinstance(w, tk.Toplevel)][-1]
+    app.root.update()
+    return win
+
+
+def copied(box):
+    """What Ctrl+A and Ctrl+C put on the clipboard after a click on the text."""
+    box.event_generate("<Button-1>", x=2, y=2)
+    box.event_generate("<ButtonRelease-1>", x=2, y=2)
+    assert box.winfo_toplevel().focus_lastfor() is box
+    box.focus_force()  # Tk drops keys while another program's window is the active one
+    box.event_generate("<Control-Key-a>")
+    box.event_generate("<Control-Key-c>")
+    return box.clipboard_get()
+
+
+def test_readme_can_be_copied(app):
+    import fb2_gui
+    win = open_help(app, app.show_readme)
+    box, = every_box(win)
+    box.insert("1.0", "typed")  # the text cannot be changed
+    text = fb2_gui.resource("README.md").read_text(encoding="utf-8")
+    assert copied(box) == text
+    assert str(box.cget("inactiveselectbackground"))  # what is selected also shows without the focus
+    box.tag_remove("sel", "1.0", "end")
+    box.tag_add("sel", "1.0", "1.11")
+    box.event_generate("<Button-3>", x=5, y=5)
+    assert box.clipboard_get() == text[:11]
+    win.destroy()
+
+
+def test_about_can_be_copied_and_its_link_opens(app, monkeypatch):
+    import fb2_gui
+    from tkinter import ttk
+    opened = []
+    monkeypatch.setattr(fb2_gui.webbrowser, "open", opened.append)
+    win = open_help(app, app.show_about)
+    words = [box.master for box in every_box(win)]
+    texts = [w.text for w in words]
+    assert texts[0] == "Konvertum" and fb2_gui.__version__ in texts[1] and "International Stupid Machines" in texts
+    link = words[texts.index(fb2_gui.PROJECT_URL)].box
+    link.event_generate("<Button-1>", x=5, y=5, time=1000)
+    link.event_generate("<ButtonRelease-1>", x=5, y=5, time=1010)
+    assert opened == [fb2_gui.PROJECT_URL]
+    link.event_generate("<Button-1>", x=1, y=5, time=5000)
+    link.event_generate("<B1-Motion>", x=60, y=5, time=5100)
+    link.event_generate("<ButtonRelease-1>", x=60, y=5, time=5200)
+    assert link.tag_ranges("sel") and len(opened) == 1  # dragging only selects
+    link.event_generate("<Button-3>", x=5, y=5)
+    assert link.clipboard_get() and fb2_gui.PROJECT_URL.startswith(link.clipboard_get())
+    assert copied(words[texts.index(fb2_gui.DESCRIPTION)].box) == fb2_gui.DESCRIPTION
+    assert not link.tag_ranges("sel")
+
+    def labels(widget):
+        yield from [widget] if isinstance(widget, ttk.Label) and widget.cget("text") else []
+        for child in widget.winfo_children():
+            yield from labels(child)
+    assert not list(labels(win))
+    win.destroy()
 
 
 def test_about_has_no_second_check_for_updates_button(app):

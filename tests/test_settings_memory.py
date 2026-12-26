@@ -24,6 +24,7 @@ def start(tmp_path, monkeypatch):
     """A function that starts the program window with its settings folder in tmp_path."""
     monkeypatch.setenv("APPDATA", str(tmp_path))
     monkeypatch.setattr(fb2_i18n, "_settings_to_read", fb2_i18n.settings_file)
+    monkeypatch.setattr(fb2_i18n, "language", "en")  # another test may have left Russian
     windows = []
 
     def start():
@@ -356,6 +357,28 @@ def test_one_kind_of_file_stays_ticked(start):
     app.kinds["md"].set(True)
     app.kinds["fb2"].set(False)
     assert app.folder_kinds() == ("md",)
+
+
+def test_files_window_shows_the_ticked_kinds_first(start, monkeypatch):
+    app = start()
+    offered = []
+    monkeypatch.setattr(fb2_gui.filedialog, "askopenfilenames", lambda **more: offered.append(more["filetypes"]) or ())
+
+    def types():
+        app.pick_input()
+        return offered[-1]
+    usual = types()
+    assert usual[0][0] == "All books and documents" and usual[-1] == ("All files", "*.*")
+    assert usual[0][1].split() == ["*" + suffix for kind in FILE_KINDS.values() for suffix in kind]
+    assert sorted(usual[0][1].split()) == sorted(" ".join(pattern for _, pattern in usual[1:-1]).split())
+    tick(app, "fb2", "epub")
+    assert types() == [("Kinds ticked in Settings", "*.fb2 *.zip *.epub")] + usual
+    tick(app, "pdf")
+    assert types()[0][1] == "*.pdf"
+    tick(app, *USUAL_KINDS)
+    assert types() == usual  # as at the start: PDF files are shown too
+    tick(app, *FILE_KINDS)
+    assert types() == usual
 
 
 def test_every_kind_has_a_tick_box(start):

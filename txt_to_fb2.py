@@ -8,6 +8,7 @@ an indent at the start of each paragraph. Chapters are found from lines such as 
 empty lines, as this program's own text files write headings. The title and authors are taken
 from the first lines, and notes written as [1] with a "Notes" list at the end become real notes.
 """
+import bisect
 import re
 from collections import Counter
 from pathlib import Path
@@ -65,7 +66,12 @@ LANGUAGES = {"english": "en", "french": "fr", "german": "de", "italian": "it", "
              "farsi": "fa", "urdu": "ur", "bulgarian": "bg", "icelandic": "is"}
 
 
-READING = re.compile(r"｜([^｜《》\n]{1,40})《[^《》\n]{1,40}》|(?<=[々〆〇ヶ㐀-䶿一-鿿豈-﫿𠀀-𲎯A-Za-zＡ-Ｚａ-ｚ］])《[ぁ-ゖァ-ヺー・ゝゞヽヾ　 ]{1,40}》")
+KANJI = re.compile("[々〆〇ヶ㐀-䶿一-鿿豈-﫿𠀀-𲎯]")
+READING = re.compile(r"｜([^｜《》\n]{1,40})《([^《》\n]{1,40})》|"
+                     r"(?<=[々〆〇ヶ㐀-䶿一-鿿豈-﫿𠀀-𲎯A-Za-zＡ-Ｚａ-ｚ］])《([ぁ-ゖァ-ヺー・ゝゞヽヾ　 ]{1,40})》")
+LATIN_WORD = re.compile(r"[A-Za-zＡ-Ｚａ-ｚ]+$")
+MAX_WORD = 100  # signs before a reading that can belong to its word
+SPACE_OR_MARK = re.compile(r"[\s\x14\x15]")
 READING_KEY = re.compile(r"^-{10,}\s*$.*?^-{10,}\s*$", re.M | re.S)  # the lines that explain the signs in the text
 
 
@@ -134,18 +140,123 @@ def without_page_lines(text):
 
 
 def without_readings(text):
-    """Japanese text without the readings that some libraries put after a word, 吾輩《わがはい》, and without the ｜ that
-    shows where such a word begins: the word itself stays, as in web pages and EPUB books. 《》 also stands for quotation
-    marks, so nothing changes unless nearly all of these signs hold a reading. The lines at the start that explain the
-    signs stay as they are."""
+    """(text, places) of a Japanese text in which some libraries put the reading of a word after it, 吾輩《わがはい》,
+    and a ｜ before a word whose beginning is not clear. The text comes back with the words alone, and places says where
+    the readings belong: [(place of the word, its length, its reading)], counted in signs other than spaces. 《》 also
+    stands for quotation marks, so nothing changes unless nearly all of these signs hold a reading. The lines at the
+    start that explain the signs stay as they are."""
     if text.count("《") < 3:
-        return text
+        return text, []
     head = READING_KEY.search(text, 0, 5000)
     start = head.end() if head and "《》" in head.group() else 0
-    body, readings = READING.subn(lambda m: m.group(1) or "", text[start:])
+    parts, places, at = [text[:start]], [], start
+    size = letters(parts[0])
+    for m in READING.finditer(text, start):
+        before = text[at:m.start()]
+        word = m.group(1) or word_before(before)
+        parts += [before, m.group(1) or ""]
+        size += letters(before) + letters(m.group(1) or "")
+        length = letters(word)
+        if length:
+            places.append((size - length, length, m.group(2) or m.group(3)))
+        at = m.end()
+    readings = len(places)
     if readings < 3 or readings < 0.9 * text.count("《", start):
-        return text
-    return text[:start] + body
+        return text, []
+    return "".join(parts) + text[at:], places
+
+
+def letters(text):
+    """The number of signs in text other than spaces and the marks that some libraries put around headings."""
+    return len(SPACE_OR_MARK.sub("", text))
+
+
+def word_before(text):
+    """The word at the end of text that a reading after it belongs to: Chinese characters, with the notes that describe
+    those that a file cannot hold (※［＃...］), or Latin letters."""
+    text = text[-MAX_WORD:]
+    m = LATIN_WORD.search(text)
+    if m:
+        return m.group()
+    end = len(text)
+    while end:
+        if text[end - 1] == "］":
+            opening = text.rfind("［", 0, end)
+            if opening < 0:
+                break
+            end = opening - (text[opening - 1:opening] == "※")
+        elif KANJI.match(text[end - 1]):
+            end -= 1
+        else:
+            break
+    return text[end:]
+
+
+def put_readings(body, text, places):
+    """Give the words in the page body, made of text, their readings back (see without_readings) as <ruby> elements.
+    The page holds the signs of the text in the same order, but a title, a line that names the author or the notes can
+    be missing or stand at another place, so each word is found by what stands around it."""
+    whole = SPACE_OR_MARK.sub("", text)
+    pieces, ends, size = [], [], 0  # (element, "text" or "tail"), and where its text ends
+    for el in body.iter():
+        for side in ("text", "tail"):
+            value = getattr(el, side)
+            if value and el is not body:
+                pieces.append((el, side))
+                size += len(SPACE_OR_MARK.sub("", value))
+                ends.append(size)
+    page = "".join(SPACE_OR_MARK.sub("", getattr(el, side)) for el, side in pieces)
+    missing = 0
+    found, moved = {}, 0  # piece: [(start in it, length, reading)]; how far the page has moved against the text
+    for place, length, reading in places:
+        at = place + moved
+        word = whole[place:place + length]
+        before, after = whole[max(0, place - 12):place], whole[place + length:place + length + 12]
+        around = before + word + after
+        if at < 0 or page[max(0, at - len(before)):at + length + len(after)] != around:
+            near = page.find(around, max(0, at - 2000))
+            near = page.find(around) if near < 0 else near
+            if near >= 0:
+                at = near + len(before)
+            else:  # beside a place where the two differ
+                choices = [near + skip for near, skip in ((page.find(before + word, max(0, at - 2000)), len(before)),
+                                                          (page.find(word + after, max(0, at - 2000)), 0)) if near >= 0]
+                if not choices:
+                    missing += 1
+                    if missing > 1000:  # the page is not made of this text
+                        break
+                    continue
+                at = min(choices, key=lambda choice: abs(choice - at))
+        moved = at - place
+        n = bisect.bisect_right(ends, at)
+        if n < len(ends) and at + length <= ends[n]:
+            found.setdefault(n, []).append((at - (ends[n - 1] if n else 0), length, reading))
+    for n, words in found.items():
+        el, side = pieces[n]
+        value = getattr(el, side)
+        signs = [i for i, char in enumerate(value) if not SPACE_OR_MARK.match(char)]
+        new, last, at = [], None, 0
+        for start, length, reading in sorted(words):
+            first, end = signs[start], signs[start + length - 1] + 1
+            if first < at:
+                continue
+            ruby = lxml_html.Element("ruby")
+            ruby.text = value[first:end]
+            ruby.append(lxml_html.Element("rt"))
+            ruby[0].text = reading
+            if last is None:
+                setattr(el, side, value[at:first])
+            else:
+                last.tail = value[at:first]
+            new.append(ruby)
+            last, at = ruby, end
+        last.tail = value[at:]
+        if side == "text":
+            el[:0] = new
+        else:
+            parent = el.getparent()
+            place = parent.index(el) + 1
+            parent[place:place] = new
 
 
 def read_lines(text, budget=None):
@@ -675,7 +786,10 @@ def txt_book(src, version="", labels=None, data=None):
     text, codec, notes = decode_text(read_document(src, data), fb2_encoding.chosen(), marks=True)
     if not text.strip():
         raise DocumentError(f"{src} has no text to convert.")
-    book = TextBook(without_readings(text), Path(src).stem, src)
+    text, readings = without_readings(text)
+    book = TextBook(text, Path(src).stem, src)
     body = book.body()
+    if readings:
+        put_readings(body, text, readings)
     root, warnings = page_book(src, body, book.info, Pictures(), version, labels, "text file")
     return root, notes + warnings

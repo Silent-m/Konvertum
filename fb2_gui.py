@@ -25,10 +25,10 @@ import fb2_i18n
 import fb2_names
 from fb2_i18n import LANGUAGES, message, tr
 import fb2_dialogs as messagebox  # own windows: the system's boxes ignore the chosen language
-from fb2_dialogs import Tick, Words, group
+from fb2_dialogs import Tick, Words, group, keys_in_every_layout, let_copy
 from fb2_to_docx import (
-    ALL_LEVELS, DEFAULT_FONT_SIZE, ALL_FORMATS, FORMATS, IN_PROGRESS, LIBREOFFICE_URL, Cancelled, Options,
-    MONTHS, __version__, convert_file, release_date, batch_notes, books_for, convert_many, default_output, ending, find_books, find_soffice,
+    ALL_LEVELS, DEFAULT_FONT_SIZE, ALL_FORMATS, FILE_KINDS, FORMATS, IN_PROGRESS, LIBREOFFICE_URL, Cancelled, Options,
+    MONTHS, __version__, convert_file, release_date, batch_notes, books_for, convert_many, lost_and_other, default_output, ending, find_books, find_soffice,
     format_of, formats_for, holds_books, is_kobo, is_other, kind_of, name_from_pattern, output_format, plan_batch,
     remove_part, TooManyFiles, with_format)
 from fb2_update import PROJECT_URL, RELEASES_URL, UpdateError, is_newer, latest_version
@@ -136,10 +136,15 @@ SPACING_CHOICES = {  # line spacing of EPUB files made by this program itself
     "Double": "double",
     "Let the e-book reader decide": "reader",
 }
-KIND_NAMES = {  # the kinds of files that Folder… can look for; all but UNTICKED are ticked at the start
+KIND_NAMES = {  # the kinds of files that can be looked for; all but UNTICKED are ticked at the start
     "fb2": "FB2", "epub": "EPUB", "word": "Word", "odt": "ODT", "rtf": "RTF", "kindle": "Kindle",
     "html": "Web pages", "md": "Markdown", "txt": "Text", "cbz": "Comics (CBZ)",
     "pdf": "PDF",
+}
+INPUT_TYPES = {  # the same kinds in the window of "Files…", in the order of its list
+    "fb2": "FictionBook files", "word": "Word files", "odt": "ODT files", "epub": "EPUB books",
+    "kindle": "Kindle books", "html": "Web pages", "md": "Markdown files", "txt": "Text files", "rtf": "RTF files",
+    "cbz": "Comic books", "pdf": "PDF files",
 }
 UNTICKED = {"pdf"}  # a folder often holds PDF files that were made from its books
 ASK_FROM = 20  # files found in a folder: from this number on, the program asks before it converts them
@@ -294,6 +299,7 @@ class App:
         self.confirmed = None  # output path whose replacement the Save as dialog already confirmed
         self.result = None
         self.unread = []  # files and folders that could not be opened in the search
+        self.notes = []  # (file, notes) for each of many converted files that has some
         self.progress = None  # (done, total) while converting many books
         self.single = True  # one file is converted
         self.question = None  # what the conversion waits for: (text, list for the answer, event); see ask_password
@@ -386,7 +392,7 @@ class App:
         return int(text) if limit_typed(text) and text else self.last_limit
 
     def folder_kinds(self):
-        """The kinds of files that are looked for in a folder."""
+        """The kinds of files that are looked for in a folder, and shown first by "Files…"."""
         return tuple(kind for kind, var in self.kinds.items() if var.get())
 
     def kinds_changed(self, changed):
@@ -471,7 +477,9 @@ class App:
         box.insert("1.0", text)
         box.configure(state="disabled")
         box.pack(fill="both", expand=True)
+        let_copy(box)
         center(win, self.root)
+        box.focus_set()
 
     def show_about(self):
         win = tk.Toplevel(self.root)
@@ -488,14 +496,14 @@ class App:
         tabs.add(program, text=TITLE)
         tabs.add(maker, text="ISM")
 
-        ttk.Label(program, text=TITLE, font=("TkDefaultFont", 16, "bold")).pack(anchor="w")
+        Words(program, text=TITLE, font=("TkDefaultFont", 16, "bold")).pack(anchor="w")
         months = fb2_i18n.MONTHS_RU if fb2_i18n.language == "ru" else MONTHS
-        ttk.Label(program, text=tr("Version {version}, {date}", version=__version__,
-                                   date=release_date(months))).pack(anchor="w", pady=(2, 10))
-        ttk.Label(program, text=tr(DESCRIPTION), wraplength=px(380), justify="left").pack(anchor="w")
-        link = ttk.Label(program, text=PROJECT_URL, foreground="blue", cursor="hand2")
+        Words(program, text=tr("Version {version}, {date}", version=__version__,
+                               date=release_date(months))).pack(anchor="w", pady=(2, 10))
+        Words(program, text=tr(DESCRIPTION), wraplength=px(380)).pack(anchor="w")
+        link = Words(program, text=PROJECT_URL, foreground="blue", cursor="hand2")
         link.pack(anchor="w", pady=(10, 0))
-        link.bind("<Button-1>", lambda event: webbrowser.open(PROJECT_URL))
+        link.on_click(lambda: webbrowser.open(PROJECT_URL))
 
         for name in (logo_name(), "ism_logo.png"):
             try:
@@ -504,8 +512,8 @@ class App:
                 continue  # logo not generated yet
             ttk.Label(maker, image=win.logo).pack(pady=(10, 10))
             break
-        ttk.Label(maker, text="International Stupid Machines").pack()
-        ttk.Label(maker, text=tr("All the rights belong to their owners")).pack(pady=(8, 0))
+        Words(maker, text="International Stupid Machines").pack()
+        Words(maker, text=tr("All the rights belong to their owners")).pack(pady=(8, 0))
 
         ttk.Button(frame, text=tr("OK"), command=win.destroy).pack(pady=(12, 0))
         center(win, self.root)
@@ -635,7 +643,7 @@ class App:
 
         folder = group(advanced, tr("Folders and many files"), (10, 5))
         folder.grid(row=1, column=0, sticky="ew", pady=(10, 0))
-        Words(folder, text=tr("What to look for in a folder:")).grid(row=0, column=0, sticky="nw", pady=3)
+        Words(folder, text=tr("Files to look for:")).grid(row=0, column=0, sticky="nw", pady=3)
         ticks = ttk.Frame(folder)
         ticks.grid(row=0, column=1, sticky="w", padx=5, pady=3)
         for place, (kind, var) in enumerate(self.kinds.items()):
@@ -857,22 +865,23 @@ class App:
             self.status.set(tr(READY.get("kobo" if is_kobo(sources[0]) else kind_of(sources[0]), "Ready.")))
         self.update_mode()
 
+    def input_types(self):
+        """The kinds of files offered in the window of "Files…"; the first one is used when it opens. Once the
+        ticks in Settings are changed, that one holds the ticked kinds."""
+        def patterns(kinds):
+            return " ".join("*" + suffix for kind in kinds for suffix in FILE_KINDS[kind])
+        types = [(tr("All books and documents"), patterns(FILE_KINDS))]
+        types += [(tr(name), patterns([kind])) for kind, name in INPUT_TYPES.items()]
+        types.append((tr("All files"), "*.*"))
+        ticked = self.folder_kinds()
+        if set(FILE_KINDS) - set(ticked) not in (UNTICKED, set()):  # neither the usual ticks nor every kind
+            types.insert(0, (tr("Kinds ticked in Settings"), patterns(ticked)))
+        return types
+
     def pick_input(self):
         paths = filedialog.askopenfilenames(
             title=tr("Choose one or more books or documents"), parent=self.root, initialdir=self.start_dir(self.input_dir),
-            filetypes=[(tr("All books and documents"),
-                        "*.fb2 *.zip *.docx *.docm *.doc *.odt *.epub *.mobi *.prc *.azw *.azw3 *.html *.htm *.xhtml *.md "
-                        "*.markdown *.txt *.rtf *.cbz *.pdf"),
-                       (tr("FictionBook files"), "*.fb2 *.zip"),
-                       (tr("Word files"), "*.docx *.docm *.doc"),
-                       (tr("ODT files"), "*.odt"),
-                       (tr("EPUB books"), "*.epub"),
-                       (tr("Kindle books"), "*.mobi *.prc *.azw *.azw3"),
-                       (tr("Web pages"), "*.html *.htm *.xhtml"),
-                       (tr("Markdown files"), "*.md *.markdown"),
-                       (tr("Text files"), "*.txt"),
-                       (tr("RTF files"), "*.rtf"),
-                       (tr("Comic books"), "*.cbz"), (tr("PDF files"), "*.pdf"), (tr("All files"), "*.*")],
+            filetypes=self.input_types(),
         )
         if paths:
             self.set_sources([Path(p) for p in paths])
@@ -1099,8 +1108,9 @@ class App:
                 raise Cancelled
             self.progress = (i, total)
         outcome = ([], [], [])  # filled book by book, so it is known what was done before Cancel
+        self.notes = []
         try:
-            self.result = ("many", convert_many(plan, options, replace, progress, outcome), None)
+            self.result = ("many", convert_many(plan, options, replace, progress, outcome, self.notes), None)
         except Cancelled:
             self.result = ("cancelled", outcome, len(plan))
         except Exception as exc:
@@ -1132,7 +1142,10 @@ class App:
         if kind in ("ok", "many"):
             self.remember(value if kind == "ok" else (value[0][0][1] if value[0] else None))
         if kind == "ok":
-            self.status.set(tr("Saved {path} (see the notes)" if extra else "Saved {path}", path=value))
+            if lost_and_other(extra)[0]:
+                self.status.set(tr("Saved {path} (some text is missing)", path=value))
+            else:
+                self.status.set(tr("Saved {path} (see the notes)" if extra else "Saved {path}", path=value))
             if extra:
                 self.show_report(extra)
         elif kind == "found":
@@ -1214,15 +1227,20 @@ class App:
         if failed:
             lines.append(tr("1 file could not be converted:") if len(failed) == 1
                          else tr("{count} files could not be converted:", count=len(failed)))
-            lines += report_text([f"{src.name}: {message(problem)}" for src, problem in failed]).split("\n")[2:]
-        lines += [message(note) for note in batch_notes(done)]
+            lines += bullets([f"{src.name}: {message(problem)}" for src, problem in failed], MAX_REPORT_LINES)
+        lost, other = batch_report(self.notes)
+        lines = lost + lines + other + [message(note) for note in batch_notes(done)]
         if self.unread:
             lines += ["", unread_text(self.unread)]
-        (messagebox.showwarning if failed or self.unread else messagebox.showinfo)(TITLE, "\n".join(lines), parent=self.root)
+        (messagebox.showwarning if failed or lost or self.unread else messagebox.showinfo)(
+            TITLE, "\n".join(lines), parent=self.root)
 
 
 MAX_REPORT_LINES = 15
 MAX_UNREAD = 5
+MAX_LOST = 10  # places where text is missing that are named one by one
+MAX_NOTED = 5  # converted files whose other notes are named after many files
+MAX_NOTE = 200  # letters of a note about one of many files
 
 
 def unread_text(unread):
@@ -1234,13 +1252,49 @@ def unread_text(unread):
     return "\n".join(lines)
 
 
+def bullets(texts, limit, rest="…and {count} more."):
+    """The first texts as lines of a list; the line rest tells how many follow."""
+    lines = ["• " + text for text in texts[:limit]]
+    if len(texts) > limit:
+        lines.append("• " + tr(rest, count=len(texts) - limit))
+    return lines
+
+
 def report_text(report):
-    """The warnings as a short message for a dialog box."""
-    lines = [message(line) for line in report[:MAX_REPORT_LINES]]
-    if len(report) > MAX_REPORT_LINES:
-        lines.append(tr("…and {count} more.", count=len(report) - MAX_REPORT_LINES))
-    return tr("The file was converted, with these notes:") + "\n\n" + "\n".join(
-        "• " + line for line in lines)
+    """The warnings as a short message for a dialog box, those about lost text first."""
+    lost, other = lost_and_other(report)
+    if not lost:
+        return "\n".join([tr("The file was converted, with these notes:"), "",
+                          *bullets([message(note) for note in other], MAX_REPORT_LINES)])
+    lines = [tr("The file was converted, but some text is missing:"), "",
+             *bullets([message(note) for note in lost], MAX_LOST, "Text is also missing in {count} more places.")]
+    if other:
+        lines += ["", tr("Other notes:"), "", *bullets([message(note) for note in other], MAX_NOTED)]
+    return "\n".join(lines)
+
+
+def batch_report(notes):
+    """The notes about single files after many were converted, as lines for a dialog box: about lost text, about the
+    rest. Each file is named once, with its first note."""
+    def line(src, texts):
+        text = message(texts[0])
+        if len(text) > MAX_NOTE:
+            text = text[:MAX_NOTE].rsplit(" ", 1)[0] + " …"
+        return f"{src.name}: {text}" + (" " + tr("(+{count} more)", count=len(texts) - 1) if len(texts) > 1 else "")
+
+    parted = [(Path(src), *lost_and_other(report)) for src, report in notes]
+    lost = [(src, texts) for src, texts, _ in parted if texts]
+    other = [(src, texts) for src, missing, texts in parted if texts and not missing]
+    lost_lines = other_lines = []
+    if lost:
+        lost_lines = [tr("Some text is missing in 1 file:") if len(lost) == 1 else
+                      tr("Some text is missing in {count} files:", count=len(lost)),
+                      *bullets([line(*entry) for entry in lost], MAX_LOST, "Text is also missing in {count} more files.")]
+        lost_lines.append("")
+    if other:
+        other_lines = ["", tr("Notes about the converted files:"),
+                       *bullets([line(*entry) for entry in other], MAX_NOTED, "Files with notes that are not shown here: {count}.")]
+    return lost_lines, other_lines
 
 
 SCALE = 1.0  # screen points per pixel of the original design: 1.25 on a Windows screen set to 125%
@@ -1350,6 +1404,7 @@ def main():
         pass  # the usual tick boxes of the system stay
     if sys.platform not in ("win32", "darwin"):
         white_fields(root)
+    keys_in_every_layout(root)
     fb2_i18n.load_language()
     App(root)
     root.mainloop()

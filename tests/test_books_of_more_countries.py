@@ -234,7 +234,8 @@ def test_readings_in_a_japanese_text(tmp_path):
     src = tmp_path / "t.txt"
     src.write_text("吾輩《わがはい》は猫である。名前はまだ無い。\n　どこで生れたか頓《とん》と見当《けんとう》がつかぬ。一番｜獰悪《どうあく》な種族であった。\n", encoding="utf-8")
     text = "".join(m.fb2_source(src)[0].itertext())
-    assert "吾輩は猫である" in text and "頓と見当がつかぬ" in text and "一番獰悪な" in text
+    assert "吾輩（わがはい）は猫である" in text and "頓（とん）と見当（けんとう）がつかぬ" in text
+    assert "一番獰悪（どうあく）な" in text
 
 
 def test_marks_around_titles_stay(tmp_path):

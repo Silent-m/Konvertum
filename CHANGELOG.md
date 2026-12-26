@@ -4,6 +4,33 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses [Semantic Versioning](https://semver.org/).
 
+## [0.33.0] - 2026-12-26
+
+### New
+- The small reading marks over Japanese and Chinese words (furigana, pinyin) are kept: over the words in Word, ODT, PDF, EPUB, Kobo, Kindle and HTML files, and in brackets after the word in FB2, RTF, TXT and Markdown files.
+- Old Word files (.doc): pictures that stand beside the text are kept.
+- Word, ODT and RTF files: lists of figures and tables are kept, without page numbers. Their lines are links to the figures and tables when the file has such links.
+- If some text of a file could not be kept, the message after the conversion says so first, under "Some text is missing".
+- After converting many files at once, the final message also shows the notes about single files, such as pictures that were left out.
+- Settings: the choice "Files to look for" (Advanced tab) now also counts for the **Files…** button. If you change the ticks, its window opens showing only the ticked kinds; all other files can still be chosen there.
+- Help: the text of the Readme and About windows can be selected and copied.
+- With the choice "Remove before , . ; : ! ?", spaces inside quotation marks, as in "« word »" or "“ word ”", are removed. In French text they become non-breaking spaces instead, and so does the space before ; : ! ?, so that no line starts with such a sign.
+- With the choices that remove spaces before commas or before all signs, "word ,word" becomes "word, word".
+
+### Fixed
+- Long web pages, EPUB and Kindle books and Markdown files whose paragraph marks are never closed, as in some online libraries, are read to the end, each paragraph on its own.
+- Web pages, EPUB and Kindle books: text written in a table outside its cells, tables whose rows are not marked, and text after a reading mark that is not closed are kept.
+- Web pages: the text after a menu that is not closed is kept.
+- Web pages: when the marked article holds only a smaller part of the text, the whole page is kept. When several paragraphs around the article are left out, a note says so.
+- Damaged EPUB pages: the text after a line break that is not closed is kept.
+- EPUB books that lack some of their own pages: the converter now names these pages.
+- Files that hold only a title and pictures, such as a comic saved as PDF, keep their pictures.
+- Word, ODT and RTF files: a picture beside the text comes after its paragraph, not in the middle of a sentence, and does not cover the text in PDF files.
+- Old Word files (.doc): links to other places in the document work.
+- Old Word and RTF files: words with reading marks are kept.
+- Ctrl+C, Ctrl+V, Ctrl+X and Ctrl+A work in text fields when the keyboard is set to Russian.
+- Replacing hyphens with dashes: items of a list keep their hyphen in most cases, also when they are whole sentences.
+
 ## [0.32.0] - 2026-12-26
 
 ### New

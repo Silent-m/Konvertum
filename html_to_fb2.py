@@ -13,6 +13,7 @@ txt_to_fb2 and rtf_to_fb2 build their page in the same way and use page_book() f
 """
 import base64
 import binascii
+import copy
 import posixpath
 import re
 from collections import Counter
@@ -42,7 +43,8 @@ MAX_PICTURE_SIZE = 64 * 1024 * 1024  # one picture next to a web page or inside 
 MAX_PICTURES_TOTAL = 512 * 1024 * 1024
 NAME = re.compile(r"^[a-z][a-z0-9]*$")
 KEPT_ATTRIBUTES = {"id", "href", "src", "alt", "title", "class", "style", "colspan", "rowspan", "align", "role",
-                   "lang", "start", "type", "value", "data-konvertum-label"}
+                   "lang", "start", "type", "value", "data-konvertum-label",
+                   "data-konvertum-figure"}
 LOOK_ATTRIBUTES = {"width", "height", "color", "face", "size", "bgcolor",
                    fb2_math.FORMULA, "data-konvertum-mark", "data-konvertum-item"}  # for results that can show them
 # The tags of web pages. Some sites make up their own, such as <v> for a line of verse: see own_tags.
@@ -65,6 +67,11 @@ DROPPED = {"script", "style", "noscript", "template", "iframe", "frame", "frames
            "link", "meta", "title", "dialog", "source", "track"}
 MIN_TYPED = 200  # words from which on a page inside <pre> is read as a typed book
 FORM_TEXT = 200  # letters of a form that holds text to read, not only names of its fields
+PASSAGE = 60  # letters from which on a paragraph is running text, not an entry of a menu
+BESIDE = 0.5  # letters of running text beside the article of a web page, for each letter of it, that are left out
+FEW = 200  # letters of running text beside the article that are left out in any case
+TOLD = 800  # letters of running text left out of a web page from which on a note says so: more than a footer's
+PART_ONLY = "Only the main text of the page was converted; other text around it was left out."
 HEADINGS = ("h1", "h2", "h3", "h4", "h5", "h6")
 TOC_TITLES = {"contents", "table of contents", "содержание", "оглавление", "зміст", "змест", "inhalt",
               "inhaltsverzeichnis", "table des matières", "sommaire", "índice", "indice", "spis treści", "obsah",
@@ -270,6 +277,7 @@ class Pictures:
         self.comments = 0  # comments in the margin, which are left out
         self.extras = Extras()  # comments, headers and footers that the result can hold
         self.css = ""  # the style sheets inside a web page
+        self.notes = []  # other things to tell about the document
         self.other = 0
 
     def add(self, data, label=""):
@@ -342,7 +350,7 @@ class Pictures:
         return full if full.is_file() else None
 
     def warnings(self):
-        out = []
+        out = list(self.notes)
         if self.web:
             out.append(f"{self.web} picture(s) are on the internet, not on this computer, so they were left out.")
         if self.missing:
@@ -479,13 +487,158 @@ def decode_html(raw, chosen="", notes=None):
     return text
 
 
-# Without huge_tree the parser stops at 256 levels of nested tags and silently drops the rest of the page,
-# which careless pages (a <font> opened on every line and never closed) can reach; with it, at 2,048
-# levels, which is reported. The size of the page is limited before it is parsed (MAX_DOCUMENT_SIZE,
-# check_elements).
-MAX_DEPTH = 100  # levels of tags kept; deeper tags are taken away and their text kept
-TOO_DEEP = ("The page is nested more than 2,048 levels deep, which no reader of web pages can follow, so the "
-            "text after that point is missing.")
+# Pages may open a tag on every line and never close it, so that thousands stand one inside the other. The parser
+# builds at most 2,048 levels (256 without huge_tree) and drops the text after that. Such a page is built by LevelTree
+# instead, which leaves out tags beyond MAX_DEPTH and keeps all text. The size of the page is limited before it is
+# parsed (MAX_DOCUMENT_SIZE, check_elements).
+MAX_DEPTH = 100  # levels of tags kept
+MOST_LEVELS = 2048  # a deeper tree is not used: see deeper_than
+UNREAD = "A part of the page is too large to be read, so some of its text may be missing."
+BLOCKS = {"address", "article", "aside", "blockquote", "caption", "center", "dd", "details", "div", "dl", "dt", "fieldset",
+          "figcaption", "figure", "footer", "form", "h1", "h2", "h3", "h4", "h5", "h6", "header", "li", "main", "nav",
+          "ol", "p", "pre", "section", "summary", "table", "tbody", "td", "tfoot", "th", "thead", "tr", "ul"}
+INNER_BLOCKS = {"caption", "dd", "dt", "li", "tbody", "td", "tfoot", "th", "thead", "tr"}  # only inside a list or table
+HOLDERS = {"colgroup", "dl", "ol", "select", "table", "tbody", "tfoot", "thead", "tr", "ul"}  # hold no text themselves
+NOT_TEXT = re.compile("[\0-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff\ud800-\udfff]")
+PLAIN_NAME = re.compile(r"[A-Za-z_][\w.-]*$")
+
+
+class LevelTree:
+    """Builds a tree from start, end and data events, as the target of a parser, with at most limit levels (one more
+    for pictures and links). All text stays, in its order. A block (paragraph, division, table and so on) deeper than
+    that goes to a higher level, so that it stays a paragraph of its own; other tags, such as italics, are left out:
+    those further up still hold their text."""
+
+    def __init__(self, limit=MAX_DEPTH, root=None):
+        self.limit = limit
+        self.root = root  # an empty element to build in, instead of a new one
+        self.open = []  # [element that takes what is inside this tag, its level, its last child], for each open tag
+        self.base = self.closed = 0  # the tags from base to closed, both excluded, take nothing any more: a block
+        # that belongs to them went to base, and what follows it must come after it
+        self.place = None  # (element, its last child or None) where the texts in waiting go
+        self.waiting = []
+        self.left_out = 0
+
+    def top(self):
+        last = len(self.open) - 1
+        return self.open[self.base] if self.base < last < self.closed else self.open[last]
+
+    def write(self):
+        if self.waiting:
+            parent, last = self.place
+            if last is None:
+                parent.text = (parent.text or "") + "".join(self.waiting)
+            else:
+                last.tail = (last.tail or "") + "".join(self.waiting)
+            self.waiting = []
+
+    def add(self, holder, name, attributes, names, level):
+        """A new element in that of holder, an entry of self.open; the entry for it, on that level."""
+        self.write()
+        parent = holder[0]
+        try:
+            new = etree.SubElement(parent, name, attributes, names)
+        except ValueError:  # a name that XML does not allow
+            new = etree.SubElement(parent, name if PLAIN_NAME.match(name) else "span",
+                                   {k: NOT_TEXT.sub("", v) for k, v in attributes.items() if PLAIN_NAME.match(k)})
+        holder[2] = new
+        return [new, level, None]
+
+    def start(self, name, attributes, names=None):
+        if not self.open:
+            if self.root is None:
+                self.root = lxml_html.html_parser.makeelement(name)
+                self.root.attrib.update({k: NOT_TEXT.sub("", v) for k, v in attributes.items() if PLAIN_NAME.match(k)})
+            self.open.append([self.root, 0, None])
+            return
+        holder = self.top()
+        parent, level, _ = holder
+        short = name.rsplit("}", 1)[-1].lower()
+        if level < self.limit:
+            entry = self.add(holder, name, attributes, names, level + 1)
+        elif short in BLOCKS:
+            base = self.limit * 7 // 10  # up to here each open tag has its own level
+            while base > 0 and self.open[base][0].tag.rsplit("}", 1)[-1].lower() in HOLDERS:
+                base -= 1
+            if short in INNER_BLOCKS:
+                name = name[:-len(short)] + "div"
+            self.base, self.closed = base, len(self.open)
+            entry = self.add(self.open[base], name, attributes, names, self.open[base][1] + 1)
+        elif short in ("br", "hr", "img", "image") or short == "a" and parent.tag.rsplit("}", 1)[-1].lower() != "a":
+            entry = self.add(holder, name, attributes, names, level)
+        else:
+            self.left_out += 1
+            entry = holder  # what is inside goes to the tag around it
+        self.closed = min(self.closed, len(self.open))
+        self.open.append(entry)
+
+    def end(self, name=None):
+        if len(self.open) > 1:
+            self.open.pop()
+
+    def data(self, text):
+        if not self.open:
+            return
+        parent, _, last = self.top()
+        if self.place is None or self.place[0] is not parent or self.place[1] is not last:
+            self.write()
+            self.place = parent, last
+        self.waiting.append(NOT_TEXT.sub("", text))
+
+    def keep(self, node):
+        """Take in a comment or the like as it is."""
+        self.write()
+        node.tail = None
+        holder = self.top()
+        holder[0].append(node)
+        holder[2] = node
+
+    def close(self):
+        self.write()
+        return self.root
+
+
+# The next <dd> or <dt> ends the one before it, as in browsers. The parser would nest them, one inside the other,
+# in old pages that start every paragraph with <dd>.
+DD_PARTS = re.compile(r"<!--.*?(?:-->|$)|<(script|style|textarea|title)\b.*?(?:</\1\s*>|$)"
+                      r"|<(/?)(dd|dt|dl|ul|ol|li|table|tr|td|th|blockquote|center|section|article|i|b|em|strong)"
+                      r"(?=[\s/>])[^<>]*>", re.I | re.S)
+
+
+def end_descriptions(text):
+    """The HTML text with the </dd> and </dt> that were left out before the next <dd> or <dt>. Italic and bold that
+    are still open there go on in the next one."""
+    if not re.search(r"<d[dt][\s>]", text, re.I):
+        return text
+    parts, at = [], 0
+    stack = [("", [])]  # the open tags that hold others, each with the italic and bold opened in it
+    count = Counter()  # how many of each name are in stack
+    for found in DD_PARTS.finditer(text):
+        if not found.group(3):
+            continue
+        name, closing, looks = found.group(3).lower(), found.group(2), stack[-1][1]
+        if name in ("i", "b", "em", "strong"):
+            if closing and name in looks:
+                looks.remove(name)
+            elif not closing and name not in looks:
+                looks.append(name)
+        elif closing:
+            while count[name]:
+                last = stack.pop()[0]
+                count[last] -= 1
+                if last == name:
+                    break
+        else:
+            go_on = []
+            if name in ("dd", "dt") and stack[-1][0] in ("dd", "dt"):
+                last, go_on = stack.pop()
+                count[last] -= 1
+                parts += [text[at:found.start()], *(f"</{look}>" for look in reversed(go_on)), f"</{last}>",
+                          found.group(), *(f"<{look}>" for look in go_on)]
+                at = found.end()
+            stack.append((name, go_on))
+            count[name] += 1
+    return "".join(parts) + text[at:]
 
 
 def parse_html(text, notes=None, label="The page", counter=None):
@@ -493,15 +646,36 @@ def parse_html(text, notes=None, label="The page", counter=None):
     check_attributes."""
     text = re.sub(r"^\s*<\?xml[^>]*\?>", "", text)  # lxml refuses a declaration in a str
     check_attributes(text, label, counter)
+    text = end_descriptions(text)
     parser = lxml_html.HTMLParser(remove_comments=True, remove_pis=True, huge_tree=True)
     try:
         root = lxml_html.document_fromstring(text or "<p></p>", parser=parser)
     except (etree.ParserError, ValueError):
         root = lxml_html.document_fromstring("<p></p>")
-    if notes is not None and any(e.type_name == "ERR_RESOURCE_LIMIT" or "depth" in e.message.lower() for e in parser.error_log):
-        notes.append(TOO_DEEP)
+    if cut_short(parser) or deeper_than(root, MOST_LEVELS):
+        parser = etree.HTMLParser(target=LevelTree(), huge_tree=True)
+        root = etree.fromstring(text, parser)
+        if notes is not None and cut_short(parser):
+            notes.append(UNREAD)
     flatten_deep(root)
+    free_table_text(root)
     return root
+
+
+def cut_short(parser):
+    """True if the parser stopped at one of its limits, so that text is missing."""
+    return any(e.type_name == "ERR_RESOURCE_LIMIT" or "depth" in e.message.lower() for e in parser.error_log)
+
+
+def deeper_than(root, limit):
+    """True if the tree has more than limit levels below its root. Looks no further than that: some versions of the
+    parser build a tree of any depth, and going through one of 300,000 levels element by element takes hours."""
+    level = 0
+    for event, _ in etree.iterwalk(root, events=("start", "end")):
+        level += 1 if event == "start" else -1
+        if level - 1 > limit:
+            return True
+    return False
 
 
 def shorten_looks(root):
@@ -514,52 +688,126 @@ def shorten_looks(root):
 
 
 def flatten_deep(root, limit=MAX_DEPTH):
-    """Take away the tags nested more than limit levels deep, keeping their text and pictures in place:
-    the reading and writing of a book go down level by level, and books are never that deep on purpose.
-    Returns the number of tags taken away."""
+    """Build the tree again with at most limit levels if it has more (see LevelTree): the reading and writing of a book
+    go down level by level, and books are never that deep on purpose. Returns the number of tags left out."""
     shorten_looks(root)
-    deep = {}  # depth -> {parent: None}, the parents of the tags to take away at that depth, in order
-    count = 0
-    stack = [(root, 0)]
-    while stack:  # without recursion: the page may be nested thousands of levels deep
-        el, depth = stack.pop()
-        for child in el:
-            if not isinstance(child.tag, str):
-                continue
-            if depth + 1 > limit:
-                deep.setdefault(depth + 1, {})[el] = None
-                count += 1
-            stack.append((child, depth + 1))
-    for depth in sorted(deep, reverse=True):  # the deepest first: each one's content moves up to its parent
-        for parent in deep[depth]:
-            unwrap_children(parent)
-    return count
-
-
-def unwrap_children(parent):
-    """Replace each tag child of parent by its text, children and tail, in one pass over the children,
-    so that a parent with very many such children takes no longer than reading them."""
-    text = parent.text or ""
-    kept = []  # [child, its tail]
-    taken = list(parent)  # held until the end, so that what they hold is not let go
-    for child in taken:
+    if not deeper_than(root, limit):
+        return 0
+    tree = LevelTree(limit, root)
+    children, text = list(root), root.text
+    del root[:]
+    root.text = None
+    tree.start(root.tag, {})
+    if text:
+        tree.data(text)
+    for child in children:
+        tail = child.tail  # iterwalk does not give it for the element it starts with
         if isinstance(child.tag, str):
-            if kept:
-                kept[-1][1] += child.text or ""
-            else:
-                text += child.text or ""
-            kept.extend([grandchild, grandchild.tail or ""] for grandchild in child)
-            if kept:
-                kept[-1][1] += child.tail or ""
-            else:
-                text += child.tail or ""
+            for event, el in etree.iterwalk(child, events=("start", "end", "comment", "pi")):
+                if event == "start":
+                    tree.start(el.tag, dict(el.attrib), el.nsmap)
+                    if el.text:
+                        tree.data(el.text)
+                    continue
+                if event == "end":
+                    tree.end()
+                else:
+                    tree.keep(copy.copy(el))
+                if el is not child and el.tail:
+                    tree.data(el.tail)
         else:
-            kept.append([child, child.tail or ""])
-    del parent[:]
-    parent.text = text or None
-    for child, tail in kept:
-        parent.append(child)
-        child.tail = tail or None
+            tree.keep(child)
+        if tail:
+            tree.data(tail)
+    tree.close()
+    return tree.left_out
+
+
+def unwrap(el):
+    """Take away the tag el; its text, children and tail stay in its place."""
+    parent, tail = el.getparent(), el.tail or ""
+    el.tail = None
+
+    def add(text, last):
+        if last is not None:
+            last.tail = (last.tail or "") + text
+        else:
+            parent.text = (parent.text or "") + text
+    add(el.text or "", el.getprevious())
+    for child in list(el):
+        end, child.tail = child.tail, None
+        el.addprevious(child)
+        child.tail = end
+    add(tail, el.getprevious())
+    parent.remove(el)
+
+
+TABLE_PARTS = {"table": {"caption", "colgroup", "col", "thead", "tbody", "tfoot", "tr", "td", "th"},
+               "tr": {"td", "th"}, **dict.fromkeys(("thead", "tbody", "tfoot"), {"tr", "td", "th"})}
+
+
+def free_table_text(root):
+    """Text that stands in a table but in none of its cells goes before the table, and cells without a row get one, as
+    browsers show them."""
+    def name(el):
+        return el.tag.rsplit("}", 1)[-1].lower() if isinstance(el.tag, str) else ""
+
+    def has_content(el):
+        return any(text.strip() for text in el.itertext()) or any(name(e) == "img" for e in el.iter())
+
+    cells = ("tr", "td", "th")
+    for el in list(root.iter()):  # a <form> or <font> around rows: the rows stay, the tag goes
+        parent = el.getparent()
+        if parent is not None and name(parent) in TABLE_PARTS and name(el) not in ("", "table", *TABLE_PARTS, *cells) \
+                and any(name(e) in cells for e in el.iter()):
+            unwrap(el)
+    for table in [el for el in root.iter() if name(el) == "table"]:
+        if table.getparent() is None or not has_content(table):
+            continue
+        aside = None  # the element before the table that takes the text
+
+        def move(text=None, el=None):
+            nonlocal aside
+            if el is not None and name(el) == "table":  # one inside the other without a cell
+                el.tail = None
+                table.addprevious(el)
+                aside = None
+                return
+            if aside is None:
+                aside = table.makeelement(table.tag[:-len("table")] + "div")
+                table.addprevious(aside)
+            if el is not None:
+                el.tail = None
+                aside.append(el)
+            elif len(aside):
+                aside[-1].tail = (aside[-1].tail or "") + text
+            else:
+                aside.text = (aside.text or "") + text
+
+        def look(part):
+            if part.text and part.text.strip():
+                move(part.text)
+                part.text = None
+            row = None  # for cells without one
+            for child in list(part):
+                tail, short = child.tail, name(child)
+                if short in ("td", "th") and name(part) != "tr":
+                    if row is None:
+                        row = part.makeelement(part.tag[:-len(name(part))] + "tr")
+                        child.addprevious(row)
+                    child.tail = None
+                    row.append(child)
+                elif short:
+                    row = None
+                if short in TABLE_PARTS and short != "table":
+                    look(child)
+                elif short == "table" or short and short not in TABLE_PARTS[name(part)] | {"script", "style"} and has_content(child):
+                    move(el=child)
+                elif tail and tail.strip():
+                    child.tail = None
+                if tail and tail.strip():
+                    move(tail)
+        look(table)
 
 
 def meta(root, *names):
@@ -594,17 +842,80 @@ def remove(el):
     parent.remove(el)
 
 
+def running_text(root, without=None, everywhere=False):
+    """How many letters of running text root holds: passages of some length that are not mostly links, as opposed
+    to the short lines and links of menus. The element without is not counted, nor, unless everywhere is set, is
+    what stands in a header, footer or side column inside root."""
+    total = 0
+    passages = [[0, 0]]  # for each open block: its letters, and those of them in links
+    links = skipped = 0
+
+    def add(text):
+        if text and not skipped:
+            letters = len("".join(text.split()))
+            passages[-1][0] += letters
+            if links:
+                passages[-1][1] += letters
+
+    def close():
+        letters, linked = passages.pop()
+        return letters if letters >= PASSAGE and linked < 0.4 * letters else 0
+
+    for event, el in etree.iterwalk(root, events=("start", "end", "comment", "pi")):
+        name = tag(el) if isinstance(el.tag, str) else ""
+        aside = el is not root and (el is without or not everywhere and name in ("header", "footer", "aside"))
+        if event == "start":
+            skipped += aside
+            links += name == "a"
+            if name in BLOCKS:
+                passages.append([0, 0])
+            add(el.text)
+            continue
+        if event == "end":
+            if name in BLOCKS:
+                total += close()
+            links -= name == "a"
+            skipped -= aside
+        if el is not root:
+            add(el.tail)
+    return total + close()
+
+
+def is_most(inside, beside):
+    """True if a part of a page with inside letters is most of it, with beside letters of running text around it."""
+    return beside <= max(FEW, BESIDE * inside)
+
+
 def main_part(body):
     """The article of a web page, when the page marks it as such and it holds most of the text."""
     total = len(text_of(body)) or 1
-    for name in ("article", "main"):
-        found = [el for el in body.iter(name) if not any(tag(a) == name for a in el.iterancestors())]
-        if len(found) == 1 and len(text_of(found[0])) >= 0.3 * total:
+    candidates = [[el for el in body.iter(name) if not any(tag(a) == name for a in el.iterancestors())]
+                  for name in ("article", "main")]
+    candidates.append([el for el in body.iter() if isinstance(el.tag, str) and el.get("role") == "main"])
+    for found in candidates:
+        inside = len(text_of(found[0])) if len(found) == 1 else 0
+        if inside >= 0.3 * total and inside and is_most(inside, running_text(body, found[0])):
             return found[0]
-    role = [el for el in body.iter() if isinstance(el.tag, str) and el.get("role") == "main"]
-    if len(role) == 1 and len(text_of(role[0])) >= 0.3 * total:
-        return role[0]
     return None
+
+
+def leave_out_menus(body):
+    """Take the menus out of a web page. One that holds much of the page's text is no menu, or was never closed.
+    Returns how many letters of running text went with them."""
+    menus = [el for el in body.iter("nav") if not any(tag(a) == "nav" for a in el.iterancestors())]
+    if not menus:
+        return 0
+    lost = 0
+    letters = len(text_of(body))
+    for el in menus:
+        inside, running = len(text_of(el)), running_text(el)
+        if inside > 0.8 * letters or not is_most(letters - inside, running):
+            for part in [el, *el.iter("nav")]:
+                part.tag = "div"
+        else:
+            lost += running
+            remove(el)
+    return lost
 
 
 def is_toc_list(el):
@@ -712,9 +1023,12 @@ def tidy(body, info, pictures, stem=""):
             remove(el)
         elif tag(el) in ("menu", "dir"):
             el.tag = "ul"
-    for el in list(body.iter("nav")):
-        remove(el)
+    lost = leave_out_menus(body)
     part = main_part(body)
+    if part is not None:
+        lost += running_text(body, part, everywhere=True)
+    if lost >= TOLD:
+        pictures.notes.append(PART_ONLY)
     if part is not None:
         for el in list(body):
             if el is not part:

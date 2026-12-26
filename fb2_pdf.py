@@ -87,6 +87,7 @@ HEADING_LOOK = {0: (26, "#17365D", False, False, 0), 1: (14, "#365F91", True, Fa
                 2: (13, "#4F81BD", True, False, 10), 3: (11, "#4F81BD", True, False, 10)}
 DEEP_HEADING = (11, "#4F81BD", True, True, 10)
 LINK_COLOR = "#0563C1"
+RUBY = '<onDraw name="ruby"'  # stands before a word with a reading mark, between the two, and after the reading
 FORMULA = '<onDraw name="formula"'  # the place of a formula in the markup of a paragraph
 MAX_NOTE_SHARE = 0.4  # a footnote taller than this part of the page goes to the notes at the end
 SEPARATOR = 10  # points above the footnotes, with a short line
@@ -323,7 +324,7 @@ class BookCanvas(Canvas):
         return self.current_text
 
     def drawImage(self, image, x, y, *args, **kw):
-        if isinstance(image, Blank):
+        if isinstance(image, (Blank, Mark)):
             return image.draw(self.current_text, x)
         if not isinstance(image, Piece):
             return self.draw_picture(image, x, y, *args, **kw)
@@ -382,6 +383,7 @@ class FormulaParagraph(TextParagraph):
     (kind, frag, text or Piece), where kind is "text", "space", "formula", "mark" (such as an anchor) or "break"."""
 
     formulas = ()  # the formulas of the book, set by the writer
+    spaces = BLANK
     number = ""  # the number of the equation, for the right margin
     lone = False  # it is a formula on a line of its own
 
@@ -408,7 +410,7 @@ class FormulaParagraph(TextParagraph):
             elif defn is not None:
                 found.append(("picture" if getattr(defn, "width", 0) else "mark", frag, ""))
             else:
-                for n, text in enumerate(BLANK.split(frag.text)):
+                for n, text in enumerate(self.spaces.split(frag.text)):
                     if n % 2:
                         if found and found[-1][0] not in ("space", "break"):
                             found.append(("space", frag, " "))
@@ -552,6 +554,168 @@ class FormulaParagraph(TextParagraph):
         def part(lines, start, stop):
             return self.ended[self.starts[start]:self.starts[stop]]
         return part
+
+
+# ---------- reading marks over Japanese and Chinese words ----------
+NO_START = set("、。，．・：；？！゛゜ヽヾゝゞ々ー’”）〕］｝〉》」』】°′″℃¢％‰‐–—…‥ぁぃぅぇぉっゃゅょゎゕゖァィゥェォッャュョヮヵヶ〜～｠»,.:;?!)]}%")
+TEXT_UNIT = re.compile(IDEOGRAPH.pattern + "|[^" + IDEOGRAPH.pattern[1:] + "+")  # one such sign, or a run of others
+NO_END = set("‘“（〔［｛〈《「『【｟«([{")
+
+
+class Word:
+    """A word with a reading mark: both as lists of (frag, text), their widths, and the width that they take together."""
+
+    def __init__(self, parts, mark, measure):
+        self.parts, self.mark = parts, mark
+        self.size = sum(measure(text, frag) for frag, text in parts)
+        self.mark_size = sum(measure(text, frag) for frag, text in mark) * 0.5
+        self.width = max(self.size, self.mark_size)
+
+    def divided(self, room, measure):
+        """The word, or its parts if it is too long to stay on one line, each with its share of the mark."""
+        signs = [(frag, char) for frag, text in self.parts for char in text]
+        count = min(len(signs), int(self.width / (room * 0.25)) + 1) if self.width > room * 0.4 else 1
+        if count == 1:
+            return [self]
+        marks = [(frag, char) for frag, text in self.mark for char in text]
+        cuts = [[len(part) * n // count for part in (signs, marks)] for n in range(count + 1)]
+        for cut in cuts[1:-1]:  # words of a mark in Latin letters stay whole
+            spaces = [n + 1 for n, (_, char) in enumerate(marks) if char == " "]
+            cut[1] = min(spaces, key=lambda n: abs(n - cut[1])) if spaces else cut[1]
+        return [Word(signs[a:b], marks[c:d], measure) for (a, c), (b, d) in zip(cuts, cuts[1:])]
+
+
+class RubyParagraph(FormulaParagraph):
+    """A paragraph with reading marks over some words, which stay with their words when the lines are broken. The marks
+    are drawn after the text of the paragraph, so that a search finds words with marks over each of their letters."""
+
+    spaces = re.compile(BLANK.pattern.replace("\u3000", ""))  # the wide space of Asian text keeps its width
+    waiting = None  # the marks to draw: (x, y, text, frag)
+
+    def parts(self):
+        if any(isinstance(frag, tuple) for frag in self.frags):
+            return self.frags
+        whole, inside = self.frags, None
+        self.frags, words = [], {}
+        for frag in whole:
+            defn = getattr(frag, "cbDefn", None)
+            if getattr(defn, "name", None) == "ruby":
+                if defn.label == "word":
+                    word, mark = [], []
+                elif defn.label == "end" and word:
+                    self.frags.append(frag)
+                    words[id(frag)] = Word(word, mark, self.measure)
+                inside = {"word": word, "reading": mark}.get(defn.label)
+            elif inside is None:
+                self.frags.append(frag)
+            elif frag.text:
+                inside.append((frag, frag.text))
+        found = [("word", part[1], words[id(part[1])]) if id(part[1]) in words else part for part in super().parts()]
+        self.frags = whole
+        return found
+
+    def units(self, room):
+        """The parts in pieces between which a line may be broken: (part, width, first sign, last sign)."""
+        for part in self.frags:
+            kind, frag, content = part
+            if kind == "text":
+                for text in TEXT_UNIT.findall(content):
+                    width = self.measure(text, frag)
+                    for piece in text if width > room else (text,):
+                        yield ("text", frag, piece), self.measure(piece, frag), piece[0], piece[-1]
+            elif kind == "word":
+                for word in content.divided(room, self.measure):
+                    text = "".join(text for _, text in word.parts)
+                    yield ("word", frag, word), word.width, text[:1], text[-1:]
+            elif kind == "formula":
+                width = content.box.w * content.size
+                content.scale = min(1, room / max(width, 1e-6))
+                sign = "" if content.first else " " if content.whole > room * 0.4 else "x"  # " ": may start a line
+                yield part, width * content.scale + (0 if content.first else content.lead), sign, "x"
+            else:
+                yield part, getattr(frag.cbDefn, "width", 0) if kind == "picture" else 0, "", ""
+
+    def words(self, room):
+        words, current, size, space, last = [], [], 0.0, None, ""
+
+        def finish():
+            nonlocal current, size, space, last
+            if current:
+                words.append((space, current, size))
+                current, size, space = [], 0.0, None
+            last = ""
+        for part, width, first, end in self.units(room):
+            if part[0] == "space":
+                finish()
+                space = part
+                continue
+            if part[0] == "break":
+                finish()
+                words.append((None, [part], 0))
+                space = None
+                continue
+            if first == " " or first and last and (is_ideograph(first) or is_ideograph(last)) and \
+                    first not in NO_START and last not in NO_END or current and width and size + width > room:
+                finish()
+            current.append(part)
+            size += width
+            last = end or last
+        finish()
+        return words
+
+    def line(self, parts, room, used, forced):
+        shown = []
+        for part in parts:
+            if part[0] != "word":
+                shown.append(part)
+                continue
+            word = part[2]
+            frag, _ = word.parts[0]
+            edge = (word.width - word.size) / 2
+            shown.append(("picture", self.over(word, frag), ""))
+            if edge:
+                shown.append(("picture", blank(frag, edge), ""))
+            shown += [("text", frag, text) for frag, text in word.parts]
+            if edge:
+                shown.append(("picture", blank(frag, edge), ""))
+        return super().line(shown, room, used, forced)
+
+    def over(self, word, frag):
+        """An empty place before the word that draws its mark."""
+        new = blank(frag, 0)
+        size = max(frag.fontSize for frag, _ in word.parts)
+        new.cbDefn.image = Mark(self, word, size)
+        new.cbDefn.height = size * 1.4 + getattr(frag, "rise", 0)
+        return new
+
+    def draw(self):
+        self.waiting = []
+        super().draw()
+        for x, y, word, size in self.waiting:
+            signs = sum(len(text) for _, text in word.mark)
+            if not signs:  # a part of a long word with a short mark
+                continue
+            asian = all(is_ideograph(char) for _, text in word.mark for char in text if char != " ")
+            space = (word.width - word.mark_size) / signs if asian else 0  # between the signs, half of it at the ends
+            x += space / 2 if asian else (word.width - word.mark_size) / 2
+            for frag, text in word.mark:
+                self.canv.setFillColor(frag.textColor)
+                self.canv.setFont(frag.fontName, frag.fontSize / 2)
+                self.canv.drawString(x, y + size * (0.93 if asian else 0.98), text, charSpace=space)
+                x += self.measure(text, frag) / 2 + space * len(text)
+        self.waiting = None
+
+
+class Mark:
+    """The place where a word with a reading mark starts; it tells its paragraph where to draw the mark."""
+
+    def __init__(self, paragraph, word, size):
+        self.paragraph, self.word, self.size = paragraph, word, size
+
+    def draw(self, text, x):
+        y = text.XtraState.cur_y + getattr(self.word.parts[0][0], "rise", 0)
+        self.paragraph.waiting.append((x, y, self.word, self.size))
+        return 0, 0
 
 
 # ---------- text from right to left ----------
@@ -992,6 +1156,7 @@ class PdfWriter:
         self.in_link = 0
         self.room = None  # the width of the table cell being written
         self.rtl_book = self.has_rtl = False  # written from right to left; has some text that is
+        self.readings = self.length = 0  # letters of the reading marks in the book, and of its text
         self.rtl_styles = {}  # a style -> the same one for paragraphs that start at the right
 
     # ---------- helpers ----------
@@ -1177,9 +1342,13 @@ class PdfWriter:
         if '<font size="' in markup:  # lines as high as their largest letters
             style = self.look_styles.setdefault((id(style), "size"), ParagraphStyle(style.name, parent=style,
                                                                                     autoLeading="max"))
-        if FORMULA in markup:
+        if FORMULA in markup or RUBY in markup:
             style = self.look_styles.setdefault((id(style), "formula"), ParagraphStyle(
                 style.name, parent=style, autoLeading="max", allowOrphans=1))
+        if RUBY in markup:
+            made = RubyParagraph(self.with_fonts(markup, style.fontName), style)
+            made.formulas = self.shown
+            return made
         if self.has_rtl:
             text = html.unescape(TAG.sub("", BULLET.sub("", markup)))
             rtl = fb2_bidi.is_rtl(text, self.rtl_book)
@@ -1197,16 +1366,18 @@ class PdfWriter:
 
     def styles(self):
         s, k = self.size, self.size / 11
-        base = dict(fontName="FbBody", fontSize=s, leading=s * 1.38)
+        # A book full of reading marks gets room for them between all lines; elsewhere only their own lines are higher.
+        high = self.readings * 50 > self.length
+        base = dict(fontName="FbBody", fontSize=s, leading=s * (1.75 if high else 1.38))
         self.st = {
             "p": ParagraphStyle("p", alignment=TA_JUSTIFY, spaceAfter=s * 10 / 11, **base),
             "v": ParagraphStyle("v", alignment=TA_LEFT, spaceAfter=0, **base),
             "center": ParagraphStyle("center", alignment=TA_CENTER, spaceAfter=s * 10 / 11, **base),
             "right": ParagraphStyle("right", alignment=TA_RIGHT, spaceAfter=s * 10 / 11, **base),
             "left": ParagraphStyle("left", alignment=TA_LEFT, spaceAfter=s * 10 / 11, **base),
-            "cell": ParagraphStyle("cell", alignment=TA_LEFT, fontName="FbBody", fontSize=s, leading=s * 1.2),
+            "cell": ParagraphStyle("cell", alignment=TA_LEFT, fontName="FbBody", fontSize=s, leading=s * (1.7 if high else 1.2)),
             "note": ParagraphStyle("note", alignment=TA_JUSTIFY, fontName="FbBody", fontSize=s * 10 / 11,
-                                   leading=s * 10 / 11 * 1.2, spaceAfter=0),
+                                   leading=s * 10 / 11 * (1.7 if high else 1.2), spaceAfter=0),
             "toc_head": ParagraphStyle("toc_head", fontName="FbHead-B", fontSize=14 * k, leading=14 * k * 1.25,
                                        textColor=colors.HexColor("#365F91"), spaceBefore=24 * k, spaceAfter=6 * k),
         }
@@ -1330,6 +1501,16 @@ class PdfWriter:
                 text = f'<font {name}="{value}">{text}</font>'
         return f"<u>{text}</u>" if "text-decoration" in look else text
 
+    def ruby(self, el):
+        """A word with a reading mark, which RubyParagraph puts over it."""
+        word, reading = "".join(el.itertext()), el.get("reading") or ""
+        if self.has_rtl or not extras.is_plain_word(el):
+            return self.inline(el) + self.text(reading.join(extras.brackets(word)))
+        around, self.text_size = self.text_size, self.text_size / 2
+        mark = self.text(reading)
+        self.text_size = around
+        return f'{RUBY} label="word"/>{self.inline(el)}{RUBY} label="reading"/>{mark}{RUBY} label="end"/>'
+
     def formula(self, el):
         """The formula el: a mark that FormulaParagraph takes the drawing for, or its text in one line."""
         source = el.get("mathml") or ""
@@ -1388,6 +1569,8 @@ class PdfWriter:
                 out.append(start + self.inline(child) + end)
             elif child.tag == extras.LOOK:
                 out.append(self.look(child))
+            elif child.tag == extras.RUBY:
+                out.append(self.ruby(child))
             elif child.tag == extras.MATH:
                 out.append(self.formula(child))
             else:
@@ -1871,6 +2054,10 @@ class PdfWriter:
             if el is not None:
                 for text in el.itertext():
                     letters.update(text)
+                    self.length += len(text)
+                for word in el.iter(extras.RUBY):
+                    letters.update(word.get("reading") or "")
+                    self.readings += len(word.get("reading") or "")
         titles = TOC_LABELS.get(self.short_lang, ""), NOTE_HEADINGS.get(self.short_lang, "")  # added by the program
         # The main fonts are chosen by the ordinary letters: a few Chinese characters or signs such as
         # \u211d come from other fonts and do not change the look of the whole book.
@@ -1957,6 +2144,7 @@ def split_markup(markup):
     """Paragraph markup cut into parts of about CHUNK characters, at spaces where possible; tags open
     at a cut are closed before it and opened again after it."""
     parts, current, size, stack = [], [], 0, []
+    in_word = False  # between a word with a reading mark and the end of its reading
     for token in TAG.split(markup):
         if not token:
             continue
@@ -1964,6 +2152,8 @@ def split_markup(markup):
             current.append(token)
             size += len(token)
             name = re.match(r"</?\s*(\w+)", token)
+            if token.startswith(RUBY):
+                in_word = 'label="end"' not in token
             if token.endswith("/>") or not name:
                 continue
             if token.startswith("</"):
@@ -1983,7 +2173,7 @@ def split_markup(markup):
                 cut = min(len(token), CHUNK)  # a single huge word
             if cut <= 0:
                 break
-            if "a" in [n for n, _ in stack]:
+            if in_word or "a" in [n for n, _ in stack]:
                 break  # never cut inside a link
             current.append(token[:cut])
             parts.append("".join(current) + "".join(f"</{n}>" for n, _ in reversed(stack)))

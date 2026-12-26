@@ -159,6 +159,28 @@ def drawing_parts(el):
     return own, boxes
 
 
+def leave_out_page_number(p, numbers):
+    """Take the page number at the end of p, a line of a list of figures, out of it. numbers: the texts that a field
+    for a page number shows; some programs put the whole line into that field."""
+    parts = [el for el in p.iter(w("t"), w("tab")) if el.getparent().tag == w("r")]
+    if not extras.PAGE_NUMBER.fullmatch("".join(el.text or "" for el in numbers)):
+        numbers = []
+    tab = next((n for n in range(len(parts) - 1, -1, -1) if parts[n].tag == w("tab")), None)
+    if tab is not None:
+        after = parts[tab + 1:]
+        if after == numbers or extras.PAGE_NUMBER.fullmatch("".join(el.text or "" for el in after)):
+            numbers = parts[tab:]
+    for el in numbers:
+        el.getparent().remove(el)
+
+
+def in_the_line(drawing):
+    """False for a drawing that stands beside the text or behind it."""
+    if local(drawing.tag) == "drawing":
+        return not any(local(c.tag) == "anchor" for c in drawing)
+    return not any("position:absolute" in (c.get("style") or "").replace(" ", "").lower() for c in drawing)
+
+
 def word_text(body):
     """The text of a shape in a drawing canvas (<a:txBody>) as paragraphs of Word."""
     box = etree.Element(w("txbxContent"))
@@ -463,6 +485,7 @@ class Book:
         self.word_notes = {"footnote": self.note_parts(RT_FOOTNOTES, "footnote"),
                            "endnote": self.note_parts(RT_ENDNOTES, "endnote")}
         self.pending = []  # paragraphs of text boxes, placed after the paragraph that holds them
+        self.beside = []  # pictures beside the text, placed there, too
         self.built_formulas = 0  # formulas with fractions, roots and the like, written in one line
         self.extras = extras.Extras()  # comments, headers and footers
         self.comment_numbers = {}  # Word's number of a comment -> its number in the book
@@ -473,6 +496,8 @@ class Book:
         self.lists_begun = set()
         self.in_toc = False  # inside Word's table of contents field
         body = self.doc.element.body
+        self.figure_lines = set()  # the paragraphs of lists of figures and the like
+        figures = self.figure_lists(body)
         self.has_contents = any(re.match(r"\s*TOC\b", "".join(el.itertext())) for el in body.iter(w("instrText"))) or \
             any(re.match(r"\s*TOC\b", el.get(w("instr")) or "") for el in body.iter(w("fldSimple")))
         self.struck = False  # inside deleted text, which is kept only if the user chose so
@@ -484,8 +509,79 @@ class Book:
             m = re.match(r'\s*HYPERLINK\s+\\l\s+"([^"]+)"', instr.text or "")
             if m:
                 self.targets.add(m.group(1))
-        self.targets = {t for t in self.targets if not t.startswith("_Toc")}
+        self.targets = {t for t in self.targets if not t.startswith("_Toc")} | figures
         self.ids = {}  # bookmark name -> FB2 id
+        self.same_place = {}  # FB2 id -> that of the first bookmark in the same paragraph, the only one in the book
+
+    def figure_lists(self, body):
+        """Make ordinary paragraphs of the lists of figures, tables and the like in the document; the names of the
+        bookmarks that they lead to. Their lines become links without page numbers: the new book has pages of its own."""
+        names, fields, lines = set(), [], {}  # lines: paragraph -> [the names that it leads to, its page numbers]
+        if not any("TOC" in (el.text or "").upper() for el in body.iter(w("instrText"))) and not any(
+                name.startswith("table of figures") for name in self.styles.values()):
+            return names
+        p = None
+        inside = contents = numbers = 0  # the open fields that list figures, are of the kind TOC, or show a page number
+        for el in list(body.iter(w("p"), w("hyperlink"), w("fldChar"), w("instrText"), w("t"))):
+            fb2_cancel.check()
+            tag = local(el.tag)
+            if tag == "p":
+                p = el
+                if inside or self.style_name(p)[1].startswith("table of figures") and not contents:
+                    lines[p] = [[], []]
+            elif tag == "fldChar":
+                kind = el.get(w("fldCharType"))
+                if kind == "begin" and len(fields) < MAX_FIELDS:
+                    fields.append({"instr": "", "figures": False, "marks": [el], "result": False, "kind": ""})
+                    continue
+                if not fields:
+                    continue
+                field = fields[-1]
+                field["marks"].append(el)
+                if kind == "separate" and not field["result"]:
+                    field["result"] = True
+                    found = re.match(r"\s*(TOC|PAGEREF)\b", field["instr"], re.I)
+                    field["kind"] = found[1].upper() if found else ""
+                    contents += field["kind"] == "TOC"
+                    numbers += field["kind"] == "PAGEREF"
+                    field["figures"] = extras.lists_figures(field["instr"]) or (  # made from paragraphs of a style
+                        p in lines and field["kind"] == "TOC" and not re.search(r"\\[ou]\b", field["instr"]))
+                    if field["figures"]:
+                        inside += 1
+                        lines.setdefault(p, [[], []])
+                elif kind == "end":
+                    fields.pop()
+                    contents -= field["kind"] == "TOC"
+                    numbers -= field["kind"] == "PAGEREF"
+                    if field["figures"]:
+                        inside -= 1
+                        for mark in field["marks"]:
+                            mark.getparent().remove(mark)
+            elif tag == "instrText" and fields and not fields[-1]["result"]:
+                if len(fields[-1]["instr"]) < MAX_INSTRUCTION:
+                    fields[-1]["instr"] += el.text or ""
+                fields[-1]["marks"].append(el)
+                found = re.match(r'\s*(?:PAGEREF\s+|HYPERLINK\s+\\l\s+)"?([^"\s]+)', fields[-1]["instr"])
+                if found and p in lines and inside:
+                    lines[p][0].append(found[1])
+            elif tag == "hyperlink" and p in lines and el.get(w("anchor")):
+                lines[p][0].append(el.get(w("anchor")))
+            elif tag == "t" and numbers and p in lines:
+                lines[p][1].append(el)
+        for field in fields:  # a list without an end, in a damaged file
+            for mark in field["marks"] if field["figures"] else ():
+                mark.getparent().remove(mark)
+        for p, (leads_to, numbers) in lines.items():
+            self.figure_lines.add(p)
+            names.update(leads_to)
+            leave_out_page_number(p, numbers)
+            if leads_to and not any(True for _ in p.iter(w("hyperlink"))) and not any(
+                    "HYPERLINK" in (i.text or "") for i in p.iter(w("instrText"))):
+                link = etree.Element(w("hyperlink"))
+                link.set(w("anchor"), leads_to[0])
+                link.extend([child for child in p if child.tag != w("pPr")])
+                p.append(link)
+        return names
 
     def comments(self):
         """How many comments of the Word file are not in the book."""
@@ -1045,7 +1141,10 @@ class Book:
                     out.note(number)
             elif tag in ("drawing", "pict", "object"):
                 for bid in self.drawing_pictures(child):
-                    out.image(bid)
+                    if out.cell or out.in_toc_field or in_the_line(child):
+                        out.image(bid)
+                    else:
+                        self.beside.append(bid)
             elif child.tag == "{%s}AlternateContent" % MC:
                 choice = child.find("{%s}Choice" % MC)
                 if choice is None:
@@ -1054,10 +1153,12 @@ class Book:
                     self.run_content(list(choice), fmt, out, signs)
             elif child.tag == w("r"):  # some programs put a run into a run
                 self.run(child, out)
-            elif tag == "ruby":  # as in web pages: the text without the small signs above it
-                base = child.find(w("rubyBase"))
+            elif tag == "ruby":  # a word with a reading mark over it
+                base, reading = child.find(w("rubyBase")), child.find(w("rt"))
                 if base is not None:
-                    self.runs(base, out)
+                    out.ruby("".join(t.text or "" for t in base.iter(w("t"))) or "\ufffc" * (len(base) > 0),
+                             lambda fmt: self.runs(base, out),
+                             "".join(t.text or "" for t in reading.iter(w("t"))) if reading is not None else "", fmt)
 
     def sign(self, el):
         """The character that Word's <w:sym> stands for."""
@@ -1135,12 +1236,18 @@ class Book:
 
     def contents_entry(self, el):
         """True if el is a line of a table of contents: in one of its styles, or with a field of its own."""
+        if el in self.figure_lines:
+            return False
         name = self.style_name(el)[1] if el.tag == w("p") else ""
-        return name.startswith("toc") or name in ("table of contents", "table of figures") or any(
+        return name.startswith("toc") or name == "table of contents" or any(
             re.match(r"\s*(TOC|PAGEREF)\b", "".join(i.itertext())) for i in el.iter(w("instrText")))
 
     def paragraph(self, p):
-        return self.paragraph_items(p) + self.boxes()
+        items = self.paragraph_items(p)
+        if self.beside:
+            items = [item for item in items if item[0] != "empty"] + [("image", self.beside)]
+            self.beside = []
+        return items + self.boxes()
 
     def boxes(self):
         """The blocks in the text boxes met since the last time."""
@@ -1154,7 +1261,7 @@ class Book:
         sid, name = self.style_name(p)
         was_in_toc = self.in_toc
         out = Inline(self)
-        contents = (name.startswith("toc") or name == "table of contents" or name.startswith("table of figures")) and (
+        contents = (name.startswith("toc") or name == "table of contents") and p not in self.figure_lines and (
             was_in_toc or self.has_contents or extras.contents_line(raw_text(p)))  # else the style is used for headings
         if contents:
             out.field_skip = 1  # entries of a table of contents are left out
@@ -1165,6 +1272,7 @@ class Book:
             prefix = ""  # an empty line in the look of a heading makes no chapter
         self.start_look(p, out, sid, prefix, item, heading=level is not None or name == "title")
         self.runs(p, out)
+        self.share_place(out.anchors)
         self.in_toc = out.in_toc_field
         if was_in_toc or contents or out.toc_seen:
             return []
@@ -1195,6 +1303,10 @@ class Book:
         if kind != "p":  # it has a look of its own in every format; only a centred quote stays centred
             out.look = extras.par_look("center" if kind == "cite" and align == "center" else "")
         return [(kind, out, align)]
+
+    def share_place(self, anchors):
+        """An element has room for one name only: links to the other names of its place will lead to that one."""
+        self.same_place.update((other, anchors[0]) for other in anchors[1:] if other != anchors[0])
 
     def start_look(self, p, out, sid, prefix="", item=None, heading=False):
         """Give out the look of the paragraph p and write the bullet or number of a list item."""
@@ -1277,6 +1389,7 @@ class Book:
     def table(self, tbl):
         table = etree.Element(fb("table"))
         spans = {}  # column -> [td, rowspan] of the cell that a vertical merge continues
+        anchors = []  # links to a place in a cell lead to the table
         for tr in table_parts(tbl, "tr"):
             row = etree.SubElement(table, fb("tr"))
             header = on(tr.find(f"{w('trPr')}/{w('tblHeader')}"))
@@ -1315,6 +1428,7 @@ class Book:
                             out.text(prefix)
                         self.runs(p, out)
                 out.finish_cell()
+                anchors += out.anchors
                 if merge is not None:
                     spans[col] = [cell, 1]
                 else:
@@ -1330,6 +1444,9 @@ class Book:
                         merged[0].set("rowspan", str(merged[1]))
                     else:
                         merged[0].attrib.pop("rowspan", None)
+        if anchors and not self.nested:
+            table.set("id", anchors[0])
+            self.share_place(anchors)
         return table if len(table) else None
 
     # ---------- the book ----------
@@ -1714,6 +1831,7 @@ def last_block(sec):
 
 
 MAX_INSTRUCTION = 20_000  # characters of a field's instruction (a link's address, say) that are kept
+MAX_FIELDS = 1000  # fields inside each other
 
 
 class Inline:
@@ -1728,7 +1846,7 @@ class Inline:
         self.link = None  # the <a> being written
         self.anchors = []
         self.images = []  # pictures that stand alone (if the paragraph has no text)
-        self.field_stack = []  # for each open field: [instruction, phase, link opened, skip]
+        self.field_stack = []  # for each open field: [instruction, phase, link opened, skip, word with a reading mark]
         self.in_instr = False
         self.field_skip = 0
         self.look = ""  # the look of the paragraph (see book_extras)
@@ -1737,6 +1855,11 @@ class Inline:
         self.style_fmt = frozenset()  # the bold and the like that it gives (see Book.style_format)
         self.heading = False
         self.in_formula = None
+        self.word = None  # the word with a reading mark being written
+        self.link_in_word = False
+        self.readings = []  # reading marks that are to follow the text in brackets
+        self.word_before = ""  # the last word that has one of them
+        self.readings_fmt = frozenset()
         self.in_list_cell = False
         self.in_toc_field = False
         self.toc_seen = False
@@ -1754,6 +1877,11 @@ class Inline:
         if self.waiting:
             text, self.waiting = "".join(self.waiting), []
             add_text(self.leaf[1], text)
+        if self.readings:
+            readings, self.readings = self.readings, []
+            opening, closing = extras.brackets(self.word_before)
+            self.text(opening + extras.joined_readings(readings) + closing, self.readings_fmt)
+            self.flush()
 
     @property
     def current(self):
@@ -1761,7 +1889,55 @@ class Inline:
 
     def container(self):
         self.flush()
-        return self.in_formula if self.in_formula is not None else self.link if self.link is not None else self.current
+        return self.holder()
+
+    def holder(self):
+        """The element that what comes next goes into."""
+        if self.in_formula is not None:
+            return self.in_formula
+        if self.word is not None and not (self.link is not None and self.link_in_word):
+            return self.word
+        return self.link if self.link is not None else self.lines_made[-1]
+
+    # ---------- reading marks ----------
+    def ruby(self, word, write, reading, fmt=frozenset()):
+        """A word with a reading mark over it, or with the reading in brackets if the result cannot show such marks.
+        write(fmt) writes the word, of which word is the text, with the formats fmt."""
+        reading = " ".join(extras.clean(reading).split())[:extras.MAX_READING]
+        if not reading or self.field_skip or self.in_toc_field:
+            write(fmt)
+        elif not word.strip():
+            write(fmt)
+            self.text(reading, fmt)
+        elif not extras.shows_readings() or self.word is not None or self.in_formula is not None:
+            # The readings of words that follow one another stand together after the last one, so that a word with a
+            # mark over each letter stays whole.
+            before, self.readings = self.readings, []
+            if extras.DOTS.match(reading):
+                self.readings = before
+                self.flush()
+                write(frozenset(fmt) | {"emphasis"})  # they only stress the word
+                return
+            write(fmt)
+            self.readings, self.word_before, self.readings_fmt = before + [reading], word, frozenset(fmt)
+        else:
+            self.word = etree.SubElement(self.container(), extras.RUBY, reading=reading)
+            self.link_in_word = False
+            self.leaf = None
+            write(fmt)
+            self.flush()
+            el, self.word, self.leaf = self.word, None, None
+            if not has_content(el):  # such as a picture that is missing: the reading is all there is
+                el.getparent().remove(el)
+                self.text(reading.join(extras.brackets(word)), fmt)
+                return
+            while len(el) == 1 and not el.text and not el[0].tail and el[0].tag != extras.RUBY and (
+                    local(el[0].tag) in ("strong", "emphasis", "strikethrough", "sup", "sub", "code") or el[0].tag == extras.LOOK
+                    or local(el[0].tag) == "a" and el[0].get("type") != "note" and self.link is None):
+                inner = el[0]  # the look of the whole word is that of its reading too
+                el.getparent().replace(el, inner)
+                el.text, el[:], inner.text = inner.text, list(inner), None
+                inner.append(el)
 
     # ---------- what goes beyond FB2 (see book_extras) ----------
     def open_formula(self, source):
@@ -1803,7 +1979,7 @@ class Inline:
 
     def cell_paragraph(self, item=None):
         """A new paragraph in a table cell."""
-        if self.link is not None:
+        if self.link is not None or self.word is not None:
             self.text(" ")
             return
         self.in_list_cell = item is not None
@@ -1837,8 +2013,9 @@ class Inline:
         if self.field_skip or self.in_toc_field:
             return
         fmt = frozenset(fmt)
-        parent = self.in_formula if self.in_formula is not None else \
-            self.link if self.link is not None else self.lines_made[-1]
+        if self.readings:
+            self.flush()
+        parent = self.holder()
         if self.leaf is not None and self.leaf[0] == fmt and self.leaf[2] is parent:
             fb2_cancel.check()
             self.waiting.append(text)
@@ -1859,7 +2036,7 @@ class Inline:
         self.leaf = (fmt, el, parent)
 
     def line_break(self):
-        if self.cell or self.link is not None:
+        if self.cell or self.link is not None or self.word is not None:
             self.text(" ")
             return
         self.line_els.append(etree.Element(fb("p")))
@@ -1870,7 +2047,9 @@ class Inline:
             return
         if not href.startswith("#") and not WEB_LINK.match(href.strip()):
             return  # links to files on the computer or network, or to programs, are not carried over
-        self.link = etree.SubElement(self.current, fb("a"), {HREF: href})
+        self.flush()
+        self.link_in_word = self.word is not None
+        self.link = etree.SubElement(self.word if self.word is not None else self.current, fb("a"), {HREF: href})
         self.leaf = None
 
     def close_link(self):
@@ -1880,12 +2059,15 @@ class Inline:
             add_text(parent, self.link.tail or "")
             parent.remove(self.link)
         self.link = None
+        self.link_in_word = False
         self.leaf = None
 
     def note(self, number):
         if self.field_skip or self.in_toc_field:
             return
-        a = etree.SubElement(self.current, fb("a"), {HREF: f"#n{number}", "type": "note"})
+        self.flush()
+        a = etree.SubElement(self.word if self.word is not None else self.current, fb("a"),
+                             {HREF: f"#n{number}", "type": "note"})
         a.text = f"[{number}]"
         self.leaf = None
 
@@ -1900,13 +2082,15 @@ class Inline:
     # Word fields: { HYPERLINK "url" } becomes a link, { TOC } is left out, others show their result.
     def field_char(self, kind, book):
         if kind == "begin":
-            self.field_stack.append(["", "instr", False, False])
+            self.field_stack.append(["", "instr", False, False, False])
             self.in_instr = True
         elif kind == "separate" and self.field_stack:
             field = self.field_stack[-1]
             field[1] = "result"
             self.in_instr = False
             instr = field[0].strip()
+            field[4] = self.field_ruby(instr)  # then the result says the same again
+            self.field_skip += field[4]
             if re.match(r"TOC\b", instr):
                 self.in_toc_field = True
                 self.toc_seen = True
@@ -1918,6 +2102,9 @@ class Inline:
         elif kind == "end":
             if self.field_stack:
                 field = self.field_stack.pop()
+                if field[1] == "instr":
+                    self.field_ruby(field[0])
+                self.field_skip -= field[4]
                 if field[2]:
                     self.close_link()
                 if field[3]:
@@ -1925,6 +2112,13 @@ class Inline:
             else:
                 self.in_toc_field = False  # the end of a table of contents that began in an earlier paragraph
             self.in_instr = bool(self.field_stack) and self.field_stack[-1][1] == "instr"
+
+    def field_ruby(self, instruction):
+        """Write the word with a reading mark that a field shows; True if it does."""
+        found = extras.reading_field(instruction)
+        if found:
+            self.ruby(found[0], lambda fmt: self.text(found[0], fmt), found[1])
+        return found is not None
 
     def field_instr(self, text):
         if self.field_stack and self.field_stack[-1][1] == "instr" and \
@@ -2029,6 +2223,10 @@ def docx_book(src, version="", labels=None):
         root = book.build()
     except RecursionError as exc:
         raise DocxError(f"{src} is nested too deeply to convert.") from exc
+    for a in root.iter(fb("a")) if book.same_place else ():
+        target = book.same_place.get(a.get(HREF, "")[1:])
+        if target:
+            a.set(HREF, "#" + target)
     strip_unused_ids(root)
     if book.unknown_signs:
         book.warnings.append(f"{book.unknown_signs} sign(s) from a font with signs of its own are not known, so they show as \ufffd.")

@@ -8,9 +8,9 @@ lists, footnotes and endnotes, comments, headers, footers, and pictures that sit
 keywords come from the document's properties. A table of contents made by Word is left out,
 because the converted book makes its own.
 
-The text of text boxes comes after the paragraph that they are fastened to.
+The text of text boxes, and pictures that stand beside the text, come after the paragraph that they are fastened to.
 
-Not kept: formulas, pictures that float beside the text and drawings.
+Not kept: formulas and drawings.
 Word 6 and Word 95 files and password-protected files cannot be read.
 
 The page is then built as for a web page and read in the same way (see html_to_fb2).
@@ -31,9 +31,10 @@ import fb2_cancel
 import fb2_changes
 import symbol_fonts
 from docx_to_fb2 import MACROS_MESSAGE
+from epub_to_fb2 import FIGURE
 
 from html_to_fb2 import EPUB_NS, DocumentError, Pictures, looks_like_names, page_book, split_names, tidy
-from rtf_to_fb2 import LANGUAGES, joined_text, paragraph_element
+from rtf_to_fb2 import LANGUAGES, joined_text, paragraph_element, without_page_number
 from zip_limits import MAX_ELEMENTS, ElementBudget, TooManyElements, too_many
 
 MAX_DOC_SIZE = 256 * 1024 * 1024
@@ -668,6 +669,24 @@ class Document:
         txt_cps = struct.unpack_from(f"<{count + 1}I", texts)
         return [(ref_cps[k], first_cp + txt_cps[k], first_cp + txt_cps[k + 1]) for k in range(count)]
 
+    def bookmarks(self):
+        """{place in the text: [names]} of the places in the document that its links lead to."""
+        names, places = self.part(21), self.part(22)
+        count = max(0, (len(places) - 4) // 8)
+        if len(names) < 6 or names[:2] != b"\xff\xff" or count > MAX_NOTES:
+            return {}
+        wanted = set(re.findall(r'(?i)\\l\s+"([^"]+)"', self.text))
+        found, at = {}, 6
+        for place in struct.unpack_from(f"<{count}I", places):
+            if at + 2 > len(names):
+                break
+            size = 2 * struct.unpack_from("<H", names, at)[0]
+            name = names[at + 2:at + 2 + size].decode("utf-16-le", "replace")
+            at += 2 + size + struct.unpack_from("<H", names, 4)[0]
+            if name in wanted:
+                found.setdefault(place, []).append(name)
+        return found
+
     def metadata(self):
         """Title, authors, subject, keywords and comments from the SummaryInformation stream."""
         info = {}
@@ -714,10 +733,17 @@ class Builder:
         self.blocks = []  # ("p" | "h" | "title" | "quote" | "table" | "subtitle", element)
         self.notes = []  # (number, [elements])
         self.note_at = {}  # reference cp -> (start, end)
-        self.fields = []  # [kind, instruction characters, link, in a table of contents], link and the last with those around it
+        # [kind, instruction characters, link, in a table of contents, in a list of figures], all but the first two with
+        # those around it
+        self.fields = []
+        self.bookmarks = {}  # place in the text -> names of the places that links lead to
+        self.figure_line = False  # True once the paragraph being read is a line of a list of figures
         self.other_pictures = 0
         self.floating = 0
-        self.lines = ()  # places of drawings that are only a line
+        self.drawings = {}  # place of a drawing -> its shapes (see drawings)
+        self.waiting_pictures = []  # pictures beside the text met since the last paragraph
+        self.store = None  # the pictures that drawings show (see picture_store)
+        self.stored = {}  # number of a picture there -> its name in the book
         self.boxes = {}  # place of a drawing -> [(start, end)] of the text in it
         self.waiting_boxes = []  # those met since the last paragraph
         self.has_contents = False
@@ -790,9 +816,11 @@ class Builder:
                          + (["font-variant: small-caps"] if props.get("small") else []))
 
     def run(self):
-        self.lines = drawn_lines(self.doc)
-        self.boxes, last_boxes = text_boxes(self.doc)
-        self.has_contents = re.search("\x13\\s*TOC\\b", self.doc.text) is not None
+        self.drawings = drawings(self.doc)
+        self.boxes, last_boxes = text_boxes(self.doc, self.drawings)
+        self.bookmarks = self.doc.bookmarks()
+        self.has_contents = any(not extras.lists_figures(m[1]) for m in re.finditer(
+            "\x13(\\s*TOC\\b[^\x13-\x15]*)", self.doc.text))
         doc = self.doc
         main_end = min(doc.ccp["text"], len(doc.text))
         ftn_start = doc.ccp["text"]
@@ -836,7 +864,12 @@ class Builder:
             if main and not in_table:
                 self.end_table()  # before this paragraph is read, so that its text boxes stay with it
             segments = waiting + self.segments(cp, stop, style_chars)
+            if self.figure_line:
+                self.figure_line, segments, pp = False, without_page_number(segments), dict(pp, figures=True)
             waiting = []
+            if in_table:  # a cell keeps its pictures
+                segments += self.waiting_pictures
+                self.waiting_pictures = []
             if stop + 1 < end and text[stop] == "\r" and not pp.get("table") and not fb2_changes.kept() and \
                     doc.chars_at(stop, style_chars).get("deleted") and \
                     not doc.paragraph_at(self.paragraph_end(stop + 1, end))[0].get("table"):
@@ -861,6 +894,9 @@ class Builder:
                 self.add_paragraph(segments, pp, names, self.cell, in_cell=True, raw=text[cp:stop])
             else:
                 self.add_paragraph(segments, pp, names, target, in_cell=not main, raw=text[cp:stop])
+                pictures, self.waiting_pictures = self.waiting_pictures, []
+                for picture in pictures:
+                    self.add_paragraph([picture], {}, (), target, in_cell=not main)
             if main and self.waiting_boxes and not in_table:
                 self.read_boxes()
             cp = stop + 1
@@ -881,22 +917,39 @@ class Builder:
             if not cp % 1000:
                 fb2_cancel.check()
             props = doc.chars_at(cp, style_chars)
+            if cp in self.bookmarks:
+                out += [("anchor", name) for name in self.bookmarks.pop(cp)]
             if ch == "\x13":
                 if len(self.fields) >= MAX_FIELDS:
                     raise doc.ole.damaged()
-                around = self.fields[-1] if self.fields else (None, None, None, False)
-                self.fields.append(["instr", [], around[2], around[3]])
+                around = self.fields[-1] if self.fields else (None, None, None, False, False)
+                self.fields.append(["instr", [], *around[2:]])
                 continue
+            if ch in "\x14\x15" and self.fields and self.fields[-1][0] == "instr":
+                field = self.fields[-1]
+                word = None if field[3] or props.get("hidden") else extras.reading_field("".join(field[1]))
+                if word:  # a word with a reading mark; the result of the field would say the same again
+                    field[3] = True
+                    fmt = frozenset(k for k in ("b", "i", "u", "s") if props.get(k))
+                    if self.font_names:
+                        fmt |= {("look", self.look(props))}
+                    if not props.get("deleted") or fb2_changes.kept():
+                        out.append(("ruby", *word, fmt, field[2]))
             if ch == "\x14" and self.fields:
                 field = self.fields[-1]
                 if field[0] != "instr":
                     continue
                 instr = "".join(field[1]).strip()
                 field[0] = "result"
-                field[3] = field[3] or re.match(r"(?i)toc\b", instr) is not None
-                found = re.match(r'(?i)hyperlink\s+(?:\\[a-z]\s+)*"([^"]+)"', instr)
-                if found and not found.group(1).startswith("#"):
-                    field[2] = found.group(1)
+                if extras.lists_figures(instr):
+                    field[4] = True
+                else:
+                    field[3] = field[3] or re.match(r"(?i)toc\b", instr) is not None
+                found = re.match(r'(?i)hyperlink\s+((?:\\[a-z]\s+)*)"([^"]+)"', instr)
+                if found and "\\l" in found.group(1).lower():
+                    field[2] = "#" + found.group(2)
+                elif found and not found.group(2).startswith("#"):
+                    field[2] = found.group(2)
                 continue
             if ch == "\x15" and self.fields:
                 self.fields.pop()
@@ -937,7 +990,8 @@ class Builder:
             if ch == "\x08" and props.get("spec"):
                 if cp in self.boxes:
                     self.waiting_boxes += self.boxes.pop(cp)
-                elif cp not in self.lines:
+                    self.floating_pictures(cp, out)
+                elif not self.floating_pictures(cp, out) and says_something(self.drawings.get(cp, ())):
                     self.floating += 1
                 continue
             if ch == "(" and props.get("spec") and props.get("sign"):
@@ -954,6 +1008,8 @@ class Builder:
                 ch = "\u2011"
             elif ch == "\x1f":
                 ch = "\u00ad"
+            elif ch == "\t" and self.fields and self.fields[-1][4]:
+                self.figure_line = True
             elif ch == "\t":
                 ch = " "
             elif ch < " ":
@@ -975,6 +1031,42 @@ class Builder:
         self.read_range(start, end, paragraphs)
         self.fields = fields
         return number
+
+    def floating_pictures(self, cp, out):
+        """Take the pictures of the drawing at cp: one that stands in the line goes to out, the others wait for the end
+        of the paragraph. True if the drawing has any."""
+        found = False
+        for shape in self.drawings.get(cp, ()):
+            number = shape.get(SHAPE_PICTURE) or shape.get(FILL_KIND) == PICTURE_FILL and shape.get(FILL_PICTURE)
+            if not number or shape.get(GROUP_FLAGS, 0) & HIDDEN == HIDDEN:
+                continue
+            if self.store is None:
+                self.store = picture_store(self.doc)
+            if not 0 < number <= len(self.store):
+                continue
+            found = True
+            if number not in self.stored:
+                data = self.stored_picture(*self.store[number - 1])
+                if data is None:
+                    self.other_pictures += 1
+                self.stored[number] = data and self.pictures.add(data, "picture")
+            if self.stored[number]:
+                size = "width: {:g}pt; height: {:g}pt".format(*shape["size"]) if \
+                    extras.wanted() and min(shape["size"]) > 0 else ""
+                (out if shape.get(PSEUDO_INLINE, 0) & 0x10001 == 0x10001 else self.waiting_pictures).append(
+                    ("img", self.stored[number], size, ""))
+                if len(self.waiting_pictures) > MAX_ELEMENTS:
+                    raise TooManyElements(too_many(self.doc.ole.src))
+        return found
+
+    def stored_picture(self, start, end, at):
+        """The bytes of a picture that drawings show: inside its record from start to end, or at a place in the text's
+        part of the file."""
+        found = find_blip(self.doc.table, start, end)
+        word = self.doc.word
+        if found is None and at + 8 <= len(word):
+            found = find_blip(word, at, min(len(word), at + 8 + struct.unpack_from("<I", word, at + 4)[0]))
+        return found
 
     def picture_size(self, offset):
         """How large the document shows the picture at offset, as a style sheet says it."""
@@ -1006,6 +1098,8 @@ class Builder:
         p = paragraph_element(joined_text(segments), pp.get("label", ""), pp.get("item"), self.budget)
         if p is None:
             return
+        for a in p.iter("a") if pp.get("figures") else ():
+            a.set(FIGURE, "1")
         kind = "p"
         level = None
         for name in names:
@@ -1238,11 +1332,15 @@ def find_blip(data, start, end, depth=0):
 
 # Properties of a drawn shape: its text, its picture, whether it stands in the line, and flags such as "dividing line".
 SHAPE_TEXT, SHAPE_PICTURE, PSEUDO_INLINE, GROUP_FLAGS = 0x80, 0x104, 0x53F, 0x3BF
-MAX_LINE = 90  # a shape without text or picture and no higher than this is a line (twentieths of a point)
+FILL_KIND, FILL_PICTURE, PICTURE_FILL = 0x180, 0x186, 3  # a shape painted with a picture
+HIDDEN = 0x20002  # in GROUP_FLAGS
+TEXT_BOX = 202  # the kind of a shape that is only a frame around text
+MAX_LINE = 90  # a shape without text or picture and no higher or wider than this is a line (twentieths of a point)
 
 
 def shapes(data, start, end, depth=0):
-    """The properties of each shape in the OfficeArt records from start to end; "id" is its number."""
+    """The properties of each shape in the OfficeArt records from start to end; "id" is its number, "kind" what it is,
+    "room" (in a group) or "place" its left, top, right and bottom."""
     i = start
     while i + 8 <= end and depth < 10:
         ver_inst, rtype, length = struct.unpack_from("<HHI", data, i)
@@ -1259,7 +1357,9 @@ def shapes(data, start, end, depth=0):
                 if at + size > i:
                     break
                 if kind == 0xF00A and size >= 4:
-                    found["id"] = struct.unpack_from("<I", data, at)[0]
+                    found["id"], found["kind"] = struct.unpack_from("<I", data, at)[0], inst >> 4
+                elif kind in (0xF009, 0xF00F) and size >= 16:
+                    found["room" if kind == 0xF009 else "place"] = struct.unpack_from("<4i", data, at)
                 elif kind in (0xF00B, 0xF121, 0xF122):
                     for k in range(min(inst >> 4, size // 6)):
                         name, value = struct.unpack_from("<HI", data, at + k * 6)
@@ -1270,16 +1370,94 @@ def shapes(data, start, end, depth=0):
             yield from shapes(data, body, i, depth + 1)
 
 
-def text_boxes(doc):
+def drawings(doc):
+    """{place of a drawing in the text: [its shapes]}, each shape as shapes() gives it, with its "size" (width, height) in
+    points. A group of shapes is one drawing."""
+    places = doc.part(40)
+    count = max(0, (len(places) - 4) // 30)
+    if count > MAX_NOTES:
+        return {}
+    drawn = {}
+    for group in drawn_shapes(doc.part(50)):
+        drawn.setdefault(group[0].get("id"), group)
+    found = {}
+    for k in range(count):
+        number, left, top, right, bottom = struct.unpack_from("<I4i", places, (count + 1) * 4 + k * 26)
+        size = abs(right - left) / 20, abs(bottom - top) / 20
+        group = drawn.pop(number, None) or [{"id": number}]
+        room = group[0].get("room")
+        for shape in group:
+            shape["size"] = size
+            if room and "place" in shape:  # a shape in a group is measured in the group's own units
+                own = shape["place"]
+                shape["size"] = tuple(round(size[n] * abs(own[n + 2] - own[n]) / (abs(room[n + 2] - room[n]) or 1), 2)
+                                      for n in (0, 1))
+        found[struct.unpack_from("<I", places, k * 4)[0]] = group
+    return found
+
+
+def drawn_shapes(art):
+    """Each drawing of the document, as the list of its shapes; the first shape of a group is the group itself."""
+    if len(art) < 8:
+        return
+    at = 8 + struct.unpack_from("<I", art, 4)[0]
+    while at + 9 <= len(art):  # one byte, then the drawings of the text or of the page headers
+        end = at + 9 + struct.unpack_from("<I", art, at + 5)[0]
+        stop = min(end, len(art))
+        for kind, start, last in records(art, at + 9, stop):
+            for inner, first, after in records(art, start, last) if kind == 0xF003 else [(kind, start, last)]:
+                group = list(shapes(art, first - 8, after))
+                if inner in (0xF003, 0xF004) and group:
+                    yield group
+        at = end
+
+
+def records(data, start, end):
+    """(kind, start, end) of the contents of each OfficeArt record from start to end."""
+    while start + 8 <= end:
+        kind, length = struct.unpack_from("<HI", data, start + 2)
+        if start + 8 + length > end:
+            break
+        yield kind, start + 8, start + 8 + length
+        start += 8 + length
+
+
+def picture_store(doc):
+    """(start, end, place in the text's part of the file) of each picture that the drawings of the document show; start
+    and end are places in the table stream, where small programs put the picture itself."""
+    art, base = doc.part(50), doc.fclcb[50][0] if len(doc.fclcb) > 50 else 0
+    found = []
+    for kind, start, end in records(art, 0, min(len(art), 8 + struct.unpack_from("<I", art, 4)[0]) if len(art) >= 8 else 0):
+        for inner, first, last in records(art, start, end) if kind == 0xF000 else ():
+            if inner != 0xF001:
+                continue
+            for _, a, b in records(art, first, last):
+                at = struct.unpack_from("<I", art, a + 28)[0] if b - a >= 36 else 0xFFFFFFFF
+                found.append((base + a - 8, base + b, at))
+    return found
+
+
+def is_line(shape):
+    """True for a shape that is only a straight dividing line, along or down the page."""
+    thin = min(shape["size"]) * 20 <= MAX_LINE < max(shape["size"]) * 20
+    return thin and not shape.get(SHAPE_TEXT) and not shape.get(SHAPE_PICTURE)
+
+
+def says_something(group):
+    """True if something is missing without this drawing: it is not only lines and empty text boxes."""
+    return not all("room" in shape or shape.get("kind") == TEXT_BOX or shape.get(GROUP_FLAGS, 0) & HIDDEN == HIDDEN
+                   or is_line(shape) for shape in group)
+
+
+def text_boxes(doc, drawn):
     """({place of a drawing in the text: [(start, end)] of the text of the boxes in it}, [the same of boxes whose
-    place is not known])."""
-    texts, places = doc.part(56), doc.part(40)
+    place is not known]). drawn: what drawings() gives."""
+    texts = doc.part(56)
     first = sum(doc.ccp[key] for key in ("text", "ftn", "hdd", "mcr", "atn", "edn"))
-    count, drawings = (len(texts) - 4) // 26, max(0, (len(places) - 4) // 30)
-    if doc.ccp["txbx"] <= 0 or count <= 0 or max(count, drawings) > MAX_NOTES:
+    count = (len(texts) - 4) // 26
+    if doc.ccp["txbx"] <= 0 or count <= 0 or count > MAX_NOTES:
         return {}, []
-    anchors = {struct.unpack_from("<I", places, (drawings + 1) * 4 + k * 26)[0]: struct.unpack_from("<I", places, k * 4)[0]
-               for k in range(drawings)}
+    anchors = {shape["id"]: at for at, group in drawn.items() for shape in group if "id" in shape}
     found, others = {}, []
     end_of_all = min(first + doc.ccp["txbx"], len(doc.text))
     before = 0
@@ -1296,38 +1474,15 @@ def text_boxes(doc):
             found.setdefault(anchors[shape], []).append(box)
         else:
             others.append((k, box))
-    # A box in a group of shapes is not named with its place, only the group is: groups and boxes go in the same order.
-    free = sorted(set(anchors.values()) - set(found) - drawn_lines(doc))
+    # A box that is not named with any shape: drawings that could hold it and boxes go in the same order.
+    free = sorted(at for at in set(anchors.values()) - set(found) if not all(
+        is_line(shape) or shape.get(SHAPE_PICTURE) for shape in drawn[at]))
     for (_, box), at in zip(others, free if len(free) == 1 else free[:len(others)]):
         found[at] = [box]
     if len(free) == 1 and len(others) > 1:
         found[free[0]] = [box for _, box in others]
         return found, []
     return found, [box for _, box in others[len(free):]]
-
-
-def drawn_lines(doc):
-    """The places in the text of the drawings that are only a horizontal line."""
-    places, art = doc.part(40), doc.part(50)
-    count = max(0, (len(places) - 4) // 30)
-    if len(art) < 8 or count > MAX_NOTES:  # without this, lines count as drawings in the message about them
-        return set()
-    thin = {}
-    for k in range(count):
-        number, left, top, right, bottom = struct.unpack_from("<I4i", places, (count + 1) * 4 + k * 26)
-        if 0 <= bottom - top <= MAX_LINE < right - left:
-            thin[number] = struct.unpack_from("<I", places, k * 4)[0]
-    if not thin:
-        return set()
-    found = set()
-    at = 8 + struct.unpack_from("<I", art, 4)[0]
-    while at + 9 <= len(art):  # one byte, then the drawings of the text or of the page headers
-        end = at + 9 + struct.unpack_from("<I", art, at + 5)[0]
-        for shape in shapes(art, at + 1, min(end, len(art))):
-            if shape.get("id") in thin and not shape.get(SHAPE_TEXT) and not shape.get(SHAPE_PICTURE):
-                found.add(thin[shape["id"]])
-        at = end
-    return found
 
 
 def doc_book(src, version="", labels=None, data=None):
@@ -1360,6 +1515,10 @@ def doc_book(src, version="", labels=None, data=None):
             "description": "" if meta.get("comments") == "generated by python-docx" else meta.get("comments", ""),
             "subjects": [k.strip() for k in re.split(r"[;,]", meta.get("keywords", "")) if k.strip()][:20],
             "language": max(builder.lang_counts, key=builder.lang_counts.get) if builder.lang_counts else ""}
+    leading = list(itertools.takewhile(lambda el: el.tag == "p" and len(el) and all(c.tag == "img" for c in el), body))
+    more = leading[1:] if len(body) > len(leading) and body[len(leading)].tag == "h1" else []
+    for el in more:  # the first picture before a title may be the cover; the others are put back after the title
+        body.remove(el)
     first = next((el for el in body if isinstance(el.tag, str)), None)
     if first is not None and first.tag == "h1" and "book-title" in (first.get("class") or ""):
         nxt = first.getnext()
@@ -1369,6 +1528,8 @@ def doc_book(src, version="", labels=None, data=None):
                 info["authors"] = split_names(" ".join(nxt.text_content().split()))
             body.remove(nxt)
     tidy(body, info, pictures, Path(src).stem)
+    at = 1 if leading and len(body) and body[0] is leading[0] else 0
+    body[at:at] = more
     for el in body.iter("h1"):
         el.attrib.pop("class", None)
     if not body.text_content().strip() and not pictures.files:
@@ -1379,7 +1540,6 @@ def doc_book(src, version="", labels=None, data=None):
     if "Macros" in doc.ole.folders:  # where Word keeps them; they are never read or run
         warnings.append(MACROS_MESSAGE)
     if builder.floating:
-        warnings.append(f"{builder.floating} picture(s) or drawing(s) float beside the text in the Word "
-                        f"document, so they were left out.")
+        warnings.append(f"{builder.floating} drawing(s) made in Word cannot be converted, so they were left out.")
     root, more = page_book(src, body, info, pictures, version, labels, "Word document")
     return root, warnings + more

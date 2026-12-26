@@ -213,10 +213,14 @@ def test_dividing_lines_in_an_old_word_document():
     places = struct.pack("<5I", 10, 20, 30, 40, 50) + b"".join(
         struct.pack("<I4iHI", n, 0, 0, 9000, height, 0, 0) for n, height in enumerate(heights, 1))
     parts = {40: places, 50: art}
-    assert doc_to_fb2.drawn_lines(SimpleNamespace(part=lambda n: parts.get(n, b""))) == {10}
+    doc = SimpleNamespace(part=lambda n: parts.get(n, b""))
+
+    def left_out_silently():
+        return {at for at, group in doc_to_fb2.drawings(doc).items() if not doc_to_fb2.says_something(group)}
+    assert left_out_silently() == {10}
     for cut in range(len(art)):  # a damaged file
         parts[50] = art[:cut]
-        doc_to_fb2.drawn_lines(SimpleNamespace(part=lambda n: parts.get(n, b"")))
+        left_out_silently()
 
     def left_out(shape):
         data = struct.pack("<IH", 6 + len(shape), 6) + shape

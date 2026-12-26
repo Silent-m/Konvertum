@@ -261,12 +261,12 @@ def test_text_boxes_of_an_old_word_document():
     parts = {56: texts_part, 40: places}
     doc = SimpleNamespace(part=lambda n: parts.get(n, b""), text=text,
                           ccp={"text": 10, "ftn": 0, "hdd": 0, "mcr": 0, "atn": 0, "edn": 0, "txbx": 18})
-    found, others = doc_to_fb2.text_boxes(doc)
+    found, others = doc_to_fb2.text_boxes(doc, doc_to_fb2.drawings(doc))
     assert {at: [text[a:b] for a, b in boxes] for at, boxes in found.items()} == {5: ["First box\r"], 2: ["Second\r"]}
     assert others == []
     for cut in range(len(texts_part)):  # a damaged file
         parts[56] = texts_part[:cut]
-        doc_to_fb2.text_boxes(doc)
+        doc_to_fb2.text_boxes(doc, doc_to_fb2.drawings(doc))
 
 
 def test_text_boxes_in_the_cells_of_an_old_word_document():

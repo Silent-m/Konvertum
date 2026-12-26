@@ -17,6 +17,7 @@ Usage:
 """
 import argparse
 import base64
+import bisect
 import collections
 import contextvars
 import copy
@@ -24,6 +25,7 @@ import dataclasses
 import functools
 import html
 import io
+import itertools
 import os
 import re
 import shutil
@@ -64,7 +66,7 @@ import fb2_lang
 from fb2_lang import LONG_CODES, XML_LANG, passages
 from zip_limits import RepeatedPictures, TooManyElements, check_elements, check_tree, open_zip
 
-__version__ = "0.32.0"
+__version__ = "0.33.0"
 __date__ = "2026-12-26"  # the release date of this version, shown in the About window and by --version
 MONTHS = ("January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
           "November", "December")
@@ -588,6 +590,7 @@ class Converter:
         self.comments = docx_extras.Comments(self.doc, root)
         self.warnings = []  # problems the user should know about, in plain words
         self.warned = set()
+        self.sizes = {}  # name of a paragraph style: its text size
         self.sound = set()  # pictures already unpacked once and found whole
 
     def warn(self, href, problem):
@@ -598,7 +601,6 @@ class Converter:
         name = href if len(href) <= 60 else href[:57] + "..."
         message = f'Picture "{name}" {problem}'
         self.warnings.append(message)
-        print(f"Warning: {message}", file=sys.stderr)
 
     def add_picture(self, run, el, **size):
         """Put the picture of an <image> element into run; return the shape, or None."""
@@ -701,7 +703,7 @@ class Converter:
 
     def heading(self, text, level, title=None):
         """Add a heading. title: the <title> element of the text, for formulas, comments and notes in it."""
-        if title is not None and not any(el.tag in (extras.MATH, extras.COMMENT) or
+        if title is not None and not any(el.tag in (extras.MATH, extras.COMMENT, extras.RUBY) or
                                          local(el.tag) == "a" and self.is_note(el) for el in title.iter()):
             title = None
 
@@ -743,6 +745,8 @@ class Converter:
         for child in el:
             if child.tag == extras.COMMENT:
                 self.comments.place(par, child)
+            elif child.tag == extras.RUBY:
+                self.ruby(par, child, frozenset())
             elif local(child.tag) == "a" and self.is_note(child) and self.footnote(par, child):
                 pass
             elif child.tag != extras.MATH or not self.formula(par, child):
@@ -992,6 +996,8 @@ class Converter:
                 self.comments.place(par, child)
             elif child.tag == extras.MATH and self.formula(par, child):
                 pass
+            elif child.tag == extras.RUBY:
+                self.ruby(par, child, fmt)
             elif child.tag == extras.LOOK:
                 before = next((entry for entry in fmt if isinstance(entry, tuple)), ("look", ""))
                 self.add_runs(par, child, fmt - {before} | {("look", extras.joined(before[1], child.get("style")))})
@@ -1016,6 +1022,37 @@ class Converter:
             made = office_math.o("oMathPara", made)  # alone in its paragraph: large, in the middle of the page
         par._p.append(made)
         return True
+
+    def ruby(self, par, el, fmt):
+        """Add a word with a reading mark over it, or with the reading in brackets if the word holds more than text."""
+        word, reading = "".join(el.itertext()), el.get("reading") or ""
+        before = next(reversed(par._p), None)
+        self.add_runs(par, el, fmt)
+        if not extras.is_plain_word(el):
+            self.put(par, reading.join(extras.brackets(word)), fmt)
+            return
+        runs = list(par._p if before is None else before.itersiblings())
+        self.put(par, reading, fmt - {"link"})
+        marks = list(runs[-1].itersiblings())
+        look = next((entry[1] for entry in fmt if isinstance(entry, tuple)), "")
+        size = extras.length(extras.looks(look), "font-size") or self.size_of(par)
+        par._p.append(docx_extras.ruby(runs, marks, size, "ja-JP" if docx_extras.KANA.search(reading) else
+                                       word_lang(self.lang) if self.lang else "zh-CN"))
+
+    def size_of(self, par):
+        """The size of the text of a paragraph in points, as its style gives it."""
+        from docx.enum.style import WD_STYLE_TYPE
+        first = next(iter(par._p), None)  # not par._p.pPr, which looks through the whole paragraph if there is none
+        style = first.pStyle if first is not None and first.tag == qn("w:pPr") else None
+        name = style.val if style is not None else ""
+        if name not in self.sizes:
+            styles = self.doc.styles.element
+            style, seen = styles.get_by_id(name) if name else styles.default_for(WD_STYLE_TYPE.PARAGRAPH), 0
+            while style is not None and seen < 20 and (style.rPr is None or style.rPr.sz_val is None):
+                style, seen = style.base_style, seen + 1
+            default = styles.xpath("w:docDefaults/w:rPrDefault/w:rPr/w:sz/@w:val")
+            self.sizes[name] = style.rPr.sz_val.pt if style is not None and seen < 20 else int(default[0]) / 2 if default else 10
+        return self.sizes[name]
 
     def is_note(self, link):
         """True for a link to a note: marked as one, or leading to a note section (FB2 allows the mark
@@ -1602,7 +1639,6 @@ def parse_fb2(raw, report=None):
         fixes += more or ["minor fixes"]
     if fixes:
         message = "The book file had errors and was repaired: " + "; ".join(fixes) + "."
-        print(f"Warning: {message}", file=sys.stderr)
         if report is not None:
             report.append(message)
     return root
@@ -1639,10 +1675,8 @@ def chosen_encoding_fb2(raw, match, report):
         text, more = repair_xml(text.encode("utf-8"))
         root = ET.fromstring(text)
         notes.append("The book file had errors and was repaired: " + "; ".join(more or ["minor fixes"]) + ".")
-    for message in notes:
-        print(f"Warning: {message}", file=sys.stderr)
-        if report is not None:
-            report.append(message)
+    if report is not None:
+        report.extend(notes)
     return root
 
 
@@ -1700,15 +1734,27 @@ SPACED_BLOCKS = {"p", "v", "subtitle", "text-author", "td", "th"}
 PUNCTUATION_SPACES = ("keep", "commas", "all")
 # An ordinary space between a word (or a closing bracket or quotation mark) and such a sign that ends there: the sign
 # is followed by a space, the end, another of the signs or a closing quotation mark. So "Hello , world" and "(yes) ."
-# lose it, but " ,5", " .NET", " :)", "a ,b" and " ..." keep it.
+# lose it, but " ,5", " .NET", " :)" and " ..." keep it.
 SPACE_BEFORE = {
-    "commas": re.compile(r"(?<=[^\W_]|[)\]}»”’\"']) (?=(,)(?:$|[\s,.;:!?»”’\"']))"),
-    "all": re.compile(r"(?<=[^\W_]|[)\]}»”’\"']) (?=(,|\.(?!\.)|[;:!?])(?:$|[\s,.;:!?»”’\"']))"),
+    "commas": re.compile(r"(?<=[^\W_]|[)\]}»”’“‘›\"']) (?=(,)(?:$|[\s,.;:!?»”’›\"']|[“‘](?!\w)))"),
+    "all": re.compile(r"(?<=[^\W_]|[)\]}»”’“‘›\"']) (?!(?<=\d ): \d)"  # not "12 : 30"
+                      r"(?=(,|\.(?!\.)|[;:!?])(?:$|[\s,.;:!?»”’›\"']|[“‘](?!\w)|(?<=[!?])[)\]]))"),
+}
+# The space stands on the wrong side: "word ,word". In Latin letters only for , and ; because ".html", ":name",
+# "!important" and "?name" are written so on purpose.
+WRONG_SIDE = {
+    "commas": re.compile(r"(?<=[^\W\d_]) (?=,[^\W\d_])"),
+    "all": re.compile(r"(?<=[^\W\d_]) (?=[,;][^\W\d_]|[.:!?][^\W\d_A-Za-z\u00c0-\u024f])"),
 }
 # The space after an opening bracket that a word follows, and before a closing one that a word or a sign ends; not
 # in a smiling or sad face such as ":( ".
 BRACKET_SPACE = re.compile(r"(?<![:;=][(\[])(?<=[(\[]) (?=[^\W_]|[«“‘\"'])|(?<=[^\W_]|[.!?»”’\"']) (?=[)\]])")
 FRENCH = ("fr", "fre", "fra")  # French puts a space before ; : ! ? on purpose
+# The ordinary spaces of French text that become non-breaking ones, so that no line starts with the sign: before
+# ; : ! ? and inside « ». Not in " :)". The plain non-breaking space is taken, not the narrow one, which many
+# fonts and older encodings lack.
+FRENCH_SPACE = re.compile(r"(?<=\S) (?=[;:!?]+(?:$|[\s,.…»”’\"'\]])|[!?]+\)|»)|(?<=«) (?=\S)")
+FRENCH_END = re.compile(r"(?: ?[;:!?.,…])* ?[»”“›’]")  # what may follow the last word of a French passage in quotation marks
 # Signs that only disturb searching: zero-width spaces (kept between letters of scripts written without spaces, such
 # as Thai, where they show where a line may break) and byte order marks inside the text. The joiners that Arabic,
 # Persian and Indian scripts need (U+200C, U+200D), direction marks and soft hyphens stay.
@@ -1719,10 +1765,13 @@ LIGATURES = str.maketrans({"\ufb00": "ff", "\ufb01": "fi", "\ufb02": "fl", "\ufb
                            "\ufb06": "st"})
 # Hyphens used as dashes: " - " and " -- " between words, "word--word", and "- " at the start of a line of dialogue.
 # Not between figures ("5 - 3", "1990 - 2000"), not a minus ("-5"), not "--option", not "- " that starts an item of
-# a list (a paragraph without a full stop, question or exclamation mark), not in tables or program code.
+# a list (see dialogue_lines), not in tables or program code.
 SPACED_DASH = re.compile(r"(?<=[^\W\d_]|[.,;:!?…»”’)\]\"']) (-{1,3}) (?=[^\W\d_]|[«“‘(\"'])")
 JOINED_DASH = re.compile(r"(?<=[^\W\d_])(--|---)(?=[^\W\d_])")
-DIALOGUE_DASH = re.compile(r"(-{1,3}) (?=[^\W\d_]|[«“‘\"'])")
+DIALOGUE_DASH = re.compile(r" *(-{1,3}) (?=[^\W\d_]|[«“‘\"'¿¡…]|\.\.)")
+SAID = re.compile(r"[^\W_][»”\"']?[,.!?…]+[»”\"']? ?[-–—]{1,3} (?=[^\W\d_])")  # "- Yes, - he said. - Of course."
+ASKED = re.compile(r"[^\W_][»”\"']?[!?]+[.…]*(?:[»”\"')]*(?:\s|$))")  # "Why?", not "?(a" or "/?x"
+SENTENCE_END = re.compile(r"[.!?…][»”’\"')\]]*(?:\s*\[\w{1,4}\])*$")  # also with the number of a note after it
 # A book that already has dashes between words keeps to the one it has more often (see dash_of_book). Otherwise:
 # languages whose dash between words is the short one, with spaces ("Wort – Wort"); the others take the long one.
 EN_DASH_LANGS = {"de", "fr", "nl", "da", "sv", "no", "nb", "nn", "fi", "is", "cs", "sk", "pl", "hu", "et", "lv", "lt",
@@ -1751,8 +1800,8 @@ def tidy_spaces(root, punctuation=None, dashes=None):
     other special spaces stay, and so does everything inside <code>. Words that were apart stay apart. Zero-width
     leftovers go and joined letters ("ﬁ") become plain ones.
     punctuation and dashes (by default the settings of this conversion) may also take out the spaces before
-    punctuation marks (see PUNCTUATION_SPACES; in French text the space before ; : ! ? stays) and put dashes for the
-    hyphens used as dashes."""
+    punctuation marks (see PUNCTUATION_SPACES; in French text the space before ; : ! ? becomes a non-breaking one)
+    and put dashes for the hyphens used as dashes."""
     chosen = TIDYING.get()
     punctuation = chosen[0] if punctuation is None else punctuation
     dashes = chosen[1] if dashes is None else dashes
@@ -1769,20 +1818,8 @@ def tidy_spaces(root, punctuation=None, dashes=None):
             if isinstance(child.tag, str):
                 look(child, lang)
     look(root, book_lang)
-    book_dash = dash_of_book(blocks) if dashes else None
     for block, lang in blocks:
-        pieces = []  # (element, "text" or "tail") in the order of reading
-
-        def walk(element, top=False):
-            if not isinstance(element.tag, str) or local(element.tag) in ("code", "image"):
-                pieces.append((element, None))  # a part that is not touched
-            else:
-                pieces.append((element, "text"))
-                for child in element:
-                    walk(child)
-            if not top:
-                pieces.append((element, "tail"))
-        walk(block, top=True)
+        pieces = pieces_of(block)
         spaced, started = True, False  # the text so far ends with a space; anything but spaces came
         last = None  # the place of the last text that ends with a space
         for element, side in pieces:
@@ -1812,9 +1849,32 @@ def tidy_spaces(root, punctuation=None, dashes=None):
             setattr(element, side, getattr(element, side)[:-1])
         if punctuation in SPACE_BEFORE:
             rewrite(pieces, lambda whole, first: spaces_before(whole, punctuation, lang, book_lang))
-        if dashes and local(block.tag) not in ("td", "th"):
-            dash = book_dash or ("–" if lang in EN_DASH_LANGS else "—")
-            rewrite(pieces, lambda whole, first: hyphens_to_dashes(whole, first, dash))
+    if dashes:
+        book_dash = dash_of_book(blocks)
+        spoken = dialogue_lines([block for block, _ in blocks])
+        for block, lang in blocks:
+            if local(block.tag) not in ("td", "th"):
+                dash = book_dash or ("–" if lang in EN_DASH_LANGS else "—")
+                rewrite(pieces_of(block),
+                        lambda whole, first: hyphens_to_dashes(whole, first and block in spoken, dash))
+
+
+def pieces_of(block):
+    """The texts of a paragraph as (element, "text" or "tail") in the order of reading; (element, None) stands for a
+    part that is not touched: program code or a picture."""
+    pieces = []
+
+    def walk(element, top=False):
+        if not isinstance(element.tag, str) or local(element.tag) in ("code", "image"):
+            pieces.append((element, None))
+        else:
+            pieces.append((element, "text"))
+            for child in element:
+                walk(child)
+        if not top:
+            pieces.append((element, "tail"))
+    walk(block, top=True)
+    return pieces
 
 
 ADDRESS = re.compile(r"(?:\b[a-z][a-z0-9+.-]*://|\bwww\.)\S+|[\w.+-]+@[\w-]+\.[\w.-]+", re.I)  # left as written
@@ -1846,24 +1906,31 @@ def rewrite(pieces, changes):
             continue
         texts = [getattr(e, s) for e, s in run]
         whole = "".join(texts)
-        addresses = [found.span() for found in ADDRESS.finditer(whole)]
+        borders = [border for found in ADDRESS.finditer(whole) for border in found.span()]  # start, end, start, end ...
         found = [(start, end, new) for start, end, new in (changes(whole, first) if whole else ())
-                 if not any(a <= start < b or a < end <= b for a, b in addresses)]
-        for start, end, new in sorted(found, reverse=True):
-            at = 0
-            for place, text in enumerate(texts):  # the new text goes where the change starts
-                size = len(text)
-                if at <= start < at + size or (start == at + size and place == len(texts) - 1):
-                    cut_end = min(end - at, size)
-                    texts[place] = text[:start - at] + new + text[cut_end:]
-                    rest, end_left = place + 1, end - (at + size)
-                    while end_left > 0 and rest < len(texts):  # the change goes on into the next parts
-                        taken = min(end_left, len(texts[rest]))
-                        texts[rest] = texts[rest][taken:]
-                        end_left -= taken
-                        rest += 1
-                    break
-                at += size
+                 if not (bisect.bisect_right(borders, start) % 2 or bisect.bisect_left(borders, end) % 2)]
+        changed = [[] for _ in texts]  # the parts of each new text
+        ends = list(itertools.accumulate(map(len, texts)))
+        place = at = 0  # the text and the place in whole up to which all is done
+
+        def keep(until):
+            nonlocal place, at
+            while at < until:
+                stop = min(until, ends[place])
+                begin = ends[place] - len(texts[place])
+                changed[place].append(texts[place][at - begin:stop - begin])
+                at = stop
+                if at == ends[place]:
+                    place += 1
+
+        for start, end, new in sorted(found):
+            keep(start)
+            changed[min(place, len(texts) - 1)].append(new)  # the new text goes where the change starts
+            at = end
+            while place < len(texts) and ends[place] <= at:  # the change may go on into the next parts
+                place += 1
+        keep(len(whole))
+        texts = ["".join(parts) for parts in changed]
         for (e, s), text in zip(run, texts):
             setattr(e, s, text)
         run, first = [], False
@@ -1878,7 +1945,12 @@ def french_parts(text, lang, book_lang):
     if lang != book_lang:  # the paragraph is marked with its own language
         return []
     if fb2_lang.main_script(book_lang) == "cyrl":
-        return [(start, end) for start, end, code in fb2_lang.passages(text, book_lang) if code == "fr"]
+        parts = []
+        for start, end, code in fb2_lang.passages(text, book_lang):
+            if code == "fr":  # with the quotation marks around it
+                closing = FRENCH_END.match(text, end)
+                parts.append((start - 2 if re.search("[«“„‹‘] $", text[max(start - 2, 0):start]) else start, closing.end() if closing else end))
+        return parts
     words = fb2_lang.WORD.findall(text)
     if (fb2_lang.latin_language(words) == "fr"
             and len(fb2_lang.COMMON["fr"].intersection(w.lower() for w in words)) >= 2):
@@ -1886,26 +1958,132 @@ def french_parts(text, lang, book_lang):
     return []
 
 
+REVERSED_QUOTES = {"de", "da", "hu", "pl", "cs", "sk", "sl", "hr", "sr"}  # languages that may write »word«
+
+
+def quote_pairs(text, lang, opening, closing):
+    """The pairs of such signs in text, as [(place of the first, place of the second)], also those inside others. A
+    sign without its other half is left out."""
+    signs = [found.start() for found in re.finditer(f"[{opening}{closing}]", text)]
+    if signs and text[signs[0]] == closing and opening in "«‹" and lang in REVERSED_QUOTES:
+        opening, closing = closing, opening  # »word«
+    pairs, opened = [], []
+    for at in signs:
+        before, after = text[at - 1:at], text[at + 1:at + 2]  # not across the start: text[-1:0] is empty
+        if text[at] in opening and not (text[at] in closing and opened and not after.isalnum()):
+            if not before.isalnum():  # not the closing sign of »word«
+                opened.append(at)
+        elif text[at] in closing and opened and not after.isalnum():
+            if text[at] == "’" and before != " ":  # an apostrophe
+                continue
+            pairs.append((opened.pop(), at))
+    return pairs
+
+
+def inside_quotes(text, lang):
+    """The places of the ordinary spaces on the inner side of quotation marks, "« word »", as a list of places for
+    each pair."""
+    pairs = quote_pairs(text, lang, "«", "»") + quote_pairs(text, lang, "‹", "›")
+    if "„" in text:  # „word“ or „word”; then “word” may stand inside or beside it
+        low = quote_pairs(text, lang, "„", "“”")
+        taken = {at for pair in low for at in pair}
+        rest = "".join("\0" if n in taken else sign for n, sign in enumerate(text))
+        pairs += low + quote_pairs(rest, lang, "“", "”")
+    else:
+        pairs += quote_pairs(text, lang, "“", "”")
+    # ’ is mostly an apostrophe: only "‘ word ’", with both spaces.
+    pairs += [(start, end) for start, end in quote_pairs(text, lang, "‘", "’") if text[start + 1] == " "]
+    pairs += [(start, end) for start, end in quote_pairs(text, lang, "‚", "‘") if text[start + 1] == " "]
+    return [[place for place in (start + 1, end - 1) if text[place] == " "]
+            for start, end in pairs if text[start + 1:end].strip()]
+
+
 def spaces_before(whole, punctuation, lang, book_lang):
     """The spaces before punctuation marks (see SPACE_BEFORE) in whole, as changes for rewrite; with "all", also
-    the spaces inside brackets. In French parts the space before ; : ! ? stays."""
+    the spaces inside brackets and quotation marks. A space on the wrong side of the sign ("word ,word") goes to the
+    other side. In French parts the space before ; : ! ? and inside quotation marks becomes a non-breaking one."""
     french = french_parts(whole, lang, book_lang) if punctuation == "all" else []
-    changes = []
+
+    def is_french(at):
+        return any(start <= at <= end for start, end in french)
+    changes = {}  # place of the space -> what it becomes
+    moved = []
     for found in SPACE_BEFORE[punctuation].finditer(whole):
+        if not (found.group(1) in ";:!?" and is_french(found.start())):
+            changes[found.start()] = ""
+    for found in WRONG_SIDE[punctuation].finditer(whole):
         at = found.start()
-        if not (found.group(1) in ";:!?" and any(start <= at <= end for start, end in french)):
-            changes.append((at, at + 1, ""))
+        if not (whole[at + 1] in ";:!?" and is_french(at)):
+            changes[at] = ""
+            moved.append((at + 1, at + 2, whole[at + 1] + " "))
     if punctuation == "all":
-        changes += [(found.start(), found.end(), "") for found in BRACKET_SPACE.finditer(whole)]
-    return changes
+        for found in BRACKET_SPACE.finditer(whole):
+            changes[found.start()] = ""
+        for start, end in french:
+            for found in FRENCH_SPACE.finditer(whole, start):
+                if found.start() > end:
+                    break
+                changes[found.start()] = "\u00a0"
+        for places in inside_quotes(whole, lang):  # a pair that is only partly French is not French
+            new = "\u00a0" if all(map(is_french, places)) else ""
+            changes.update((at, new) for at in places)
+    return moved + [(at, at + 1, new) for at, new in changes.items()]
 
 
-def hyphens_to_dashes(whole, first, dash):
-    """The hyphens used as dashes in whole, as changes for rewrite (see SPACED_DASH)."""
+def dialogue_lines(blocks):
+    """The paragraphs and lines of verse that start with a hyphen as lines of dialogue, not as items of a list.
+    Those that follow one another are looked at together. They are dialogue if they have its signs: words of the
+    narrator set off inside ("- Yes, - he said."), a question or an exclamation. They are a list if as many of them do
+    not end as sentences do. With neither ("- One. Two." or "- Yes. I know.") they are taken for what the
+    rest of the book has more of, and the hyphen stays if that does not tell. "-- " does not start items of a list."""
+    groups, group = [], []
+    before = None  # the block before this one
+    for block in blocks:
+        follows = before is not None and before.getparent() is block.getparent() and before.getnext() is block
+        text = "".join(block.itertext())
+        starts = local(block.tag) not in ("td", "th") and DIALOGUE_DASH.match(text)
+        if starts:
+            if not (group and follows):
+                group = []
+                groups.append(group)
+            group.append([block, text, len(starts.group(1))])
+        elif group and follows and local(block.tag) == local(before.tag) == "v":
+            group[-1][1] += " " + text  # the sentence goes on in the next line of verse
+        else:
+            group = []
+        before = block
+    spoken, unsure, seen = set(), [], collections.Counter()
+    for group in groups:
+        # A colon at the end tells nothing: "- Listen, - he said and read out:" or "- Fruit:".
+        ended = [text for _, text, _ in group if SENTENCE_END.search(text) or text.rstrip().endswith(":")]
+        bare = len(group) - len(ended)
+        said = sum(1 for text in ended if SAID.search(text))
+        asked = sum(1 for text in ended if ASKED.search(text))
+        if len(group) > 1 and not said and all(text.rstrip().endswith("?") for text in ended) and not bare:
+            # perhaps a list of questions
+            kind = None
+        elif said + asked > bare and 6 * (said + asked) >= len(group):  # not one "!" in a long list
+            kind = True
+        else:
+            kind = False if bare else None
+        if kind is None:
+            unsure.append(group)
+        else:
+            seen[kind] += 1
+        spoken.update(block for block, text, hyphens in group
+                      if kind or (hyphens > 1 and re.search(r"[.!?…](?:\W|$)", text)))
+    if seen[True] > seen[False]:
+        spoken.update(block for group in unsure for block, _, _ in group)
+    return spoken
+
+
+def hyphens_to_dashes(whole, spoken, dash):
+    """The hyphens used as dashes in whole, as changes for rewrite (see SPACED_DASH). spoken: whole starts a line
+    of dialogue."""
     changes = [(found.start(1), found.end(1), dash) for found in SPACED_DASH.finditer(whole)]
     changes += [(found.start(), found.end(), "—") for found in JOINED_DASH.finditer(whole)]
-    start = DIALOGUE_DASH.match(whole) if first else None
-    if start and re.search(r"[.!?…]", whole):  # a line of dialogue, not an item of a list
+    start = DIALOGUE_DASH.match(whole) if spoken else None
+    if start:
         changes.append((start.start(1), start.end(1), dash))
     return changes
 
@@ -2381,7 +2559,6 @@ def load_book(src, report=None):
         own_links(root)
         flatten_cells(root)
         for message in tidy_blocks(root):
-            print(f"Warning: {message}", file=sys.stderr)
             if report is not None:
                 report.append(message)
         tidy_spaces(root)
@@ -2596,14 +2773,42 @@ def details_from_file_name(root, src):
     title.text = match.group(2).strip()
 
 
-def convert_file(src, out, footnotes=True, toc=True, report=None, options=None, root=None):
+# Notes that tell of lost text. They are shown before the others, under a heading of their own.
+LOST_TEXT = re.compile("|".join((
+    r"(Page \".*\": )?A part of the page is too large to be read, so some of its text may be missing\.",
+    r"Page \".*\" (unpacks to far more than its size|could not be read \(.*\)), so it was left out.*",
+    r"\d+ page\(s\) are not stored in the book, so their text is missing: .*",
+    r"\d+ part\(s\) of the book's text are damaged, so some text is missing\.",
+    r"The PDF file is damaged: some of its text or pictures may be missing\.",
+    r"Damaged page\(s\) could not be read: .*",
+    r"\d+ letter\(s\) of text written sideways were left out\.",
+    r"\d+ formula\(s\) could not be read and were left out\.")), re.S)
+
+
+def lost_and_other(notes):
+    """(the notes that tell of lost text, the other notes)."""
+    lost = [note for note in notes if LOST_TEXT.fullmatch(note)]
+    return lost, [note for note in notes if not LOST_TEXT.fullmatch(note)]
+
+
+def print_notes(notes):
+    """Write the notes about a converted file to the terminal, those about lost text first."""
+    lost, other = lost_and_other(notes)
+    if lost:
+        print("Some text is missing:", file=sys.stderr)
+    for note in lost + other:
+        print(f"Warning: {note}", file=sys.stderr)
+
+
+def convert_file(src, out, footnotes=True, toc=True, report=None, options=None, root=None, leftovers=True):
     """Convert src (.fb2 or .fb2.zip) to out; the format follows out's extension.
     A Word file, an EPUB or Kindle book, a web page, a Markdown, text or RTF file is read into an FB2
     book; it is saved as that book (options do not apply), or converted from it to the other formats
     with the options.
     A Markdown file (.md) gets its pictures in a folder next to it, named like it with "_files" added.
 
-    If report is a list, plain-language warnings (such as pictures left out) are added to it.
+    If report is a list, plain-language warnings (such as pictures left out) are added to it; without it they
+    are printed. leftovers=False looks for no folders of unfinished conversions.
 
     options (an Options) holds all settings. Without it, footnotes=False keeps notes a
     separate section at the end, as in version 0.2.0, and toc=False adds no table of contents.
@@ -2611,6 +2816,12 @@ def convert_file(src, out, footnotes=True, toc=True, report=None, options=None, 
     """
     if options is None:
         options = Options(footnotes=footnotes, toc=toc)
+    if report is None:
+        report = []
+        try:
+            return convert_file(src, out, report=report, options=options, root=root, leftovers=leftovers)
+        finally:
+            print_notes(report)
     src, out = Path(src), Path(out)
     if os.path.exists(out) and out.resolve() == src.resolve():
         raise ConversionError("The output file must not be the input file.")
@@ -2650,7 +2861,7 @@ def convert_file(src, out, footnotes=True, toc=True, report=None, options=None, 
     finally:
         if remove_part(part):
             IN_PROGRESS.discard(part)
-    if report is not None:
+    if leftovers:
         report.extend(leftover_notes(out.parent))
     return out
 
@@ -2870,8 +3081,6 @@ def write_result(src, out, options, report, root, final=None):
         with extras.using("libreoffice" if maker == "libreoffice" else fmt, options.text_look):
             root, warnings = fb2_source(src)
         options = base_look(options, root)
-        for message in warnings:
-            print(f"Warning: {message}", file=sys.stderr)
         if report is not None:
             report.extend(warnings)
         if fmt == "fb2":
@@ -2917,8 +3126,6 @@ def write_result(src, out, options, report, root, final=None):
             raise ConversionError(f"{src} is nested too deeply to convert.") from exc
         except RepeatedPictures as exc:
             raise ConversionError(str(exc)) from exc
-        for message in warnings:
-            print(f"Warning: {message}", file=sys.stderr)
         if report is not None:
             report.extend(warnings)
         return out
@@ -3202,11 +3409,12 @@ def plan_of(books, out_dir, fmt, pattern, tidy=False, root=None):
     return plan
 
 
-def convert_many(plan, options=None, replace=True, progress=None, outcome=None):
+def convert_many(plan, options=None, replace=True, progress=None, outcome=None, notes=None):
     """Convert the books of plan_batch. Returns (done, skipped, failed): lists of
     (src, out) and (src, message). progress(i, total, src) is called before each book.
     outcome, if given, is the three lists to fill, so they hold the books done so far even
-    when the conversion is cancelled half way."""
+    when the conversion is cancelled half way. notes, if given, is a list to which (src, warnings)
+    is added for each converted book that has some; without it they are printed."""
     done, skipped, failed = outcome if outcome is not None else ([], [], [])
     for i, (src, out, error) in enumerate(plan):
         fb2_cancel.check()
@@ -3219,8 +3427,13 @@ def convert_many(plan, options=None, replace=True, progress=None, outcome=None):
             skipped.append((src, out))
             continue
         try:
-            convert_file(src, out, options=options)
+            report = []
+            convert_file(src, out, report=report, options=options, leftovers=False)
             done.append((src, out))
+            if notes is None:
+                print_notes(report)
+            elif report:
+                notes.append((src, report))
         except (ConversionError, OSError) as exc:
             failed.append((src, str(exc)))
         except Exception as exc:  # an unforeseen fault in one book must not stop the others
@@ -3317,7 +3530,7 @@ def main():
                          "(default: left out)")
     ap.add_argument("--punctuation-spaces", choices=PUNCTUATION_SPACES, default="keep",
                     help="take out the spaces before commas only, or before all of , . ; : ! ? as in 'Hello , world !'; "
-                         "in French text the space before ; : ! ? stays, and program code is never changed "
+                         "in French text the space before ; : ! ? becomes a non-breaking one, and program code is never changed "
                          "(default: keep)")
     ap.add_argument("--dashes", action="store_true",
                     help="put dashes for hyphens used as dashes, as in 'word - word' or '- ' at the start of a line "
@@ -3386,9 +3599,22 @@ def main():
                  else "Error: no .fb2 or .zip files found.")
     plan = plan_batch(books, args.out_dir, args.format, args.names, args.input_encoding,
                       args.deleted_text)
-    done, skipped, failed = convert_many(
-        plan, options, replace=not args.skip_existing,
-        progress=lambda i, n, src: print(f"[{i + 1}/{n}] {src}", file=sys.stderr))
+    notes = []
+    shown = 0
+
+    def show_notes():
+        """The notes of the books converted since the last time, right after each book."""
+        nonlocal shown
+        for _, report in notes[shown:]:
+            print_notes(report)
+        shown = len(notes)
+
+    def progress(i, n, src):
+        show_notes()
+        print(f"[{i + 1}/{n}] {src}", file=sys.stderr)
+
+    done, skipped, failed = convert_many(plan, options, replace=not args.skip_existing, progress=progress, notes=notes)
+    show_notes()
     for src, out in done:
         print(f"Saved {out}")
     for src, out in skipped:
@@ -3397,6 +3623,12 @@ def main():
         print(f"Failed {src}: {message}", file=sys.stderr)
     for note in batch_notes(done):
         print(f"Warning: {note}", file=sys.stderr)
+    lost = [(src, lost_and_other(report)[0]) for src, report in notes]
+    if any(texts for _, texts in lost):  # once more at the end, where it is seen
+        print("Some text is missing in:", file=sys.stderr)
+        for src, texts in lost:
+            for text in texts:
+                print(f"{src}: {text}", file=sys.stderr)
     print(f"{len(done)} converted, {len(skipped)} kept, {len(failed)} failed.", file=sys.stderr)
     if failed:
         sys.exit(1)

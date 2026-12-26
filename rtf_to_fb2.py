@@ -22,7 +22,7 @@ import fb2_cancel
 import fb2_changes
 import fb2_encoding
 import symbol_fonts
-from epub_to_fb2 import ITEM, MARK
+from epub_to_fb2 import FIGURE, ITEM, MARK
 from zip_limits import MAX_ELEMENTS, ElementBudget, TooManyElements, too_many
 from html_to_fb2 import (
     EPUB_NS, DocumentError, Pictures, looks_like_names, page_book, read_document, split_names, tidy)
@@ -82,7 +82,8 @@ class Field:
     def __init__(self):
         self.inst = Text(most=MAX_INSTRUCTION)
         self.link = None
-        self.toc = False
+        self.toc = self.figures = False  # a table of contents, or a list of figures or tables
+        self.word = False  # it shows a word with a reading mark
         self.page = None  # "page" or "pages": a field that shows the number of the page, or of all pages
 
 
@@ -165,9 +166,26 @@ def joined_text(segments):
     return joined.take()
 
 
+def without_page_number(segments):
+    """The segments of a line of a list of figures without the page number after its last tab: the new book has pages
+    of its own."""
+    after = ""
+    for n in range(len(segments) - 1, -1, -1):
+        if segments[n][0] != "text":
+            continue
+        before, tab, rest = segments[n][1].rpartition("\t")
+        after = rest + after
+        if tab:
+            if extras.PAGE_NUMBER.fullmatch(after):
+                segments = [*segments[:n], ("text", before, *segments[n][2:]), *(
+                    seg for seg in segments[n + 1:] if seg[0] != "text")]
+            break
+    return [("text", seg[1].replace("\t", " "), *seg[2:]) if seg[0] == "text" else seg for seg in segments]
+
+
 def joined_plain(segments):
     """The text of the segments without its looks."""
-    return "".join(seg[1] for seg in segments if seg[0] == "text")
+    return "".join(seg[1] for seg in segments if seg[0] in ("text", "ruby"))
 
 
 def paragraph_element(segments, label="", item=None, budget=None):
@@ -242,6 +260,14 @@ def paragraph_element(segments, label="", item=None, budget=None):
             node_stack[-1][0].append(element("img", src=seg[1], alt=seg[3]))
             if seg[2]:
                 node_stack[-1][0][-1].set("style", seg[2])
+            has = True
+        elif kind == "ruby":
+            open_for(seg[3], seg[4])
+            word = element("ruby")
+            word.text = seg[1]
+            word.append(element("rt"))
+            word[0].text = seg[2]
+            node_stack[-1][0].append(word)
             has = True
         elif kind == "note":
             open_for(frozenset(), None)
@@ -318,7 +344,8 @@ class Reader:
         self.row = None
         self.cell = None
         self.cells_def = RowCells(self)  # how the cells of the current row are joined and coloured
-        self.boxes = []  # paragraphs of text boxes, which follow the paragraph that they are anchored to
+        self.boxes = []  # paragraphs of text boxes and pictures, which follow the paragraph that they are anchored to
+        self.in_line = False  # True in a drawing that stands in the line, as LibreOffice writes one
         self.around = []  # what was being read when a text box began
         self.bytes = bytearray()  # \'hh bytes waiting to be decoded together
         self.skip_chars = 0
@@ -347,7 +374,8 @@ class Reader:
         return {"dest": "text", "skip": False, "b": False, "i": False, "u": False, "s": False, "sup": False,
                 "sub": False, "font": None, "uc": 1, "field": None, "discard": False, "link": None,
                 "star": False, "pict": None,
-                "deleted": False, "moved": False, "label": False, "list": False, "shape": None, "box": False, **NO_LOOK}
+                "deleted": False, "moved": False, "label": False, "list": False, "shape": None, "box": False, "figures": False,
+                **NO_LOOK}
 
     @staticmethod
     def new_para():
@@ -517,7 +545,7 @@ class Reader:
         if self.wanted and self.beyond(word, arg, dest):
             return
         if word in ("shp", "do", "shpinst") or dest == "shape":
-            self.shape(word)
+            self.shape(word, arg)
             return
         if word in ("listtext", "pntext"):
             state["list"] = True
@@ -658,7 +686,11 @@ class Reader:
         elif word == "line":
             self.segments.add("br")
         elif word in SYMBOLS:
-            self.add_text(SYMBOLS[word])
+            if word == "tab" and state["figures"] and state["dest"] in ("text", "footnote"):
+                self.para["figures"] = True  # the page number after the tab will be left out
+                self.add_text("\t")
+            else:
+                self.add_text(SYMBOLS[word])
         elif word in ("ls", "ilvl") and arg is not None:
             para[word] = arg
         elif word == "titlepg":
@@ -936,7 +968,7 @@ class Reader:
             self.add_text(" ")
 
     # ---------- drawings ----------
-    def shape(self, word):
+    def shape(self, word, arg):
         """Read the control word of a drawing: its text and its picture are kept."""
         state = self.state
         if state["dest"] != "shape":
@@ -944,6 +976,9 @@ class Reader:
                 state["skip"] = True
                 return
             state.update(dest="shape", shape={"name": "", "part": ""})
+            self.in_line = False
+        elif word == "shpbottom":  # what stands on the line goes up from it, and not down beside the text
+            self.in_line = arg is not None and arg <= 0
         elif word == "sp":  # one of its properties: a name and a value
             state["shape"] = {"name": "", "part": ""}
         elif word in ("sn", "sv"):
@@ -1016,7 +1051,9 @@ class Reader:
         field = self.state["field"]
         if field is None:
             return
-        if field.toc:
+        if field.figures:
+            self.state["figures"] = True
+        elif field.toc or field.word:
             self.state["discard"] = True
         elif field.link:
             self.state["link"] = field.link
@@ -1043,8 +1080,15 @@ class Reader:
             if sub and not target.startswith("#"):
                 target += "#" + sub.group(1)
             field.link = target
+        elif extras.lists_figures(inst):
+            field.figures = True
         elif re.match(r"^TOC\b", inst, re.I):
             field.toc = self.has_contents = True
+        elif extras.reading_field(inst):
+            field.word = True
+            if self.state["dest"] in ("text", "footnote") and not (self.state["skip"] or self.state["discard"] or self.left_out()):
+                word, reading = extras.reading_field(inst)
+                self.segments.add("ruby", word, reading, self.text_formats()[0], self.state["link"])
         elif re.match(r"^(PAGE|NUMPAGES)\b", inst, re.I):
             field.page = "pages" if inst[:3].upper() == "NUM" else "page"
 
@@ -1068,9 +1112,29 @@ class Reader:
             for side, goal, scale in (("width", "picwgoal", "picscalex"), ("height", "pichgoal", "picscaley")):
                 if self.wanted and 0 < pict.get(goal, 0) < 100000:
                     size.append(f"{side}: {pict[goal] / 20 * max(1, min(pict.get(scale, 100), 1000)) / 100:g}pt")
-            self.segments.add("img", name, "; ".join(size), " ".join(pict["alt"].split()))
+            piece = "img", name, "; ".join(size), " ".join(pict["alt"].split())
+            if self.state["dest"] == "shape" and not self.in_line and not self.para["intbl"]:
+                self.boxes.append(paragraph_element([piece], budget=self.budget))
+            else:
+                self.segments.add(*piece)
 
     # ---------- text ----------
+    def text_formats(self):
+        """(formats, look) of the text that is being read now."""
+        state = self.state
+        key = tuple(state[k] for k in ("b", "i", "u", "s", "sup", "sub", "deleted")) + (self.look() if self.looks else "",)
+        fmt = self.formats.get(key)
+        if fmt is None:
+            if len(self.formats) > 10_000:
+                self.formats.clear()
+            fmt = frozenset(k for k in ("b", "i", "u", "s", "sup", "sub") if state[k])
+            if state["deleted"]:
+                fmt |= {"s"}
+            if self.looks:
+                fmt |= {("look", key[-1])}
+            self.formats[key] = fmt
+        return fmt, key[-1]
+
     def left_out(self):
         """True inside deleted text that is not kept, or text moved to another place."""
         return self.state["moved"] or self.state["deleted"] and not fb2_changes.kept()
@@ -1108,19 +1172,8 @@ class Reader:
         elif dest in ("text", "footnote"):
             if state["discard"] or self.left_out():
                 return
-            key = tuple(state[k] for k in ("b", "i", "u", "s", "sup", "sub", "deleted")) + (self.look() if self.looks else "",)
-            fmt = self.formats.get(key)
-            if fmt is None:
-                if len(self.formats) > 10_000:
-                    self.formats.clear()
-                fmt = frozenset(k for k in ("b", "i", "u", "s", "sup", "sub") if state[k])
-                if state["deleted"]:
-                    fmt |= {"s"}
-                if self.looks:
-                    fmt |= {("look", key[-1])}
-                self.formats[key] = fmt
+            fmt, look = self.text_formats()
             if self.looks:
-                look = key[-1]
                 base = "; ".join(look.split("; ")[:2 if look.startswith("font-family") else 1])
                 if base in self.look_counts or len(self.look_counts) < MAX_ENTRIES:
                     self.look_counts[base] = self.look_counts.get(base, 0) + len(text)
@@ -1160,6 +1213,8 @@ class Reader:
 
     def finish_paragraph(self):
         segments, para = self.segments.take(), self.para
+        if para.get("figures"):
+            segments = without_page_number(segments)
         if self.state["discard"]:
             return
         name, outline = self.style_of()
@@ -1170,6 +1225,8 @@ class Reader:
         el = paragraph_element(segments, label, item, self.budget)
         if el is None:
             return
+        for a in el.iter("a") if para.get("figures") else ():
+            a.set(FIGURE, "1")
         if self.wanted and self.par_look():
             el.set("style", self.par_look())
         if para["intbl"] and self.target is self.blocks:

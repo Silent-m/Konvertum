@@ -279,6 +279,12 @@ class EpubWriter:
         self.formula_pages.add(self.current)
         return etree.tostring(math, encoding="unicode", with_tail=False)
 
+    def ruby(self, el):
+        """A word with a reading mark; programs that cannot show the mark over the word show it in brackets."""
+        opening, closing = extras.brackets("".join(el.itertext()))
+        reading = escape(clean(el.get("reading") or ""))
+        return f"<ruby>{self.inline(el)}<rp>{opening}</rp><rt>{reading}</rt><rp>{closing}</rp></ruby>"
+
     @staticmethod
     def picture_look(el):
         """The attribute with the size of the picture el, if the book says it. The height follows from the width, and
@@ -359,6 +365,8 @@ class EpubWriter:
                 out.append(self.formula(child))
             elif child.tag == extras.LOOK:
                 out.append(self.look(child))
+            elif child.tag == extras.RUBY:
+                out.append(self.ruby(child))
             elif tag == "a":
                 out.append(self.link(child))
             elif tag in INLINE:
