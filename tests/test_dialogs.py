@@ -79,20 +79,25 @@ def test_message_text_can_be_copied(root, monkeypatch):
         box.insert("1.0", "typed")  # the text cannot be changed
         seen["last line shown"] = box.dlineinfo("end-1c") is not None and box.yview() == (0.0, 1.0)
         seen["menus"] = [w for w in walk(win) if isinstance(w, tk.Menu)]
-        box.focus_force()
-        box.event_generate("<Control-a>")
-        box.event_generate("<Control-c>")
+        # Keys go to the window that has the focus, which may be another program's window while the tests
+        # run, so the keys are handed to the text's own key handler, the one its Ctrl key binding calls.
+        words = box.master
+        seen["keys bound"] = bool(box.bind("<Control-KeyPress>"))
+        root.clipboard_clear()
+        root.clipboard_append("something copied before")
+        for keysym, keycode in (("a", 65), ("c", 67)):
+            words.ctrl_key(type("Key", (), {"keysym": keysym, "keycode": keycode})())
         seen["all"] = root.clipboard_get()
         box.tag_remove("sel", "1.0", "end")
         box.tag_add("sel", "1.0", "1.5")
-        box.event_generate("<Button-3>")
+        box.event_generate("<Button-3>", x=5, y=5)
         seen["selected"] = root.clipboard_get()
         seen["buttons"] = list(buttons)
         buttons["OK"].invoke()
 
     root.after(50, look)
     fb2_dialogs.showwarning("Title", text, parent=root)
-    assert seen == {"last line shown": True, "all": text, "selected": "First", "buttons": ["OK"], "menus": []}
+    assert seen == {"last line shown": True, "keys bound": True, "all": text, "selected": "First", "buttons": ["OK"], "menus": []}
 
 
 def test_window_uses_own_dialogs():

@@ -98,7 +98,7 @@ def test_own_name_is_put_together_and_remembered(start, tmp_path):
         box.add(step) if step in fb2_names.NAME_PARTS else box.type_text(step)
     app.root.update()
     assert app.name_pattern() == "{series}\\{number}. {{{title}}}"
-    assert "My series" in win.example.text and "1. {My book}.docx" in win.example.text
+    assert "My series" in win.own_name.example.text and "1. {My book}.docx" in win.own_name.example.text
     box.remove(next(w for w in box.box.winfo_children() if box.blocks[str(w)] == "number"))
     app.root.update()
     assert app.name_pattern() == "{series}\\. {{{title}}}"
@@ -139,7 +139,8 @@ def test_text_in_settings_can_be_selected(start):
     box.event_generate("<Button-1>", x=1, y=5, time=5000)
     mouse(("<B1-Motion>", 60), ("<ButtonRelease-1>", 60))
     assert app.no_pictures.get() and box.tag_ranges("sel")  # dragging only selects
-    win.example.box.event_generate("<Button-1>", x=1, y=1, time=9000)
+    other = next(w for w in widgets if isinstance(w, fb2_dialogs.Words) and w is not tick.words)
+    other.box.event_generate("<Button-1>", x=1, y=1, time=9000)
     assert not box.tag_ranges("sel")  # nothing stays selected after a click elsewhere
 
 

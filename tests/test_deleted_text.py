@@ -53,7 +53,7 @@ def test_word_changes(tmp_path):
               par(gone("whole"), True), par(run("first "), True), par(run("second "), True), par(run("third")))
     assert book(tmp_path, "b.docx", False).endswith("<p>one new moved two</p><p>first second third</p></section>")
     kept = book(tmp_path, "b.docx", True)
-    assert "<p>one <s>old </s>new moved two</p><p><s>whole</s></p><p>first </p>" in kept
+    assert "<p>one <s>old </s>new moved two</p><p><s>whole</s></p><p>first</p>" in kept
 
 
 def test_deleted_rows_and_tables_of_a_word_file(tmp_path):

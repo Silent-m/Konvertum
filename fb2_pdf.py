@@ -494,9 +494,9 @@ class FormulaParagraph(TextParagraph):
                 continue
             gap = pdfmetrics.stringWidth(" ", space[1].fontName, space[1].fontSize) if space and line else 0
             if line and used + gap + size > room() + 1e-6:
-                if space:
-                    ended.append(space)
                 finish()
+                if space:  # it goes with the next line, so that a part split off after a page keeps its spaces
+                    ended.append(space)
                 gap = 0
             if space and line:
                 line.append(space)
@@ -1871,11 +1871,12 @@ class PdfWriter:
             if el is not None:
                 for text in el.itertext():
                     letters.update(text)
+        titles = TOC_LABELS.get(self.short_lang, ""), NOTE_HEADINGS.get(self.short_lang, "")  # added by the program
         # The main fonts are chosen by the ordinary letters: a few Chinese characters or signs such as
         # \u211d come from other fonts and do not change the look of the whole book.
         self.book_chars = {c for c in letters if c.isalpha() and c < "\u2000"}
         publish = find(self.root, "description", "publish-info")
-        self.all_chars = letters.union(*publish.itertext()) if publish is not None else letters
+        self.all_chars = letters.union(*titles, *(publish.itertext() if publish is not None else ()))
         found = {c for c in self.all_chars if fb2_bidi.RTL.match(c)}
         if found:
             self.has_rtl, self.rtl_book = True, fb2_bidi.directions(self.root)[1]

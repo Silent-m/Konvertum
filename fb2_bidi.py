@@ -23,9 +23,8 @@ CLOSING = {b: a for a, b in OPENING.items()}
 # ---------- direction of a paragraph and of a book ----------
 def counts(text):
     """(letters written from right to left, other letters) of text."""
-    rtl = len(RTL_LETTERS.findall(text))
-    return rtl, len(LETTERS.findall(text)) - len(LETTERS.findall("".join(RTL_LETTERS.findall(text)))) if rtl else \
-        len(LETTERS.findall(text))
+    rtl = sum(map(str.isalpha, RTL_LETTERS.findall(text)))  # not the marks and signs that stand between the letters
+    return rtl, sum(map(str.isalpha, text)) - rtl
 
 
 def book_is_rtl(texts):

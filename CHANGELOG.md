@@ -4,6 +4,21 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses [Semantic Versioning](https://semver.org/).
 
+## [0.32.0] - 2026-12-26
+
+### New
+- Settings: spaces before punctuation marks, as in "Hello , world !", can be removed, before commas only or before all of , . ; : ! ?. They are kept unless this is chosen. In French text the space before ; : ! ? stays. With the choice for all signs, spaces inside brackets, as in "( word )", go too.
+- Settings: hyphens used as dashes, as in "word - word" or at the start of a line of dialogue, can become dashes. They are left as they are unless this is chosen.
+
+### Fixed
+- Reading books and documents: several spaces in a row inside a paragraph, also around bold or italic words, become one space. Non-breaking spaces, program code and the indent of verse lines stay.
+- Reading books and documents: invisible zero-width spaces left by web pages are removed, and joined letters such as "ﬁ" become ordinary "fi", so that searching finds the words.
+- PDF files in Hebrew or Arabic: an English sentence that holds a Hebrew or Arabic word is read in the right order.
+- PDF files made from Arabic books: the titles "Contents" and "Notes" show all their letters.
+- Quotation signs and vowel marks no longer count as letters when the program decides on which side a paragraph starts.
+- PDF files in Hebrew or Arabic: paragraphs of one line, and English lines among them, are no longer joined.
+- Making PDF files: two words no longer run together where a paragraph in Hebrew or Arabic, or one with formulas, goes on to the next page.
+
 ## [0.31.0] - 2026-12-26
 
 ### New

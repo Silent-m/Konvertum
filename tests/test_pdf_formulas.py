@@ -129,3 +129,22 @@ def test_formulas_of_a_whole_book_are_limited(tmp_path, monkeypatch):
             patch.setattr(fb2_formula, name, most)
             pieces, warnings = made(tmp_path, monkeypatch, page)
             assert 0 < len(pieces) < whole and any("formula(s) were written in one line" in w for w in warnings)
+
+
+def test_a_paragraph_with_a_formula_keeps_its_spaces_on_the_next_page(tmp_path, monkeypatch):
+    """The part of the paragraph on the next page is laid out again; the space where a line was broken stays."""
+    pdfium = pytest.importorskip("pypdfium2")
+    import random
+    names = "alpha beta gamma delta epsilon zeta theta iota kappa".split()
+    text = f"Formula {math('<msup><mi>x</mi><mn>2</mn></msup>')} here " + " ".join(["and it goes on after that for a while"] * 30)
+    for count in (18, 28, 38):
+        chance = random.Random(count)
+        before = [" ".join(chance.choice(names) for _ in range(60)) + "." for _ in range(count)]
+        made(tmp_path, monkeypatch, "".join(f"<p>{p}</p>" for p in before) + f"<p>{text} until its end.</p>")
+        document = pdfium.PdfDocument(str(tmp_path / "page.pdf"))
+        try:
+            found = " ".join(document[n].get_textpage().get_text_range() for n in range(len(document))).split()
+        finally:
+            document.close()
+        known = set(" ".join(before).split()) | set("Formula and it goes on after that for a while until its end.".split())
+        assert [w for w in found if w.isalpha() and len(w) > 5 and w not in known and w != "Unknown"] == []

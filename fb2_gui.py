@@ -85,6 +85,11 @@ PAPER_CHOICES = {
     "B5 (17.6 × 25 cm)": "b5",
     "US Letter (21.6 × 27.9 cm)": "letter",
 }
+PUNCTUATION_CHOICES = {
+    "Keep them": "keep",
+    "Remove before commas": "commas",
+    "Remove before , . ; : ! ?": "all",
+}
 ENCODING_CHOICES = {
     "UTF-8 (recommended)": "utf-8",
     "UTF-8 with BOM (for older Windows programs)": "utf-8-bom",
@@ -146,12 +151,6 @@ NAME_CHOICES = {  # how the results are named when many books are converted at o
     "Series folder, then number and title": r"{series}\{number} {title}",
     "My own": "own",  # put together in Settings; see App.name_pattern
 }
-NAME_EXAMPLES = {
-    "Same base name as the input file": "my_book.fb2 becomes my_book.docx",
-    "Author folder, then the title": "Smith John\\My book.docx",
-    "Author - Title": "Smith John - My book.docx",
-    "Series folder, then number and title": "My series\\1 My book.docx",
-}
 
 
 # The Settings choices kept between starts: name in the settings file -> the choices of that list, or
@@ -160,7 +159,7 @@ NAME_EXAMPLES = {
 REMEMBERED = {
     "toc_levels": TOC_CHOICES, "breaks": BREAK_CHOICES, "no_pictures": None, "no_title_page": None,
     "blue_links": None, "info_page": None, "cover_thumbnail": None, "deleted_text": None,
-    "text_look": None, "font": FONT_CHOICES,
+    "text_look": None, "punctuation": PUNCTUATION_CHOICES, "dashes": None, "font": FONT_CHOICES,
     "font_size": SIZE_CHOICES, "margins": MARGIN_CHOICES, "paper": PAPER_CHOICES, "encoding": ENCODING_CHOICES,
     "epub_maker": EPUB_CHOICES, "epub_spacing": SPACING_CHOICES, "pdf_maker": EPUB_CHOICES,
     "rtf_maker": EPUB_CHOICES, "names": NAME_CHOICES, "subfolders": None, "keep_structure": None,
@@ -266,6 +265,8 @@ class App:
         self.cover_thumbnail = tk.BooleanVar(value=False)
         self.deleted_text = tk.BooleanVar(value=False)
         self.text_look = tk.BooleanVar(value=False)
+        self.punctuation = tk.StringVar(value=next(iter(PUNCTUATION_CHOICES)))
+        self.dashes = tk.BooleanVar(value=False)
         self.font = tk.StringVar(value=next(iter(FONT_CHOICES)))
         self.font_size = tk.StringVar(value=str(DEFAULT_FONT_SIZE))
         self.margins = tk.StringVar(value="Normal (2 cm)")
@@ -424,7 +425,7 @@ class App:
         ttk.Button(buttons, text=tr("Files…"), command=self.pick_input).pack(side="left", fill="x", expand=True)
         ttk.Button(buttons, text=tr("Folder…"), command=self.pick_folder).pack(side="left", fill="x", expand=True)
 
-        ttk.Label(frame, text=tr("Format:")).grid(row=1, column=0, sticky="w", pady=5)
+        ttk.Label(frame, text=tr("Output format:")).grid(row=1, column=0, sticky="w", pady=5)
         formats = ttk.Frame(frame)
         formats.grid(row=1, column=1, sticky="w", padx=5)
         self.format_buttons = []
@@ -563,6 +564,8 @@ class App:
         advanced = ttk.Frame(tabs, padding=10)
         tabs.add(main, text=tr("Main"))
         tabs.add(advanced, text=tr("Advanced"))
+        for tab in (main, advanced):
+            tab.columnconfigure(0, weight=1)  # the groups take the whole width of the larger tab
         win.tabs = tabs
         tabs.select(self.settings_tab)
         tabs.bind("<<NotebookTabChanged>>", lambda event: setattr(self, "settings_tab", tabs.index("current")))
@@ -602,16 +605,13 @@ class App:
         names.pack(side="left")
         names.bind("<<ComboboxSelected>>", lambda event: self.names.get() == "My own" and self.show_own_name(), add="+")
         change = win.change_name = ttk.Button(naming, text=tr("Change…"), command=self.show_own_name, takefocus=False)
-        example = win.example = Words(many, foreground="gray")
-        example.grid(row=1, column=0, columnspan=2, sticky="w")
 
-        def show_example(*_):
+        def show_change(*_):
             change.pack_forget()
             if self.names.get() == "My own":
                 change.pack(side="left", padx=(5, 0))
-            example.set(tr("For example: {example}", example=self.name_example()))
-        show_example()
-        self.while_open(win, show_example, self.names, self.own_name)
+        show_change()
+        self.while_open(win, show_change, self.names)
 
         reading = group(advanced, tr("Input files"), (10, 5))
         reading.grid(row=0, column=0, sticky="ew")
@@ -627,6 +627,11 @@ class App:
                         variable=self.deleted_text).grid(row=2, column=0, columnspan=2, sticky="w", pady=(8, 0))
         Tick(reading, text=tr("Keep the colours, fonts and text sizes of the input file"),
                         variable=self.text_look).grid(row=3, column=0, columnspan=2, sticky="w")
+        Words(reading, text=tr("Spaces before punctuation marks:")).grid(row=4, column=0, sticky="w", pady=(5, 0))
+        choice_box(reading, self.punctuation, list(PUNCTUATION_CHOICES), 30).grid(
+            row=4, column=1, sticky="w", padx=5, pady=(8, 3))
+        Tick(reading, text=tr("Replace hyphens used as dashes with dashes"),
+                        variable=self.dashes).grid(row=5, column=0, columnspan=2, sticky="w")
 
         folder = group(advanced, tr("Folders and many files"), (10, 5))
         folder.grid(row=1, column=0, sticky="ew", pady=(10, 0))
@@ -683,11 +688,13 @@ class App:
         language.bind("<<ComboboxSelected>>", lambda event: self.set_language(codes[language.current()]))
         never_blue(language)
         language.grid(row=0, column=1, sticky="w", padx=5, pady=3)
-        Words(window, text=tr("Formats shown:")).grid(row=1, column=0, sticky="w")
+        Words(window, text=tr("Output formats shown:")).grid(row=1, column=0, sticky="nw", pady=3)
         ticks = ttk.Frame(window)
         ticks.grid(row=1, column=1, sticky="w", padx=5, pady=3)
-        for fmt, var in self.shown.items():
-            Tick(ticks, text=fmt.upper(), variable=var, takefocus=False).pack(side="left", padx=(0, 6))
+        per_row = (len(self.shown) + 1) // 2  # in two rows, so that the window need not be wide
+        for place, (fmt, var) in enumerate(self.shown.items()):
+            Tick(ticks, text=fmt.upper(), variable=var, takefocus=False).grid(
+                row=place // per_row, column=place % per_row, sticky="w", padx=(0, 6))
         Words(window, text=tr("Untick the formats you never use to hide them in the main window. At least two "
                                   "stay."), foreground="gray", wraplength=px(520)).grid(
             row=2, column=0, columnspan=2, sticky="w")
@@ -703,9 +710,7 @@ class App:
         win.after_idle(lambda: win.winfo_exists() and win.focus_set())  # nothing in the window has the focus
 
     def name_example(self):
-        """What a converted file would be called with the chosen kind of name."""
-        if self.names.get() != "My own":
-            return tr(NAME_EXAMPLES[self.names.get()])
+        """What a converted file would be called with the name put together for "My own"."""
         name = f"{name_from_pattern(self.own_name.get(), 'my_book.fb2', fb2_names.example_details(), tidy=True)}.docx"
         return name if len(name) <= 70 else name[:69] + "…"  # so that it does not widen the window
 
@@ -734,7 +739,7 @@ class App:
                   wraplength=px(480)).pack(anchor="w", pady=(0, 8))
         win.box = fb2_names.NameBox(frame, self.own_name)
         win.box.pack(fill="x")
-        example = Words(frame)
+        example = win.example = Words(frame)
         example.pack(anchor="w", pady=(10, 0))
         Words(frame, text=tr("A detail that a book does not have is left out."), foreground="gray",
                   wraplength=px(480)).pack(anchor="w", pady=(4, 0))
@@ -780,6 +785,8 @@ class App:
             input_encoding=INPUT_ENCODING_CHOICES[self.input_encoding.get()],
             deleted_text=self.deleted_text.get(),
             text_look=self.text_look.get(),
+            punctuation_spaces=PUNCTUATION_CHOICES[self.punctuation.get()],
+            dashes=self.dashes.get(),
         )
 
     def chosen(self):

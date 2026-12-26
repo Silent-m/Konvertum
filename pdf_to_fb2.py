@@ -197,6 +197,11 @@ class Line:
         return sum(len(w.text) for w in self.words if getattr(w, name)) / total
 
 
+class Facing:
+    """A copy of a line with other places, for the decisions on paragraphs."""
+    words = x0 = x1 = y = size = column = page = left = right = text = pitch = None
+
+
 class Area:
     """A table or a picture on a page."""
     __slots__ = ("kind", "x0", "x1", "bottom", "top", "page", "data", "column", "left", "right", "rows", "number", "limits")
@@ -3572,6 +3577,37 @@ class PdfReader:
                     del self.heads[id(line)]
 
     # ---------- paragraphs ----------
+    def backwards(self, line):
+        """True if line ends at its left edge as it is read, so that the room for a next word is there: a single line
+        that runs the other way than its page, from right to left on a page from left to right or the other way round.
+        Such lines that follow each other were laid out as a whole, so they end at the right again."""
+        page = self.pages[line.page] if line.page < len(self.pages) else None
+        mirrored = bool(page and page.mirrored)
+        if not mirrored and not fb2_bidi.RTL_LETTERS.search(line.text):
+            return False
+        rtl, other = fb2_bidi.counts(line.text)
+        if (rtl > other) == mirrored:
+            return False
+        lines = [i for i in page.items if isinstance(i, Line)]
+        at = next((n for n, i in enumerate(lines) if i is line), None)
+        for n in (at - 1, at + 1) if at is not None else ():
+            if 0 <= n < len(lines) and 0 < abs(lines[n].y - line.y) < 2 * line.size:
+                near_rtl, near_other = fb2_bidi.counts(lines[n].text)
+                if (near_rtl > near_other) == (rtl > other):
+                    return False
+        return True
+
+    def facing(self, line):
+        """line as it is read: a line that runs the other way than its page is turned round, so that it starts at the
+        left and ends at the right like the others."""
+        if not self.backwards(line):
+            return line
+        turned = Facing()
+        for name in Line.__slots__:
+            setattr(turned, name, getattr(line, name, None))
+        turned.x0, turned.x1 = line.left + line.right - line.x1, line.left + line.right - line.x0
+        return turned
+
     def is_break(self, a, b, para):
         """True if line b starts a new paragraph after line a."""
         if id(b) in self.verse:
@@ -3589,9 +3625,9 @@ class PdfReader:
             return True  # the first line of a block beside or under another
         if id(b) in self.entries and a.text.endswith((*END, "]", ")", *"0123456789")):
             return True  # links lead here, as to the entries of a list of literature
+        a, b, first = self.facing(a), self.facing(b), self.facing(para[0])
         size = b.size
         same = a.column == b.column
-        first = para[0]
         if CAPTION_START.match(b.text) and (not same or b.words[0].bold and not a.words[-1].bold or a.y - b.y > 1.15 * b.pitch or a.y < b.y):
             return True
         if same:

@@ -207,10 +207,11 @@ def settle(parts, mirrored):
                 for sign in part:
                     sign.x0, sign.x1 = sign.x0 + shift, sign.x1 + shift
             block.clear()
+    inserted = foreign_sentences(parts) if mirrored else ()
     for number, part in enumerate(parts):
         text = "".join(s.char for s in part)
         rtl, other = fb2_bidi.counts(text)
-        foreign = not rtl and other > 0 if mirrored else rtl > other
+        foreign = not rtl and other > 0 or number in inserted if mirrored else rtl > other
         if foreign and not mirrored and rtl < 3 * other:  # a line of a mixed paragraph
             text += "".join(s.char for p in parts[max(0, number - 1):number + 2] if p is not part and
                             (near(p, part) or near(part, p)) for s in p)
@@ -219,6 +220,8 @@ def settle(parts, mirrored):
             turn_round(part, 0, len(part))
             if not mirrored:
                 inner(part)
+            elif rtl:
+                inner_words(part)
             if rtl + other > LETTERS_OF_A_LINE or block and near(block[-1], part):
                 if block and not near(block[-1], part):
                     close()
@@ -246,6 +249,44 @@ def settle(parts, mirrored):
     small = [run for part in parts for run in runs(part)]
     for stretch in stretches:
         raised(stretch, small)
+
+
+def foreign_sentences(parts):
+    """The numbers of the lines on a mirrored page that belong to a paragraph from left to right with a few words from
+    right to left in it. Its last line shows that: it has the full stop at its right end, where no line of the other
+    direction has one. So does a line of the same paragraph without any letter from right to left, when the last line
+    is on the next page. The lines next to such a line with mostly letters from left to right belong to it."""
+    likely = {}
+    for number, part in enumerate(parts):
+        text = "".join(s.char for s in part).strip()
+        rtl, other = fb2_bidi.counts(text)
+        if (other > max(3 * rtl, LETTERS_OF_A_LINE) or other and not rtl) and text[-1] not in ".,:;!?":
+            likely[number] = text, rtl
+    # a line that starts with a word from right to left shows it at its left end: it can only join a paragraph
+    found = {number for number, (text, rtl) in likely.items()
+             if not fb2_bidi.RTL.match(text[-1]) and (text[0] in ".!?" and text[-1].isalpha() or not rtl)}
+    for number in sorted(found):
+        for step in (-1, 1):
+            at = number
+            while at + step in likely and at + step not in found and near(parts[min(at, at + step)],
+                                                                             parts[max(at, at + step)]):
+                at += step
+                found.add(at)
+    return found
+
+
+def inner_words(part):
+    """The words from right to left inside a line from left to right that turn_round has laid out."""
+    kinds = fb2_bidi.resolved("".join(s.char for s in part), False)
+    at = 0
+    while at < len(kinds):
+        stop = at
+        while stop < len(kinds) and kinds[at] == "R" and kinds[stop] in ("R", "EN", "AN"):
+            stop += 1
+        if stop - at > 1:
+            turn_round(part, at, stop)
+            inner(part, at, stop)
+        at = max(stop, at + 1)
 
 
 def runs(part):

@@ -66,6 +66,12 @@ def test_direction_of_a_paragraph_and_of_a_book():
     assert fb2_bidi.book_is_rtl(HEBREW) and not fb2_bidi.book_is_rtl(["A word: שלום.", "Many other words follow here."])
 
 
+def test_only_letters_decide_the_direction():
+    assert fb2_bidi.counts("\u05e6\u05d4\u05f4\u05dc \u05f41984\u05f4 abc") == (3, 3)  # not the quotation marks
+    assert not fb2_bidi.is_rtl("abcde \u05f4\u05e9\u05dc\u05d5\u05dd\u05f4", False)
+    assert not fb2_bidi.is_rtl("abcd \u078b\u07a8\u0788\u07ac\u0780\u07a8", False)  # each letter has a vowel mark
+
+
 def test_arabic_letters_are_joined():
     forms, _ = fb2_bidi.joined("بيت")
     assert [ord(c) for c in forms] == [0xFE91, 0xFEF4, 0xFE96]  # first, middle and last form
@@ -80,6 +86,28 @@ def test_word_files_start_at_the_right(tmp_path, code):
     sides = {"".join(p.itertext(w + "t")): p.find(f"{w}pPr/{w}bidi") is not None for p in root.iter(w + "p")}
     text = BOOKS[code][2]
     assert sides[text[0]] and sides[text[1]] and not sides[text[2]]
+
+
+MIXED = {"he": ("פגשתי את John Smith בשנת 1984 והוא אמר Hello world ואז הלך.", "English begins, ואז עברית רבה מאוד עד הסוף, end."),
+         "ar": ("قابلت John Smith في لندن عام 1984 وقال Hello world ثم ذهب.", "The start, ثم كلمات عربية كثيرة حتى النهاية, end.")}
+
+
+@pytest.mark.parametrize("code", ["he", "ar"])
+def test_word_marks_each_part_of_a_mixed_text(tmp_path, code):
+    src = tmp_path / "mixed.fb2"
+    src.write_text('<FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0"><description><title-info><book-title>B</book-title>'
+                   f"<lang>{code}</lang></title-info></description><body><section>" + "".join(f"<p>{p}</p>" for p in MIXED[code]) +
+                   "</section></body></FictionBook>", encoding="utf-8")
+    out = tmp_path / "mixed.docx"
+    m.convert_file(src, out)
+    with zipfile.ZipFile(out) as z:
+        root = etree.fromstring(z.read("word/document.xml"))
+    w = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+    lines = {"".join(p.itertext(w + "t")): p for p in root.iter(w + "p")}
+    for text in MIXED[code]:
+        parts = [("".join(r.itertext(w + "t")), r.find(f"{w}rPr/{w}rtl") is not None) for r in lines[text].iter(w + "r")]
+        assert len(parts) > 2
+        assert all(right == bool(fb2_bidi.RTL.search(part)) for part, right in parts if any(map(str.isalpha, part)))
 
 
 @pytest.mark.parametrize("code", ["he", "ar"])
@@ -131,6 +159,41 @@ def test_a_pdf_file_is_read_back(tmp_path, code):
     assert [p for p in (*text, LONG[code]) if unicodedata.normalize("NFD", p) not in found] == []
     titles = ["".join(t.itertext()).strip() for t in root.iter("{*}title")]
     assert f"{BOOKS[code][1]} 1" in titles
+
+
+def test_an_english_sentence_with_a_hebrew_word_in_a_hebrew_pdf_file(tmp_path):
+    pytest.importorskip("pypdfium2")
+    english = "In English, the word שלום means peace and appears 3 times."
+    long = "A longer paragraph in English stands here " * 4 + "with the word שלום in the middle of a line, " + \
+        "and it goes on after that for a while " * 3 + "until its end."
+    src = book(tmp_path, "he")
+    src.write_text(src.read_text(encoding="utf-8").replace(f"<p>{HEBREW[2]}</p>", f"<p>{english}</p><p>{LONG['he']}</p><p>{long}</p>"),
+                   encoding="utf-8")
+    out = tmp_path / "he.pdf"
+    m.convert_file(src, out)
+    found = paragraphs(m.fb2_source(out)[0])
+    if not any(fb2_bidi.RTL.search(p) for p in found):
+        pytest.skip("no font on this computer has these letters")
+    assert english in found and long in found and LONG["he"] in found
+
+
+def test_the_title_of_the_contents_has_all_its_letters_in_pdf_files(tmp_path):
+    pdfium = pytest.importorskip("pypdfium2")
+    src = tmp_path / "ar.fb2"  # no letter of the text is the third one of the title
+    src.write_text('<FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0"><description><title-info><book-title>كتاب</book-title>'
+                   "<lang>ar</lang></title-info></description><body><section><title><p>رجل</p></title><p>كتاب</p></section></body>"
+                   "</FictionBook>", encoding="utf-8")
+    out = tmp_path / "ar.pdf"
+    m.convert_file(src, out)
+    doc = pdfium.PdfDocument(out)
+    try:
+        page = doc[0].get_textpage()
+        text = unicodedata.normalize("NFKC", "".join(page.get_text_range(n, 1) for n in range(page.count_chars())))
+    finally:
+        doc.close()
+    if "ك" not in text:
+        pytest.skip("no font on this computer has these letters")
+    assert "ح" in text
 
 
 def test_lines_of_a_hebrew_pdf_file_begin_at_the_right(tmp_path):
@@ -190,3 +253,83 @@ def test_two_names_for_one_font_file_in_one_pdf(tmp_path):
         sheet.drawString(72, 72, "Text")
     sheet.save()
     assert (tmp_path / "two.pdf").stat().st_size > 0
+
+
+SHORT = {"he": ["פגשתי את John Smith בשנת 1984 והוא אמר Hello world ואז הלך.", "הגרסה Windows יצאה בשנה שעברה.",
+                "In English, the word שלום means peace and appears 3 times.", "a אב b גד c הו 1 זח 2 d"],
+         "ar": ["قابلت John Smith في لندن عام 1984 وقال Hello world ثم ذهب.", "صدر Windows في العام الماضي.",
+                "كَتَبَ الطَّالِبُ رسالةً إلى Microsoft Corporation في 3 أيام.", "The Arabic word سلام means peace and appears 3 times."]}
+
+
+@pytest.mark.parametrize("code", ["he", "ar"])
+def test_short_paragraphs_of_both_directions_stay_apart_in_pdf_files(tmp_path, code):
+    """A paragraph of one line ends where the next word would have had room: at the left for a line from right to left,
+    at the right for a line from left to right, whichever way the page as a whole runs."""
+    pytest.importorskip("pypdfium2")
+    src = tmp_path / f"{code}.fb2"
+    src.write_text('<FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0"><description><title-info><book-title>B</book-title>'
+                   f"<lang>{code}</lang></title-info></description><body><section>" + "".join(f"<p>{p}</p>" for p in SHORT[code]) +
+                   "</section></body></FictionBook>", encoding="utf-8")
+    out = tmp_path / f"{code}.pdf"
+    m.convert_file(src, out)
+    found = paragraphs(m.fb2_source(out)[0])
+    if not any(fb2_bidi.RTL.search(p) for p in found):
+        pytest.skip("no font on this computer has these letters")
+    found = [unicodedata.normalize("NFC", p) for p in found]
+    assert all(unicodedata.normalize("NFC", p) in found for p in SHORT[code]), found
+
+
+WORDS = {"he": "מילים רבות בעברית נמצאות כאן ללא כל משמעות מיוחדת ספר עיר בית ילד אור ים שמש ירח דרך".split(),
+         "ar": "كلمات كثيرة بالعربية موجودة هنا بلا معنى خاص كتاب مدينة بيت ولد نور بحر شمس قمر طريق".split()}
+
+
+def filled_book(path, code, before, english):
+    """A book with paragraphs of the language, English paragraphs after the first before of them, and one more."""
+    import random
+    chance = random.Random(before)
+    paragraphs_ = [" ".join(chance.choice(WORDS[code]) for _ in range(40 + n % 7)) + "." for n in range(before + 1)]
+    body = "".join(f"<p>{p}</p>" for p in paragraphs_[:before]) + "".join(f"<p>{p}</p>" for p in english) + \
+        f"<p>{paragraphs_[-1]}</p>"
+    path.write_text('<FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0"><description><title-info>'
+                    f"<book-title>B</book-title><lang>{code}</lang></title-info></description><body><section><title>"
+                    f"<p>{WORDS[code][0]}</p></title>{body}</section></body></FictionBook>", encoding="utf-8")
+    return paragraphs_
+
+
+@pytest.mark.parametrize("code", ["he", "ar"])
+@pytest.mark.parametrize("before", [20, 21, 22, 23])
+def test_english_paragraphs_across_a_page_break_in_a_right_to_left_pdf_file(tmp_path, code, before):
+    """Where the page ends inside an English paragraph, or after its first or last line, every paragraph is read in
+    its own order, whichever way the page runs and whatever font draws the letters."""
+    pytest.importorskip("pypdfium2")
+    word = {"he": "שלום", "ar": "سلام"}[code]
+    english = [f"In English, the word {word} means peace.",
+               " ".join(["A longer paragraph in English stands here"] * 2 + [f"with the word {word} in the middle of a line,"] +
+                        ["and it goes on after that for a while"] * 4) + " until its end."]
+    src = tmp_path / f"{code}.fb2"
+    own = filled_book(src, code, before, english)
+    out = tmp_path / f"{code}.pdf"
+    m.convert_file(src, out)
+    found = [unicodedata.normalize("NFC", p) for p in paragraphs(m.fb2_source(out)[0])]
+    if not any(fb2_bidi.RTL.search(p) for p in found):
+        pytest.skip("no font on this computer has these letters")
+    assert [p for p in english + own if unicodedata.normalize("NFC", p) not in found] == []
+
+
+@pytest.mark.parametrize("code", ["he", "ar"])
+def test_a_paragraph_split_over_two_pages_keeps_its_spaces_in_pdf_files(tmp_path, code):
+    """The part of a paragraph on the next page is laid out again; the space where a line was broken stays."""
+    pdfium = pytest.importorskip("pypdfium2")
+    text = " ".join(["and it goes on after that for a while"] * 30) + " until its end."
+    words = set(text.split())
+    for before in range(18, 30, 2):
+        src = tmp_path / f"{code}{before}.fb2"
+        filled_book(src, code, before, [text])
+        out = tmp_path / f"{code}{before}.pdf"
+        m.convert_file(src, out)
+        document = pdfium.PdfDocument(str(out))
+        try:
+            found = " ".join(document[n].get_textpage().get_text_range() for n in range(len(document))).split()
+        finally:
+            document.close()
+        assert [w for w in found if w.isascii() and w.isalpha() and w not in words and w != "B"] == []

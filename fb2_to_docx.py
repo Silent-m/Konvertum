@@ -17,6 +17,8 @@ Usage:
 """
 import argparse
 import base64
+import collections
+import contextvars
 import copy
 import dataclasses
 import functools
@@ -58,10 +60,11 @@ from fb2_update import outside_environment
 import fb2_changes
 import fb2_encoding
 from fb2_cancel import Cancelled  # noqa: F401 (the window takes it from here)
+import fb2_lang
 from fb2_lang import LONG_CODES, XML_LANG, passages
 from zip_limits import RepeatedPictures, TooManyElements, check_elements, check_tree, open_zip
 
-__version__ = "0.31.0"
+__version__ = "0.32.0"
 __date__ = "2026-12-26"  # the release date of this version, shown in the About window and by --version
 MONTHS = ("January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
           "November", "December")
@@ -445,6 +448,8 @@ class Options:
     input_encoding: str = ""  # encoding of text, Markdown, web page and FB2 files read; "" finds it itself
     deleted_text: bool = False  # keep text deleted with Track Changes in Word, RTF and ODT files, struck out
     text_look: bool = False  # keep the colours, fonts and text sizes of documents, web pages and e-books
+    punctuation_spaces: str = "keep"  # "commas" or "all": take out spaces before punctuation (PUNCTUATION_SPACES)
+    dashes: bool = False  # hyphens used as dashes ("word - word", "-- " at the start of dialogue) become dashes
 
     def __post_init__(self):
         self.font = (self.font or "").strip()
@@ -453,6 +458,8 @@ class Options:
         if not 6 <= self.font_size <= 72:
             raise ValueError("font_size must be 6 to 72 points")
         fb2_encoding.check(self.input_encoding)
+        if self.punctuation_spaces not in PUNCTUATION_SPACES:
+            raise ValueError("punctuation_spaces must be one of " + ", ".join(PUNCTUATION_SPACES))
         if self.text_encoding not in TEXT_ENCODINGS:
             raise ValueError("text_encoding must be one of " + ", ".join(TEXT_ENCODINGS))
         if self.epub_maker not in EPUB_MAKERS:
@@ -1686,6 +1693,223 @@ NOT_INLINE = (FB2_BLOCKS | {"tr", "td", "th"}) - FB2_INLINE
 BLOCK_HOLDERS = {"body", "section", "title", "epigraph", "annotation", "cite", "poem", "stanza", "table", "tr"}
 
 
+SPACE_RUN = re.compile(r"[ \t\r\n]+")
+SPACED_BLOCKS = {"p", "v", "subtitle", "text-author", "td", "th"}
+# Spaces before punctuation marks: kept (the default), taken out before commas only, or before all of , . ; : ! ?
+# (and inside brackets: "( word )").
+PUNCTUATION_SPACES = ("keep", "commas", "all")
+# An ordinary space between a word (or a closing bracket or quotation mark) and such a sign that ends there: the sign
+# is followed by a space, the end, another of the signs or a closing quotation mark. So "Hello , world" and "(yes) ."
+# lose it, but " ,5", " .NET", " :)", "a ,b" and " ..." keep it.
+SPACE_BEFORE = {
+    "commas": re.compile(r"(?<=[^\W_]|[)\]}»”’\"']) (?=(,)(?:$|[\s,.;:!?»”’\"']))"),
+    "all": re.compile(r"(?<=[^\W_]|[)\]}»”’\"']) (?=(,|\.(?!\.)|[;:!?])(?:$|[\s,.;:!?»”’\"']))"),
+}
+# The space after an opening bracket that a word follows, and before a closing one that a word or a sign ends; not
+# in a smiling or sad face such as ":( ".
+BRACKET_SPACE = re.compile(r"(?<![:;=][(\[])(?<=[(\[]) (?=[^\W_]|[«“‘\"'])|(?<=[^\W_]|[.!?»”’\"']) (?=[)\]])")
+FRENCH = ("fr", "fre", "fra")  # French puts a space before ; : ! ? on purpose
+# Signs that only disturb searching: zero-width spaces (kept between letters of scripts written without spaces, such
+# as Thai, where they show where a line may break) and byte order marks inside the text. The joiners that Arabic,
+# Persian and Indian scripts need (U+200C, U+200D), direction marks and soft hyphens stay.
+ZERO_WIDTH = re.compile("\ufeff|(?<![\u0e00-\u0eff\u0f00-\u0fff\u1000-\u109f\u1780-\u17ff\u3040-\u30ff\u3400-\u9fff])"
+                        "\u200b|\u200b(?![\u0e00-\u0eff\u0f00-\u0fff\u1000-\u109f\u1780-\u17ff\u3040-\u30ff\u3400-\u9fff])")
+# Letters joined into one sign, as old PDF files and scans have them: the plain letters, so that searching finds them.
+LIGATURES = str.maketrans({"\ufb00": "ff", "\ufb01": "fi", "\ufb02": "fl", "\ufb03": "ffi", "\ufb04": "ffl",
+                           "\ufb06": "st"})
+# Hyphens used as dashes: " - " and " -- " between words, "word--word", and "- " at the start of a line of dialogue.
+# Not between figures ("5 - 3", "1990 - 2000"), not a minus ("-5"), not "--option", not "- " that starts an item of
+# a list (a paragraph without a full stop, question or exclamation mark), not in tables or program code.
+SPACED_DASH = re.compile(r"(?<=[^\W\d_]|[.,;:!?…»”’)\]\"']) (-{1,3}) (?=[^\W\d_]|[«“‘(\"'])")
+JOINED_DASH = re.compile(r"(?<=[^\W\d_])(--|---)(?=[^\W\d_])")
+DIALOGUE_DASH = re.compile(r"(-{1,3}) (?=[^\W\d_]|[«“‘\"'])")
+# A book that already has dashes between words keeps to the one it has more often (see dash_of_book). Otherwise:
+# languages whose dash between words is the short one, with spaces ("Wort – Wort"); the others take the long one.
+EN_DASH_LANGS = {"de", "fr", "nl", "da", "sv", "no", "nb", "nn", "fi", "is", "cs", "sk", "pl", "hu", "et", "lv", "lt",
+                 "sl", "hr", "ro", "ca"}
+TIDYING = contextvars.ContextVar("tidying", default=("keep", False))  # (punctuation_spaces, dashes) of this conversion
+
+
+class tidying:
+    """with tidying("commas", True): ... the books read lose the spaces before commas (see PUNCTUATION_SPACES) and
+    get dashes for the hyphens used as dashes."""
+
+    def __init__(self, punctuation="keep", dashes=False):
+        self.chosen = (punctuation, bool(dashes))
+
+    def __enter__(self):
+        self.token = TIDYING.set(self.chosen)
+        return self
+
+    def __exit__(self, *exc):
+        TIDYING.reset(self.token)
+
+
+def tidy_spaces(root, punctuation=None, dashes=None):
+    """Runs of ordinary spaces inside a paragraph become one space, also where they meet at the edge of a bold or
+    italic part ("x <strong> bold </strong> y"); the spaces at the start and end of a paragraph go. Non-breaking and
+    other special spaces stay, and so does everything inside <code>. Words that were apart stay apart. Zero-width
+    leftovers go and joined letters ("ﬁ") become plain ones.
+    punctuation and dashes (by default the settings of this conversion) may also take out the spaces before
+    punctuation marks (see PUNCTUATION_SPACES; in French text the space before ; : ! ? stays) and put dashes for the
+    hyphens used as dashes."""
+    chosen = TIDYING.get()
+    punctuation = chosen[0] if punctuation is None else punctuation
+    dashes = chosen[1] if dashes is None else dashes
+    lang = find(root, "description", "title-info", "lang") if local(root.tag) == "FictionBook" else None
+    book_lang = own_lang({XML_LANG: (lang.text or "") if lang is not None else ""})
+    blocks = []  # (block, its language)
+
+    def look(element, lang):
+        lang = own_lang(element) or lang
+        if local(element.tag) in SPACED_BLOCKS:
+            blocks.append((element, lang))
+            return
+        for child in element:
+            if isinstance(child.tag, str):
+                look(child, lang)
+    look(root, book_lang)
+    book_dash = dash_of_book(blocks) if dashes else None
+    for block, lang in blocks:
+        pieces = []  # (element, "text" or "tail") in the order of reading
+
+        def walk(element, top=False):
+            if not isinstance(element.tag, str) or local(element.tag) in ("code", "image"):
+                pieces.append((element, None))  # a part that is not touched
+            else:
+                pieces.append((element, "text"))
+                for child in element:
+                    walk(child)
+            if not top:
+                pieces.append((element, "tail"))
+        walk(block, top=True)
+        spaced, started = True, False  # the text so far ends with a space; anything but spaces came
+        last = None  # the place of the last text that ends with a space
+        for element, side in pieces:
+            if side is None:
+                spaced, started, last = False, True, None
+                continue
+            text = getattr(element, side)
+            if not text:
+                continue
+            text = ZERO_WIDTH.sub("", text).translate(LIGATURES)
+            kept = ""
+            if not started and local(block.tag) == "v":  # a line of verse may be set in with spaces on purpose
+                start = SPACE_RUN.match(text)
+                if start and not text.isspace() and not set(start.group()) & {"\n", "\r"}:
+                    kept, text = start.group(), text[start.end():]
+            text = SPACE_RUN.sub(" ", text)
+            if spaced and text.startswith(" "):
+                text = text[1:]
+            text = kept + text
+            if text:
+                started = started or bool(text.strip())
+                spaced = text.endswith(" ")
+                last = (element, side) if spaced else None
+            setattr(element, side, text)
+        if last is not None:  # the space at the end of the paragraph
+            element, side = last
+            setattr(element, side, getattr(element, side)[:-1])
+        if punctuation in SPACE_BEFORE:
+            rewrite(pieces, lambda whole, first: spaces_before(whole, punctuation, lang, book_lang))
+        if dashes and local(block.tag) not in ("td", "th"):
+            dash = book_dash or ("–" if lang in EN_DASH_LANGS else "—")
+            rewrite(pieces, lambda whole, first: hyphens_to_dashes(whole, first, dash))
+
+
+ADDRESS = re.compile(r"(?:\b[a-z][a-z0-9+.-]*://|\bwww\.)\S+|[\w.+-]+@[\w-]+\.[\w.-]+", re.I)  # left as written
+
+
+BOOK_DASH = re.compile(r"(?:^|\s)([–—])(?=\s)")  # a dash between words or at the start of a line of dialogue
+
+
+def dash_of_book(blocks):
+    """The dash that the book itself uses between words: "–" or "—", whichever it has more often, so that the
+    hyphens put right do not mix the two; None when it has neither as often as the other."""
+    found = collections.Counter(found.group(1) for block, _ in blocks
+                                for found in BOOK_DASH.finditer("".join(block.itertext())))
+    if found["–"] != found["—"]:
+        return "–" if found["–"] > found["—"] else "—"
+    return None
+
+
+def rewrite(pieces, changes):
+    """Changes the texts of one paragraph as one text, also where a change spans parts, such as
+    "<emphasis>word </emphasis>, next". changes(whole, first) gives [(start, end, new text)] for each run of texts
+    with no code or picture between them; first is True for the run at the start of the paragraph. Web and mail
+    addresses written in the text are not changed."""
+    run, first = [], True  # (element, side) whose texts follow one another
+    for element, side in pieces + [(None, None)]:
+        if side is not None:
+            if getattr(element, side):
+                run.append((element, side))
+            continue
+        texts = [getattr(e, s) for e, s in run]
+        whole = "".join(texts)
+        addresses = [found.span() for found in ADDRESS.finditer(whole)]
+        found = [(start, end, new) for start, end, new in (changes(whole, first) if whole else ())
+                 if not any(a <= start < b or a < end <= b for a, b in addresses)]
+        for start, end, new in sorted(found, reverse=True):
+            at = 0
+            for place, text in enumerate(texts):  # the new text goes where the change starts
+                size = len(text)
+                if at <= start < at + size or (start == at + size and place == len(texts) - 1):
+                    cut_end = min(end - at, size)
+                    texts[place] = text[:start - at] + new + text[cut_end:]
+                    rest, end_left = place + 1, end - (at + size)
+                    while end_left > 0 and rest < len(texts):  # the change goes on into the next parts
+                        taken = min(end_left, len(texts[rest]))
+                        texts[rest] = texts[rest][taken:]
+                        end_left -= taken
+                        rest += 1
+                    break
+                at += size
+        for (e, s), text in zip(run, texts):
+            setattr(e, s, text)
+        run, first = [], False
+
+
+def french_parts(text, lang, book_lang):
+    """The parts of a paragraph's text that are French, as [(start, end)]: all of it when it or the book is
+    marked French, French passages found by their words in a book in another alphabet, or the whole paragraph
+    when its words are clearly French in a book in Latin letters that is not marked with another language."""
+    if lang in FRENCH:
+        return [(0, len(text))]
+    if lang != book_lang:  # the paragraph is marked with its own language
+        return []
+    if fb2_lang.main_script(book_lang) == "cyrl":
+        return [(start, end) for start, end, code in fb2_lang.passages(text, book_lang) if code == "fr"]
+    words = fb2_lang.WORD.findall(text)
+    if (fb2_lang.latin_language(words) == "fr"
+            and len(fb2_lang.COMMON["fr"].intersection(w.lower() for w in words)) >= 2):
+        return [(0, len(text))]
+    return []
+
+
+def spaces_before(whole, punctuation, lang, book_lang):
+    """The spaces before punctuation marks (see SPACE_BEFORE) in whole, as changes for rewrite; with "all", also
+    the spaces inside brackets. In French parts the space before ; : ! ? stays."""
+    french = french_parts(whole, lang, book_lang) if punctuation == "all" else []
+    changes = []
+    for found in SPACE_BEFORE[punctuation].finditer(whole):
+        at = found.start()
+        if not (found.group(1) in ";:!?" and any(start <= at <= end for start, end in french)):
+            changes.append((at, at + 1, ""))
+    if punctuation == "all":
+        changes += [(found.start(), found.end(), "") for found in BRACKET_SPACE.finditer(whole)]
+    return changes
+
+
+def hyphens_to_dashes(whole, first, dash):
+    """The hyphens used as dashes in whole, as changes for rewrite (see SPACED_DASH)."""
+    changes = [(found.start(1), found.end(1), dash) for found in SPACED_DASH.finditer(whole)]
+    changes += [(found.start(), found.end(), "—") for found in JOINED_DASH.finditer(whole)]
+    start = DIALOGUE_DASH.match(whole) if first else None
+    if start and re.search(r"[.!?…]", whole):  # a line of dialogue, not an item of a list
+        changes.append((start.start(1), start.end(1), dash))
+    return changes
+
+
 def tidy_blocks(root):
     """Repair three faults of the book's text, in place, and return what was repaired (a list of messages):
     a paragraph inside a paragraph becomes paragraphs one after another, parts with names that FB2 does
@@ -2160,6 +2384,7 @@ def load_book(src, report=None):
             print(f"Warning: {message}", file=sys.stderr)
             if report is not None:
                 report.append(message)
+        tidy_spaces(root)
         return root
     except TooManyElements as exc:
         raise ConversionError(str(exc)) from exc
@@ -2303,6 +2528,7 @@ def fb2_source(src):
         raise ConversionError(str(exc)) from exc
     if not is_epub(src) and not is_kindle(src):  # e-books name their authors themselves
         details_from_file_name(root, src)
+    tidy_spaces(root)
     return root, warnings
 
 
@@ -2403,7 +2629,8 @@ def convert_file(src, out, footnotes=True, toc=True, report=None, options=None, 
     part_files = part.with_name(part.stem + "_files")  # the pictures of a Markdown file
     IN_PROGRESS.add(part)
     try:
-        with fb2_encoding.using(options.input_encoding), fb2_changes.using(options.deleted_text):
+        with (fb2_encoding.using(options.input_encoding), fb2_changes.using(options.deleted_text),
+              tidying(options.punctuation_spaces, options.dashes)):
             write_result(src, part, options, report, root, final=out)
         if not part.is_file():
             raise ConversionError(f"{out} could not be saved: the finished file disappeared before it got its name. "
@@ -3088,6 +3315,13 @@ def main():
     ap.add_argument("--text-look", action="store_true",
                     help="keep the colours, fonts and text sizes of documents, web pages and e-books "
                          "(default: left out)")
+    ap.add_argument("--punctuation-spaces", choices=PUNCTUATION_SPACES, default="keep",
+                    help="take out the spaces before commas only, or before all of , . ; : ! ? as in 'Hello , world !'; "
+                         "in French text the space before ; : ! ? stays, and program code is never changed "
+                         "(default: keep)")
+    ap.add_argument("--dashes", action="store_true",
+                    help="put dashes for hyphens used as dashes, as in 'word - word' or '- ' at the start of a line "
+                         "of dialogue (default: left as they are)")
     ap.add_argument("--epub-maker", choices=EPUB_MAKERS, default="builtin",
                     help="make EPUB files with this program's own writer (builtin, the default), which "
                          "needs no LibreOffice, or with LibreOffice")
@@ -3117,7 +3351,8 @@ def main():
             info_page=args.info_page, cover_thumbnail=args.cover_thumbnail,
             text_encoding=args.encoding, epub_maker=args.epub_maker, pdf_maker=args.pdf_maker,
             epub_spacing=args.epub_spacing, rtf_maker=args.rtf_maker, input_encoding=args.input_encoding,
-            deleted_text=args.deleted_text, text_look=args.text_look)
+            deleted_text=args.deleted_text, text_look=args.text_look, punctuation_spaces=args.punctuation_spaces,
+            dashes=args.dashes)
     except ValueError as exc:
         ap.error(str(exc))
     inputs = args.input
