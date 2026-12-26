@@ -6,11 +6,18 @@ CONTINUED = re.compile(
     r"suite|fortsetzung|fortgesetzt|continuación|continuação|continua|segue|ciąg dalszy|cd)\b", re.I)
 TITLE = re.compile(r"^(?:table|tab\.|таблица|табл\.|tableau|tabelle|tabella|tabela|tabla|продолжение табл|окончание табл)", re.I)
 START = re.compile(r"\w")
+NUMBERED = re.compile(r"^[^\W\d_]+\.?\s*(?:\d+|[IVXL]+\b)(?:\.\d+)*", re.I)  # "Table 2", "Tab. IV", "Таблица 2.1"
+NUMBER = re.compile(r"[^\w]*\d")
+NO_VALUE = re.compile(r"n\.?\s?/?\s?[asdr]\.?|none|nil|nan|null|нет", re.I)
+
+
+def plain(text):
+    return re.sub(r"\W+", "", text).lower()
 
 
 def text_of(row):
     """The text of a row, cell by cell."""
-    return [re.sub(r"\W+", "", "".join(w.text for w in row[k][1] if w)).lower() for k in sorted(row)]
+    return [plain("".join(w.text for w in row[k][1] if w)) for k in sorted(row)]
 
 
 def is_bold(row):
@@ -74,8 +81,76 @@ def repeated(a, b):
 
 def goes_on(row, before):
     """True if the row is the rest of the last row of the page before."""
-    texts = {k: " ".join(w.text for w in cell[1] if w) for k, cell in row.items()}
+    texts = {k: words_in(cell) for k, cell in row.items()}
     return 0 not in row and all(k in before and t[:1].islower() for k, t in texts.items())
+
+
+def words_in(cell):
+    return " ".join(w.text for w in cell[1] if w)
+
+
+def is_name(text):
+    """True for the head of a column rather than one of its values: more letters than figures."""
+    return sum(c.isalpha() for c in text) > max(1, sum(c.isdigit() for c in text)) and not NO_VALUE.fullmatch(text.strip())
+
+
+def numbers_under_names(table):
+    """True if every column of numbers has a word in the first row: the row is a head."""
+    count, rows = table.rows
+    found = False
+    for k in range(count):
+        body = [t for t in (words_in(row[k]) for row in rows[1:] if k in row) if t]
+        if len(body) > 1 and sum(1 for t in body if NUMBER.match(t)) >= 0.7 * len(body):
+            top = words_in(rows[0][k]) if k in rows[0] else ""
+            if not is_name(top) or any(c.isdigit() for c in top):
+                return False
+            found = True
+    return found
+
+
+def line_under(table, n, rules):
+    """True if a line across the table parts row n from the next one."""
+    above, below = ([w.y for cell in row.values() for w in cell[1] if w] for row in table.rows[1][n:n + 2])
+    return bool(above and below) and any(
+        max(below) < y < min(above) + 3 and x1 - x0 > 0.5 * (table.x1 - table.x0) for x0, y, x1, *_ in rules)
+
+
+def other_title(whole, part, items):
+    """True if the part begins with a numbered title, such as "Table 2", that the table before does not have.
+    None if it begins with a title that says that the table goes on."""
+    top = " ".join(words_in(cell) for _, cell in sorted(part.rows[1][0].items()))
+    title = TITLE.match(top) and NUMBERED.match(top)
+    if not title:
+        return False
+    if CONTINUED.search(top[title.end():]):
+        return None
+    name = plain(title.group())
+    before = [" ".join(words_in(cell) for _, cell in sorted(row.items())) for row in whole.rows[1]] + \
+        [i.text for i in items if hasattr(i, "text")]
+    return not any(m and plain(m.group()) == name for m in map(NUMBERED.match, before))
+
+
+def begins_anew(whole, part, rules, items):
+    """True if the part has a title or a head of its own and is thus another table, though its columns fit."""
+    title = other_title(whole, part, items)
+    count, rows = part.rows
+    if title or title is None or len(rows) < 3:
+        return bool(title)
+    if numbers_under_names(part):
+        return True
+    top = [words_in(cell) for k, cell in rows[0].items() if k]
+    if len(rows[0]) < max(2, count - 1) or not top or not all(map(is_name, top)):
+        return False  # the first row is not like a head
+    return is_bold(rows[0]) and not is_bold(rows[1]) or \
+        line_under(part, 0, rules) and not any(line_under(part, n, rules) for n in range(1, min(3, len(rows) - 1)))
+
+
+def ends_early(page, part, first):
+    """True if a quarter of the page or more is empty under the table, and its next row would have found room there."""
+    top = max([part.top] + [i.top if hasattr(i, "top") else i.y for i in page.items])
+    room = part.bottom - (page.height - top)  # the margin at the foot is taken to be like the one at the top
+    heights = [max(ys) - min(ys) for ys in ([w.y for cell in row.values() for w in cell[1] if w] for row in first.rows[1][:4]) if ys]
+    return room > max(0.25 * page.height, 1.5 * max(heights, default=0) + 30)
 
 
 def parts_meet(page, area, after, areas):
@@ -105,8 +180,11 @@ def join_tables(pages, area_kind):
             if lines is not None:
                 named = bool(lines) or bool(rest)
                 count, columns = repeated(part, first)
-                if not columns and same_columns(part, first, named) and (
-                        named or is_bold(part.rows[1][0]) or not is_bold(first.rows[1][0])):
+                if not named and ends_early(pages[number - 1], part, first):
+                    columns = None
+                elif not columns and same_columns(part, first, named) and (
+                        named or (is_bold(part.rows[1][0]) or not is_bold(first.rows[1][0]))
+                        and not begins_anew(whole, first, page.rules, pages[number - 1].items)):
                     columns = list(range(first.rows[0]))
                 if columns:
                     add(whole, first, count, columns)

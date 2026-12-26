@@ -51,7 +51,7 @@ WEB_LINK = re.compile(r"^(https?|ftp|mailto|tel):", re.I)  # the only links carr
 KEPT_PICTURES = {"image/jpeg": "jpg", "image/png": "png"}
 CONVERTIBLE_PICTURES = ("image/gif", "image/bmp", "image/tiff", "image/webp", "image/x-ms-bmp")
 NOTES_TITLES = {"ru": "Примечания", "uk": "Примітки", "be": "Заўвагі", "fr": "Notes", "de": "Anmerkungen", "es": "Notas",
-                "it": "Note", "pl": "Przypisy"}
+                "it": "Note", "pl": "Przypisy", "he": "הערות", "ar": "الهوامش", "fa": "یادداشت‌ها", "ur": "حواشی"}
 HIGHLIGHTS = {  # Word's marker colours
     "yellow": "#ffff00", "green": "#00ff00", "cyan": "#00ffff", "magenta": "#ff00ff", "blue": "#0000ff",
     "red": "#ff0000", "darkBlue": "#000080", "darkCyan": "#008080", "darkGreen": "#008000",
@@ -595,6 +595,8 @@ class Book:
         jc = own.get("jc", styled.get("jc"))
         if jc is not None:
             found["align"] = jc.get(w("val"), "")
+            if found["align"] in ("right", "end") and on(own.get("bidi", styled.get("bidi"))):
+                del found["align"]  # the side where a line of such a paragraph ends, which is the left one
         for props in (styled, own):
             ind = props.get("ind")
             if ind is None:
@@ -978,9 +980,10 @@ class Book:
                 """True if the run has prop, from its own mark or else from its styles. Word turns such a mark off
                 again where the styles of the paragraph and of the letters both have it."""
                 return on(own[prop]) if prop in own else on(named.get(prop)) != (prop in out.style_fmt)
-            if shown("b"):
+            rtl = on(own.get("rtl"))  # Hebrew and Arabic letters have marks of their own
+            if shown("b") or rtl and on(own.get("bCs")):
                 fmt.add("strong")
-            if shown("i"):
+            if shown("i") or rtl and on(own.get("iCs")):
                 fmt.add("emphasis")
             if shown("strike") or shown("dstrike"):
                 fmt.add("strikethrough")

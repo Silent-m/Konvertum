@@ -54,10 +54,13 @@ LONG_CODES = {  # the three-letter codes that some books give, and the usual one
     "eng": "en", "rus": "ru", "ukr": "uk", "bel": "be", "ger": "de", "deu": "de", "fre": "fr", "fra": "fr", "ita": "it",
     "spa": "es", "por": "pt", "dut": "nl", "nld": "nl", "swe": "sv", "dan": "da", "nor": "no", "fin": "fi", "hun": "hu",
     "pol": "pl", "cze": "cs", "ces": "cs", "bul": "bg", "srp": "sr", "est": "et", "lav": "lv", "lit": "lt", "heb": "he",
-    "jpn": "ja", "chi": "zh", "zho": "zh", "lat": "la", "gre": "el", "ell": "el", "tur": "tr", "kaz": "kk"}
+    "jpn": "ja", "chi": "zh", "zho": "zh", "lat": "la", "gre": "el", "ell": "el", "tur": "tr", "kaz": "kk",
+    "ara": "ar", "per": "fa", "fas": "fa", "urd": "ur"}
 SCRIPTS = (  # languages known by their letters; Japanese comes before Chinese, whose signs it uses too
     ("ja", re.compile("[\u3040-\u30ff]")), ("zh", re.compile("[\u4e00-\u9fff]")), ("ko", re.compile("[\uac00-\ud7a3]")),
-    ("el", re.compile("[\u0370-\u03ff\u1f00-\u1fff]")), ("he", re.compile("[\u05d0-\u05ea]")))
+    ("el", re.compile("[\u0370-\u03ff\u1f00-\u1fff]")), ("he", re.compile("[\u05d0-\u05ea]")),
+    ("ar", re.compile("[\u0621-\u064a\u0671-\u06d5]")))
+ARABIC_LETTERS = (("ur", re.compile("[\u0679\u0688\u0691\u06ba\u06d2]")), ("fa", re.compile("[\u067e\u0686\u0698\u06af]")))
 LETTERS = {  # letters that only some of these languages use
     "fr": set("éèêëàâçœîïôûùÿ"), "de": set("äöüß"), "es": set("ñ¿¡áíóú"), "it": set("ìò"),
 }
@@ -102,6 +105,9 @@ def book_language(text):
     letters = len(re.findall(r"[^\W\d_]", text))
     for code, own in SCRIPTS:
         if len(own.findall(text)) > 0.2 * letters:
+            for other, more in ARABIC_LETTERS if code == "ar" else ():  # letters that Arabic itself does not have
+                if len(more.findall(text)) > 0.01 * letters:
+                    return other
             return code
     if best in MORE and shares[best] >= 20 and len(MORE[best].intersection(lower)) >= 6 and \
             shares[best] > 1.15 * max(shares[code] for code in COMMON):

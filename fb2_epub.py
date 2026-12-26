@@ -16,6 +16,7 @@ from xml.sax.saxutils import escape, quoteattr
 from lxml import etree
 
 import book_extras as extras
+import fb2_bidi
 import fb2_cancel
 from fb2_genres import genre_name
 import office_math
@@ -25,7 +26,7 @@ from fb2_to_docx import (
 from fb2_lang import passages
 
 NOTE_HEADINGS = {"ru": "Примечания", "uk": "Примітки", "be": "Заўвагі", "fr": "Notes", "de": "Anmerkungen", "es": "Notas",
-                 "it": "Note", "pl": "Przypisy"}
+                 "it": "Note", "pl": "Przypisy", "he": "הערות", "ar": "الهوامش", "fa": "یادداشت‌ها", "ur": "حواشی"}
 IMAGE_TYPES = ((b"\xff\xd8", "image/jpeg", "jpg"), (b"\x89PNG", "image/png", "png"), (b"GIF8", "image/gif", "gif"))
 INLINE = {"strong": "strong", "emphasis": "em", "strikethrough": "s", "sup": "sup", "sub": "sub", "code": "code"}
 LANG_CODE = re.compile(r"^[a-z]{2,3}(-[A-Za-z0-9]{2,8})*$")
@@ -102,6 +103,7 @@ class EpubWriter:
         self.current = None  # the page being written
         self.formula_pages = set()  # the pages with MathML in them
         self.size = options.font_size  # of the text being written, in points
+        self.has_rtl, self.rtl_book = fb2_bidi.directions(root)  # text written from right to left
 
     # ---------- helpers ----------
     def new_id(self):
@@ -215,13 +217,38 @@ class EpubWriter:
                 self.lang_marks.pop()
         return self.inline_of(el)
 
+    def direction(self, el):
+        """The attribute for a paragraph or a cell that does not run in the direction of the book."""
+        if not self.has_rtl:
+            return ""
+        rtl = fb2_bidi.is_rtl("".join(el.itertext()), self.rtl_book)
+        return "" if rtl == self.rtl_book else ' dir="rtl"' if rtl else ' dir="ltr"'
+
+    @property
+    def side(self):
+        """The attribute with the direction of a whole page."""
+        return ' dir="rtl"' if self.rtl_book else ""
+
+    def css(self, sheet):
+        """The style sheet for the direction of the book."""
+        if self.rtl_book:
+            sheet = re.sub(r"margin: (\S+) (\S+) (\S+) (\S+);", r"margin: \1 \4 \3 \2;", sheet)
+            sheet = re.sub(r"\b(left|right)\b", lambda m: "right" if m.group(1) == "left" else "left", sheet)
+        if self.has_rtl:
+            here, there = ("ltr", "left") if self.rtl_book else ("rtl", "right")
+            sheet += (f'p.v[dir="{here}"], p.info[dir="{here}"], td[dir="{here}"] p, td p[dir="{here}"], th[dir="{here}"] p, '
+                      f'th p[dir="{here}"] {{ text-align: {there}; }}\n')
+        return sheet
+
     # ---------- what goes beyond FB2 (see book_extras) ----------
-    def styled(self, look):
+    def styled(self, look, mirrored=False):
         """The attribute with the look of a paragraph or a cell (without a look: nothing)."""
         found = extras.looks(look)
         # Lengths are counted in the size of the text, so that they grow with it.
         lines = [f"{name}:{extras.length(found, name) / self.options.font_size:.3g}em" if name in (
             "margin-left", "text-indent") else f"{name}:{value}" for name, value in found.items()]
+        if mirrored:
+            lines = [line.replace("margin-left", "margin-right") for line in lines]
         if "text-align" in found and "text-indent" not in found:
             lines.append("text-indent:0")
         return f' style="{";".join(lines)}"' if lines else ""
@@ -361,8 +388,9 @@ class EpubWriter:
         cls_attr = f' class="{cls}"' if cls else ""
         mark = self.marked() if own_lang(el) is None else None  # a part the book marks as another language
         lang_attr = f' lang="{mark}" xml:lang="{mark}"' if mark else ""
-        look = self.styled(el.get(extras.STYLE) if look is None else look)
-        return f"<{tag}{id_attr}{cls_attr}{lang_attr}{look}>{self.inline(el)}</{tag}>"
+        side = self.direction(el)
+        look = self.styled(el.get(extras.STYLE) if look is None else look, side == ' dir="rtl"' or self.rtl_book and not side)
+        return f"<{tag}{id_attr}{cls_attr}{lang_attr}{side}{look}>{self.inline(el)}</{tag}>"
 
     def anchor(self, el):
         if el.get("id") in self.ids and self.id_owners.get(el.get("id")) is el:
@@ -378,9 +406,10 @@ class EpubWriter:
         if in_toc and 1 <= level <= self.options.toc_levels:
             self.toc.append((level, text, self.current, hid))
         lines = "<br/>".join(self.inline(p) for p in title_el if local(p.tag) == "p")
+        side = self.direction(title_el)
         if level == 0:
-            return f'<h1 class="book-title" id="{hid}">{lines}</h1>'
-        return f'<h{min(level, 6)} id="{hid}">{lines}</h{min(level, 6)}>'
+            return f'<h1 class="book-title" id="{hid}"{side}>{lines}</h1>'
+        return f'<h{min(level, 6)} id="{hid}"{side}>{lines}</h{min(level, 6)}>'
 
     def block(self, el, depth, notes=False):
         own = own_lang(el)
@@ -461,7 +490,7 @@ class EpubWriter:
             cells = []
             for cell in row:
                 tag = "th" if local(cell.tag) == "th" else "td"
-                spans = span_attr(cell, "colspan") + span_attr(cell, "rowspan")
+                spans = span_attr(cell, "colspan") + span_attr(cell, "rowspan") + self.direction(cell)
                 fill = cell.get(extras.FILL) or ""
                 if extras.COLOR.match(fill):
                     spans += f' style="background-color:{fill}"'
@@ -573,7 +602,7 @@ class EpubWriter:
     def xhtml(self, title, body):
         return ('<?xml version="1.0" encoding="utf-8"?>\n<!DOCTYPE html>\n'
                 f'<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" '
-                f'lang="{self.lang}" xml:lang="{self.lang}">\n<head>\n<meta charset="utf-8"/>\n'
+                f'lang="{self.lang}" xml:lang="{self.lang}"{self.side}>\n<head>\n<meta charset="utf-8"/>\n'
                 f"<title>{escape(title or 'Book')}</title>\n"
                 '<link rel="stylesheet" type="text/css" href="style.css"/>\n</head>\n'
                 f"<body>\n{body}\n</body>\n</html>\n")
@@ -688,18 +717,24 @@ class EpubWriter:
             if cover:
                 meta.append(f'<meta name="cover" content="img{n}"/>')
         spine = "".join(f'<itemref idref="page{n}"/>' for n in range(len(self.pages)))
+        progress = ' page-progression-direction="rtl"' if self.rtl_book else ""
         guide = ('<guide><reference type="cover" title="Cover" href="cover.xhtml"/></guide>\n'
                  if any(p[0] == "cover.xhtml" for p in self.pages) else "")
         return ('<?xml version="1.0" encoding="utf-8"?>\n'
                 '<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="bookid" '
                 f'xml:lang="{self.lang}">\n<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">'
                 f'{"".join(meta)}</metadata>\n<manifest>{"".join(items)}</manifest>\n'
-                f'<spine toc="ncx">{spine}</spine>\n{guide}</package>\n')
+                f'<spine toc="ncx"{progress}>{spine}</spine>\n{guide}</package>\n')
+
+    def style(self):
+        font = f'font-family: "{self.options.font}", serif;' if self.options.font else ""
+        height = LINE_HEIGHTS[self.options.epub_spacing]
+        spacing = f"line-height: {height};" if height else ""
+        return self.css(STYLE).replace("%FONT%", font).replace("%SPACING%", spacing)
 
     def write(self, out):
         self.build_pages()
         identifier = self.identifier()
-        font = f'font-family: "{self.options.font}", serif;' if self.options.font else ""
         with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
             z.writestr(zipfile.ZipInfo("mimetype"), "application/epub+zip", zipfile.ZIP_STORED)
             z.writestr("META-INF/container.xml",
@@ -710,9 +745,7 @@ class EpubWriter:
             z.writestr("OEBPS/content.opf", self.opf(identifier))
             z.writestr("OEBPS/nav.xhtml", self.nav())
             z.writestr("OEBPS/toc.ncx", self.ncx(identifier))
-            height = LINE_HEIGHTS[self.options.epub_spacing]
-            spacing = f"line-height: {height};" if height else ""
-            z.writestr("OEBPS/style.css", STYLE.replace("%FONT%", font).replace("%SPACING%", spacing))
+            z.writestr("OEBPS/style.css", self.style())
             for name, title, html in self.pages:
                 z.writestr("OEBPS/" + name, self.xhtml(title, html))
             for name, _, data in self.image_files:

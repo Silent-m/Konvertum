@@ -373,12 +373,12 @@ def shown_buttons(app):
 
 def test_every_format_is_shown_at_first(start):
     app = start()
-    assert shown_buttons(app) == ["docx", "odt", "rtf", "pdf", "epub", "azw3", "txt", "html", "md", "fb2"]
+    assert shown_buttons(app) == ["docx", "odt", "rtf", "pdf", "epub", "kepub", "azw3", "txt", "html", "md", "fb2"]
 
 
 def test_formats_never_used_can_be_hidden_and_this_is_remembered(start, tmp_path):
     app = start()
-    for fmt in ("odt", "rtf", "azw3", "txt", "html", "md"):
+    for fmt in ("odt", "rtf", "kepub", "azw3", "txt", "html", "md"):
         app.shown[fmt].set(False)
     assert shown_buttons(app) == ["docx", "pdf", "epub", "fb2"]
     saved = json.loads((tmp_path / "Konvertum" / "settings.json").read_text(encoding="utf-8"))["settings"]
@@ -389,11 +389,38 @@ def test_formats_never_used_can_be_hidden_and_this_is_remembered(start, tmp_path
 
 
 def test_a_format_that_is_new_in_the_program_is_shown(start):
-    fb2_i18n.save_settings(settings={"formats": ["docx", "pdf"]})  # saved before AZW3 could be made
+    fb2_i18n.save_settings(settings={"formats": ["docx", "pdf"]})  # saved before Kobo and Kindle books could be made
     app = start()
-    assert shown_buttons(app) == ["docx", "pdf", "azw3"]
-    app.shown["azw3"].set(False)
+    assert shown_buttons(app) == ["docx", "pdf", "kepub", "azw3"]
+    for fmt in ("kepub", "azw3"):
+        app.shown[fmt].set(False)
     assert shown_buttons(start()) == ["docx", "pdf"]
+
+
+def test_the_name_of_a_kobo_book_follows_the_chosen_format(start, tmp_path):
+    app = start()
+    book = tmp_path / "book.fb2"
+    book.write_bytes(b"")
+    app.set_sources([book])
+    for fmt, name in (("kepub", "book.kepub.epub"), ("epub", "book.epub"), ("kepub", "book.kepub.epub"), ("pdf", "book.pdf")):
+        app.fmt.set(fmt)
+        app.format_changed()
+        assert Path(app.out.get()) == tmp_path / name
+
+
+def test_save_as_gives_a_kobo_book_its_whole_ending(start, tmp_path, monkeypatch):
+    app = start()
+    book = tmp_path / "book.fb2"
+    book.write_bytes(b"")
+    app.set_sources([book])
+    app.fmt.set("kepub")
+    app.format_changed()
+    # The dialog of Windows may add only the last part of the ending.
+    for typed, name, confirmed in (("my.epub", "my.kepub.epub", False), ("my.kepub.epub", "my.kepub.epub", True)):
+        monkeypatch.setattr("fb2_gui.filedialog.asksaveasfilename", lambda typed=typed, **_: str(tmp_path / typed))
+        app.pick_output()
+        assert (app.fmt.get(), Path(app.out.get())) == ("kepub", tmp_path / name)
+        assert bool(app.confirmed) == confirmed  # an existing file of the changed name is asked about
 
 
 def test_a_hidden_format_is_no_longer_chosen(start, tmp_path):
@@ -412,7 +439,7 @@ def test_at_least_two_formats_stay_shown(start):
 
 def test_a_file_can_always_become_a_shown_format(start, tmp_path):
     app = start()
-    for fmt in ("docx", "odt", "rtf", "pdf", "txt", "html", "md"):
+    for fmt in ("docx", "odt", "rtf", "pdf", "kepub", "azw3", "txt", "html", "md"):
         app.shown[fmt].set(False)  # EPUB and FB2 are left
     book = tmp_path / "book.epub"
     book.write_bytes(b"")

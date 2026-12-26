@@ -96,7 +96,7 @@ def test_every_result_format(book, tmp_path):
     assert m.formats_for(book) == tuple(f for f in m.ALL_FORMATS if f != "pdf")
     assert m.default_output(book).name == "book.fb2"
     for fmt in m.formats_for(book):
-        out = tmp_path / f"out.{fmt}"
+        out = tmp_path / f"out{m.ending(fmt)}"
         m.convert_file(book, out)
         assert out.stat().st_size > 1000
 

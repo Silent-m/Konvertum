@@ -18,6 +18,7 @@ from lxml import etree
 from lxml import html as lxml_html
 
 import book_extras as extras
+import fb2_bidi
 import fb2_cancel
 import fb2_changes
 import symbol_fonts
@@ -591,8 +592,9 @@ class Reader:
         inner = self.wrap(out, own)
         self.inline(el, inner, own)
         align = self.prop("paragraph", name, "align")
-        if align in ("center", "end", "right", "justify") and kind[0] in ("p", "quote"):
-            out.set("style", "text-align: " + {"end": "right"}.get(align, align))
+        ends = ("start", "left") if align in ("start", "left") and fb2_bidi.is_rtl("".join(el.itertext())) else ()
+        if align in ("center", "end", "right", "justify", *ends) and kind[0] in ("p", "quote"):
+            out.set("style", "text-align: " + {"end": "right", "start": "left"}.get(align, align))
         if extras.wanted() and kind[0] in ("p", "quote"):
             look = [out.get("style"), self.css("paragraph", name),
                     self.css("paragraph", name, "margin-left", "text-indent") if kind[0] == "p" else ""]

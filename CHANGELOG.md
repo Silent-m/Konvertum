@@ -4,6 +4,27 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses [Semantic Versioning](https://semver.org/).
 
+## [0.31.0] - 2026-12-26
+
+### New
+- Kobo books (KEPUB) can be made. Copy them to a Kobo with a USB cable.
+- Books in Hebrew, Arabic, Persian and Urdu: the text starts at the right and runs from right to left in every format, and PDF files in these languages are read.
+- Settings: 15 more encodings for text files, for Western and Central European, Baltic, Greek, Turkish, Vietnamese, Hebrew, Arabic, Japanese, Chinese and Korean texts.
+
+### Fixed
+- PDF files: two separate tables on consecutive pages stay two tables when the second has its own title or column headings, or when the first ends well above the foot of its page.
+- Text files: the "Title:", "Author:" and "Language:" lines at the start go into the book's details and no longer appear in the text; several authors are kept as separate authors.
+- Text files in Traditional Chinese are recognised also when they contain characters that Windows added to Big5.
+- Kindle books (AZW3): genres are written as names, such as "Fantasy", not as codes.
+- FB2 books with a three-letter language code, such as "rus", get the right language in Word and EPUB, and the table of contents gets its title in that language.
+- PDF files: long tables without lines between the rows stay whole, and rows of figures are kept apart.
+- PDF files: pages with five or uneven columns, and contents pages in two centred columns, are read in the right order.
+- PDF files: poems in smaller letters, short stanzas and poems that fill a page keep their lines inside a prose book.
+- Web pages: old reports typed page by page get their headings and whole paragraphs, without the page headers.
+- Text files: a text that is set in from the edge as a whole is divided into paragraphs correctly.
+- Text files in Japanese: the reading marks after a word, as in 吾輩《わがはい》, are left out.
+- A zip archive with several text files or web pages gets a message that says what to do.
+
 ## [0.30.0] - 2026-12-26
 
 ### New

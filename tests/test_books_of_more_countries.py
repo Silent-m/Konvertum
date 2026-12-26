@@ -1,5 +1,7 @@
 """Books as libraries of several countries make them: notes marked n9, parts that number their notes again, chapters
 without headings, plain texts in other languages and encodings, and reports with page headers."""
+import zipfile
+
 import pytest
 
 pytest.importorskip("docx")
@@ -8,6 +10,8 @@ from test_book_layouts import FB, epub, read, texts  # noqa: E402
 from test_kindle import kf8_book  # noqa: E402
 from test_more_library_books import notes, page  # noqa: E402
 
+import fb2_i18n  # noqa: E402
+import fb2_to_docx as m  # noqa: E402
 import html_to_fb2  # noqa: E402
 import txt_to_fb2  # noqa: E402
 
@@ -75,7 +79,7 @@ def test_drawings_in_a_newer_kindle_book_leave_their_description(tmp_path):
     ("euc_jp", "これは湖の話です。水はとても静かで、舟はゆっくり進みます。" * 6),
     ("cp949", "이것은 호수의 이야기이다. 물은 조용하고 배는 천천히 간다. 아이는 집에 있다." * 6),
     ("gb18030", "这是一个湖的故事。水上的人不多，他说我们来了，大船在湖上走着。" * 6),
-    ("big5", "這是一個湖的故事。水上的人不多，他說我們來了，大船在湖上走著。" * 6)])
+    ("cp950", "這是一個湖的故事。水上的人不多，他說我們來了，大船在湖上走著。" * 6)])
 def test_texts_of_east_asia_without_a_named_encoding(encoding, text):
     assert html_to_fb2.eastern_encoding(text.encode(encoding)) == encoding
 
@@ -156,6 +160,30 @@ def test_details_at_the_top_of_a_text(tmp_path):
     assert texts(book, "last-name")[0] == "Lund" and next(book.iter(FB + "lang")).text == "sv"
 
 
+def all_text(root):
+    return [" ".join("".join(p.itertext()).split()) for p in root.iter(FB + "p")]
+
+
+def test_details_at_the_top_do_not_stay_in_the_text(tmp_path):
+    book = text_book(tmp_path, "The Project Gutenberg eBook of The Lake\n\nTitle: The Lake\n        A Story of the North\n\n"
+                     "Author: Anna Lund\n        Karl Berg\n\nTranslator: Eva Holm\n\nRelease date: May 1, 2005\n\nLanguage: Swedish\n\n\n"
+                     "*** START OF THE PROJECT GUTENBERG EBOOK THE LAKE ***\n\n\n\n" + WORDS + "\n\n" + WORDS)
+    assert texts(book, "book-title")[0] == "The Lake A Story of the North"
+    assert texts(book, "last-name")[:2] == ["Lund", "Berg"]
+    found = all_text(book)
+    assert not [t for t in found if t.startswith(("Title:", "Author:", "Language:", "***", "A Story", "Karl"))]
+    assert "Translator: Eva Holm" in found and "Release date: May 1, 2005" in found  # the details do not hold these
+
+
+def test_only_what_the_details_hold_is_taken_out(tmp_path):
+    book = text_book(tmp_path, "Title: The Lake\nAuthor: Anna Lund\n\n\n" + WORDS + "\n\n" + WORDS)
+    assert texts(book, "last-name")[0] == "Lund" and not [t for t in all_text(book) if t.startswith(("Title:", "Author:"))]
+    for head in ("Title: The Lake\nAuthor: Various\nLanguage: Swedish\n\n\n", "Title: The Lake\nDate: 1905\nAuthor: Anna Lund\n\n\n",
+                 "Title: The Lake\nAuthor: Anna Lund\nLanguage: Elvish\n\n\n", "A letter came.\n\nTitle: The Lake\n\nAuthor: Anna Lund\n\n\n"):
+        found = " ".join(all_text(text_book(tmp_path, head + WORDS + "\n\n" + WORDS)))
+        assert all(line in found for line in head.split("\n") if line)
+
+
 def test_title_and_author_above_a_title_page(tmp_path):
     book = text_book(tmp_path, "The Lake\nAnna Lund\n\n\nThe Lake\n\nBy Anna Lund.\n\n\n" + WORDS + "\n\n" + WORDS)
     assert texts(book, "book-title")[0] == "The Lake" and texts(book, "last-name")[0] == "Lund"
@@ -165,3 +193,63 @@ def test_a_list_of_acts_is_no_heading(tmp_path):
     book = text_book(tmp_path, "The Scenes of the Play\n\nAct I: The garden at the old house near the lake, Lund.\n"
                      "Act II: The boat.\nAct III: The shore.\n\n\nAct I\n\n" + WORDS + "\n\n\nAct II\n\n" + WORDS)
     assert [t for t in heads(book) if t.startswith("Act")] == ["Act I", "Act II"]
+
+
+# ---------- web reports, texts set in, Japanese readings, several texts in an archive ----------
+def typed_page(number, *parts):
+    out = ["Hill                    Notes on Harbours                  May 1998", "", ""]
+    for part in parts:
+        out += [part, ""] if isinstance(part, str) else [*("   " + line for line in part), ""]
+    return "\n".join([*out, f"Hill                                                     [Page {number}]"])
+
+
+def test_a_report_typed_page_by_page_inside_pre(tmp_path):
+    first = ("The boats of the small harbour stay on the shore until the", "wind is lower, and the keeper of the bridge writes down how",
+             "high the water stands on every single day of the year.")
+    broken = ("Every morning the keeper looks at the river, and when the", "water is too high he goes to the miller, who closes the")
+    rest = ("gates of the brook until the evening comes and the rain is", "over in the whole of the valley.")
+    pages = [typed_page(1, "1. Introduction", first, "2. The bridge", "2.1 The keeper", broken), typed_page(2, rest, "2.2 The mill", first),
+             typed_page(3, "2.3 The market", first, "3. The end", first)]
+    src = tmp_path / "report.html"
+    src.write_text("<html><head><title>Notes</title></head><body><pre>" + "</pre>\n<hr>\n<pre>".join(pages) + "</pre></body></html>",
+                   encoding="utf-8")
+    root = m.fb2_source(src)[0]
+    whole = ["".join(p.itertext()).strip() for p in root.iter("{*}p")]
+    titles = ["".join(t.itertext()).strip() for t in root.iter("{*}title")]
+    assert [t for t in ("1. Introduction", "2. The bridge", "2.1 The keeper", "2.2 The mill", "2.3 The market", "3. The end") if t not in titles] == []
+    assert " ".join(broken + rest) in whole and whole.count(" ".join(first)) == 4
+    assert not [p for p in whole if "Page" in p or "May 1998" in p]
+
+
+def test_a_text_that_begins_some_spaces_from_the_edge(tmp_path):
+    parts = [("The boats of the small harbour stay on the shore until the", "wind is lower, and the keeper of the bridge writes down how",
+              f"high the water stood on day {n}.") for n in range(1, 9)]
+    src = tmp_path / "t.txt"
+    src.write_text("\n\n".join("\n".join("     " + line for line in part) for part in parts), encoding="utf-8")
+    whole = ["".join(p.itertext()).strip() for p in m.fb2_source(src)[0].iter("{*}p")]
+    assert [p for p in (" ".join(part) for part in parts) if p not in whole] == []
+
+
+def test_readings_in_a_japanese_text(tmp_path):
+    src = tmp_path / "t.txt"
+    src.write_text("吾輩《わがはい》は猫である。名前はまだ無い。\n　どこで生れたか頓《とん》と見当《けんとう》がつかぬ。一番｜獰悪《どうあく》な種族であった。\n", encoding="utf-8")
+    text = "".join(m.fb2_source(src)[0].itertext())
+    assert "吾輩は猫である" in text and "頓と見当がつかぬ" in text and "一番獰悪な" in text
+
+
+def test_marks_around_titles_stay(tmp_path):
+    src = tmp_path / "t.txt"
+    line = "他读了《红楼梦》、《三国演义》和《西游记》。"
+    src.write_text(line + "\n", encoding="utf-8")
+    assert line in "".join(m.fb2_source(src)[0].itertext())
+
+
+def test_an_archive_with_several_texts_says_what_to_do(tmp_path, monkeypatch):
+    src = tmp_path / "texts.zip"
+    with zipfile.ZipFile(src, "w") as z:
+        z.writestr("a.txt", "One.")
+        z.writestr("b.txt", "Two.")
+    with pytest.raises(m.ConversionError, match="several texts or web pages and no book. Unpack the archive") as caught:
+        m.load_book(src)
+    monkeypatch.setattr(fb2_i18n, "language", "ru")
+    assert "Распакуйте архив" in fb2_i18n.message(str(caught.value))

@@ -16,7 +16,7 @@ from fb2_to_docx import INFO_LABELS, TOC_LABELS, WEB_LINK, book_info, clean, fin
     plain_text, title_text
 
 NOTE_HEADINGS = {"ru": "Примечания", "uk": "Примітки", "be": "Заўвагі", "fr": "Notes", "de": "Anmerkungen", "es": "Notas",
-                 "it": "Note", "pl": "Przypisy"}
+                 "it": "Note", "pl": "Przypisy", "he": "הערות", "ar": "الهوامش", "fa": "یادداشت‌ها", "ur": "حواشی"}
 INLINE = {"strong": "**", "emphasis": "*", "strikethrough": "~~"}
 HTML_INLINE = {"strong": "strong", "emphasis": "em", "strikethrough": "del", "code": "code", "sup": "sup",
                "sub": "sub"}

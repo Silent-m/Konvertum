@@ -28,7 +28,7 @@ LCIDS = {
     "ru-RU": 1049, "uk-UA": 1058, "be-BY": 1059, "en-US": 1033, "en-GB": 2057, "de-DE": 1031,
     "fr-FR": 1036, "es-ES": 3082, "it-IT": 1040, "pl-PL": 1045, "bg-BG": 1026, "cs-CZ": 1029,
     "kk-KZ": 1087, "pt-PT": 2070, "nl-NL": 1043, "fi-FI": 1035, "sv-SE": 1053, "lv-LV": 1062,
-    "lt-LT": 1063, "et-EE": 1061, "he-IL": 1037, "ja-JP": 1041, "zh-CN": 2052,
+    "lt-LT": 1063, "et-EE": 1061, "he-IL": 1037, "ar-SA": 1025, "fa-IR": 1065, "ur-PK": 1056, "ja-JP": 1041, "zh-CN": 2052,
     "hu-HU": 1038, "da-DK": 1030, "nb-NO": 1044, "nn-NO": 2068, "el-GR": 1032, "ro-RO": 1048, "ko-KR": 1042,
 }
 FONT_FAMILIES = {  # RTF font family of well-known fonts; others are \fnil
@@ -353,7 +353,12 @@ class RtfWriter:
     def ppr_rtf(self, props):
         out = []
         jc = props.get("jc")
-        if jc is not None:
+        rtl = "bidi" in props and on(props["bidi"])
+        if rtl:  # where RTF names a side it is that of the page, where Word does so it is that of the text
+            side = jc.get(W + "val") if jc is not None else "left"
+            out.append(r"\rtlpar" + ALIGN.get({"left": "right", "start": "right", "right": "left", "end": "left"}.get(
+                side, side), ""))
+        elif jc is not None:
             out.append(ALIGN.get(jc.get(W + "val"), ""))
         spacing = props.get("spacing")
         if spacing is not None:
@@ -374,6 +379,9 @@ class RtfWriter:
         if ind is not None:
             left = ind.get(W + "left") or ind.get(W + "start")
             right = ind.get(W + "right") or ind.get(W + "end")
+            if rtl:
+                out.append(rf"\lin{int(left or 0)}\rin{int(right or 0)}")
+                left, right = right, left
             if left:
                 out.append(rf"\li{int(left)}")
             if right:
@@ -449,6 +457,9 @@ class RtfWriter:
         lcid = LCIDS.get(lang.get(W + "val")) if lang is not None else None
         if lcid:
             out.append(rf"\lang{lcid}")
+        if "rtl" in props and on(props["rtl"]):  # the look for letters from right to left has words of its own
+            twins = [rf"\a{part[1:]}" for part in out if re.fullmatch(r"\\(f|fs|b|i)\d*", part)]
+            return r"\ltrch\fcs0 " + "".join(out) + r"\rtlch\fcs1 " + "".join(twins)
         return "".join(out)
 
     def style_number(self, style_id):
@@ -673,8 +684,9 @@ class RtfWriter:
             columns = max(1, len(grid))
             grid = [width // columns] * columns
         rows = [tr for tr in tbl if tr.tag == W + "tr"]
+        rtl = tpr is not None and tpr.find(W + "bidiVisual") is not None
         for n, tr in enumerate(rows):
-            defs, cells = [rf"\trowd\trgaph{margin}\trleft-{margin}"], []
+            defs, cells = [r"\trowd" + (r"\rtlrow" if rtl else "") + rf"\trgaph{margin}\trleft-{margin}"], []
             col, edge = 0, -margin
             for tc in (c for c in tr if c.tag == W + "tc"):
                 tcpr = tc.find(W + "tcPr")
@@ -762,6 +774,8 @@ class RtfWriter:
                 for side, word in (("left", "margl"), ("right", "margr"), ("top", "margt"), ("bottom", "margb")):
                     if margins.get(W + side):
                         out.append(rf"\{word}{abs(int(margins.get(W + side)))}")
+            if sect.find(W + "bidi") is not None:
+                out.append(r"\rtldoc")
         return "".join(out)
 
     def info(self):

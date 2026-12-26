@@ -96,6 +96,7 @@ class OdtWriter(RtfWriter):
         self.table_count = 0
         self.field = []  # stack of fields: True while their instruction is read, False in their result
         self.in_note = False
+        self.rtl_pages = doc.element.body.find(f"{W}sectPr/{W}bidi") is not None  # as in Hebrew and Arabic books
         self.toc_instruction = None
         self.prefix = ""  # of the names of automatic styles, which each file of the document has its own of
         self.list_styles = []  # [{level: (kind, sign)}] of the lists used
@@ -107,6 +108,13 @@ class OdtWriter(RtfWriter):
         jc = props.get("jc")
         if jc is not None and jc.get(W + "val") in ALIGN:
             out["fo:text-align"] = ALIGN[jc.get(W + "val")]
+        if "bidi" in props and on(props["bidi"]):
+            out["style:writing-mode"] = "rl-tb"
+            # The sides of the page: programs do not agree on where "start" is in such a paragraph.
+            side = out.get("fo:text-align", "start")
+            out["fo:text-align"] = {"start": "right", "end": "left"}.get(side, side)
+        elif self.rtl_pages:
+            out["style:writing-mode"] = "lr-tb"
         spacing = props.get("spacing")
         if spacing is not None:
             for side, key in (("before", "fo:margin-top"), ("after", "fo:margin-bottom")):
@@ -670,6 +678,8 @@ class OdtWriter(RtfWriter):
         self.table_count += 1
         table_props = {"style:width": twips(sum(grid)), "table:align": "left",
                        "fo:margin-left": twips(-margin) if margin else "0cm"}
+        if tpr is not None and tpr.find(W + "bidiVisual") is not None:
+            table_props["style:writing-mode"] = "rl-tb"
         if new_page:
             table_props["fo:break-before"] = "page"
         tstyle = self.auto_style("table", None, table_props, f"<style:table-properties{attrs(table_props)}/>")
@@ -795,6 +805,8 @@ class OdtWriter(RtfWriter):
                 props["fo:page-height"] = twips(size.get(W + "h"))
                 props["style:print-orientation"] = ("landscape" if size.get(W + "orient") == "landscape"
                                                     else "portrait")
+            if sect.find(W + "bidi") is not None:
+                props["style:writing-mode"] = "rl-tb"
             margins = sect.find(W + "pgMar")
             if margins is not None:
                 for side in ("left", "right", "top", "bottom"):
@@ -803,9 +815,10 @@ class OdtWriter(RtfWriter):
                 for kind, side in (("header", "top"), ("footer", "bottom")):
                     if f"<style:{kind}-style>" in heads:
                         props[f"fo:margin-{side}"] = twips(self.head_distance(kind))
+        side = "right" if "style:writing-mode" in props else "left"
         return (f'<style:page-layout style:name="pm1"><style:page-layout-properties{attrs(props)}>'
                 '<style:footnote-sep style:width="0.018cm" style:distance-before-sep="0.101cm" '
-                'style:distance-after-sep="0.101cm" style:line-style="solid" style:adjustment="left" '
+                f'style:distance-after-sep="0.101cm" style:line-style="solid" style:adjustment="{side}" '
                 'style:rel-width="25%" style:color="#000000"/></style:page-layout-properties>'
                 f"{heads}</style:page-layout>")
 
@@ -906,7 +919,8 @@ PARA_KEYS = {"fo:text-align", "fo:margin-top", "fo:margin-bottom", "fo:line-heig
              "fo:margin-left", "fo:margin-right", "fo:text-indent", "style:contextual-spacing",
              "fo:keep-with-next", "fo:keep-together", "fo:break-before", "fo:widows", "fo:orphans",
              "fo:border-top", "fo:border-left", "fo:border-bottom", "fo:border-right", "fo:padding-top",
-             "fo:padding-left", "fo:padding-bottom", "fo:padding-right", "style:tab-stop-distance"}
+             "fo:padding-left", "fo:padding-bottom", "fo:padding-right", "style:tab-stop-distance",
+             "style:writing-mode"}
 OFF_VALUES = {"fo:font-weight": "normal", "style:font-weight-asian": "normal", "style:font-weight-complex": "normal",
               "fo:font-style": "normal", "style:font-style-asian": "normal", "style:font-style-complex": "normal",
               "style:text-underline-style": "none", "style:text-line-through-style": "none",

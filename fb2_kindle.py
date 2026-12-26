@@ -20,6 +20,7 @@ from lxml import etree
 
 import fb2_cancel
 from fb2_epub import EpubWriter
+from fb2_genres import genre_name
 from fb2_to_docx import ConversionError, __version__, find, full_name, local, open_image, plain_text
 from mobi_to_fb2 import LANGUAGES
 
@@ -365,6 +366,7 @@ class KindleWriter(EpubWriter):
         trees, links = self.prepare(pages)
         parts, places, start, chunks = [], {}, 0, 0
         lang = f' lang="{self.lang}" xml:lang="{self.lang}"' if self.lang != "und" else ""
+        lang += self.side
         for number, (name, title, body) in enumerate(trees):
             before = (f'<?xml version="1.0" encoding="utf-8"?><!DOCTYPE html>'
                       f'<html xmlns="http://www.w3.org/1999/xhtml"{lang}><head><title>').encode("utf-8")
@@ -464,7 +466,7 @@ class KindleWriter(EpubWriter):
         info = find(self.root, "description", "title-info")
         for genre in (g for g in (info if info is not None else ()) if local(g.tag) == "genre"):
             if plain_text(genre) != "unrecognised":
-                add(105, plain_text(genre))
+                add(105, genre_name(plain_text(genre), self.lang))
         date_el = find(info, "date")
         if date_el is not None:
             date = (date_el.get("value") or plain_text(date_el)).strip()
@@ -474,6 +476,9 @@ class KindleWriter(EpubWriter):
         add(503, d["title"] or "Book")
         if self.lang != "und":
             add(524, self.lang)
+        if self.rtl_book:
+            add(525, "horizontal-rl")
+            add(527, "rtl")
         # A personal document. Marked as a book of the shop ("EBOK"), it would be looked for in the reader's account.
         add(501, "PDOC")
         add(116, number(start))
@@ -531,7 +536,7 @@ class KindleWriter(EpubWriter):
         guide = [("text", {1: [start_label.add("Start")], 6: [0, 0]})]
         font = f'font-family: "{self.options.font}", serif;' if self.options.font else ""
         first_flow = len(text)
-        text += STYLE.replace("%FONT%", font).encode("utf-8")
+        text += self.css(STYLE).replace("%FONT%", font).encode("utf-8")
 
         pictures = [data for _, _, data in self.image_files]
         cover = next((n for n, (name, _, _) in enumerate(self.image_files) if name == self.cover), None)

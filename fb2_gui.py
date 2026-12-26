@@ -28,29 +28,30 @@ import fb2_dialogs as messagebox  # own windows: the system's boxes ignore the c
 from fb2_dialogs import Tick, Words, group
 from fb2_to_docx import (
     ALL_LEVELS, DEFAULT_FONT_SIZE, ALL_FORMATS, FORMATS, IN_PROGRESS, LIBREOFFICE_URL, Cancelled, Options,
-    MONTHS, __version__, convert_file, release_date, batch_notes, books_for, convert_many, default_output, find_books, find_soffice, formats_for, holds_books,
-    is_other, kind_of, name_from_pattern, output_format, plan_batch,
-    remove_part, TooManyFiles)
+    MONTHS, __version__, convert_file, release_date, batch_notes, books_for, convert_many, default_output, ending, find_books, find_soffice,
+    format_of, formats_for, holds_books, is_kobo, is_other, kind_of, name_from_pattern, output_format, plan_batch,
+    remove_part, TooManyFiles, with_format)
 from fb2_update import PROJECT_URL, RELEASES_URL, UpdateError, is_newer, latest_version
 
 TITLE = "Konvertum"
-DESCRIPTION = ("A free e-book and document converter. It converts books and documents between FB2, EPUB, Kindle, "
+DESCRIPTION = ("A free e-book and document converter. It converts books and documents between FB2, EPUB, Kobo, Kindle, "
                "DOCX, ODT, RTF, PDF, TXT, HTML and Markdown, keeping their chapters, footnotes, pictures, tables "
                "and table of contents. It works offline and needs no other program.")
 READY = {  # the line under the buttons once a file of each kind is chosen
-    "word": "Ready. A Word file can become an FB2, EPUB or Kindle book or an ODT, RTF, PDF, TXT, HTML or Markdown file.",
-    "epub": "Ready. An EPUB book can become an FB2 or Kindle book or a DOCX, ODT, RTF, PDF, TXT, HTML or Markdown file.",
-    "kindle": "Ready. A Kindle book can become an FB2 or EPUB book or a DOCX, ODT, RTF, PDF, TXT, HTML or Markdown "
+    "word": "Ready. A Word file can become an FB2, EPUB, Kobo or Kindle book or an ODT, RTF, PDF, TXT, HTML or Markdown file.",
+    "epub": "Ready. An EPUB book can become an FB2, Kobo or Kindle book or a DOCX, ODT, RTF, PDF, TXT, HTML or Markdown file.",
+    "kobo": "Ready. A Kobo book can become an FB2, EPUB or Kindle book or a DOCX, ODT, RTF, PDF, TXT, HTML or Markdown file.",
+    "kindle": "Ready. A Kindle book can become an FB2, EPUB or Kobo book or a DOCX, ODT, RTF, PDF, TXT, HTML or Markdown "
               "file.",
-    "html": "Ready. A web page can become an FB2, EPUB or Kindle book or a DOCX, ODT, RTF, PDF, TXT or Markdown file.",
-    "md": "Ready. A Markdown file can become an FB2, EPUB or Kindle book or a DOCX, ODT, RTF, PDF, TXT or HTML file.",
-    "txt": "Ready. A text file can become an FB2, EPUB or Kindle book or a DOCX, ODT, RTF, PDF, HTML or Markdown file.",
-    "cbz": "Ready. A comic book can become an FB2, EPUB or Kindle book or a DOCX, ODT, RTF, PDF, TXT, HTML or Markdown file.",
-    "pdf": "Ready. A PDF file can become an FB2, EPUB or Kindle book or a DOCX, ODT, RTF, TXT, HTML or Markdown file.",
-    "rtf": "Ready. An RTF file can become an FB2, EPUB or Kindle book or a DOCX, ODT, PDF, TXT, HTML or Markdown file.",
-    "doc": "Ready. An old Word document can become an FB2, EPUB or Kindle book or a DOCX, ODT, RTF, PDF, TXT, HTML or "
+    "html": "Ready. A web page can become an FB2, EPUB, Kobo or Kindle book or a DOCX, ODT, RTF, PDF, TXT or Markdown file.",
+    "md": "Ready. A Markdown file can become an FB2, EPUB, Kobo or Kindle book or a DOCX, ODT, RTF, PDF, TXT or HTML file.",
+    "txt": "Ready. A text file can become an FB2, EPUB, Kobo or Kindle book or a DOCX, ODT, RTF, PDF, HTML or Markdown file.",
+    "cbz": "Ready. A comic book can become an FB2, EPUB, Kobo or Kindle book or a DOCX, ODT, RTF, PDF, TXT, HTML or Markdown file.",
+    "pdf": "Ready. A PDF file can become an FB2, EPUB, Kobo or Kindle book or a DOCX, ODT, RTF, TXT, HTML or Markdown file.",
+    "rtf": "Ready. An RTF file can become an FB2, EPUB, Kobo or Kindle book or a DOCX, ODT, PDF, TXT, HTML or Markdown file.",
+    "doc": "Ready. An old Word document can become an FB2, EPUB, Kobo or Kindle book or a DOCX, ODT, RTF, PDF, TXT, HTML or "
            "Markdown file.",
-    "odt": "Ready. An ODT file can become an FB2, EPUB or Kindle book or a DOCX, RTF, PDF, TXT, HTML or Markdown file.",
+    "odt": "Ready. An ODT file can become an FB2, EPUB, Kobo or Kindle book or a DOCX, RTF, PDF, TXT, HTML or Markdown file.",
 }
 TOC_CHOICES = {"1": 1, "2": 2, "3": 3, "All": ALL_LEVELS}
 BREAK_CHOICES = {
@@ -103,7 +104,22 @@ INPUT_ENCODING_CHOICES = {  # encoding of the text files read; the first one (au
     "ISO 8859-5 (Cyrillic)": "iso-8859-5",
     "Mac Cyrillic": "mac-cyrillic",
     "Windows-1252 (Western European)": "windows-1252",
+    "DOS 850 (Western European)": "cp850",
     "Windows-1250 (Central European)": "windows-1250",
+    "ISO 8859-2 (Central European)": "iso-8859-2",
+    "DOS 852 (Central European)": "cp852",
+    "Windows-1257 (Baltic)": "windows-1257",
+    "Windows-1253 (Greek)": "windows-1253",
+    "Windows-1254 (Turkish)": "windows-1254",
+    "Windows-1255 (Hebrew)": "windows-1255",
+    "ISO 8859-8 (Hebrew)": "iso-8859-8",
+    "Windows-1256 (Arabic, Persian)": "windows-1256",
+    "Windows-1258 (Vietnamese)": "windows-1258",
+    "Shift JIS (Japanese)": "shift-jis",
+    "EUC-JP (Japanese)": "euc-jp",
+    "GB18030, GBK (Simplified Chinese)": "gb18030",
+    "Big5 (Traditional Chinese)": "big5",
+    "EUC-KR (Korean)": "euc-kr",
 }
 EPUB_CHOICES = {
     "Konvertum": "builtin",  # the first one is chosen at the start
@@ -196,12 +212,13 @@ def center(win, parent):
     win.deiconify()
 
 
-def choice_box(parent, var, keys, width):
+def choice_box(parent, var, keys, width, rows=10):
     """A drop-down list that shows the choices in the window language but keeps the
     English key of the chosen one in var.
 
-    never_blue keeps the list from staying blue after a click."""
-    box = ttk.Combobox(parent, values=[tr(k) for k in keys], width=width, state="readonly", takefocus=False)
+    rows: how many choices the open list shows without scrolling. never_blue keeps the list from staying blue
+    after a click."""
+    box = ttk.Combobox(parent, values=[tr(k) for k in keys], width=width, height=rows, state="readonly", takefocus=False)
     box.current(keys.index(var.get()))
     box.bind("<<ComboboxSelected>>", lambda event: var.set(keys[box.current()]))
     never_blue(box)
@@ -304,7 +321,7 @@ class App:
         shown = saved.get("formats")
         # A format that came with a newer version than the one that saved the choices is shown.
         known = saved.get("formats_known")
-        known = known if isinstance(known, list) else [fmt for fmt in SHOWN_FORMATS if fmt != "azw3"]
+        known = known if isinstance(known, list) else [fmt for fmt in SHOWN_FORMATS if fmt not in ("kepub", "azw3")]
         if isinstance(shown, list) and len({f for f in shown if f in self.shown}) >= MIN_SHOWN:
             for fmt, var in self.shown.items():
                 var.set(fmt in shown or fmt not in known)
@@ -599,7 +616,8 @@ class App:
         reading = group(advanced, tr("Input files"), (10, 5))
         reading.grid(row=0, column=0, sticky="ew")
         Words(reading, text=tr("Encoding of text files:")).grid(row=0, column=0, sticky="w")
-        choice_box(reading, self.input_encoding, list(INPUT_ENCODING_CHOICES), 36).grid(
+        encodings = list(INPUT_ENCODING_CHOICES)
+        choice_box(reading, self.input_encoding, encodings, 42, rows=len(encodings)).grid(
             row=0, column=1, sticky="w", padx=5, pady=3)
         Words(reading, text=tr("For TXT, Markdown, HTML and FB2 files whose letters come out wrong. A file that "
                                    "starts with a byte order mark (BOM) is always read by that mark. This choice is "
@@ -829,7 +847,7 @@ class App:
             self.status.set(tr("Ready. The names of the output files can be chosen in Settings."))
         else:
             self.out.set(str(default_output(sources[0], self.fmt.get())))
-            self.status.set(tr(READY.get(kind_of(sources[0]), "Ready.")))
+            self.status.set(tr(READY.get("kobo" if is_kobo(sources[0]) else kind_of(sources[0]), "Ready.")))
         self.update_mode()
 
     def pick_input(self):
@@ -887,7 +905,7 @@ class App:
             self.fmt.set("docx")
             fmt = "docx"
         if self.out.get().strip() and not self.is_batch():
-            self.out.set(str(Path(self.out.get().strip()).with_suffix("." + fmt)))
+            self.out.set(str(with_format(self.out.get().strip(), fmt)))
 
     def pick_output(self):
         if self.is_batch():
@@ -900,22 +918,26 @@ class App:
         current = Path(self.out.get().strip()) if self.out.get().strip() else None
         others = [f for f in self.allowed_formats() if f != fmt]
         types = [(tr("FB2 book") if f == "fb2" else tr("Markdown text") if f == "md"
-                  else tr("{format} document", format=f.upper()), "*." + f) for f in [fmt] + others]
+                  else tr("{format} document", format=f.upper()), "*" + ending(f)) for f in [fmt] + others]
+        kind = tk.StringVar(value=types[0][0])  # the kind of file chosen in the dialog
         path = filedialog.asksaveasfilename(
             title=tr("Save as"), parent=self.root,
-            defaultextension="." + fmt,
-            filetypes=types,
+            defaultextension=ending(fmt),
+            filetypes=types, typevariable=kind,
             initialdir=str(current.parent) if current else self.start_dir(self.output_dir),
             initialfile=current.name if current else None,
         )
         if path:
-            ext = Path(path).suffix.lower().lstrip(".")
+            asked = path
+            if kind.get() == tr("{format} document", format="KEPUB") and format_of(path) in ("epub", ""):
+                path = str(with_format(path, "kepub"))  # some dialogs add only the last part of .kepub.epub
+            ext = format_of(path)
             if ext in self.allowed_formats():
                 self.fmt.set(ext)
                 if ext in FORMATS:
                     self.book_fmt = ext
             self.out.set(path)
-            self.confirmed = path
+            self.confirmed = path if path == asked else None
 
     def busy(self, target, *args):
         self.result = None

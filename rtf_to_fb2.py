@@ -52,6 +52,7 @@ INFO_FIELDS = {"title", "author", "subject", "keywords", "doccomm"}
 LANGUAGES = {1049: "ru", 1058: "uk", 1059: "be", 1033: "en", 2057: "en", 1031: "de", 1036: "fr", 3082: "es",
              1034: "es", 1040: "it", 1045: "pl", 1026: "bg", 1029: "cs", 1087: "kk", 2070: "pt", 1046: "pt",
              1043: "nl", 1035: "fi", 1053: "sv", 1062: "lv", 1063: "lt", 1061: "et", 1037: "he", 1041: "ja",
+             1025: "ar", 1065: "fa", 1056: "ur",
              2052: "zh", 1032: "el", 1055: "tr", 1038: "hu", 1048: "ro", 1050: "hr", 1051: "sk", 1060: "sl"}
 TOKEN = re.compile(r"\\([a-zA-Z]{1,32})(-?\d{1,10})? ?|\\'([0-9a-fA-F]{2})|\\([^a-zA-Z'])|([{}])|[\r\n]+|"
                    r"([^\\{}\r\n]+)", re.S)
@@ -350,7 +351,8 @@ class Reader:
 
     @staticmethod
     def new_para():
-        return {"style": 0, "align": "", "intbl": False, "outline": None, "li": 0, "fi": 0, "itap": 1, "ls": 0, "ilvl": 0}
+        return {"style": 0, "align": "", "left": False, "rtl": False, "intbl": False, "outline": None,
+                "li": 0, "fi": 0, "itap": 1, "ls": 0, "ilvl": 0}
 
     # ---------- reading ----------
     def run(self):
@@ -607,6 +609,9 @@ class Reader:
             para["outline"] = arg
         elif word in ("qc", "qr", "qj", "ql"):
             para["align"] = {"qc": "center", "qr": "right", "qj": "", "ql": ""}[word]
+            para["left"] = word == "ql"
+        elif word in ("rtlpar", "ltrpar"):
+            para["rtl"] = word == "rtlpar"
         elif word == "li" and arg is not None:
             para["li"] = arg
         elif word == "fi" and arg is not None:
@@ -893,10 +898,14 @@ class Reader:
         while len(self.inner) < depth - 1:
             self.inner.append([[], [], []])
 
+    def side(self):
+        """The alignment of the paragraph, if it is not the side where its lines start."""
+        return "left" if self.para["rtl"] and self.para["left"] else self.para["align"]
+
     def par_look(self):
         para = self.para
         return "; ".join(part for part in (
-            f"text-align: {para['align']}" if para["align"] else "",
+            f"text-align: {self.side()}" if self.side() else "",
             f"margin-left: {para['li'] / 20:g}pt" if para["li"] else "",
             f"text-indent: {para['fi'] / 20:g}pt" if para["fi"] else "") if part)
 
@@ -1187,8 +1196,8 @@ class Reader:
         else:
             if SUBTITLE_STYLE.match(name or ""):
                 el.set("class", "subtitle")
-            if para["align"] and not self.wanted:
-                el.set("style", f"text-align: {para['align']}")
+            if self.side() and not self.wanted:
+                el.set("style", f"text-align: {self.side()}")
             self.target.append(("p", el) if self.target is self.blocks else el)
 
     def end_cell(self):

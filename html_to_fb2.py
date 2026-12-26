@@ -15,8 +15,10 @@ import base64
 import binascii
 import posixpath
 import re
+from collections import Counter
 from difflib import SequenceMatcher
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import unquote, urlsplit
 
 from lxml import etree
@@ -166,7 +168,7 @@ def western_encoding(sample):
 EASTERN = (("cp932", re.compile("[\u3041-\u3096]"), 0.2), ("euc_jp", re.compile("[\u3041-\u3096]"), 0.2),
            ("cp949", re.compile("[이다는을의에가고도한그나지]"), 0.15),
            ("gb18030", re.compile("[的一是不了在人有我他这来说着就道你那上子]"), 0.08),
-           ("big5", re.compile("[的一是不了在人有我他這來說著就道你那上子]"), 0.08))
+           ("cp950", re.compile("[的一是不了在人有我他這來說著就道你那上子]"), 0.08))
 
 
 def eastern_encoding(sample, cut=False):
@@ -905,7 +907,9 @@ def typed_pages(body, text, label):
         return
     # A <pre> that is not closed goes on to the end of the page, also where the parser ends it at the next block.
     left_open = opened > len(re.findall(r"</pre\b", text, re.I))
-    if not left_open and not all(tag(el) in ("pre", *DROPPED) for el in body):
+    pages = [el for el in body if tag(el) == "pre"]
+    paged = len(pages) > 2 and not left_open and all(tag(el) in ("pre", "hr", "br", *DROPPED) for el in body)  # typed page by page
+    if not left_open and not paged and not all(tag(el) in ("pre", *DROPPED) for el in body):
         return
     own = [el for el in [body, *body.iter("pre", "ul", "div", "center")]
            if el is body or tag(el) != "ul" or el.find("li") is None]
@@ -915,13 +919,68 @@ def typed_pages(body, text, label):
     loose = "".join(getattr(el, side) or "" for el, side in pieces)
     if len(loose.split()) < MIN_TYPED or len(loose) < 0.6 * len(text_of(body)):
         return
+    if paged:
+        loose = "\f".join("".join(el.itertext()) for el in pages)
     lines = txt_to_fb2.read_lines(loose, zip_limits.ElementBudget(label))
     style = txt_to_fb2.layout(lines)
     if style == "line" and not left_open:
         return  # a listing or the like, whose lines stay as they are
     headings = sum(1 for _ in body.iter(*HEADINGS)) > 2  # the page has its own
     for el in own:
-        split_typed(el, style, headings)
+        split_typed(el, style, headings, paged, txt_to_fb2.reach_of(lines))
+    if paged:
+        join_pages(pages, Counter(plain(line) for line in loose.replace("\f", "\n").split("\n")) - Counter(plain(x.text) for x in lines))
+    if headings or sum(1 for _ in body.iter(*HEADINGS)) > 2:
+        return
+    typed = SimpleNamespace(lines=lines)
+    numbered = txt_to_fb2.TextBook.numbered_headings(typed, 0) or txt_to_fb2.TextBook.listed_headings(typed, 0)
+    named = {plain(lines[n].text): level for n, level in numbered.items()}  # "2.1 Scope", as in old reports
+    for p in list(body.iter("p")) if named else ():
+        level = named.pop(plain("".join(p.itertext())), None)
+        if level:
+            p.tag = f"h{level}"
+
+
+def plain(text):
+    return " ".join(text.split())
+
+
+def join_pages(pages, gone):
+    """Take the lines at the top and foot of each typed page away, such as "Report 12  May 1998", and join the paragraphs
+    that go on over a page. gone: how often each line that belongs to the pages occurs."""
+    last = None  # the paragraph at the foot of the page before
+    for page in pages:
+        for order in (list(page), list(page)[::-1]):
+            for p in order:
+                line = plain("".join(p.itertext()))
+                if line:
+                    if tag(p) == "p" and gone.get(line, 0) > 0:
+                        gone[line] -= 1
+                        marks = [el for el in p.iter() if el.get("id") or el.get("name")]
+                        if marks:  # links can lead here
+                            p.text = None
+                            for el in list(p):
+                                p.remove(el)
+                            etree.SubElement(p, "span", id=marks[0].get("id") or marks[0].get("name"))
+                        else:
+                            page.remove(p)
+                    break
+        full = [p for p in page if text_of(p)]
+        if last is not None and full and tag(last) == tag(full[0]) == "p" and text_of(full[0])[:1].islower() and \
+                not text_of(last).endswith((".", "!", "?", ":")):
+            first = full[0]
+            words_of = (first.text or "").lstrip()
+            if not words_of or not join_broken(last, words_of):
+                words_of = " " + words_of
+            if len(last):
+                last[-1].tail = (last[-1].tail or "") + words_of
+            else:
+                last.text = (last.text or "") + words_of
+            for el in list(first):
+                last.append(el)
+            page.remove(first)
+            full = full[1:] or [last]
+        last = full[-1] if full else last
 
 
 def join_broken(par, following):
@@ -938,8 +997,9 @@ def join_broken(par, following):
     return True
 
 
-def split_typed(el, style, headings):
-    """Put the lines of text in el, with what stands in them, into paragraphs."""
+def split_typed(el, style, headings, paged, reach):
+    """Put the lines of text in el, with what stands in them, into paragraphs. paged: the page is a report typed page by
+    page; reach: where its long lines end."""
     import txt_to_fb2
     from epub_to_fb2 import BLOCKS
 
@@ -952,6 +1012,7 @@ def split_typed(el, style, headings):
     el.text = None
     if tag(el) == "pre":
         el.tag = "div"
+    last = None  # the last whole line
     par, blank = None, True  # the paragraph being written; whether an empty line came before
 
     def add(text):
@@ -972,6 +1033,8 @@ def split_typed(el, style, headings):
             else:
                 par = begin() if par is None else par
                 par.append(piece)
+                if last:
+                    last.text += text_of(piece)
                 blank = False
             continue
         fb2_cancel.check()
@@ -987,17 +1050,22 @@ def split_typed(el, style, headings):
                 indent = len(line) - len(line.lstrip())
                 typed = txt_to_fb2.Line(words_of, indent)
                 typed.blank_before = typed.blank_after = 1 if blank else 0
+                before, last = last, typed
                 kind = None if headings else txt_to_fb2.heading_kind(typed, 0)
                 if kind:
                     etree.SubElement(el, f"h{kind + 1}").text = words_of
                     par, blank = None, True
                     continue
-                if par is None or blank or style == "line" or indent >= 2:
+                if par is None or blank or style == "line" or indent >= 2 and (style == "indent" or not paged) or \
+                        style == "set in" and before is not None and txt_to_fb2.ends_early(before, words_of, reach):
                     par = begin()
                 elif not join_broken(par, words_of):
                     add(" ")
-            elif par is None:
-                par = begin()
+            else:
+                if par is None:
+                    par = begin()
+                if last:
+                    last.text += line.rstrip()
             add(line.lstrip() if number else line)
             blank = False
     for p in list(el.iterchildren("p")):

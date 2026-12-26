@@ -9,6 +9,7 @@ empty lines, as this program's own text files write headings. The title and auth
 from the first lines, and notes written as [1] with a "Notes" list at the end become real notes.
 """
 import re
+from collections import Counter
 from pathlib import Path
 
 from lxml import html as lxml_html
@@ -60,7 +61,18 @@ DETAIL = re.compile(r"^(Title|Author|Language|Translator):\s*(\S.*)$")  # as Pro
 LANGUAGES = {"english": "en", "french": "fr", "german": "de", "italian": "it", "spanish": "es", "portuguese": "pt",
              "dutch": "nl", "swedish": "sv", "danish": "da", "norwegian": "no", "finnish": "fi", "hungarian": "hu",
              "polish": "pl", "czech": "cs", "russian": "ru", "chinese": "zh", "japanese": "ja", "greek": "el",
-             "latin": "la", "esperanto": "eo", "catalan": "ca", "hebrew": "he", "bulgarian": "bg", "icelandic": "is"}
+             "latin": "la", "esperanto": "eo", "catalan": "ca", "hebrew": "he", "arabic": "ar", "persian": "fa",
+             "farsi": "fa", "urdu": "ur", "bulgarian": "bg", "icelandic": "is"}
+
+
+READING = re.compile(r"｜([^｜《》\n]{1,40})《[^《》\n]{1,40}》|(?<=[々〆〇ヶ㐀-䶿一-鿿豈-﫿𠀀-𲎯A-Za-zＡ-Ｚａ-ｚ］])《[ぁ-ゖァ-ヺー・ゝゞヽヾ　 ]{1,40}》")
+READING_KEY = re.compile(r"^-{10,}\s*$.*?^-{10,}\s*$", re.M | re.S)  # the lines that explain the signs in the text
+
+
+def same_words(text, names):
+    """True if the names hold every word of the text except "and" and its like."""
+    held = {word for name in names for word in re.findall(r"\w+", name.lower())}
+    return set(re.findall(r"\w+", text.lower())) <= held | {"and", "und", "et", "y", "e", "и"}
 
 
 class Line:
@@ -121,6 +133,21 @@ def without_page_lines(text):
     return "\n".join(whole)
 
 
+def without_readings(text):
+    """Japanese text without the readings that some libraries put after a word, 吾輩《わがはい》, and without the ｜ that
+    shows where such a word begins: the word itself stays, as in web pages and EPUB books. 《》 also stands for quotation
+    marks, so nothing changes unless nearly all of these signs hold a reading. The lines at the start that explain the
+    signs stay as they are."""
+    if text.count("《") < 3:
+        return text
+    head = READING_KEY.search(text, 0, 5000)
+    start = head.end() if head and "《》" in head.group() else 0
+    body, readings = READING.subn(lambda m: m.group(1) or "", text[start:])
+    if readings < 3 or readings < 0.9 * text.count("《", start):
+        return text
+    return text[:start] + body
+
+
 def read_lines(text, budget=None):
     """The non-empty lines with their indent and the count of empty lines around them. Each line becomes
     at most one paragraph, so budget (an ElementBudget) is charged one element for each, and the reading
@@ -160,9 +187,20 @@ def is_verse(lines):
     return len(after) >= 5 and sum(1 for text in after if text[:1].isupper() and not text.isupper()) > 0.7 * len(after)
 
 
+def ends_early(line, following, reach):
+    """True if the next word had room on a line, so that it is one of a list or an example."""
+    return line.indent + len(line.text) + 1 + len(following.split()[0]) < 0.75 * reach
+
+
+def reach_of(lines):
+    """Where the long lines end."""
+    reach = sorted(line.indent + len(line.text) for line in lines) or [70]
+    return reach[int(len(reach) * 0.98)]
+
+
 def layout(lines):
-    """How paragraphs are written: "line" (one line each), "blank" (separated by empty lines) or
-    "indent" (an indent starts each one)."""
+    """How paragraphs are written: "line" (one line each), "blank" (separated by empty lines), "set in" (the same, and
+    all text begins some spaces from the edge) or "indent" (an indent starts each one)."""
     if not lines:
         return "line"
     long = sum(1 for line in lines if len(line.text) > 110)
@@ -178,6 +216,13 @@ def layout(lines):
     inner = [line for n, line in enumerate(lines[:-1]) if line.blank_after == 0 and
              lines[n + 1].indent < 2 and not heading_kind(line, 0)]
     full = sum(1 for line in inner if 0.7 * width <= len(line.text) <= width + 8)
+    base, many = Counter(line.indent for line in lines).most_common(1)[0]
+    if base > 1 and many > 0.5 * len(lines):  # the whole text is set in, as in many reports
+        inner = [line for n, line in enumerate(lines[:-1]) if line.blank_after == 0 and line.indent == base == lines[n + 1].indent]
+        full = sum(1 for line in inner if 0.7 * width <= len(line.text) <= width + 8)
+        if len(inner) > 0.3 * len(lines) and full >= 0.7 * len(inner):
+            return "set in"
+        return "line"
     if len(inner) < 3 or full < 0.7 * len(inner):
         return "line"
     indented = sum(1 for line in lines if line.indent >= 2)
@@ -216,27 +261,59 @@ class TextBook:
         self.notes = {}  # number -> list of paragraphs
 
     def details(self):
-        """The title, author and language that lines such as "Title: ..." at the start name."""
-        found = {}
+        """The title, author and language that lines such as "Title: ..." at the start name. These lines are taken out
+        of the text, as the book's details hold them now, and so is the line that says where the book begins."""
+        found, places, marker = {}, {}, None
         for n, line in enumerate(self.lines[:60]):
             m = DETAIL.match(line.text)
             if m:
-                value = m.group(2)
+                value, end = m.group(2), n + 1
                 for more in self.lines[n + 1:n + 4]:  # a long title goes on, set in
                     if more.blank_before or more.indent < 2 or DETAIL.match(more.text):
                         break
-                    value += " " + more.text
-                found.setdefault(m.group(1), value)
+                    several = m.group(1) == "Author" and not re.search(r"(?:,|\band|&)$", value)  # one author in a line
+                    value += ("; " if several else " ") + more.text
+                    end += 1
+                if m.group(1) not in found:
+                    found[m.group(1)], places[m.group(1)] = value, range(n, end)
             elif MARKER.match(line.text):
+                marker = n
                 break
         if "Title" not in found or "Author" not in found and "Language" not in found:
             return
+        kept = ["Title"]  # what the details of the book hold in full
         self.info["title"] = found["Title"]
         if found.get("Author", "Various").lower() not in ("various", "anonymous", "unknown"):
             self.info["authors"] = split_names(found["Author"])
+            if same_words(found["Author"], self.info["authors"]):
+                kept.append("Author")
         language = LANGUAGES.get(found.get("Language", "").lower())
         if language:
             self.info["language"] = language
+            kept.append("Language")
+        gone = {n for name in kept for n in places[name]}
+        if marker is not None:
+            gone.add(marker)
+        elif gone != set(range(sum(map(len, places.values())))):
+            return  # not a head of its own at the very start: other lines stand between, or not all of it is held
+        self.take_out(gone, marker)
+
+    def take_out(self, gone, marker):
+        """Take the lines with these numbers out; the empty lines around them stay between their neighbours."""
+        left, blanks = [], 0
+        for n, line in enumerate(self.lines):
+            if n in gone:
+                blanks = 9 if n == marker else max(blanks, line.blank_before, line.blank_after)
+                continue
+            if blanks:
+                line.blank_before = max(line.blank_before, blanks)
+                if left:
+                    left[-1].blank_after = line.blank_before
+                blanks = 0
+            left.append(line)
+        if left:
+            left[0].blank_before = left[-1].blank_after = 9
+            self.lines = left
 
     def title_and_by(self):
         """How many lines a title with "by" and its author takes at the start, None if the text does not begin so. If
@@ -405,8 +482,7 @@ class TextBook:
         lengths = sorted(len(line.text) for line in self.lines[start:]) or [70]
         width = lengths[int(len(lengths) * 0.9)]
         verse = style == "line" and is_verse(self.lines[start:])
-        reach = sorted(line.indent + len(line.text) for line in self.lines[start:]) or [70]
-        reach = reach[int(len(reach) * 0.98)]
+        reach = reach_of(self.lines[start:])
         own = self.own_headings()
         kinds = [heading_kind(line, len(self.lines)) for line in self.lines]
         for i, line in enumerate(self.lines[:-1]):  # a list of acts or parts, one in each line, is no heading
@@ -493,6 +569,8 @@ class TextBook:
             if style == "indent" and not starts and current is not None and current[0] != "quote":
                 if len(self.lines[i - 1].text) < 0.6 * width:  # a short line ends its paragraph
                     starts = True
+            if style == "set in" and not starts and ends_early(self.lines[i - 1], line.text, reach):
+                starts = True
             if verse and current is not None and line.blank_before == 0 and line.indent >= 2:
                 before = self.lines[i - 1]
                 if line.indent > first_indent + 1 and (line.text[:1].islower() and len(before.text) > 0.6 * reach or
@@ -597,7 +675,7 @@ def txt_book(src, version="", labels=None, data=None):
     text, codec, notes = decode_text(read_document(src, data), fb2_encoding.chosen(), marks=True)
     if not text.strip():
         raise DocumentError(f"{src} has no text to convert.")
-    book = TextBook(text, Path(src).stem, src)
+    book = TextBook(without_readings(text), Path(src).stem, src)
     body = book.body()
     root, warnings = page_book(src, body, book.info, Pictures(), version, labels, "text file")
     return root, notes + warnings

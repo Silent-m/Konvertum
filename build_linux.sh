@@ -23,7 +23,7 @@ cat > dist/Konvertum.desktop <<EOF
 [Desktop Entry]
 Type=Application
 Name=Konvertum
-Comment=Convert books between FB2, EPUB, Kindle, DOCX, ODT, RTF, PDF, TXT, HTML and Markdown
+Comment=Convert books between FB2, EPUB, Kobo, Kindle, DOCX, ODT, RTF, PDF, TXT, HTML and Markdown
 Exec="$PWD/dist/Konvertum"
 Icon=$PWD/dist/Konvertum.png
 Terminal=false

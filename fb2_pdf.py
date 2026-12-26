@@ -9,6 +9,7 @@ have, such as Chinese ones, are taken from other fonts of the computer.
 """
 import base64
 import copy
+import html
 import io
 import itertools
 import os
@@ -44,6 +45,7 @@ from reportlab.platypus.paragraph import FragLine, ParaLines
 from reportlab.platypus.tableofcontents import TableOfContents
 
 import book_extras as extras
+import fb2_bidi
 import fb2_cancel
 import fb2_formula
 import fb2_math
@@ -54,7 +56,7 @@ from fb2_to_docx import (
     too_many_pixels)
 
 NOTE_HEADINGS = {"ru": "Примечания", "uk": "Примітки", "be": "Заўвагі", "fr": "Notes", "de": "Anmerkungen", "es": "Notas",
-                 "it": "Note", "pl": "Przypisy"}
+                 "it": "Note", "pl": "Przypisy", "he": "הערות", "ar": "الهوامش", "fa": "یادداشت‌ها", "ur": "حواشی"}
 INLINE = {"strong": ("<b>", "</b>"), "emphasis": ("<i>", "</i>"), "strikethrough": ("<strike>", "</strike>"),
           "sup": ("<super>", "</super>"), "sub": ("<sub>", "</sub>"), "code": ('<font face="FbMono">', "</font>")}
 QUOTES = {'"': "&quot;", "'": "&#39;"}  # so a link cannot add attributes of its own to the markup
@@ -182,13 +184,32 @@ def font_index():
     return _FONT_INDEX
 
 
+_FONT_FILES = {}
+
+
 def forget_font(name):
     """Take the font registered as name off ReportLab's list. ReportLab keeps the first font registered
     under a name and quietly ignores any later one, so without this a font chosen for a later PDF
     would not be used until the program is started again."""
     font = pdfmetrics._fonts.pop(name, None)
-    if font is not None and pdfmetrics._dynFaceNames.get(getattr(getattr(font, "face", None), "name", None)) is font:
+    if font is None or font in _FONT_FILES.values():  # a font shared by several names stays known by its own
+        return
+    if pdfmetrics._dynFaceNames.get(getattr(getattr(font, "face", None), "name", None)) is font:
         del pdfmetrics._dynFaceNames[font.face.name]
+
+
+def register_file(name, path, face):
+    """Register the font in path (face: its number inside a collection) as name. A font file is read only once:
+    when two names, such as a book's main font and the font for its Arabic text, or a regular style that stands in
+    for a missing italic, lead to the same file, they share one font. Two fonts made from one file would be put
+    into the PDF under the same name, which ReportLab refuses."""
+    font = _FONT_FILES.get((path, face))
+    if font is None:
+        # its own name, never used for anything else: ReportLab files each font in a PDF under the name it was made with
+        font = TTFont(f"FbFile{len(_FONT_FILES) + 1}", path, subfontIndex=face)
+        _FONT_FILES[(path, face)] = font
+        pdfmetrics.registerFont(font)
+    pdfmetrics._fonts[name] = font
 
 
 def register_family(alias, family):
@@ -202,11 +223,11 @@ def register_family(alias, family):
         path, face = styles.get(key) or (styles.get((True, False)) if key == (True, True) else None) or regular
         forget_font(alias + suffix)
         try:
-            pdfmetrics.registerFont(TTFont(alias + suffix, path, subfontIndex=face))
+            register_file(alias + suffix, path, face)
         except Exception:  # damaged, or the font's maker does not allow embedding it
             if key == (False, False):
                 return False
-            pdfmetrics.registerFont(TTFont(alias + suffix, regular[0], subfontIndex=regular[1]))
+            register_file(alias + suffix, *regular)
         names[key] = alias + suffix
     pdfmetrics.registerFontFamily(alias, normal=names[(False, False)], bold=names[(True, False)],
                                   italic=names[(False, True)], boldItalic=names[(True, True)])
@@ -302,6 +323,8 @@ class BookCanvas(Canvas):
         return self.current_text
 
     def drawImage(self, image, x, y, *args, **kw):
+        if isinstance(image, Blank):
+            return image.draw(self.current_text, x)
         if not isinstance(image, Piece):
             return self.draw_picture(image, x, y, *args, **kw)
         text = self.current_text
@@ -395,6 +418,10 @@ class FormulaParagraph(TextParagraph):
             found.pop()
         return found
 
+    @staticmethod
+    def measure(text, frag):
+        return pdfmetrics.stringWidth(text, frag.fontName, frag.fontSize)
+
     def words(self, room):
         """The parts in groups that stay on one line: [(space before, [part], width)]."""
         words, current, size, space = [], [], 0.0, None
@@ -427,12 +454,12 @@ class FormulaParagraph(TextParagraph):
                 content.scale = min(1, room / max(width, 1e-6))
                 add(part, width * content.scale + (0 if content.first else content.lead))
             elif kind == "text":
-                width = pdfmetrics.stringWidth(content, frag.fontName, frag.fontSize)
+                width = self.measure(content, frag)
                 if len(content) > 1 and (width > room or IDEOGRAPH.search(content)):
                     for char in content:
                         if is_ideograph(char) and unicodedata.category(char)[0] == "L":
                             finish()
-                        add(("text", frag, char), pdfmetrics.stringWidth(char, frag.fontName, frag.fontSize))
+                        add(("text", frag, char), self.measure(char, frag))
                 else:
                     add(part, width)
             else:
@@ -503,7 +530,7 @@ class FormulaParagraph(TextParagraph):
                 words.append(new)
             elif kind in ("text", "space"):
                 ascent, descent = pdfmetrics.getAscentDescent(frag.fontName, frag.fontSize)
-                if self.style.autoLeading == "max":
+                if getattr(self.style, "autoLeading", "") == "max":
                     high, deep = max(high, ascent), max(deep, -descent)
                 spaces += content.count(" ")
                 if words and words[-1].source is frag:
@@ -525,6 +552,238 @@ class FormulaParagraph(TextParagraph):
         def part(lines, start, stop):
             return self.ended[self.starts[start]:self.starts[stop]]
         return part
+
+
+# ---------- text from right to left ----------
+class Blank:
+    """An empty place in a line, or a mark such as a vowel sign (char) at its place over or under a letter."""
+
+    def __init__(self, char="", frag=None, shift=(0, 0)):
+        self.char, self.frag, self.shift = char, frag, shift
+
+    def draw(self, text, x):
+        if self.char:
+            state = text.XtraState
+            text._setFont(self.frag.fontName, self.frag.fontSize)
+            text._code.append("1 0 0 1 %.4f %.4f Tm" % (x + self.shift[0], state.cur_y + self.shift[1]))
+            text._textOut(self.char)
+            text._code.append("1 0 0 1 %.4f %.4f Tm" % (text._x0, state.cur_y))
+        return 0, 0
+
+
+def blank(frag, width, char="", shift=(0, 0)):
+    """A frag that keeps width points free, and draws char if there is one."""
+    new = frag.clone(text="")
+    new.cbDefn = ABag(kind="img", image=Blank(char, frag, shift), width=width, height=0, valign=0)
+    return new
+
+
+class Leveled(str):
+    """Text that knows in which direction each of its characters runs."""
+    levels = ()
+
+    def __iter__(self):
+        for char, level in zip(str(self), self.levels):
+            yield leveled(char, (level,))
+
+
+def leveled(text, levels):
+    new = Leveled(text)
+    new.levels = levels
+    return new
+
+
+_GLYPH_BOXES = {}
+
+
+def glyph_box(font_name, size, char):
+    """(left, bottom, right, top) of what the font draws for char, in points; None if it draws nothing."""
+    face = pdfmetrics.getFont(font_name).face
+    key = (id(face), char)
+    if key not in _GLYPH_BOXES:
+        box = None
+        glyph = face.charToGlyph.get(ord(char))
+        try:
+            if glyph is not None and face.glyphPos[glyph + 1] > face.glyphPos[glyph]:
+                box = struct.unpack_from(">4h", face.get_table("glyf"), face.glyphPos[glyph] + 2)
+        except (AttributeError, IndexError, KeyError, struct.error):
+            pass
+        if len(_GLYPH_BOXES) > 5000:
+            _GLYPH_BOXES.clear()
+        _GLYPH_BOXES[key] = face, box  # the face is kept, so that its id stays its own
+    box = _GLYPH_BOXES[key][1]
+    return box and tuple(v * size / face.unitsPerEm for v in box)
+
+
+class RtlParagraph(FormulaParagraph):
+    """A paragraph with text written from right to left. The lines are broken in the order in which the text is read;
+    then the characters of each line are put in the order of the page."""
+
+    rtl = True  # the paragraph starts at the right
+    indent = 0  # of the first line
+    label = ""  # the number or sign of a list, at the right
+
+    def parts(self):
+        found = super().parts()
+        if found is self.frags:
+            return found
+        text = "".join(content if kind in ("text", "space") else "" if kind == "mark" else "\ufffc"
+                       for kind, _, content in found)
+        places = []
+        at = 0
+        for kind, _, content in found:
+            if kind == "formula":
+                places.append(at)
+            at += len(content) if kind in ("text", "space") else kind != "mark"
+        levels = fb2_bidi.levels(text, self.rtl, places)
+        out, at = [], 0
+        if self.indent and found:
+            frag = next((frag for kind, frag, _ in found if kind == "text"), found[0][1])
+            out.append(("picture", blank(frag, self.indent), leveled("", (int(self.rtl),))))
+        for kind, frag, content in found:
+            if kind in ("text", "space"):
+                content = leveled(content, levels[at:at + len(content)])
+                at += len(content)
+            elif kind == "picture":
+                content = leveled("", (levels[at],))
+                at += 1
+            elif kind != "mark":
+                at += 1
+            out.append((kind, frag, content))
+        return out
+
+    @staticmethod
+    def measure(text, frag):
+        """The width of text without the marks that stand over and under the letters."""
+        if fb2_bidi.INVISIBLE.search(text) or any(map(unicodedata.combining, text)):
+            text = "".join(c for c, level in zip(str(text), text.levels) if not fb2_bidi.INVISIBLE.match(c)
+                           and not (level % 2 and unicodedata.combining(c)))
+        return pdfmetrics.stringWidth(text, frag.fontName, frag.fontSize)
+
+    def find_breaks(self, width):
+        found = super().find_breaks(width)
+        if self.rtl and self.style.alignment == TA_JUSTIFY:
+            for n, line in enumerate(found.lines):  # the lines that are not as wide as the others start at the right
+                last = n == len(found.lines) - 1 and not getattr(self, "_JustifyLast", False)
+                if (last or line.lineBreak) and line.extraSpace > 0 and line.words:
+                    line.words.insert(0, blank(line.words[0], line.extraSpace))
+                    line.extraSpace = 0
+        return found
+
+    def line(self, parts, room, used, forced):
+        units = []  # [level, kind, frag, content, marks]
+        for kind, frag, content in parts:
+            if kind not in ("text", "space"):
+                level = 2 if kind == "formula" else content.levels[0] if kind == "picture" else \
+                    units[-1][0] if units else int(self.rtl)
+                units.append([level, kind, frag, content, ""])
+                continue
+            for char, level in zip(str(content), content.levels):
+                if fb2_bidi.INVISIBLE.match(char):
+                    continue
+                if level % 2 and unicodedata.combining(char) and units and units[-1][1] == "text":
+                    units[-1][4] += char
+                    continue
+                units.append([level, kind, frag, fb2_bidi.MIRRORED.get(char, char) if level % 2 else char, ""])
+        out = []
+        for n in fb2_bidi.visual_order([unit[0] for unit in units], int(self.rtl)):
+            _, kind, frag, content, marks = units[n]
+            if out and kind in ("text", "space") and out[-1][0] == "text" and out[-1][1] is frag:
+                out[-1][2].append(content)
+            elif kind in ("text", "space"):
+                out.append(("text", frag, [content]))
+            else:
+                out.append((kind, frag, content))
+            if marks:
+                out += [("picture", mark, "") for mark in self.marks(content, marks, frag)]
+        parts = [(kind, frag, "".join(content) if kind == "text" else content) for kind, frag, content in out]
+        return super().line(parts, room, used, forced)
+
+    @staticmethod
+    def marks(letter, marks, frag):
+        """The marks over and under a letter, each at its place."""
+        name, size = frag.fontName, frag.fontSize
+        advance = pdfmetrics.stringWidth(letter, name, size)
+        left, bottom, right, top = glyph_box(name, size, letter) or (0, 0, advance, size * 0.5)
+        gap = size * 0.06
+        hebrew = letter < "\u0600" or "\ufb1d" <= letter < "\ufb50"
+        for mark in sorted(marks, key=lambda c: 0 if c == "\u0651" else 1):  # shadda stands nearest to the letter
+            box = glyph_box(name, size, mark)
+            if box is None:
+                continue
+            middle = (left + right) / 2
+            if mark in "\u05c1\u05b9\u05c2":  # the dots at the right and left top of a Hebrew letter
+                middle = right - (box[2] - box[0]) / 2 if mark == "\u05c1" else left + (box[2] - box[0]) / 2
+            up = 0
+            kind = unicodedata.combining(mark)
+            if not hebrew and kind in (27, 28, 30, 31, 33, 34, 35, 230):
+                up = max(0, top + gap - box[1])
+                top = box[3] + up
+            elif not hebrew and kind in (29, 32, 220):
+                up = min(0, bottom - gap - box[3])
+                bottom = box[1] + up
+            yield blank(frag, 0, mark, (middle - (box[0] + box[2]) / 2 - advance, up))
+
+    def draw(self):
+        super().draw()
+        lines = getattr(self.blPara, "lines", None)
+        if self.label and lines:
+            size = self.style.bulletFontSize
+            self.canv.setFont(self.style.bulletFontName, size)
+            self.canv.setFillColor(self.style.textColor)
+            self.canv.drawRightString(self.width - self.style.bulletIndent, self.height - lines[0].fontSize, self.label)
+
+    def split(self, *room):
+        parts = super().split(*room)
+        for n, part in enumerate(parts):
+            if part is not self:
+                part.rtl = self.rtl
+                if n == 0:
+                    part.label = self.label
+        return parts
+
+
+def on_page(text, rtl):
+    """One line of text in the order of the page."""
+    levels = fb2_bidi.levels(text, rtl)
+    return "".join(fb2_bidi.MIRRORED.get(text[n], text[n]) if levels[n] % 2 else text[n]
+                   for n in fb2_bidi.visual_order(levels, int(rtl)))
+
+
+class RtlContentsLine(RtlParagraph):
+    """A line of the table of contents, with the page number at the left."""
+
+    page, key = 0, None
+
+    def draw(self):
+        super().draw()
+        style, line, canvas = self.style, self.blPara.lines[-1], self.canv
+        y = self.height - style.leading * (len(self.blPara.lines) - 1) - line.fontSize
+        width = pdfmetrics.stringWidth(str(self.page), style.fontName, style.fontSize)
+        canvas.setFont(style.fontName, style.fontSize)
+        canvas.setFillColor(style.textColor)
+        canvas.drawString(0, y, str(self.page))
+        dots = pdfmetrics.stringWidth(" . ", style.fontName, style.fontSize)
+        canvas.drawString(width, y, " . " * int((style.leftIndent + line.extraSpace - width) / dots))
+        if self.key:
+            canvas.linkRect("", self.key, (0, y, width, y + style.leading), relative=1)
+
+
+class RtlContents(TableOfContents):
+    """The table of contents of a book written from right to left."""
+
+    writer = None
+
+    def wrap(self, availWidth, availHeight):
+        rows = []
+        for level, text, page, key in self._lastEntries or [(0, "0", 0, None)]:
+            line = self.writer.rtl_paragraph(f'<a href="#{key}">{text}</a>' if key else text, self.getLevelStyle(level),
+                                             kind=RtlContentsLine)
+            line.page, line.key = page, key
+            rows.append([line])
+        self._table = Table(rows, colWidths=(availWidth,), style=self.tableStyle)
+        self.width, self.height = self._table.wrapOn(self.canv, availWidth, availHeight)
+        return self.width, self.height
 
 
 # ---------- page layout with footnotes ----------
@@ -641,7 +900,8 @@ class BookDoc(BaseDocTemplate):
             y = self.bottomMargin + sum(n.height for n in self.page_notes)
             canvas.saveState()
             canvas.setLineWidth(0.5)
-            canvas.line(self.leftMargin, y + SEPARATOR * 0.6, self.leftMargin + self.width / 3, y + SEPARATOR * 0.6)
+            start = self.leftMargin + (self.width * 2 / 3 if w.rtl_book else 0)
+            canvas.line(start, y + SEPARATOR * 0.6, start + self.width / 3, y + SEPARATOR * 0.6)
             canvas.restoreState()
             for note in self.page_notes:
                 w.note_pages[note.number] = (w.note_pages[note.number][0], canvas.getPageNumber())
@@ -672,7 +932,7 @@ class BookDoc(BaseDocTemplate):
             self.canv.addOutlineEntry(text, key, level=outline_level, closed=outline_level >= 1)
             self.last_level = outline_level
             if in_toc:
-                self.notify("TOCEntry", (level - 1, self.writer.with_fonts(escape(text), "FbBody"), self.page, key))
+                self.notify("TOCEntry", (level - 1, self.writer.contents_text(text), self.page, key))
 
     def handle_documentBegin(self):
         self.last_level = -1
@@ -731,6 +991,8 @@ class PdfWriter:
         self.formula_fonts = None
         self.in_link = 0
         self.room = None  # the width of the table cell being written
+        self.rtl_book = self.has_rtl = False  # written from right to left; has some text that is
+        self.rtl_styles = {}  # a style -> the same one for paragraphs that start at the right
 
     # ---------- helpers ----------
     def warn(self, href, problem):
@@ -852,6 +1114,64 @@ class PdfWriter:
                 runs.append([font, char])
         return "".join(f'<font face="{font}{suffix}">{text}</font>' if font else text for font, text in runs)
 
+    def shaped(self, markup):
+        """The markup with its Arabic letters in the forms in which they are joined."""
+        if not fb2_bidi.RTL.search(markup):
+            return markup
+        tokens = TAG.split(markup)
+        text = "".join(tokens[::2])
+        new, places = fb2_bidi.joined(text)
+        out, at, end = [], 0, 0
+        for n, token in enumerate(tokens):
+            if n % 2:
+                out.append(token)
+                continue
+            end += len(token)
+            while at < len(places) and places[at] < end:
+                char = new[at]
+                if char != text[places[at]] and not self.has_glyph(char):
+                    after = places[at + 1] if at + 1 < len(places) else len(text)
+                    char = text[places[at]] + "".join(c for c in text[places[at] + 1:after] if fb2_bidi.RTL.match(c))
+                out.append(char)
+                at += 1
+        return "".join(out)
+
+    def has_glyph(self, char):
+        return char in self.extra or all(ord(char) in known for known in self.known.values())
+
+    def contents_text(self, text):
+        """The markup of a title for the table of contents."""
+        if self.has_rtl and not self.rtl_book and fb2_bidi.RTL.search(text):
+            text = on_page(self.shaped(text), False)
+        return self.with_fonts(escape(text), "FbBody") if not self.rtl_book else escape(text)
+
+    def rtl_paragraph(self, markup, style, rtl=True, kind=RtlParagraph):
+        """A paragraph with text from right to left. rtl: it starts at the right."""
+        source, label = markup, BULLET.match(markup)
+        if rtl:
+            if id(style) not in self.rtl_styles:
+                side = style.alignment if getattr(style, "at_right", False) else \
+                    {TA_LEFT: TA_RIGHT, TA_RIGHT: TA_LEFT}.get(style.alignment, style.alignment)
+                room = self.size * 4 if kind is RtlContentsLine else style.rightIndent
+                self.rtl_styles[id(style)] = style, ParagraphStyle(
+                    style.name + "-rtl", parent=style, alignment=side, leftIndent=room, rightIndent=style.leftIndent,
+                    firstLineIndent=0, wordWrap=None)
+            old, style = self.rtl_styles[id(style)]
+            if label:
+                markup = markup[label.end():]
+        markup = self.with_fonts(self.shaped(markup), style.fontName)
+        made = kind(markup, style)
+        made.formulas = self.shown
+        made.rtl = rtl
+        if rtl:
+            made.indent = max(old.firstLineIndent, 0)
+            if label:
+                made.label = on_page(self.shaped(html.unescape(label.group(1))), True)
+                wide = pdfmetrics.stringWidth(made.label, style.bulletFontName, style.bulletFontSize) + self.size * 0.3
+                made.indent = max(wide - (style.rightIndent - style.bulletIndent), 0)
+                made.text = source
+        return made
+
     def paragraph(self, markup, style):
         """A paragraph with a font for each character, and with line breaks between Chinese characters."""
         if '<font size="' in markup:  # lines as high as their largest letters
@@ -860,6 +1180,12 @@ class PdfWriter:
         if FORMULA in markup:
             style = self.look_styles.setdefault((id(style), "formula"), ParagraphStyle(
                 style.name, parent=style, autoLeading="max", allowOrphans=1))
+        if self.has_rtl:
+            text = html.unescape(TAG.sub("", BULLET.sub("", markup)))
+            rtl = fb2_bidi.is_rtl(text, self.rtl_book)
+            if rtl or fb2_bidi.RTL.search(text):
+                return self.rtl_paragraph(markup, style, rtl)
+        if FORMULA in markup:
             return self.formula_paragraph(self.with_fonts(markup, style.fontName), style)
         if not self.extra:
             return TextParagraph(self.with_fonts(markup, style.fontName), style)
@@ -1202,6 +1528,7 @@ class PdfWriter:
                        "firstLineIndent": extras.length(found, "text-indent")}
             if "text-align" in found:
                 changes["alignment"] = TA_CENTER if found["text-align"] == "center" else TA_RIGHT
+                changes["at_right"] = found["text-align"] == "right"  # also where the text runs from right to left
             if item is not None:
                 step = self.size * 1.8
                 changes.update(leftIndent=step * (item.level + 1), firstLineIndent=0, bulletIndent=step * item.level,
@@ -1345,6 +1672,8 @@ class PdfWriter:
         outer = self.room
         col_w = (room or self.text_w) / cols
         for cell_el, r, c, rowspan, colspan in places:
+            if self.rtl_book:
+                c = cols - c - colspan
             fill = cell_el.get(extras.FILL) or ""
             if extras.COLOR.match(fill):
                 commands.append(("BACKGROUND", (c, r), (c + colspan - 1, r + rowspan - 1), colors.HexColor(fill)))
@@ -1437,7 +1766,8 @@ class PdfWriter:
             out.extend(self.info_page())
         if self.options.toc:
             label = TOC_LABELS.get(self.short_lang, "Contents")
-            toc = TableOfContents(dotsMinLevel=0)
+            toc = (RtlContents if self.rtl_book else TableOfContents)(dotsMinLevel=0)
+            toc.writer = self
             levels = []
             for level in range(9):
                 color = LINK_COLOR if self.options.blue_links else "#000000"
@@ -1447,7 +1777,8 @@ class PdfWriter:
                                              textColor=colors.HexColor(color)))
             toc.levelStyles = levels
             toc.tableStyle = TableStyle(list(toc.tableStyle.getCommands()) + [("FONTNAME", (0, 0), (-1, -1), "FbBody")])
-            self.toc_flow = [self.paragraph(escape(label), self.st["toc_head"]), toc]
+            self.toc_flow = [self.rtl_paragraph(escape(label), self.st["toc_head"]) if self.rtl_book else
+                             self.paragraph(escape(label), self.st["toc_head"]), toc]
             self.toc_object = toc
         else:
             self.toc_flow = None
@@ -1545,6 +1876,13 @@ class PdfWriter:
         self.book_chars = {c for c in letters if c.isalpha() and c < "\u2000"}
         publish = find(self.root, "description", "publish-info")
         self.all_chars = letters.union(*publish.itertext()) if publish is not None else letters
+        found = {c for c in self.all_chars if fb2_bidi.RTL.match(c)}
+        if found:
+            self.has_rtl, self.rtl_book = True, fb2_bidi.directions(self.root)[1]
+            fb2_bidi.joined("")  # reads the forms of the letters
+            self.all_chars = self.all_chars.union(*(forms.values() for letters, forms in fb2_bidi.FORMS.items()
+                                                    if found.issuperset(letters)),
+                                                  (c for both, c in fb2_bidi.COMPOSED.items() if found.issuperset(both)))
         formulas, room = set(), fb2_formula.MAX_BOOK_SIZE
         for el in (el for body in self.bodies for el in body.iter(extras.MATH)):
             fb2_cancel.check()
@@ -1610,6 +1948,7 @@ def small_capitals(value, size):
 LINE_END = re.compile(r"\s*[.,;:]?\s*(?:[(\[][\w.\u2032'*-]{1,12}[)\]])?\s*[.,;:]?\s*$")
 CHUNK = 4000  # characters of markup in one part of a huge paragraph
 TAG = re.compile(r"(<[^>]*>)")
+BULLET = re.compile(r"<bullet>(.*?)</bullet>")
 LONG_RUN = re.compile("[\u3000-\u31ff\u3400-\u9fff\uf900-\ufaff\uff00-\uffef\U00020000-\U0003ffff]{12}")
 
 

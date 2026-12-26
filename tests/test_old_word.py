@@ -19,8 +19,8 @@ def fb2_root(path):
 
 
 def test_old_word_document_can_become_every_format(tmp_path):
-    assert m.formats_for(tmp_path / "a.doc") == ("fb2", "docx", "odt", "rtf", "pdf", "epub", "azw3", "txt", "html",
-                                                "md")
+    assert m.formats_for(tmp_path / "a.doc") == ("fb2", "docx", "odt", "rtf", "pdf", "epub", "kepub", "azw3", "txt",
+                                                "html", "md")
     assert m.default_output(tmp_path / "a.doc", "docx") == tmp_path / "a.docx"
     assert m.kind_of(tmp_path / "a.doc") == "doc"
 

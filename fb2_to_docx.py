@@ -17,7 +17,6 @@ Usage:
 """
 import argparse
 import base64
-import codecs
 import copy
 import dataclasses
 import functools
@@ -52,16 +51,17 @@ from docx.text.paragraph import Paragraph
 
 import book_extras as extras
 import docx_extras
+import fb2_bidi
 import fb2_cancel
 import office_math
 from fb2_update import outside_environment
 import fb2_changes
 import fb2_encoding
 from fb2_cancel import Cancelled  # noqa: F401 (the window takes it from here)
-from fb2_lang import XML_LANG, passages
+from fb2_lang import LONG_CODES, XML_LANG, passages
 from zip_limits import RepeatedPictures, TooManyElements, check_elements, check_tree, open_zip
 
-__version__ = "0.30.0"
+__version__ = "0.31.0"
 __date__ = "2026-12-26"  # the release date of this version, shown in the About window and by --version
 MONTHS = ("January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
           "November", "December")
@@ -71,13 +71,14 @@ def release_date(months=MONTHS):
     """The release date in words, such as "19 December 2026"."""
     year, month, day = (int(part) for part in __date__.split("-"))
     return f"{day} {months[month - 1]} {year}"
-FORMATS = ("docx", "odt", "rtf", "pdf", "epub", "azw3", "txt", "html", "md")
+FORMATS = ("docx", "odt", "rtf", "pdf", "epub", "kepub", "azw3", "txt", "html", "md")
 WORD_SUFFIXES = (".docx", ".docm")  # .docm: a Word file with macros, which are left out
 # What an EPUB book can become: an FB2 book (the first choice) or the formats an FB2 book can become.
-EPUB_FORMATS = ("fb2", "docx", "odt", "rtf", "pdf", "azw3", "txt", "html", "md")
-KINDLE_FORMATS = ("fb2", "docx", "odt", "rtf", "pdf", "epub", "txt", "html", "md")  # what a Kindle book can become
+EPUB_FORMATS = ("fb2", "docx", "odt", "rtf", "pdf", "kepub", "azw3", "txt", "html", "md")
+KINDLE_FORMATS = ("fb2", "docx", "odt", "rtf", "pdf", "epub", "kepub", "txt", "html", "md")  # what a Kindle book can become
 KINDLE_SUFFIXES = (".mobi", ".prc", ".azw", ".azw3")
 ALL_FORMATS = ("fb2",) + FORMATS  # every format the program writes
+KOBO_ENDING = ".kepub.epub"  # of the name of a Kobo book: with .epub alone a Kobo takes it for an ordinary EPUB book
 # Other files that are read into an FB2 book: web pages, Markdown, plain text and RTF.
 DOCUMENT_KINDS = {".html": "html", ".htm": "html", ".xhtml": "html", ".md": "md", ".markdown": "md",
                   ".txt": "txt", ".rtf": "rtf", ".cbz": "cbz", ".odt": "odt", ".pdf": "pdf",
@@ -116,7 +117,7 @@ LANG_TAGS = {
     "ru": "ru-RU", "uk": "uk-UA", "be": "be-BY", "en": "en-US", "de": "de-DE", "fr": "fr-FR",
     "es": "es-ES", "it": "it-IT", "pl": "pl-PL", "bg": "bg-BG", "cs": "cs-CZ", "kk": "kk-KZ",
     "pt": "pt-PT", "nl": "nl-NL", "fi": "fi-FI", "sv": "sv-SE", "lv": "lv-LV", "lt": "lt-LT",
-    "et": "et-EE", "he": "he-IL", "ja": "ja-JP", "zh": "zh-CN",
+    "et": "et-EE", "he": "he-IL", "ar": "ar-SA", "fa": "fa-IR", "ur": "ur-PK", "ja": "ja-JP", "zh": "zh-CN",
     "hu": "hu-HU", "da": "da-DK", "no": "nb-NO", "nb": "nb-NO", "nn": "nn-NO", "el": "el-GR", "ro": "ro-RO", "ko": "ko-KR",
 }
 FOOTNOTES_XML = (
@@ -137,9 +138,10 @@ FOOTNOTE_STYLES_XML = (
     '<w:uiPriority w:val="99"/><w:unhideWhenUsed/><w:rPr><w:vertAlign w:val="superscript"/></w:rPr></w:style>',
 )
 TOC_LABELS = {"ru": "Содержание", "uk": "Зміст", "be": "Змест", "fr": "Table des matières", "de": "Inhalt",
-              "es": "Índice", "it": "Indice", "pl": "Spis treści"}
+              "es": "Índice", "it": "Indice", "pl": "Spis treści",
+              "he": "תוכן העניינים", "ar": "المحتويات", "fa": "فهرست مطالب", "ur": "فہرست"}
 NOTE_HEADINGS = {"ru": "Примечания", "uk": "Примітки", "be": "Заўвагі", "fr": "Notes", "de": "Anmerkungen", "es": "Notas",
-                 "it": "Note", "pl": "Przypisy"}
+                 "it": "Note", "pl": "Przypisy", "he": "הערות", "ar": "الهوامش", "fa": "یادداشت‌ها", "ur": "حواشی"}
 INFO_LABELS = {  # the book information page, in the book's own language
     "en": {"series": "Series", "book": "book", "translator": "Translated by", "publisher": "Published by"},
     "ru": {"series": "Серия", "book": "книга", "translator": "Перевод", "publisher": "Издание"},
@@ -1254,6 +1256,9 @@ class Converter:
         self.comments.finish()
         docx_extras.add_heads(self.doc, self.root)
         self.set_fonts()
+        found, rtl_book = fb2_bidi.directions(self.root)
+        if found:
+            docx_extras.set_directions(self.doc, self.footnotes, rtl_book)
         if self.cover_data:
             add_thumbnail(self.doc, self.cover_data)
         return self.doc
@@ -1472,6 +1477,9 @@ def read_fb2(path):
         with open_zip(path) as zf:
             name = next((n for n in zf.namelist() if n.lower().endswith(".fb2")), None)
             if name is None:
+                if len(zip_documents(path)) > 1:
+                    raise ConversionError(f"{path} holds several texts or web pages and no book. Unpack the archive, "
+                                          "then convert its files.")
                 raise ConversionError(f"No .fb2 file found inside {path}")
             if zf.getinfo(name).file_size > MAX_FB2_SIZE:
                 raise ConversionError(f"{name} inside {path} is too large to convert")
@@ -1593,6 +1601,16 @@ def parse_fb2(raw, report=None):
     return root
 
 
+def short_language(root):
+    """Write a language given by its three-letter code, such as "rus", with the usual short one: Word and e-readers
+    know no other, and the words of the program itself in the book, such as "Contents", go by it."""
+    lang = find(root, "description", "title-info", "lang")
+    if lang is not None:
+        code, *region = (lang.text or "").strip().split("-", 1)
+        if code.lower() in LONG_CODES:
+            lang.text = "-".join([LONG_CODES[code.lower()], *region])
+
+
 def chosen_encoding_fb2(raw, match, report):
     """Parse FB2 bytes in the encoding chosen in the settings (a byte order mark still wins)."""
     if raw.startswith((b"\xef\xbb\xbf", b"\xff\xfe", b"\xfe\xff")):
@@ -1605,11 +1623,7 @@ def chosen_encoding_fb2(raw, match, report):
         raise ET.ParseError(ENTITIES_REFUSED)
     notes = fb2_encoding.replaced_note(lost, codec)
     declared = match.group(1).decode("ascii") if match else "utf-8"
-    try:
-        same = codecs.lookup(declared).name == codecs.lookup(codec).name
-    except LookupError:
-        same = False
-    if not same:
+    if fb2_encoding.name(declared) != fb2_encoding.name(codec):
         notes.insert(0, f"The book was read as {fb2_encoding.name(codec)}, as chosen in Settings, "
                         f"although the file says {fb2_encoding.name(declared)}.")
     try:
@@ -1891,24 +1905,58 @@ def is_kindle(src):
     return src.suffix.lower() in KINDLE_SUFFIXES
 
 
+def is_kobo(src):
+    """True for a Kobo book (.kepub.epub), which is read like any EPUB book. A zip archive holding just one Kobo
+    book counts as that book."""
+    src = Path(src)
+    if src.suffix.lower() == ".zip":
+        books = zip_books(src)
+        return len(books) == 1 and books[0].lower().endswith(KOBO_ENDING)
+    return src.name.lower().endswith(KOBO_ENDING)
+
+
+def ending(fmt):
+    """The end of the name of a file in the format fmt."""
+    return KOBO_ENDING if fmt == "kepub" else "." + fmt
+
+
+def format_of(path):
+    """The format that the name of a result asks for ("" for .kepub alone, which no Kobo opens)."""
+    name = Path(path).name.lower()
+    return "kepub" if name.endswith(KOBO_ENDING) else Path(name).suffix.lstrip(".").replace("kepub", "")
+
+
+def with_format(path, fmt):
+    """path with the end of its name changed to that of the format fmt."""
+    path = Path(path)
+    if format_of(path) == "kepub":
+        path = path.with_suffix("")
+    return path.with_suffix(ending(fmt))
+
+
 def is_ebook(src):
     """True for an EPUB or Kindle book: it becomes FB2, or through FB2 any of the other formats."""
     return is_epub(src) or is_kindle(src)
 
 
+def zip_documents(path):
+    """Names of the web pages, Markdown, text and RTF files inside the zip archive path; [] if it holds books."""
+    path = Path(path)
+    if path.suffix.lower() != ".zip" or not path.is_file() or zip_books(path):
+        return []
+    try:
+        with open_zip(path) as zf:
+            return [n for n in zf.namelist() if Path(n).suffix.lower() in DOCUMENT_KINDS
+                    and not n.startswith(("/", "__MACOSX/")) and ".." not in n.split("/")
+                    and ":" not in n and "\\" not in n]
+    except (OSError, zipfile.BadZipFile):
+        return []
+
+
 def zip_document(path):
     """The name of the one web page, Markdown, text or RTF file inside the zip archive path, if it holds
     no books and just that one such file; otherwise None."""
-    path = Path(path)
-    if path.suffix.lower() != ".zip" or not path.is_file() or zip_books(path):
-        return None
-    try:
-        with open_zip(path) as zf:
-            names = [n for n in zf.namelist() if Path(n).suffix.lower() in DOCUMENT_KINDS
-                     and not n.startswith(("/", "__MACOSX/")) and ".." not in n.split("/")
-                     and ":" not in n and "\\" not in n]
-    except (OSError, zipfile.BadZipFile):
-        return None
+    names = zip_documents(path)
     return names[0] if len(names) == 1 else None
 
 
@@ -1954,7 +2002,7 @@ def formats_for(src):
         return FORMATS
     if kind == "kindle":  # an older one can become a newer one
         return KINDLE_FORMATS if Path(src).suffix.lower() == ".azw3" else ALL_FORMATS
-    own = {"word": "docx", "epub": "epub"}.get(kind, kind)
+    own = "kepub" if is_kobo(src) else {"word": "docx"}.get(kind, kind)
     return tuple(f for f in ALL_FORMATS if f != own)
 
 
@@ -1974,10 +2022,10 @@ def default_output(src, fmt=None):
     """Output path next to src, without the .fb2/.zip (or .docx, .epub, .mobi...) extensions."""
     src = Path(src)
     fmt = output_format(src, fmt)
-    return src.with_name(re.sub(r"(\.fb2|\.epub|\.mobi|\.prc|\.azw3?|\.html?|\.xhtml|\.md|\.markdown|\.txt|\.rtf|\.cbz|\.odt|\.pdf)?"
+    return src.with_name(re.sub(r"(\.fb2|(?:\.kepub)?\.epub|\.mobi|\.prc|\.azw3?|\.html?|\.xhtml|\.md|\.markdown|\.txt|\.rtf|\.cbz|\.odt|\.pdf)?"
                                 r"(\.zip)?$|\.doc[xm]?$", "", src.name,
                                 count=1, flags=re.I)
-                         + "." + fmt)
+                         + ending(fmt))
 
 
 REGISTRY_PLACES = (  # (key, value) where Windows records LibreOffice's install; "" is the key's own value
@@ -2103,6 +2151,7 @@ def load_book(src, report=None):
         raw = read_fb2(src)
         check_elements(raw, src)
         root = parse_fb2(raw, report)
+        short_language(root)
         check_tree(root, src)  # a short tag such as <empty-line/> has one "<" sign only
         extras.drop(root)
         own_links(root)
@@ -2350,7 +2399,7 @@ def convert_file(src, out, footnotes=True, toc=True, report=None, options=None, 
         work = Path(tempfile.mkdtemp(prefix=WORK_PREFIX, dir=out.parent))
     except OSError as exc:
         raise ConversionError(f"{out} could not be saved: {file_problem(exc, out)}") from exc
-    part = work / f"result.part{out.suffix}"
+    part = work / f"result.part{KOBO_ENDING if format_of(out) == "kepub" else out.suffix}"
     part_files = part.with_name(part.stem + "_files")  # the pictures of a Markdown file
     IN_PROGRESS.add(part)
     try:
@@ -2580,12 +2629,12 @@ def base_look(options, root):
 
 def write_result(src, out, options, report, root, final=None):
     """The work of convert_file; the result is written to out."""
-    fmt = out.suffix.lower().lstrip(".")
+    fmt = format_of(out)
     if is_other(src):
         if fmt not in formats_for(src):
             allowed = formats_for(src)
             names = [{"md": "Markdown"}.get(f, f.upper()) for f in allowed]
-            ends = ["." + f for f in allowed]
+            ends = [ending(f) for f in allowed]
             name = DOCUMENT_NAMES[kind_of(src)]
             article = "An" if name[0] in "AEIOURaeiou" else "A"
             raise ConversionError(f"{article} {name} can be converted to {', '.join(names[:-1])} or {names[-1]}; "
@@ -2606,14 +2655,16 @@ def write_result(src, out, options, report, root, final=None):
             return out
     if fmt not in FORMATS:
         raise ConversionError(f"Unsupported output format {out.suffix!r}; use .docx, .odt, .rtf, .pdf, .epub, "
-                              ".azw3, .txt, .html or .md")
+                              ".kepub.epub, .azw3, .txt, .html or .md")
     if root is None:
         root = load_book(src, report)
     tidy_pictures(root)
-    if (fmt in ("azw3", "txt", "html", "md") or (fmt == "epub" and options.epub_maker == "builtin")
+    if (fmt in ("kepub", "azw3", "txt", "html", "md") or (fmt == "epub" and options.epub_maker == "builtin")
             or (fmt == "pdf" and options.pdf_maker == "builtin")):
         if fmt == "txt":
             from fb2_text import write_text as write
+        elif fmt == "kepub":
+            from fb2_kobo import write_kobo as write
         elif fmt == "azw3":
             from fb2_kindle import write_kindle as write
         elif fmt == "html":
@@ -2911,11 +2962,11 @@ def plan_of(books, out_dir, fmt, pattern, tidy=False, root=None):
         except ConversionError as exc:
             plan.append((src, None, exc))
             continue
-        out = base / rel.with_name(rel.name + "." + fmt_here)
+        out = base / rel.with_name(rel.name + ending(fmt_here))
         same = str(out).lower()
         n = next_number.get(same, 2)
         while str(out).lower() in taken or str(out.resolve()).lower() in taken:
-            out = base / rel.with_name(f"{rel.name} ({n}).{fmt_here}")
+            out = base / rel.with_name(f"{rel.name} ({n}){ending(fmt_here)}")
             n += 1
         next_number[same] = n
         taken.add(str(out).lower())
@@ -2979,8 +3030,8 @@ def ask_password(given, name, wrong):
 
 def main():
     ap = argparse.ArgumentParser(
-        description="Convert FB2 books to DOCX, ODT, RTF, PDF, EPUB, Kindle (.azw3), TXT, HTML or Markdown, "
-                    "and Word (.docx) files, EPUB and Kindle (.mobi, .prc, .azw, .azw3) books, ODT files, web pages (.html), "
+        description="Convert FB2 books to DOCX, ODT, RTF, PDF, EPUB, Kobo (.kepub.epub), Kindle (.azw3), TXT, HTML or "
+                    "Markdown, and Word (.docx) files, EPUB and Kindle (.mobi, .prc, .azw, .azw3) books, ODT files, web pages (.html), "
                     "Markdown (.md), plain text (.txt) and RTF files to FB2 or, through FB2, to the other formats",
         epilog="One book: fb2_to_docx.py book.fb2 [output.docx]. Many books: give several files "
                "or folders, and optionally -o FOLDER and --names PATTERN.")
@@ -2990,7 +3041,7 @@ def main():
                          "Kindle book(s) (.mobi, .prc, .azw, .azw3), ODT (.odt) files, web pages (.html, .htm), "
                          "Markdown (.md), plain text (.txt), RTF (.rtf), comic book (.cbz) or PDF (.pdf) files; "
                          "for one book, an output file may follow, whose extension (.docx, .odt, .rtf, .pdf, .epub, "
-                         ".azw3, .txt, .html, .md or .fb2) sets the format")
+                         ".kepub.epub, .azw3, .txt, .html, .md or .fb2) sets the format")
     ap.add_argument("-f", "--format", choices=FORMATS + ("fb2",), default=None,
                     help="output format when no output file is given (default: docx for FB2 books, fb2 for all "
                          "other files; fb2 is not for FB2 books)")
@@ -3071,7 +3122,7 @@ def main():
         ap.error(str(exc))
     inputs = args.input
     single_out = None
-    if (len(inputs) == 2 and Path(inputs[1]).suffix.lower().lstrip(".") in FORMATS + ("fb2",)
+    if (len(inputs) == 2 and format_of(inputs[1]) in FORMATS + ("fb2",)
             and not Path(inputs[0]).is_dir() and not Path(inputs[1]).is_dir() and not args.out_dir):
         inputs, single_out = inputs[:1], Path(inputs[1])
     if single_out is not None and holds_books(inputs[0]):

@@ -926,7 +926,7 @@ def test_word_file_becomes_fb2_or_another_format(tmp_path):
     assert m.default_output(src) == tmp_path / "doc.fb2"
     assert m.default_output(src, "pdf") == tmp_path / "doc.pdf"
     assert m.default_output(src, "docx") == tmp_path / "doc.fb2"  # not its own format
-    with pytest.raises(m.ConversionError, match="A Word file can be converted to FB2, ODT, RTF, PDF, EPUB, AZW3, TXT, HTML "
+    with pytest.raises(m.ConversionError, match="A Word file can be converted to FB2, ODT, RTF, PDF, EPUB, KEPUB, AZW3, TXT, HTML "
                                                 "or Markdown"):
         m.convert_file(src, tmp_path / "copy.docx")
 
@@ -1085,7 +1085,8 @@ def test_epub_formats(tmp_path):
     assert m.default_output(src) == tmp_path / "tale.fb2"
     assert m.default_output(src, "docx") == tmp_path / "tale.docx"
     assert m.default_output(src, "epub") == tmp_path / "tale.fb2"  # an EPUB book is not made again
-    with pytest.raises(m.ConversionError, match="can be converted to FB2, DOCX, ODT, RTF, PDF, AZW3, TXT, HTML or Markdown"):
+    with pytest.raises(m.ConversionError, match="can be converted to FB2, DOCX, ODT, RTF, PDF, KEPUB, AZW3, TXT, HTML "
+                                                "or Markdown"):
         m.convert_file(src, tmp_path / "again.epub")
     plan = m.plan_batch(m.find_books([src]), tmp_path / "out", "pdf")
     assert [out.name for _, out, _ in plan] == ["tale.pdf"]

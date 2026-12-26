@@ -4,11 +4,13 @@ import sys
 import time
 from collections import Counter
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import fb2_to_docx as m  # noqa: E402
+import pdf_tables  # noqa: E402
 from tests.test_pdf_layouts import lines, tables  # noqa: E402
 from tests.test_pdf_reading import drawn, paragraphs, text  # noqa: E402
 
@@ -96,6 +98,62 @@ def test_a_table_over_three_pages_is_one_table(tmp_path):
 def test_two_tables_one_after_the_other_stay_two(tmp_path):
     root = read(tmp_path, table_page(1, 49, "Table 1. Warmth at the stations"), table_page(1, 30, "Table 2. Warmth in the year after"))[0]
     assert [len(table) for table in tables(root)] == [49, 30]
+
+
+def plain_page(rows, bold=(), rules=()):
+    """A page with nothing but a table: rows of words, those with the numbers in bold set in bold, a line under those in rules."""
+    def page(p):
+        y = 790
+        p.line(60, y + 12, 430, y + 12)
+        for n, row in enumerate(rows):
+            p.setFont("Helvetica-Bold" if n in bold else "Helvetica", 10)
+            for cell, x in zip(row, (60, 200, 300, 400)):
+                p.drawString(x, y, cell)
+            y -= 14
+            if n in rules or n == len(rows) - 1:
+                p.line(60, y + 10, 430, y + 10)
+    return page
+
+
+def places(first, last):
+    return [[f"Place {n}", f"{n}.25", f"{n + 9}.75", f"{n + 4}.5"] for n in range(first, last)]
+
+
+def names(first, last):
+    kinds = ["calm", "windy", "rainy", "clear", "misty"]
+    return [["Place " + chr(65 + n // 26) + chr(97 + n % 26)] + [kinds[(n + k) % 5] for k in range(3)] for n in range(first, last)]
+
+
+BOATS = ["Boat", "Length", "Weight", "Crew"]
+
+
+@pytest.mark.parametrize("first, second", [
+    (plain_page([HEAD] + places(1, 52), (0,), (0,)), plain_page([BOATS] + places(1, 20))),  # numbers under words
+    (plain_page([HEAD] + names(1, 52), (), (0,)), plain_page([BOATS] + names(1, 20), (), (0,))),  # a line under the head
+    (plain_page([HEAD] + names(1, 52), (0,), (0,)), plain_page([BOATS] + names(1, 20), (0,))),  # a bold head
+    (plain_page([HEAD] + places(1, 20), (0,), (0,)), plain_page([HEAD] + places(60, 80), (0,), (0,))),  # half a page empty
+    (plain_page([HEAD] + places(1, 20), (0,), (0,)), plain_page(places(60, 80)))])
+def test_two_tables_without_titles_stay_two(tmp_path, first, second):
+    found = tables(read(tmp_path, first, second)[0])
+    assert len(found) == 2
+    assert found[0][0] == HEAD and len(found[0]) in (20, 52)
+
+
+@pytest.mark.parametrize("rows", [places, names])
+@pytest.mark.parametrize("bold", [(), (0,)])
+def test_a_table_that_goes_on_without_a_head_stays_one(tmp_path, rows, bold):
+    root = read(tmp_path, plain_page([HEAD] + rows(1, 52), bold, (0,)), plain_page(rows(52, 104)), plain_page(rows(104, 110)))[0]
+    assert tables(root) == [[HEAD] + rows(1, 110)]
+
+
+def test_a_title_inside_the_table_tells_if_it_goes_on():
+    def table(*rows):
+        cells = [{k: [1, [SimpleNamespace(text=w, y=700 - 14 * n, bold=False) for w in text.split()]] for k, text in enumerate(row)}
+                 for n, row in enumerate(rows)]
+        return SimpleNamespace(rows=(4, cells), x0=60, x1=430)
+    first = table(["Table 1 Places"], HEAD, *places(1, 20))
+    for title, new in (("Table 2 Boats", True), ("Table 1 Places", False), ("Table 1 continued", False), ("Table 1", False)):
+        assert pdf_tables.begins_anew(first, table([title], HEAD, *places(20, 30)), [], []) is new
 
 
 def marked(p, x, y, words, number, size=11):
@@ -292,3 +350,112 @@ def test_axes_of_drawings_side_by_side_are_no_table(tmp_path):
                 p.drawString(x, y - 14 * n, f"{1 - n / 5:.1f}")
         lines(p, text(2), 60, y - 200)
     assert tables(read(tmp_path, page)[0]) == []
+
+
+def test_short_stanzas_and_poems_in_small_letters_keep_their_lines(tmp_path):
+    poem = ["How does the little lantern", "Make bright its golden light,", "And send its rays so gently", "Across the silent night!",
+            "How cheerfully it glimmers,", "How neatly burns its flame,", "And welcomes little sailors", "Who call it by its name!"]
+
+    def page(p):
+        y = lines(p, text(1), 60, 780) - 10
+        p.setFont("Helvetica", 9)
+        for n, line in enumerate(poem):
+            p.drawString(84, y, line)
+            y -= 21 if n == 3 else 11
+        lines(p, text(2), 60, y - 10)
+
+    def full(p):  # a page that holds hardly anything but verse
+        p.setFont("Helvetica", 9)
+        for n, line in enumerate(poem * 2):
+            p.drawString(84, 780 - 11 * n - 10 * (n // 4), line.replace("little", "small"))
+    root = read(tmp_path, *[lambda p, n=n: lines(p, text(n, 200), 60, 780) for n in (3, 4)], page, full,
+                *[lambda p, n=n: lines(p, text(n, 200), 60, 780) for n in (5, 6)])[0]
+    whole = ["".join(e.itertext()).strip() for e in root.iter("{*}p", "{*}v")]
+    at = whole.index(poem[0])
+    assert whole[at:at + 8] == poem
+    assert whole.count("And send its rays so gently") == 3
+    assert text(1) in whole and text(2) in whole
+
+
+def test_names_that_follow_each_other_are_no_poem(tmp_path):
+    names = ("Idea: Anna Berg, Karl Lund, Eva Holm. Text: Karl Lund, Olaf Dahl. Drawings: Eva Holm, Anna Berg, Ivar Moe, Nils Aas. "
+             "Proofs: Olaf Dahl, Anna Berg, Karl Lund. Printing: Ivar Moe, Nils Aas, Eva Holm.")
+
+    def page(p):
+        y = lines(p, text(1), 60, 780) - 14
+        lines(p, names, 60, y)
+    assert names in paragraphs(read(tmp_path, page, lambda p: lines(p, text(3, 200), 60, 780))[0])
+
+
+def test_a_table_with_much_text_does_not_end_after_its_head(tmp_path):
+    rows = [("Harbour", "The boats stay in the harbour until the wind is lower", "Every day in winter", "None"),
+            ("Bridge", "The keeper of the bridge looks at the river and writes it down", "Once in a week", "Two keepers"),
+            ("Mill", "The mill stands still when there is no water in the brook", "In a dry summer", "The miller"),
+            ("Market", "Bread and fish are sold here from morning until noon", "On Saturday", "All of them")]
+
+    def page(p):
+        y = lines(p, text(1), 60, 780) - 14
+        p.setFont("Helvetica", 8)
+        for a in (y + 11, y - 5, y - 108):
+            p.line(60, a, 530, a)
+        for row in [("Place", "What happens there", "When", "Who")] + rows:
+            for x, cell in zip((60, 130, 330, 440), row):
+                words, k = cell.split(), 7
+                p.drawString(x, y, " ".join(words[:k]))
+                p.drawString(x, y - 9, " ".join(words[k:]))
+            y -= 16 if row[0] == "Place" else 24
+        lines(p, text(2), 60, y - 20)
+    root = read(tmp_path, page)[0]
+    found = [["".join(c.itertext()).strip() for c in tr] for tr in next(root.iter("{*}table")).iter("{*}tr")]
+    assert found[1:] == [list(row) for row in rows]
+
+
+def test_rows_of_figures_between_two_lines_stay_apart(tmp_path):
+    groups = [[(name, kind, str(a + k), f"{b + k}.5") for k, kind in enumerate(("first", "second", "third"))]
+              for name, a, b in (("Alder", 12, 31), ("Birch", 25, 47), ("Cedar", 38, 59))]
+
+    def page(p):
+        y = lines(p, text(1), 60, 780) - 14
+        p.setFont("Helvetica", 9)
+        p.line(60, y + 12, 500, y + 12)
+        for x, cell in zip((60, 160, 300, 400), ("Tree", "Kind", "Number", "Height")):
+            p.drawString(x, y, cell)
+        y -= 6
+        for group in groups:
+            p.line(60, y, 500, y)
+            for n, row in enumerate(group):
+                y -= 12
+                for x, cell in zip((60, 160, 300, 400), row):
+                    if x > 60 or not n:
+                        p.drawString(x, y, cell)
+            y -= 5
+        p.line(60, y, 500, y)
+        lines(p, text(2), 60, y - 30)
+    root = read(tmp_path, page)[0]
+    found = [["".join(c.itertext()).strip() for c in tr] for tr in next(root.iter("{*}table")).iter("{*}tr")]
+    assert [row[-2:] for row in found[1:]] == [list(row[2:]) for group in groups for row in group]
+
+
+def test_a_contents_page_in_two_centred_columns(tmp_path):
+    names = ("The quiet harbour", "A letter from home", "The old bridge", "Snow in the valley", "The last train", "A light at night",
+             "The miller's son", "Across the river")
+
+    def page(p):
+        p.setFont("Helvetica-Bold", 16)
+        p.drawCentredString(297, 780, "CONTENTS")
+        for n, name in enumerate(names):
+            x, y = (170, 420)[n // 4], 730 - 60 * (n % 4)
+            p.setFont("Helvetica", 11)
+            p.drawCentredString(x, y, ("I.", "II.", "III.", "IV.", "V.", "VI.", "VII.", "VIII.")[n])
+            p.drawCentredString(x, y - 16, name)
+    root = read(tmp_path, page, *[lambda p, n=n: lines(p, text(n, 200), 60, 780) for n in (3, 4)])[0]
+    whole = " ".join(paragraphs(root))
+    places = [whole.index(name) for name in names]
+    assert places == sorted(places)
+
+
+@pytest.mark.parametrize("count", [5])
+def test_five_columns(tmp_path, count):
+    parts = [text(n, 30) for n in range(1, 16)]
+    found = [p for p in paragraphs(read(tmp_path, columns(count, parts, "News of the quiet harbour"))[0]) if p.startswith("Paragraph")]
+    assert found == parts

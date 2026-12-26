@@ -1,6 +1,9 @@
 """Text files in many encodings: the letters come out exactly, letters that cannot be read are counted
 in the report, and an encoding chosen in the settings is used. Run with: python -m pytest"""
+import ast
+import re
 import sys
+import unicodedata
 from pathlib import Path
 
 import pytest
@@ -8,6 +11,7 @@ from lxml import etree
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import fb2_encoding  # noqa: E402
+import fb2_i18n  # noqa: E402
 import fb2_to_docx as m  # noqa: E402
 import html_to_fb2  # noqa: E402
 
@@ -169,3 +173,67 @@ def test_letters_beyond_the_first_unicode_pages_are_kept(tmp_path):
                                       (b"\xf0\x9f\x98 c \xef\xbf\xbd d", 1), (b"\xc3", 1), (b"\xef\xbf\xbd", 0)])
 def test_damaged_utf8_letters_are_counted_exactly(raw, lost):
     assert fb2_encoding.decode(raw, "utf-8")[1] == lost
+
+
+JAPANESE = "吾輩は猫である。名前はまだ無い。"
+SAMPLES = {  # a sentence that each choice for one language or region must bring back
+    "windows-1251": "Мир и война.", "koi8-r": "Мир и война.", "koi8-u": "Їжак і єнот.", "cp866": "Мир и война.",
+    "iso-8859-5": "Мир и война.", "mac-cyrillic": "Мир и война.",
+    "windows-1252": "Où êtes-vous, cœur ?", "cp850": "Où êtes-vous, garçon ?",
+    "windows-1250": "Zażółć gęślą jaźń.", "iso-8859-2": "Příliš žluťoučký kůň.", "cp852": "Zażółć gęślą jaźń.",
+    "windows-1257": "Įlinkdama fechtuotojo špaga; glāžšķūņu rūķīši.", "windows-1253": "Ξεσκεπάζω την ψυχοφθόρα βδελυγμία.",
+    "windows-1255": "מלחמה ושלום.", "iso-8859-8": "מלחמה ושלום.", "windows-1256": "الحرب والسلم؛ جنگ و صلح.",
+    "windows-1254": "Işığı ılık süt içen çocuğa şöyle dedi.", "windows-1258": "Tiếng Việt rất đẹp, một quyển sách ở đây.",
+    "shift-jis": JAPANESE + "①～", "euc-jp": JAPANESE, "gb18030": "一个人在湖上，他说：我们来了。",
+    "big5": "這裏是一個湖，恒久不變。", "euc-kr": "이것은 똠방각하의 책이다.",
+}
+
+
+def encoded(text, choice):
+    if choice == "windows-1258":  # there the tone mark is a sign of its own, after its letter
+        apart = "".join(ch if len(unicodedata.normalize("NFD", ch)) == 1 or ch in "âêôăơưđÂÊÔĂƠƯĐ" else
+                        unicodedata.normalize("NFC", unicodedata.normalize("NFD", ch).translate(TONES))
+                        + "".join(c for c in unicodedata.normalize("NFD", ch) if ord(c) in TONES) for ch in text)
+        assert unicodedata.normalize("NFC", apart) == text and apart != text
+        text = apart
+    return text.encode(fb2_encoding.CODECS.get(choice, choice))
+
+
+TONES = dict.fromkeys((0x300, 0x301, 0x303, 0x309, 0x323))
+
+
+def test_every_choice_has_a_sample():
+    assert set(SAMPLES) == {c for c in fb2_encoding.INPUT_ENCODINGS if c and not c.startswith("utf")}
+
+
+@pytest.mark.parametrize("kind", ["txt", "md", "html", "fb2"])
+@pytest.mark.parametrize("choice", sorted(SAMPLES))
+def test_every_chosen_encoding_for_every_kind_of_text_file(tmp_path, choice, kind):
+    text = SAMPLES[choice]
+    file = {"txt": "{}", "md": "# 1\n\n{}\n", "fb2": BOOK.replace("Книга", "1").replace("Мир.", "{}"),
+            "html": '<html><head><meta charset="utf-8"></head><body><p>{}</p></body></html>'}[kind].format(text)
+    found, report = fb2_of(tmp_path, f"t.{kind}", encoded(file, choice), choice)
+    assert text in found
+    assert not any("could not be read" in line for line in report)
+
+
+@pytest.mark.parametrize("declared,choice", [("Shift_JIS", "shift-jis"), ("euc-kr", "euc-kr"), ("Big5", "big5"),
+                                             ("ISO-8859-2", "iso-8859-2"), ("cp1254", "windows-1254")])
+def test_no_note_when_the_book_names_the_chosen_encoding_itself(tmp_path, declared, choice):
+    book = BOOK.replace("windows-1251", declared).replace("Книга", "1").replace("Мир.", SAMPLES[choice])
+    found, report = fb2_of(tmp_path, "b.fb2", encoded(book, choice), choice)
+    assert found[-1] == SAMPLES[choice] and not report
+
+
+def test_taiwanese_text_with_signs_that_windows_added_is_recognised():
+    text = "這是一個湖的故事。水上的人不多，他說我們來了，這裏很好。" * 3
+    assert html_to_fb2.decode_text(text.encode("cp950")) == (text, "cp950", [])
+
+
+def test_window_and_command_line_offer_the_same_encodings():
+    source = (Path(m.__file__).parent / "fb2_gui.py").read_text(encoding="utf-8")
+    block = re.search(r"INPUT_ENCODING_CHOICES = (\{.*?\n\})", source, re.S).group(1)
+    offered = ast.literal_eval(block)
+    assert tuple(offered.values()) == fb2_encoding.INPUT_ENCODINGS
+    same = {"UTF-8", "UTF-16 LE", "UTF-16 BE"}
+    assert all(label in same or fb2_i18n.RU.get(label, label) != label for label in offered)

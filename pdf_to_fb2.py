@@ -10,6 +10,7 @@ a process of its own, see pdf_process.
 """
 import base64
 import ctypes
+import functools
 import io
 import math
 import re
@@ -25,10 +26,13 @@ from typing import NamedTuple
 from lxml import etree
 from PIL import ImageChops, ImageStat
 
+import book_extras
+import fb2_bidi
 import fb2_cancel
 import pdf_lists
 import pdf_words
 import pdf_marks
+import pdf_rtl
 import pdf_tables
 from html_to_fb2 import EPUB_NS, DocumentError, Pictures
 from sign_shapes import closest
@@ -448,6 +452,9 @@ def damaged(data):
     return left > 0 and not needed <= there
 
 
+LIST_NUMBER = re.compile(r"([IVXLC]{1,7}|\d{1,3})(?:[.)]|$)")  # of an entry in a list of chapters
+
+
 class PdfReader:
     def __init__(self, src, data, password=None):
         import pypdfium2
@@ -472,6 +479,7 @@ class PdfReader:
         self.turned_once = self.beside_text = False
         self.skew = None  # the slant of a whole page that is being read again, in degrees
         self.slants = Counter()
+        self.listed = set()  # ids of the lines of a list of chapters in two columns
         self.starts = set()  # the first lines of blocks that stand side by side
         self.known_page, self.known = None, {}  # the letters of the page looked at last, see same_shape
         self.checks = 0  # pages drawn to look at the shapes of letters
@@ -479,6 +487,8 @@ class PdfReader:
         self.letters = 0
         self.unknown = 0  # letters without a known meaning
         self.unknown_signs = 0  # signs without a known meaning that the result shows
+        self.moved = None  # {number of a letter: its place} for a page with text from right to left
+        self.mirrored = False  # the page is written from right to left and read as its mirror image
         self.goals = {}  # Goal -> the line, table or picture at that place, once find_goals has looked
         self.small_marks = False  # the marks of notes are printed with letters such as ²
         self.tried = 0  # words looked at for links
@@ -575,7 +585,8 @@ class PdfReader:
         doubts = []  # letters to be told by their shape: (run, place in it, number in the page, font)
         unicode_of, origin, loose = raw.FPDFText_GetUnicode, raw.FPDFText_GetCharOrigin, raw.FPDFText_GetLooseCharBox
         generated, object_of = raw.FPDFText_IsGenerated, raw.FPDFText_GetTextObject
-        for n in range(count):
+        moved = self.moved  # the letters of a page with text from right to left, in the order of reading
+        for n in range(count) if moved is None else moved:
             if n % 5000 == 0:
                 fb2_cancel.check()
             if generated(textpage, n):
@@ -633,6 +644,11 @@ class PdfReader:
                 x, y, x0, x1 = self.turned(turn, x, y, box)
             elif x0 < x < x0 + 0.3 * abs(size) and x < x1:
                 x0 = x  # the tail of j and of a slanted f reaches under the letter before, also over a space
+            wide_as = x1 - x0
+            if moved:
+                own_char, x0, x1, y = moved[n]
+                x = x0
+                code = ord(own_char) if own_char != "\ufffd" else code
             if slant:  # a line that leans is laid flat: a whole leaning page around its middle, a single label where it begins
                 slants[slant] += code > 32
                 whole = self.skew is not None and abs(slant - self.skew) < 1.5
@@ -688,7 +704,7 @@ class PdfReader:
             if hidden:
                 self.page_hidden += 1
             if code in (102, 84) and font.name and size > 2 and x1 > x0 and not turn:  # f, T
-                width = (x1 - x0) / size
+                width = (wide_as if moved else x1 - x0) / size
                 font.narrow[code] = min(font.narrow.get(code, 9), width)
                 wide.append((width, x, x1, len(runs), n, font, code, key))
             places[round(x, 1), round(y, 1)] += 1
@@ -1181,8 +1197,14 @@ class PdfReader:
         return [b for b in boxes if max(b[2] - b[0], b[3] - b[1]) > 6]
 
     # ---------- pictures ----------
+    def mirror(self, box):
+        """The box on the mirrored page (see pdf_rtl), or back."""
+        return self.width - box[2], box[1], self.width - box[0], box[3]
+
     def render(self, page, box, scale=None):
         """The part of the page inside box as a picture of the book; its name or None."""
+        if self.mirrored:
+            box = self.mirror(box)
         room = 1.5
         x0, y0, x1, y1 = max(0, box[0] - room), max(0, box[1] - room), min(self.width, box[2] + room), \
             min(self.height, box[3] + room)
@@ -1252,6 +1274,20 @@ class PdfReader:
                 words = self.read_words(page, textpage, self.turn)
             finally:
                 self.skew = None
+        mirrored = pdf_rtl.is_mirrored(words)
+        self.mirrored = bool(mirrored)
+        crop = page.get_cropbox()
+        if mirrored is not None:
+            shift = crop[0] if (abs(crop[0]) > 1 or abs(crop[1]) > 1) and not self.turn else 0
+            self.letters, self.unknown = counted
+            self.seen_objects, self.silent, self.page_hidden = set(), [], 0
+            self.sideways, self.lying, self.slants = lying, Counter(), Counter()
+            self.moved = pdf_rtl.places(raw, textpage, self.width + 2 * shift if mirrored else None,
+                                        functools.partial(self.turned, self.turn) if self.turn else None)
+            try:
+                words = self.read_words(page, textpage, self.turn)
+            finally:
+                self.moved = None
         way, count = self.lying.most_common(1)[0] if self.lying else (0, 0)
         if count > 300 and count > 2 * sum(len(w.text) for w in words) and not self.turned_once:
             # Most of the page, such as a wide table, is printed sideways: read it like that.
@@ -1268,7 +1304,6 @@ class PdfReader:
         aside = (self.turn - way) % 360 if count > 300 and not self.turned_once else None
         self.whole_numbers(words)
         across, down, drawn, images = self.read_objects(page)
-        crop = page.get_cropbox()
         self.frame = self.turn, self.raw_size, 0, 0
         if (abs(crop[0]) > 1 or abs(crop[1]) > 1) and not self.turn:
             dx, dy = crop[0], crop[1]
@@ -1281,6 +1316,10 @@ class PdfReader:
             across, down = [move(b) for b in across], [move(b) for b in down]
             drawn, images = [(move(b), s) for b, s in drawn], [(move(b), o) for b, o in images]
             self.silent = [move(b) for b in self.silent]
+        if self.mirrored:
+            across, down = [self.mirror(b) for b in across], [self.mirror(b) for b in down]
+            drawn, images = [(self.mirror(b), s) for b, s in drawn], [(self.mirror(b), o) for b, o in images]
+            self.silent = [self.mirror(b) for b in self.silent]
         words = [w for w in words if -2 < w.x1 and w.x0 < self.width + 2 and -2 < w.y < self.height + 2]
         self.page_letters = sum(len(w.text) for w in words)
         self.read_links(page, words)
@@ -1338,6 +1377,9 @@ class PdfReader:
     def keep_silent(self, page, words):
         """Signs that have no meaning in the file, as formulas made in Word often have, become small pictures
         in the line where they stand."""
+        marked = [w for w in words if fb2_bidi.RTL.search(w.text)]  # vowel marks that the file tells with their letter
+        self.silent = [b for b in self.silent if not any(
+            w.x0 - 2 < (b[0] + b[2]) / 2 < w.x1 + 2 and w.y - 0.5 * w.size < (b[1] + b[3]) / 2 < w.y + w.size for w in marked)]
         if not self.silent:
             return words
         out, gone = [], set()
@@ -1499,7 +1541,7 @@ class PdfReader:
         return found
 
     def finish_page(self, page, textpage, items, rules):
-        self.pages.append(SimplePage(self.width, self.height, items, rules, self.frame))
+        self.pages.append(SimplePage(self.width, self.height, items, rules, self.frame, self.mirrored))
         textpage.close()
         page.close()
 
@@ -1517,7 +1559,8 @@ class PdfReader:
             if not target or not raw.FPDFLink_GetAnnotRect(link, rect):
                 continue
             (x0, y0), (x1, y1) = (shown_at(self.frame, *c) for c in ((rect.left, rect.bottom), (rect.right, rect.top)))
-            found.append((min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1), target))
+            place = min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1)
+            found.append((*(self.mirror(place) if self.mirrored else place), target))
         ordered = sorted(words, key=lambda w: w.y + 0.2 * w.size)  # so that only the words at the height of a link are tried
         levels = [w.y + 0.2 * w.size for w in ordered]
         for x0, y0, x1, y1, target in found:
@@ -1634,7 +1677,7 @@ class PdfReader:
         x, y = None, page.height
         if goal.y is not None and (goal.x is not None or not page.frame[0]):
             x, y = shown_at(page.frame, goal.x or 0, goal.y)
-            x = x if goal.x else None
+            x = x if goal.x and not page.mirrored else None
         column = items
         if x is not None:
             column = [n for n in items if abs(n[2] - x) <= 30] or [n for n in items if n[2] <= x <= n[3]] or \
@@ -1949,6 +1992,24 @@ class PdfReader:
             len(columns) > 2 and len(several) > 3 and filled > 0.8
 
     @staticmethod
+    def under_heads(part, between, words):
+        """True if the words under a line stand in three or more columns, each under one of the heads over that line. Such
+        a table can have as many letters in its cells as a text."""
+        if len(part) < 2 or not between:
+            return False
+        head = PdfReader.pieces([w for w in words if part[-1][1] < w.y < part[-2][1] and part[-1][0] - 3 <= w.x0 <= part[-1][2]])
+        lines = defaultdict(list)
+        for p in PdfReader.pieces(between):
+            lines[round(p[0].y)].append(p)
+        lines = [sorted(line, key=lambda p: p[0].x0) for line in lines.values()]
+        if len(head) < 3 or len(lines) < 3 or not any(len(line) > 1 for line in lines):
+            return False
+        cuts = PdfReader.white_strips(lines, 0, 0, 0.8)
+        columns = {bisect_left(cuts, p[0].x0 + 1) for p in head}
+        across = sum(1 for p in head if bisect_left(cuts, p[0].x0 + 1) != bisect_left(cuts, max(w.x1 for w in p) - 1))
+        return len(cuts) > 1 and not across and len(columns) >= max(3, len(cuts))
+
+    @staticmethod
     def table_parts(group, words):
         """A set of equally wide lines divided where a caption or body text stands between two tables."""
         parts, part = [], [group[0]]
@@ -1968,7 +2029,7 @@ class PdfReader:
             starts = [min((w for w in between if round(w.y) == y), key=lambda w: w.x0) for y in list(rows)[:60]]
             if any(TABLE_NUMBER.match(" ".join(w.text for w in between if abs(w.y - s.y) < 1 and 0 <= w.x0 - s.x0 < 70)) for s in starts):
                 dense = len(rows)
-            if prose(between) or (rows and dense > 0.5 * len(rows)) or re.match(r"^(table|таблица|табл|tableau|tabelle)\b", text, re.I) or not between and \
+            if prose(between) and not PdfReader.under_heads(part, between, words) or (rows and dense > 0.5 * len(rows)) or re.match(r"^(table|таблица|табл|tableau|tabelle)\b", text, re.I) or not between and \
                     a[1] - b[1] > 40:
                 parts.append(part)
                 part = [b]
@@ -2136,6 +2197,9 @@ class PdfReader:
                     joins = False
                 elif latticed and all(sum(1 for y, a, b in partial if a <= c[0] <= b and edge[0] > y > edge[1]) > 1 for c in level):
                     joins = True  # lines part the rows of these columns, and none lies between
+                elif latticed and len(now) > 2 and now == before and len(told & told_before) > 1 and gap > 0.72 * usual and \
+                        not any(c[2].text[:1] in "([±–-" or c[2].text.count(")") > c[2].text.count("(") for c in level if c[0] in told):
+                    joins = False  # rows of figures that stand together between two lines
                 elif latticed and (close or not new or len(full) > 3 and len(told & told_before) < 2):
                     joins = True
                 elif gap < 0.72 * usual:  # beside each other, but not on one height
@@ -2494,9 +2558,15 @@ class PdfReader:
         def sound(cuts, proof):
             """True if text in lines of about one length stands between all the cuts."""
             sides = [x0 - 1] + cuts + [x1 + 1]
-            widths = []
+            widths, starts = [], []
             for a, b in zip(sides, sides[1:]):
                 own = [s for s in spans if s[0] >= a - 1 and s[1] <= b + 1]
+                if len(starts) > 1 and b == sides[-1] and 0 < len(own) < proof:
+                    # The text ends at the top of the last column, which begins as far from the one before as that from its own.
+                    left, right = min(s[0] for s in own), max(s[1] for s in own)
+                    step = (starts[-1] - starts[0]) / (len(starts) - 1)
+                    return max(widths) < 1.3 * min(widths) and abs(left - starts[-1] - step) < 0.08 * step and \
+                        right - left < 1.1 * max(widths)
                 if len(own) < proof or sum(s[2] for s in own) < 14 * len(own):
                     return False
                 left, right = min(s[0] for s in own), max(s[1] for s in own)
@@ -2504,6 +2574,7 @@ class PdfReader:
                 if lengths[int(0.5 * len(lengths))] < full * (right - left):
                     return False
                 widths.append(right - left)
+                starts.append(left)
             return len(cuts) > 1 and max(widths) < 1.3 * min(widths)
         if before and all(crossed[int(x)] <= 2 * few for x in before) and sound(list(before), 3):
             return list(before)
@@ -2631,7 +2702,8 @@ class PdfReader:
 
     def blocks(self, pieces, areas, out, number, depth=0):
         """Blocks of text that stand side by side, as the addresses at the top of a letter, are read one after the other."""
-        found = self.beside(pieces, areas) if depth < 8 else None
+        numbered = self.numbered_columns(pieces) if depth < 8 else None
+        found = numbered or (self.beside(pieces, areas) if depth < 8 else None)
         if not found:
             self.column(pieces, areas, out, number)
             return
@@ -2641,11 +2713,56 @@ class PdfReader:
             for one in some:
                 y, x0 = (one.y, one.x0) if n else (one[0].y, one[0].x0)
                 groups[0 if y > high else 3 if y < low else 1 if x0 < x else 2][n].append(one)
-        for part in groups:
+        for n, part in enumerate(groups):
             if part[0] or part[1]:
                 place = len(out)
                 self.blocks(part[0], part[1], out, number, depth + 1)
                 self.starts.update([i for i in out[place] if isinstance(i, Line)][:1])
+                if numbered and n in (1, 2):
+                    self.listed.update(id(i) for some in out[place:] for i in some if isinstance(i, Line))
+                elif numbered and n == 0:  # the heading over the list has the width of both columns
+                    for line in (i for some in out[place:] for i in some if isinstance(i, Line)):
+                        line.left, line.right = min(p[0].x0 for p in pieces), max(p[-1].x1 for p in pieces)
+
+    @staticmethod
+    def numbered_columns(pieces):
+        """(x between them, top, foot) of two columns whose numbers go on from the foot of the left one to the top of the
+        right one, as in a list of chapters, or None. Such lines often stand at the same heights, as the rows of a table do."""
+        if not 8 <= len(pieces) <= 300:
+            return None
+        numbers = []
+        for p in pieces:
+            m = LIST_NUMBER.match(p[0].text)
+            if m:
+                numbers.append((p[0].y, p[0].x0, max(w.x1 for w in p), int(m[1]) if m[1].isdigit() else book_extras.roman(m[1]), m[1].isdigit()))
+        numbers.sort(key=lambda n: -n[0])
+        if sum(n[4] for n in numbers) < 0.5 * len(numbers):  # Roman ones, or else the page number is not one of them
+            numbers = [n for n in numbers if not n[4]]
+        elif numbers and numbers[-1][3] != max(n[3] for n in numbers):
+            numbers.pop()
+        if not 6 <= len(numbers) <= 200:
+            return None
+        size = median([p[0].size for p in pieces])
+        for x in sorted({n[1] for n in numbers}):
+            sides = [[n for n in numbers if n[1] < x], [n for n in numbers if n[1] >= x]]
+            if min(map(len, sides)) < 3:
+                continue
+            told = [n[3] for side in sides for n in side]
+            if told != list(range(told[0], told[0] + len(told))) or abs(sides[0][0][0] - sides[1][0][0]) > 1.5 * size:
+                continue
+            high, last = max(sides[0][0][0], sides[1][0][0]), min(n[0] for n in numbers)
+            spans = [(p[0].x0, max(w.x1 for w in p)) for p in pieces if last - 1 < p[0].y < high + 1]
+            # The lines can stand in the middle of their column: find the place between the columns that fewest of them cross.
+            place = min(range(int(max(n[2] for n in sides[0])), int(min(n[1] for n in sides[1])) + 1),
+                        key=lambda k: (sum(1 for a, b in spans if a < k < b), abs(k - x)), default=None)
+            if place is None or any(a < place < b for a, b in spans):
+                continue
+            low = last
+            for y in sorted((p[0].y for p in pieces if p[0].y < last - 1 and not p[0].x0 < place < p[-1].x1), reverse=True):
+                if low - y < 2 * size:  # the lines of the last entry
+                    low = y
+            return place, high + 1, low - 1
+        return None
 
     @staticmethod
     def beside(pieces, areas):
@@ -3379,7 +3496,7 @@ class PdfReader:
         for page in self.pages:
             lines = [i for i in page.items if isinstance(i, Line)]
             for n, line in enumerate(lines):
-                if id(line) in self.heads or len(line.text) > 160 or not re.search(r"[^\W\d_]|\d", line.text) or \
+                if id(line) in self.heads or id(line) in self.listed or len(line.text) > 160 or not re.search(r"[^\W\d_]|\d", line.text) or \
                         re.match(r"^\(?(?:[A-Za-z]|[ivx]{1,4})\)(?:\s+\(?(?:[A-Za-z]|[ivx]{1,4})\))*$", line.text.strip()):
                     continue  # (a) and (b) stand at the parts of a picture
                 if re.fullmatch(r"[IVXLC\d]+\.?\s+[IVXLC\d]+\.?", line.text.strip()) and any(
@@ -3462,6 +3579,8 @@ class PdfReader:
         told = self.told(a, b)
         if told is not None:
             return told
+        if id(a) in self.listed:  # "IV." and the name of the chapter under it
+            return id(b) not in self.listed or bool(LIST_NUMBER.match(b.words[0].text)) or a.y < b.y
         if LEADERS.search(a.text):  # an entry of a printed table of contents ends here
             return True
         if abs(a.size - b.size) > 0.08 * max(a.size, b.size) + 0.3:
@@ -3543,7 +3662,25 @@ class PdfReader:
             for line in page.items:
                 if isinstance(line, Line) and abs(line.size - self.size) < 0.4:
                     edges.setdefault(line.column, Counter())[round(line.x0)] += 1
-        edges = {column: places.most_common(1)[0][0] for column, places in edges.items()}
+        alike = defaultdict(Counter)  # the same for all left pages and all right pages
+        for (number, place), places in edges.items():
+            alike[number % 2, place].update(places)
+        for (number, place), places in edges.items():
+            own, usual = places.most_common(1)[0][0], alike[number % 2, place].most_common(1)[0][0]
+            # a page with a long poem can have hardly any other text than first lines of paragraphs
+            edges[number, place] = usual if 0 < own - usual < 3 * self.size else own
+        ends = {}  # and its right edge
+        for page in self.pages:
+            for line in page.items:
+                if isinstance(line, Line) and abs(line.size - self.size) < 0.4:
+                    ends[line.column] = max(ends.get(line.column, 0), line.right)
+        for page in self.pages:  # a page that a poem fills
+            for line in page.items:
+                if isinstance(line, Line) and line.column not in edges and alike.get((line.column[0] % 2, line.column[1])):
+                    edges[line.column] = alike[line.column[0] % 2, line.column[1]].most_common(1)[0][0]
+                    ends[line.column] = max((x for (number, place), x in ends.items() if place == line.column[1] and
+                                             (number - line.column[0]) % 2 == 0), default=0)
+        parts = []  # (further in than the text, lines), in the order of the book; None where something else stands between
         for page in self.pages:
             run = []
             for item in [*page.items, None]:
@@ -3552,42 +3689,79 @@ class PdfReader:
                         abs(item.size - before.size) < 0.3 and 0.8 * item.size < before.y - item.y < 2.6 * item.size:
                     run.append(item)
                     continue
-                self.poem_lines(run, edges, found)
+                parts += self.poem_parts(run, edges)
                 run = [item] if isinstance(item, Line) and id(item) not in self.heads else []
+                if item is not None and not run:
+                    parts.append(None)
+        poem = []  # the stanzas of a poem, also over a page, as they are judged together
+        for part in [*parts, None]:
+            if poem and part and self.same_poem(poem[-1], part):
+                poem.append(part)
+                continue
+            for lines in ([line for _, lines in poem for line in lines], *(lines for _, lines in poem)) if poem else ():
+                self.poem_lines(lines, poem[0][0], ends, found)
+            poem = [part] if part else []
         return found
 
-    def poem_lines(self, run, edges, found):
-        """Add the lines of the poems among lines that follow each other to found."""
-        if len(run) < 4:
-            return
+    @staticmethod
+    def same_poem(a, b):
+        """True if two parts that follow each other look like stanzas of one poem."""
+        def capitals(lines):
+            return sum(1 for line in lines if (re.search(r"\w", line.text) or line.text)[0].isupper())
+        (further, one), (further_too, two) = a, b
+        return further == further_too and len(one) > 1 and len(two) > 1 and abs(one[0].size - two[0].size) < 0.3 and \
+            (one[0].column == two[0].column or one[-1].y < two[0].y) and \
+            abs(min(line.x0 for line in one) - min(line.x0 for line in two)) < 0.5 * one[0].size and \
+            all(capitals(lines) >= 0.75 * len(lines) for lines in (one, two))
+
+    def poem_parts(self, run, edges):
+        """[(further in than the text, lines)]: lines that follow each other, divided where a poem can begin or end.
+        Lines that are neither further in nor divided have None there."""
+        if not run:
+            return []
         edge = edges.get(run[0].column, run[0].left)
         parts, part = [], [run[0]]  # the lines further in than the text, and those between wider gaps
-        usual = min(a.y - b.y for a, b in zip(run, run[1:]))
+        usual = min((a.y - b.y for a, b in zip(run, run[1:])), default=0)
         inner = [line.x0 - edge > 1.2 * line.size for line in run]
+        for n in range(1, len(run) - 1):  # the first line of a paragraph after a poem that stands further in than it does
+            if inner[n - 1] and inner[n] and not inner[n + 1] and run[n].x0 < min(line.x0 for line in run[max(0, n - 3):n]) - 0.5 * run[n].size:
+                inner[n] = False
         for n, line in enumerate(run[1:], 1):
             if inner[n] != inner[n - 1] or not inner[n] and run[n - 1].y - line.y > 1.25 * usual:
                 parts.append((inner[n - 1], part))
                 part = []
             part.append(line)
         parts.append((inner[-1], part))
-        for further, part in parts:
-            if len(part) < 4 or not further and part == run:
-                continue
-            right = max(line.x1 for line in part)
-            capital, early = [], 0
-            for n, line in enumerate(part):
-                start = re.search(r"\w", line.text)
-                capital.append(bool(start) and start.group().isupper())
-                if n:
-                    word = line.words[0]
-                    early += right - part[n - 1].x1 > word.x1 - word.x0 + 0.6 * line.size
-            text = " ".join(line.text for line in part)
-            figures = sum(ch.isdigit() for ch in text)
-            if sum(capital) < 0.8 * len(part) or early < 0.5 * (len(part) - 1) or figures > 0.02 * len(text) or \
-                    len(text) < 14 * len(part) or text.isupper() or \
-                    sum(1 for line in part if line.text[:1] in "—–-„«“\"\\<") > 0.3 * len(part) or any(LABEL.match(line.words[0].text) for line in part):
-                continue
-            found.update(id(line) for line, big in zip(part, capital) if big)
+        return parts if len(parts) > 1 or inner[0] else [(None, run)]
+
+    def poem_lines(self, part, further, ends, found):
+        """Add the lines of part to found if they are a poem; further as poem_parts tells it."""
+        if len(part) < 4:
+            return
+        right = max(line.x1 for line in part)
+        capital, early, short = [], 0, 0
+        for n, line in enumerate(part):
+            start = re.search(r"\w", line.text)
+            capital.append(bool(start) and start.group().isupper())
+            if n:
+                word = line.words[0]
+                room = word.x1 - word.x0 + 0.6 * line.size
+                early += right - part[n - 1].x1 > room
+                short += max(ends.get(part[n - 1].column, 0), part[n - 1].right) - part[n - 1].x1 > room
+        text = " ".join(line.text for line in part)
+        figures = sum(ch.isdigit() for ch in text)
+        others = [w for line in part for w in re.findall(r"[^\W\d_]+", line.text)[1:]]
+        least = 0.5
+        if sum(1 for w in others if w[0].isupper()) > 0.4 * len(others):  # names of people and of places
+            if further is None:
+                return
+        elif sum(capital) > 0.9 * len(part):  # the lines of a narrow poem can be equally long, but the page has room for more
+            least = 0 if short > 0.9 * (len(part) - 1) else 0.3 if len(part) > 7 else 0.5
+        if sum(capital) < 0.8 * len(part) or early < least * (len(part) - 1) or figures > 0.02 * len(text) or \
+                len(text) < 14 * len(part) or text.isupper() or \
+                sum(1 for line in part if line.text[:1] in "—–-„«“\"\\<") > 0.3 * len(part) or any(LABEL.match(line.words[0].text) for line in part):
+            return
+        found.update(id(line) for line, big in zip(part, capital) if big)
 
     def hangs(self, line):
         """True in a column where most lines stand further to the right than the first line of each item."""
@@ -4093,10 +4267,11 @@ class SimpleFont:
 
 
 class SimplePage:
-    __slots__ = ("width", "height", "items", "rules", "frame")
+    __slots__ = ("width", "height", "items", "rules", "frame", "mirrored")
 
-    def __init__(self, width, height, items, rules, frame=(0, (0, 0), 0, 0)):
+    def __init__(self, width, height, items, rules, frame=(0, (0, 0), 0, 0), mirrored=False):
         self.width, self.height, self.items, self.rules = width, height, items, rules
+        self.mirrored = mirrored  # see pdf_rtl
         self.frame = frame  # how places in the file become places on the page, see shown_at
 
 

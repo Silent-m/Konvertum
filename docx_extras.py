@@ -15,6 +15,7 @@ from docx.parts.hdrftr import FooterPart, HeaderPart
 from docx.shared import Pt, RGBColor
 
 import book_extras as extras
+import fb2_bidi
 
 ALIGN = {"center": WD_ALIGN_PARAGRAPH.CENTER, "right": WD_ALIGN_PARAGRAPH.RIGHT}
 FORMATS = {"bullet": "bullet", "decimal": "decimal", "lower-alpha": "lowerLetter", "upper-alpha": "upperLetter",
@@ -125,8 +126,125 @@ def set_par_look(par, text):
         par.paragraph_format.left_indent = Pt(extras.length(look, "margin-left"))
     if "text-indent" in look:
         par.paragraph_format.first_line_indent = Pt(extras.length(look, "text-indent"))
-    if "text-align" in look:
+    # "right" names the side of the page; in Word, a paragraph written from right to left starts there by itself.
+    if "text-align" in look and not (look["text-align"] == "right" and fb2_bidi.is_rtl(par.text)):
         par.alignment = ALIGN[look["text-align"]]
+
+
+# ---------- text written from right to left ----------
+AFTER_BIDI = ("adjustRightInd", "snapToGrid", "spacing", "ind", "contextualSpacing", "mirrorIndents", "suppressOverlap", "jc",
+              "textDirection", "textAlignment", "textboxTightWrap", "outlineLvl", "divId", "cnfStyle", "rPr", "sectPr",
+              "pPrChange")
+AFTER_RTL = ("cs", "em", "lang", "eastAsianLayout", "specVanish", "oMath", "rPrChange")
+
+
+def insert_before(parent, new, names):
+    """Put new into parent at the place that the schema gives it: before the first child with one of the names."""
+    names = {qn(f"w:{name}") for name in names}
+    after = next((el for el in parent if el.tag in names), None)
+    parent.append(new) if after is None else after.addprevious(new)
+
+
+def set_directions(doc, footnotes, rtl_book):
+    """Mark the paragraphs, the parts of the text, the tables and the pages that run from right to left."""
+    body = doc.element.body
+    lang = (doc.core_properties.language or "") if rtl_book else ""
+    for part in (body, footnotes):
+        for p in part.iter(qn("w:p")) if part is not None else ():
+            text = "".join(t.text or "" for t in p.iter(qn("w:t")))
+            style = p.find(f"{qn('w:pPr')}/{qn('w:pStyle')}")
+            contents = style is not None and style.get(qn("w:val")) == "TOCHeading"  # stands over the lines below it
+            rtl = fb2_bidi.is_rtl(text, rtl_book) or contents and rtl_book
+            if rtl:
+                insert_before(p.get_or_add_pPr(), element("bidi"), AFTER_BIDI)
+            if rtl or fb2_bidi.RTL.search(text):
+                mark_runs(p, rtl)
+    if not rtl_book:
+        return
+    for props in body.iter(qn("w:tblPr")):
+        insert_before(props, element("bidiVisual"), (
+            "tblStyleRowBandSize", "tblStyleColBandSize", "tblW", "jc", "tblCellSpacing", "tblInd", "tblBorders", "shd",
+            "tblLayout", "tblCellMar", "tblLook", "tblCaption", "tblDescription", "tblPrChange"))
+    for section in body.iter(qn("w:sectPr")):
+        insert_before(section, element("bidi"), ("rtlGutter", "docGrid", "printerSettings", "sectPrChange"))
+    for mark in doc.styles.element.xpath("w:docDefaults/w:rPrDefault/w:rPr/w:lang") if lang else ():
+        mark.set(qn("w:bidi"), lang)
+
+
+def mark_runs(p, rtl):
+    """Cut the runs of the paragraph p where the direction changes, and mark those from right to left. Word takes
+    the look of such a run from properties of their own (bCs, iCs, szCs)."""
+    runs = list(p.iter(qn("w:r")))
+    text = "".join(t.text or "" for r in runs for t in r if t.tag == qn("w:t"))
+    kinds = [kind != "L" and (rtl or kind == "R") for kind in fb2_bidi.resolved(text, rtl)]
+    at, last = 0, rtl
+    for r in runs:
+        pieces = []  # (from right to left, [children of the run])
+        for child in list(r):
+            if child.tag == qn("w:rPr"):
+                continue
+            if child.tag != qn("w:t") or not child.text:
+                if not pieces:
+                    pieces.append((last, []))
+                pieces[-1][1].append(child)
+                continue
+            words, start = child.text, 0
+            here = kinds[at:at + len(words)]
+            at += len(words)
+            for n in range(1, len(words) + 1):
+                if n < len(words) and here[n] == here[start]:
+                    continue
+                last = here[start]
+                new = copy.copy(child)
+                new.text = words[start:n]
+                new.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+                if not pieces or pieces[-1][0] != last:
+                    pieces.append((last, []))
+                pieces[-1][1].append(new)
+                start = n
+        props = r.find(qn("w:rPr"))
+        for child in list(r):
+            if child is not props:
+                r.remove(child)
+        for n, (right, children) in enumerate(pieces):
+            run = r
+            if n:
+                run = OxmlElement("w:r")
+                if props is not None:
+                    run.append(copy.deepcopy(props))
+                before.addnext(run)
+            before = run
+            for child in children:
+                run.append(child)
+        for run, (right, _) in zip([r, *following(r, len(pieces) - 1)], pieces):
+            if right:
+                mark_run(run)
+
+
+def following(el, count):
+    found = []
+    for _ in range(count):
+        el = el.getnext()
+        found.append(el)
+    return found
+
+
+def mark_run(run):
+    props = run.get_or_add_rPr()
+    for name in ("b", "i"):
+        there = props.find(qn(f"w:{name}"))
+        if there is not None:
+            twin = element(f"{name}Cs")
+            for key, value in there.attrib.items():
+                twin.set(key, value)
+            there.addnext(twin)
+    size = props.find(qn("w:sz"))
+    if size is not None and props.find(qn("w:szCs")) is None:
+        size.addnext(element("szCs", val=size.get(qn("w:val"))))
+    fonts = props.find(qn("w:rFonts"))
+    if fonts is not None and fonts.get(qn("w:ascii")) and not fonts.get(qn("w:cs")):
+        fonts.set(qn("w:cs"), fonts.get(qn("w:ascii")))
+    insert_before(props, element("rtl"), AFTER_RTL)
 
 
 class Lists:

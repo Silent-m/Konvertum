@@ -105,12 +105,12 @@ class HtmlWriter(EpubWriter):
         if self.options.page_breaks:
             heads = ", ".join(f"h{n}" for n in range(1, min(self.options.page_breaks, 6) + 1))
             breaks = f"@media print {{ {heads} {{ break-before: page; }} h1.book-title {{ break-before: auto; }} }}"
-        style = (STYLE.replace("%FONT%", font).replace("%BREAKS%", breaks)
+        style = (self.css(STYLE).replace("%FONT%", font).replace("%BREAKS%", breaks)
                  .replace("%LINKS%", BLUE_LINKS if self.options.blue_links else PLAIN_LINKS))
         lang = "" if self.lang == "und" else f" lang={attr(self.lang)}"
         names = [n for n in map(full_name, self.details["authors"]) if n]
         authors = f'<meta name="author" content={attr(", ".join(names))}>\n' if names else ""
-        return (f"<!DOCTYPE html>\n<html{lang}>\n<head>\n<meta charset=\"utf-8\">\n"
+        return (f"<!DOCTYPE html>\n<html{lang}{self.side}>\n<head>\n<meta charset=\"utf-8\">\n"
                 '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
                 f"<title>{escape(self.details['title'] or 'Book')}</title>\n{authors}"
                 f"<style>\n{style}</style>\n</head>\n<body>\n{body}\n</body>\n</html>\n")

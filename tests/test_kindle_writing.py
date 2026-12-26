@@ -220,3 +220,22 @@ def test_cancel(tmp_path):
     finally:
         fb2_cancel.REQUEST.clear()
     assert not (tmp_path / "out.azw3").exists()
+
+
+def test_genres_are_written_as_names(tmp_path):
+    for lang, name in (("en", "Science fiction"), ("ru", "Научная фантастика")):
+        kindle = make(tmp_path, book("<section><p>Text</p></section>", lang=lang))
+        assert kindle.exth_text(105) == [name]
+        root = m.fb2_source(tmp_path / "out.azw3")[0]
+        assert [g.text for g in root.iter(FB + "genre")] == ["sf"]
+    kindle = make(tmp_path, book("<section><p>Text</p></section>").replace("<genre>sf<", "<genre>own_code<"))
+    assert kindle.exth_text(105) == ["own_code"]
+
+
+def test_three_letter_language_codes_are_shortened(tmp_path):
+    for long, short in (("rus", "ru"), ("eng", "en"), ("srp", "sr"), ("ru", "ru")):
+        text = book("<section><title><p>One</p></title><p>Text</p></section>", lang=long)
+        make(tmp_path, text)
+        for kind in ("azw3", "epub", "docx"):
+            root = m.fb2_source(m.convert_file(tmp_path / "in.fb2", tmp_path / f"out.{kind}"))[0]
+            assert [e.text for e in root.iter(FB + "lang")] == [short]

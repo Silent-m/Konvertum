@@ -83,7 +83,22 @@ RU = {
     "ISO 8859-5 (Cyrillic)": "ISO 8859-5 (кириллица)",
     "Mac Cyrillic": "Mac (кириллица)",
     "Windows-1252 (Western European)": "Windows-1252 (западноевропейские языки)",
+    "DOS 850 (Western European)": "DOS 850 (западноевропейские языки)",
     "Windows-1250 (Central European)": "Windows-1250 (центральноевропейские языки)",
+    "ISO 8859-2 (Central European)": "ISO 8859-2 (центральноевропейские языки)",
+    "DOS 852 (Central European)": "DOS 852 (центральноевропейские языки)",
+    "Windows-1257 (Baltic)": "Windows-1257 (балтийские языки)",
+    "Windows-1253 (Greek)": "Windows-1253 (греческий)",
+    "Windows-1254 (Turkish)": "Windows-1254 (турецкий)",
+    "Windows-1255 (Hebrew)": "Windows-1255 (иврит)",
+    "ISO 8859-8 (Hebrew)": "ISO 8859-8 (иврит)",
+    "Windows-1256 (Arabic, Persian)": "Windows-1256 (арабский, персидский)",
+    "Windows-1258 (Vietnamese)": "Windows-1258 (вьетнамский)",
+    "Shift JIS (Japanese)": "Shift JIS (японский)",
+    "EUC-JP (Japanese)": "EUC-JP (японский)",
+    "GB18030, GBK (Simplified Chinese)": "GB18030, GBK (упрощённый китайский)",
+    "Big5 (Traditional Chinese)": "Big5 (традиционный китайский)",
+    "EUC-KR (Korean)": "EUC-KR (корейский)",
     "Only {format} files were found there, so there is nothing to convert.":
         "Найдены только файлы {format}, поэтому конвертировать нечего.",
     "Folders and many files": "Папки и группы файлов",
@@ -167,10 +182,10 @@ RU = {
     "Close": "Закрыть",
     "Restore default settings": "Восстановить настройки по умолчанию",
     "Version {version}, {date}": "Версия {version} от {date} г.",
-    "A free e-book and document converter. It converts books and documents between FB2, EPUB, Kindle, DOCX, ODT, "
+    "A free e-book and document converter. It converts books and documents between FB2, EPUB, Kobo, Kindle, DOCX, ODT, "
     "RTF, PDF, TXT, HTML and Markdown, keeping their chapters, footnotes, pictures, tables and table of contents. "
     "It works offline and needs no other program.":
-        "Бесплатный конвертер электронных книг и документов. Работает с форматами FB2, EPUB, Kindle, DOCX, ODT, RTF, "
+        "Бесплатный конвертер электронных книг и документов. Работает с форматами FB2, EPUB, Kobo, Kindle, DOCX, ODT, RTF, "
         "PDF, TXT, HTML и Markdown и сохраняет главы, сноски, рисунки, таблицы и оглавление. Не требует ни "
         "интернета, ни других программ.",
     "Check for updates…": "Проверить обновления…",
@@ -204,42 +219,45 @@ RU = {
     "RTF files": "Файлы RTF",
     "Comic books": "Комиксы",
     "PDF files": "Файлы PDF",
-    "Ready. A PDF file can become an FB2, EPUB or Kindle book or a DOCX, ODT, RTF, TXT, HTML or Markdown file.":
-        "Готово к работе. Файл PDF можно конвертировать в книгу FB2, EPUB или Kindle либо в файл DOCX, ODT, RTF, TXT, HTML "
+    "Ready. A PDF file can become an FB2, EPUB, Kobo or Kindle book or a DOCX, ODT, RTF, TXT, HTML or Markdown file.":
+        "Готово к работе. Файл PDF можно конвертировать в книгу FB2, EPUB, Kobo или Kindle либо в файл DOCX, ODT, RTF, TXT, HTML "
         "или Markdown.",
-    "Ready. A comic book can become an FB2, EPUB or Kindle book or a DOCX, ODT, RTF, PDF, TXT, HTML or Markdown file.":
-        "Готово к работе. Комикс можно конвертировать в книгу FB2, EPUB или Kindle либо в файл DOCX, ODT, RTF, PDF, TXT, "
+    "Ready. A comic book can become an FB2, EPUB, Kobo or Kindle book or a DOCX, ODT, RTF, PDF, TXT, HTML or Markdown file.":
+        "Готово к работе. Комикс можно конвертировать в книгу FB2, EPUB, Kobo или Kindle либо в файл DOCX, ODT, RTF, PDF, TXT, "
         "HTML или Markdown.",
     "EPUB books": "Книги EPUB",
     "Kindle books": "Книги Kindle",
-    "Ready. A Kindle book can become an FB2 or EPUB book or a DOCX, ODT, RTF, PDF, TXT, HTML or Markdown file.":
-        "Готово к работе. Книгу Kindle можно конвертировать в книгу FB2 или EPUB либо в файл DOCX, ODT, RTF, PDF, "
+    "Ready. A Kindle book can become an FB2, EPUB or Kobo book or a DOCX, ODT, RTF, PDF, TXT, HTML or Markdown file.":
+        "Готово к работе. Книгу Kindle можно конвертировать в книгу FB2, EPUB или Kobo либо в файл DOCX, ODT, RTF, PDF, "
         "TXT, HTML или Markdown.",
-    "Ready. An EPUB book can become an FB2 or Kindle book or a DOCX, ODT, RTF, PDF, TXT, HTML or Markdown file.":
-        "Готово к работе. Книгу EPUB можно конвертировать в книгу FB2 или Kindle либо в файл DOCX, ODT, RTF, PDF, TXT, HTML "
+    "Ready. An EPUB book can become an FB2, Kobo or Kindle book or a DOCX, ODT, RTF, PDF, TXT, HTML or Markdown file.":
+        "Готово к работе. Книгу EPUB можно конвертировать в книгу FB2, Kobo или Kindle либо в файл DOCX, ODT, RTF, PDF, TXT, HTML "
         "или Markdown.",
     "Word files": "Файлы Word",
-    "Ready. A Word file can become an FB2, EPUB or Kindle book or an ODT, RTF, PDF, TXT, HTML or Markdown file.":
-        "Готово к работе. Файл Word можно конвертировать в книгу FB2, EPUB или Kindle либо в файл ODT, RTF, PDF, TXT, HTML "
-        "или Markdown.",
-    "Ready. A web page can become an FB2, EPUB or Kindle book or a DOCX, ODT, RTF, PDF, TXT or Markdown file.":
-        "Готово к работе. Веб-страницу можно конвертировать в книгу FB2, EPUB или Kindle либо в файл DOCX, ODT, RTF, PDF, "
-        "TXT или Markdown.",
-    "Ready. A Markdown file can become an FB2, EPUB or Kindle book or a DOCX, ODT, RTF, PDF, TXT or HTML file.":
-        "Готово к работе. Файл Markdown можно конвертировать в книгу FB2, EPUB или Kindle либо в файл DOCX, ODT, RTF, PDF, "
-        "TXT или HTML.",
-    "Ready. A text file can become an FB2, EPUB or Kindle book or a DOCX, ODT, RTF, PDF, HTML or Markdown file.":
-        "Готово к работе. Текстовый файл можно конвертировать в книгу FB2, EPUB или Kindle либо в файл DOCX, ODT, RTF, PDF, "
+    "Ready. A Kobo book can become an FB2, EPUB or Kindle book or a DOCX, ODT, RTF, PDF, TXT, HTML or Markdown file.":
+        "Готово к работе. Книгу Kobo можно конвертировать в книгу FB2, EPUB или Kindle либо в файл DOCX, ODT, RTF, PDF, TXT, "
         "HTML или Markdown.",
-    "Ready. An RTF file can become an FB2, EPUB or Kindle book or a DOCX, ODT, PDF, TXT, HTML or Markdown file.":
-        "Готово к работе. Файл RTF можно конвертировать в книгу FB2, EPUB или Kindle либо в файл DOCX, ODT, PDF, TXT, HTML "
+    "Ready. A Word file can become an FB2, EPUB, Kobo or Kindle book or an ODT, RTF, PDF, TXT, HTML or Markdown file.":
+        "Готово к работе. Файл Word можно конвертировать в книгу FB2, EPUB, Kobo или Kindle либо в файл ODT, RTF, PDF, TXT, HTML "
+        "или Markdown.",
+    "Ready. A web page can become an FB2, EPUB, Kobo or Kindle book or a DOCX, ODT, RTF, PDF, TXT or Markdown file.":
+        "Готово к работе. Веб-страницу можно конвертировать в книгу FB2, EPUB, Kobo или Kindle либо в файл DOCX, ODT, RTF, PDF, "
+        "TXT или Markdown.",
+    "Ready. A Markdown file can become an FB2, EPUB, Kobo or Kindle book or a DOCX, ODT, RTF, PDF, TXT or HTML file.":
+        "Готово к работе. Файл Markdown можно конвертировать в книгу FB2, EPUB, Kobo или Kindle либо в файл DOCX, ODT, RTF, PDF, "
+        "TXT или HTML.",
+    "Ready. A text file can become an FB2, EPUB, Kobo or Kindle book or a DOCX, ODT, RTF, PDF, HTML or Markdown file.":
+        "Готово к работе. Текстовый файл можно конвертировать в книгу FB2, EPUB, Kobo или Kindle либо в файл DOCX, ODT, RTF, PDF, "
+        "HTML или Markdown.",
+    "Ready. An RTF file can become an FB2, EPUB, Kobo or Kindle book or a DOCX, ODT, PDF, TXT, HTML or Markdown file.":
+        "Готово к работе. Файл RTF можно конвертировать в книгу FB2, EPUB, Kobo или Kindle либо в файл DOCX, ODT, PDF, TXT, HTML "
         "или Markdown.",
     "ODT files": "Файлы ODT",
-    "Ready. An old Word document can become an FB2, EPUB or Kindle book or a DOCX, ODT, RTF, PDF, TXT, HTML or Markdown file.":
-        "Готово к работе. Старый документ Word можно конвертировать в книгу FB2, EPUB или Kindle либо в файл DOCX, ODT, RTF, "
+    "Ready. An old Word document can become an FB2, EPUB, Kobo or Kindle book or a DOCX, ODT, RTF, PDF, TXT, HTML or Markdown file.":
+        "Готово к работе. Старый документ Word можно конвертировать в книгу FB2, EPUB, Kobo или Kindle либо в файл DOCX, ODT, RTF, "
         "PDF, TXT, HTML или Markdown.",
-    "Ready. An ODT file can become an FB2, EPUB or Kindle book or a DOCX, RTF, PDF, TXT, HTML or Markdown file.":
-        "Готово к работе. Файл ODT можно конвертировать в книгу FB2, EPUB или Kindle либо в файл DOCX, RTF, PDF, TXT, HTML "
+    "Ready. An ODT file can become an FB2, EPUB, Kobo or Kindle book or a DOCX, RTF, PDF, TXT, HTML or Markdown file.":
+        "Готово к работе. Файл ODT можно конвертировать в книгу FB2, EPUB, Kobo или Kindle либо в файл DOCX, RTF, PDF, TXT, HTML "
         "или Markdown.",
     "FB2 book": "Книга FB2",
     "All files": "Все файлы",
@@ -496,6 +514,8 @@ ERRORS = [
      r"\1 — ссылка на другой файл, и заменить её не удалось, поэтому результат не сохранён."),
     (r"The output file must not be the input file\.", "Выходной файл не может совпадать с входным файлом."),
     (r"No \.fb2 file found inside (.+)", r"Внутри \1 нет файла .fb2"),
+    (r"(.+) holds several texts or web pages and no book\. Unpack the archive, then convert its files\.",
+     r"В архиве \1 нет книги, но есть несколько текстов или веб-страниц. Распакуйте архив и конвертируйте файлы из него."),
     (r"(.+) inside (.+) is too large to convert",
      r"\1 внутри \2: слишком большой файл, конвертировать нельзя"),
     (r"(.+) could not be replaced, and its earlier contents could not be put back; they are kept in (.+)",
@@ -516,8 +536,8 @@ ERRORS = [
      r"\1: файл слишком большой, компьютеру не хватило памяти для конвертирования."),
     (r"(.+) is too large to convert", r"\1: слишком большой файл, конвертировать нельзя"),
     (r"(.+) could not be converted \((.*)\)\.", r"\1 не удалось конвертировать (\2)."),
-    (r"Unsupported output format (.+); use \.docx, \.odt, \.rtf, \.pdf, \.epub, \.azw3, \.txt, \.html or \.md",
-     r"Неподдерживаемый формат результата \1; используйте .docx, .odt, .rtf, .pdf, .epub, .azw3, .txt, .html или .md"),
+    (r"Unsupported output format (.+); use \.docx, \.odt, \.rtf, \.pdf, \.epub, \.kepub\.epub, \.azw3, \.txt, \.html or \.md",
+     r"Неподдерживаемый формат результата \1; используйте .docx, .odt, .rtf, .pdf, .epub, .kepub.epub, .azw3, .txt, .html или .md"),
     (r"Some characters cannot be written in (\S+) \((\d+) different ones\) and became \"\?\"\. "
      r"Choose UTF-8 to keep every character\.",
      r"Некоторые символы нельзя записать в кодировке \1 (разных: \2), они заменены на «?». "

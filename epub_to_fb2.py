@@ -20,6 +20,7 @@ from urllib.parse import unquote, urlsplit
 from lxml import etree
 
 import book_extras as extras
+import fb2_bidi
 import fb2_cancel
 from fb2_genres import genre_codes
 import fb2_math
@@ -1438,6 +1439,8 @@ class Epub:
     def alignment(self, el):
         align = (el.get("align") or self.style(el, "text-align")).lower()
         cls = words(el.get("class")) | roles(el.get("class"))
+        if align in ("left", "right") and fb2_bidi.RTL.search(next(filter(str.strip, el.itertext()), "")):
+            align = "right" if align == "left" else ""  # its lines start at the right
         if align in ("right", "end") or cls & {"right", "text-author", "author", "signature", "align-right", "sign"}:
             return "right"
         return align
