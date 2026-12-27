@@ -615,13 +615,13 @@ class OdtWriter(RtfWriter):
                 ext, mtype = "png", "image/png"
             elif data[:2] == b"\xff\xd8":
                 ext, mtype = "jpg", "image/jpeg"
-            else:  # GIF, BMP, TIFF: kept as PNG, as in the RTF file
-                from fb2_to_docx import to_png
-                data, _ = to_png(data)
+            else:  # GIF, BMP, TIFF: kept as PNG or JPEG, as in the RTF file
+                from fb2_to_docx import to_png_or_jpeg
+                data, _ = to_png_or_jpeg(data)
                 if data is None:
                     self.pictures[key] = None
                     return ""
-                ext, mtype = "png", "image/png"
+                ext, mtype = ("jpg", "image/jpeg") if data[:2] == b"\xff\xd8" else ("png", "image/png")
             name = f"Pictures/{len(self.files) + 1:04d}.{ext}"
             self.files[name] = (data, mtype)
             self.pictures[key] = name

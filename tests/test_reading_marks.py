@@ -201,6 +201,58 @@ def test_two_marks_that_follow_one_another_in_a_text_file(tmp_path):
     assert "東京（ひがしきょう）へ行（い）く。" in "".join(m.fb2_source(src)[0].itertext())
 
 
+def with_marks(root):
+    """The paragraphs of the book with each reading after its word, as in a text file."""
+    def text(el):
+        inside = (el.text or "") + "".join(text(child) + (child.tail or "") for child in el)
+        return f"{inside}《{el.get('reading')}》" if el.tag == extras.RUBY else inside
+    return [text(p).replace("　", "") for section in root.find("{*}body").iter("{*}section")
+            for p in section.iterfind(".//{*}p")]
+
+
+def test_text_file_in_which_the_same_words_come_again(tmp_path):
+    """The title is not in the text of the book, and the same line has one reading here and another there."""
+    src = tmp_path / "t.txt"
+    several = ["猫《ねこ》が来た。", "その猫《ねこ》が来た。", "その猫《ビョウ》が来た。", "猫《ねこ》が来た。", "生《なま》", "生《き》"] * 5
+    src.write_text("猫《ねこ》が来た\n\n\n" + "\n\n".join(several) + "\n", encoding="utf-8")
+    assert with_marks(read(src)) == several
+
+
+def test_text_file_with_notes_that_follow_one_another_closely(tmp_path):
+    src = tmp_path / "t.txt"
+    several = [f"猫《{'ねこ' if n % 3 else 'ビョウ'}》の[1]" for n in range(400)]
+    src.write_text("題名\n\n\n" + "\n\n".join(several) + "\n\n\nNotes\n\n[1] 猫《ねこ》\n", encoding="utf-8")
+    assert [line.split("》")[0] for line in with_marks(read(src))[:400]] == [line.split("》")[0] for line in several]
+
+
+def test_random_text_files_keep_every_mark(tmp_path):
+    import random
+    rng = random.Random(34)
+    src = tmp_path / "t.txt"
+    words = ["猫《ねこ》", "猫《ビョウ》", "東京《とうきょう》", "生《なま》", "生《き》"]
+    others = ["の", "は、", "が来た。", "と言った。", "へ", "いいえ、", "その"]
+    for _ in range(150):
+        phrases = ["".join(rng.choices(others, k=rng.randint(1, 4))) + rng.choice(words) + "".join(
+            rng.choices(others, k=rng.randint(1, 4))) for _ in range(3)]
+        several = ["".join(rng.choices(phrases, k=rng.randint(1, 3))) for _ in range(rng.randint(5, 25))]
+        head = rng.choice(["猫《ねこ》\n\n\n", "吾輩《わがはい》は猫《ねこ》である\n夏目《なつめ》漱石\n\n\n",
+                           "Title: 猫\nAuthor: 東京\nLanguage: Japanese\n\n\n"])
+        src.write_text(head + "\n\n".join(several) + "\n", encoding="utf-8")
+        assert with_marks(read(src)) == several
+
+
+@pytest.mark.parametrize("source, found", [
+    ("<ruby><b>漢</b><i>字</i><rt>かん<b>じ</b></rt></ruby>", [("漢字", "かんじ")]),
+    ("<ruby><b>漢<rt>かん</rt></b><i>字<rt>じ</rt></i></ruby>", [("漢", "かん"), ("字", "じ")]),
+    ("<span><ruby><span>漢</span>字<rp>(</rp><rt><span>かん</span>じ</rt><rp>)</rp></ruby></span>", [("漢字", "かんじ")]),
+])
+def test_marks_over_words_in_several_formats(tmp_path, source, found):
+    src = tmp_path / "page.html"
+    src.write_text(f"<html><head><meta charset='utf-8'></head><body><p>前{source}後</p></body></html>", encoding="utf-8")
+    root = read(src)
+    assert marks(root) == found and "前漢字後" in "".join(root.itertext())
+
+
 FIELD = 'EQ \\* jc2 \\* "Font:MS Mincho" \\* hps10 \\o\\ad(\\s\\up 9(かんじ),漢字)'
 
 

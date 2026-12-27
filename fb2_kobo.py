@@ -16,7 +16,7 @@ from lxml import etree
 
 import fb2_cancel
 from fb2_epub import EpubWriter
-from fb2_to_docx import full_name, local, to_png
+from fb2_to_docx import full_name, local, to_png_or_jpeg
 
 XMLNS_EPUB = "http://www.idpf.org/2007/ops"
 # A sentence ends with its closing signs and the spaces after them; Chinese and Japanese ones need no space. A space
@@ -142,7 +142,7 @@ class KoboWriter(EpubWriter):
         """Kobo does not show a GIF picture as a cover, so it becomes a PNG picture. {old name: new name}."""
         for n, (name, _, data) in enumerate(self.image_files):
             if name == self.cover and name.endswith(".gif"):
-                png, _ = to_png(data)
+                png, _ = to_png_or_jpeg(data)  # a GIF picture never becomes JPEG
                 if png is not None:
                     self.cover = name[:-len("gif")] + "png"
                     self.image_files[n] = (self.cover, "image/png", png)

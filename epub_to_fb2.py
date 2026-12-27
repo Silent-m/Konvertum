@@ -7,7 +7,6 @@ details. Copy-protected (DRM) books cannot be read.
 """
 import base64
 import datetime
-import io
 import itertools
 import posixpath
 import re
@@ -25,6 +24,7 @@ import fb2_bidi
 import fb2_cancel
 from fb2_genres import genre_codes
 import fb2_math
+import fb2_pictures
 from fb2_lang import LONG_CODES, book_language
 from zip_limits import AttributeCount, TooManyElements, ZipTooLarge, check_elements, is_number, open_zip
 from html_to_fb2 import NOTE_TITLES
@@ -837,9 +837,9 @@ class Epub:
                     if (img.format or "").lower() not in CONVERTIBLE_PICTURES:
                         raise ValueError(img.format)
                     img.seek(0)
-                    out = io.BytesIO()
-                    img.convert("RGBA" if img.mode in ("P", "RGBA", "LA") else "RGB").save(out, "PNG")
-                ctype, data = "image/png", out.getvalue()
+                    img.load()
+                    data = fb2_pictures.pack(img, data)
+                ctype = fb2_pictures.kind_of(data)
             except Exception as exc:  # Pillow missing, or the picture is damaged or far too large
                 if type(exc).__name__ == "DecompressionBombError":
                     self.warnings.append(f'Picture "{shown}" is far too large (more than 80 million pixels), '

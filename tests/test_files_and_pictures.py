@@ -41,7 +41,7 @@ def test_pictures_are_opened_only_as_the_kinds_books_use():
     eps = b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 10 10\nshowpage\n"
     with pytest.raises(Image.UnidentifiedImageError):
         m.open_image(eps)  # never handed to Ghostscript
-    assert m.to_png(eps)[0] is None
+    assert m.to_png_or_jpeg(eps)[0] is None
     with m.open_image(png(3, 2)) as image:
         assert image.format == "PNG"
     with m.open_image(jpeg(3, 2)) as image:

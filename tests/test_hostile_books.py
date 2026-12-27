@@ -23,7 +23,7 @@ from test_fb2_to_docx import fb2  # noqa: E402
 from test_kindle import index_records, kindle_file  # noqa: E402
 from test_odt_doc import odt_bytes  # noqa: E402
 
-LIMIT = 15  # seconds, far more than any of these needs; each took minutes or never ended
+LIMIT = 60  # seconds; the slowest needs 6 to 15, depending on the computer; each took minutes or never ended
 
 
 @pytest.fixture(autouse=True)

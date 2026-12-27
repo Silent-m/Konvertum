@@ -149,10 +149,12 @@ def group(parent, text, padding):
     return frame
 
 
-def show(parent, title, text, icon, buttons, typed=None):
+def show(parent, title, text, icon, buttons, typed=None, answered=None):
     """Show a window with text and buttons [(label, answer)], wait, and return the answer.
     Enter presses the button that has the focus (at first the first one); Esc or closing
-    the window gives the last button's answer. typed: a variable for a field, whose letters are shown as dots."""
+    the window gives the last button's answer. typed: a variable for a field, whose letters are shown as dots.
+    answered: do not wait, but return (window, its Words) at once; answered(answer) is called when a button is
+    pressed, and Esc or closing the window then gives the first button's answer. The main window stays usable."""
     win = tk.Toplevel(parent)
     win.withdraw()  # shown only when it is laid out and in its place
     win.title(title)
@@ -162,6 +164,8 @@ def show(parent, title, text, icon, buttons, typed=None):
     def press(value):
         answer[0] = value
         win.destroy()
+        if answered is not None:
+            answered(value)
 
     frame = ttk.Frame(win, padding=15)
     frame.pack()
@@ -169,7 +173,8 @@ def show(parent, title, text, icon, buttons, typed=None):
         ttk.Label(frame, image=f"::tk::icons::{icon}").grid(row=0, column=0, sticky="n", padx=(0, 12))
     except tk.TclError:
         pass  # this Tk has no such picture
-    Words(frame, text, WRAP).grid(row=0, column=1, sticky="w")
+    words = Words(frame, text, WRAP)
+    words.grid(row=0, column=1, sticky="w")
     if typed is not None:
         field = ttk.Entry(frame, textvariable=typed, show="•", width=40)
         field.grid(row=1, column=1, sticky="w", pady=(10, 0))
@@ -184,6 +189,9 @@ def show(parent, title, text, icon, buttons, typed=None):
         if first is None:
             first = button
     win.bind("<Escape>", lambda event: win.destroy())
+    if answered is not None:
+        win.bind("<Escape>", lambda event: press(buttons[0][1]))
+        win.protocol("WM_DELETE_WINDOW", lambda: press(buttons[0][1]))
     win.update_idletasks()
     if parent is not None and parent.winfo_viewable():
         win.transient(parent)
@@ -191,6 +199,9 @@ def show(parent, title, text, icon, buttons, typed=None):
         y = parent.winfo_rooty() + (parent.winfo_height() - win.winfo_reqheight()) // 3
         win.geometry(f"+{max(x, 0)}+{max(y, 0)}")
     win.deiconify()
+    if answered is not None:
+        first.focus_set()
+        return win, words
     win.wait_visibility()
     win.grab_set()  # the main window waits for the answer
     (first if typed is None else field).focus_set()

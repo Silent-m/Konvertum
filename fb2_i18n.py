@@ -177,7 +177,7 @@ RU = {
     "Untick the formats you never use to hide them in the main window. At least two stay.":
         "Снимите галочки с форматов, которыми вы не пользуетесь, чтобы скрыть их в главном окне. Должно остаться не "
         "меньше двух.",
-    "Program window": "Окно программы",
+    "Interface": "Интерфейс",
     "These settings apply to the next conversion and are remembered, except the encoding of text files.":
         "Настройки применяются при следующем конвертировании и сохраняются, кроме кодировки текстовых файлов.",
     "Close": "Закрыть",
@@ -286,6 +286,8 @@ RU = {
     "Conversion failed.": "Конвертирование не удалось.",
     "Nothing was converted.": "Ничего не конвертировано.",
     "Cancelling…": "Отмена…",
+    "Stopping…": "Остановка…",
+    "Still converting {name}…": "Файл {name} ещё конвертируется…",
     "Cancelled. Nothing was saved.": "Отменено. Ничего не сохранено.",
     "Cancelled: {done} converted, {kept} kept, {failed} failed, {left} left unprocessed.":
         "Отменено. Конвертировано: {done}, оставлено: {kept}, не удалось: {failed}, осталось необработанных: {left}.",
@@ -293,7 +295,26 @@ RU = {
         "Конвертирование отменено. Осталось необработанных файлов: {count}.",
     "{done} converted, {kept} kept, {failed} failed.":
         "Конвертировано: {done}, оставлено: {kept}, не удалось: {failed}.",
+    "{done} converted, {kept} kept, {failed} failed, {stopped} stopped.":
+        "Конвертировано: {done}, оставлено: {kept}, не удалось: {failed}, остановлено: {stopped}.",
     # messages
+    "{name} has been converting for {minutes} min. This is much longer than usual for a file of this kind and size.":
+        "Файл {name} конвертируется уже {minutes} мин. Это намного дольше, чем обычно нужно для файла такого вида и размера.",
+    "The file may be unusually difficult, or something may be wrong with it. If you stop, no result is saved for "
+    "this file.":
+        "Возможно, файл необычно сложный или с ним что-то не так. Если остановить конвертирование этого "
+        "файла, результат не сохранится.",
+    "The other files are being converted meanwhile.": "Остальные файлы тем временем конвертируются.",
+    "Keep waiting": "Подождать ещё",
+    "Stop": "Остановить",
+    "Stop this file": "Остановить этот файл",
+    "You stopped 1 file that took too long:": "Вы остановили 1 файл, который конвертировался слишком долго:",
+    "You stopped {count} files that took too long:":
+        "Вы остановили файлы, которые конвертировались слишком долго ({count}):",
+    "A part of the stopped work could not be ended. It goes on in the background without saving anything, and ends "
+    "when you close Konvertum.":
+        "Часть остановленной работы завершить не удалось. Она продолжается в фоновом режиме, но ничего не сохранит и "
+        "прекратится, когда вы закроете Konvertum.",
     "{format} needs the free program LibreOffice, which is not installed on this computer.\n\n"
     "Open the LibreOffice download page?":
         "Для формата {format} нужна бесплатная программа LibreOffice, а на этом компьютере "
@@ -463,6 +484,8 @@ ERRORS = [
      r"Для формата \1 нужна программа LibreOffice, а она не найдена. Её можно скачать бесплатно: \2"),
     (r"The document has (\d+) comment\(s\) in the margin\. They were left out\.",
      r"В документе есть примечания рецензентов на полях (\1). Они пропущены."),
+    (r"The header or footer of the document is too tall for the page, so only its first lines were kept\.",
+     "Колонтитул документа слишком высок для страницы, поэтому сохранены только его первые строки."),
     (r"(\d+) formula\(s\) could not be read and were left out\.", r"Формулы не удалось прочитать, они пропущены: \1."),
     (r"(\d+) formula\(s\) were written in one line of text, for example a/b for a fraction\. "
      r"Compare them with the original\.",
@@ -470,6 +493,8 @@ ERRORS = [
     (r"This document contains macros \(small programs\)\. They were left out\.",
      "Документ содержит макросы (небольшие программы). Они пропущены."),
     (r"the names of the files inside are damaged", "имена файлов внутри повреждены"),
+    (r"the archive is damaged or packed in a way that cannot be read",
+     "архив повреждён или упакован способом, который программа не может прочитать"),
     (r"Only the main text of the page was converted; other text around it was left out\.",
      "Конвертирован только основной текст страницы, остальной текст вокруг него пропущен."),
     (r"A part of the page is too large to be read, so some of its text may be missing\.",
@@ -738,7 +763,7 @@ def _settings_to_read():
 
 
 def load_language():
-    """The window language saved last time; English if none was saved."""
+    """The interface language saved last time; English if none was saved."""
     global language
     try:
         saved = json.loads(_settings_to_read().read_text(encoding="utf-8")).get("language")
@@ -789,7 +814,7 @@ def write_whole(path, text):
 
 
 def save_language(code):
-    """Remember the window language for the next start; returns False if it could not be saved."""
+    """Remember the interface language for the next start; returns False if it could not be saved."""
     global language
     language = code
     return save_settings(language=code)

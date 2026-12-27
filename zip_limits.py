@@ -198,6 +198,8 @@ def open_zip(source, name=None):
         return SafeZipFile(source, name)
     except UnicodeDecodeError:
         raise zipfile.BadZipFile("the names of the files inside are damaged") from None
+    except NotImplementedError:  # it says that it needs a newer zip version than there is
+        raise zipfile.BadZipFile("the archive is damaged or packed in a way that cannot be read") from None
 
 
 def check_elements(data, label, counted=0, per_element=2):

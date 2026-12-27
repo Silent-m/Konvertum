@@ -27,7 +27,7 @@ FONT, SIZE = "{%s}font" % K, "{%s}size" % K  # attributes of the root: the font 
 
 HOLDS = {  # what each kind of result can hold beyond underlining, alignment, lists and the like
     "docx": {"math", "comments", "heads"}, "odt": {"math", "comments", "heads"}, "rtf": {"comments", "heads"},
-    "epub": {"math"}, "kepub": {"math"}, "html": {"math"}, "pdf": {"math"}, "libreoffice": {"heads"},
+    "epub": {"math"}, "kepub": {"math"}, "html": {"math"}, "pdf": {"math", "comments", "heads"}, "libreoffice": {"heads"},
 }
 WITH_READINGS = {"docx", "odt", "epub", "kepub", "azw3", "html", "pdf"}  # results that show reading marks over the words
 MAX_LEVEL = 8  # list levels are counted from 0, as in Word

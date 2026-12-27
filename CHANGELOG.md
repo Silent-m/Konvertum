@@ -4,6 +4,23 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses [Semantic Versioning](https://semver.org/).
 
+## [0.34.0] - 2026-12-27
+
+### New
+- PDF files: the comments of Word, ODT and RTF documents are kept as small yellow notes that open with a click.
+- PDF files: the headers and footers of Word, ODT and RTF documents are kept, also when the first, odd and even pages have different ones.
+- When a file takes far longer than usual to convert, a message asks whether to keep waiting or to stop it. When many files are converted, the others go on meanwhile.
+
+### Fixed
+- Books with WebP, BMP or TIFF photos give much smaller files: the photos are saved as JPEG of high quality. Drawings and pictures with transparent parts are saved without loss.
+- PDF files with PNG pictures are smaller, with no loss of quality.
+- A picture that a book holds several times under different names is stored only once in EPUB, Kobo, Kindle and PDF files.
+- 16-bit grey PNG pictures are no longer white in PDF files.
+- Cancel now also stops a conversion that is held up in one long step.
+- Word files: links, lists of figures and tables, and the table of contents are also read correctly in files that store them in a shorter form, as some programs do.
+- Japanese text files: when the same phrase comes several times, each word keeps its own reading mark.
+- A zip archive that cannot be unpacked no longer stops the conversion of the other files of the folder.
+
 ## [0.33.0] - 2026-12-26
 
 ### New

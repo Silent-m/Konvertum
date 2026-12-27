@@ -22,7 +22,7 @@ from fb2_genres import genre_name
 import office_math
 from fb2_to_docx import (
     INFO_LABELS, TOC_LABELS, TOO_MANY_PIXELS, WEB_LINK, book_info, clean, find, full_name, get_href, local, loads_fully,
-    XML_LANG, own_lang, plain_text, title_text, to_png, too_many_pixels)
+    XML_LANG, own_lang, plain_text, title_text, to_png_or_jpeg, too_many_pixels)
 from fb2_lang import passages
 
 NOTE_HEADINGS = {"ru": "Примечания", "uk": "Примітки", "be": "Заўвагі", "fr": "Notes", "de": "Anmerkungen", "es": "Notas",
@@ -139,14 +139,15 @@ class EpubWriter:
             return None
         kind = next(((mt, ext) for magic, mt, ext in IMAGE_TYPES if data.startswith(magic)), None)
         if kind is None or not (data.startswith(b"\xff\xd8") or loads_fully(data)):
-            png, problem = to_png(data)
-            if png is None:
+            packed, problem = to_png_or_jpeg(data)
+            if packed is None:
                 self.warn(href, problem)
                 self.images[href] = None
                 return None
             if problem:
                 self.warn(href, problem)
-            data, kind = png, ("image/png", "png")
+            data = packed
+            kind = next((mt, ext) for magic, mt, ext in IMAGE_TYPES if data.startswith(magic))
         name = f"images/img{len(self.image_files) + 1}.{kind[1]}"
         self.image_files.append((name, kind[0], data))
         self.images[href] = (name, kind[0])

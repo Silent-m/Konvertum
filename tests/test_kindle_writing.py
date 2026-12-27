@@ -108,7 +108,7 @@ def test_large_index_is_divided():
 
 
 def test_book_is_read_back(tmp_path):
-    picture = base64.b64encode(png(30, 40)).decode()
+    pictures = {"c": base64.b64encode(png(30, 45)).decode(), "p": base64.b64encode(png(30, 40)).decode()}
     kindle = make(tmp_path, book(
         '<title><p>Книга</p></title><section><title><p>Часть 1</p></title><section id="s"><title><p>Глава 1</p></title>'
         '<p>Текст<a l:href="#n1" type="note">[1]</a> и <strong>жирный</strong> &amp; &lt;знаки&gt;.</p>'
@@ -117,7 +117,7 @@ def test_book_is_read_back(tmp_path):
         '<section><title><p>Часть 2</p></title><p>Конец.</p></section>',
         notes='<body name="notes"><section id="n1"><title><p>1</p></title><p>Сноска.</p></section></body>',
         cover='<coverpage><image l:href="#c.png"/></coverpage>',
-        binaries="".join(f'<binary id="{n}.png" content-type="image/png">{picture}</binary>' for n in "cp")))
+        binaries="".join(f'<binary id="{n}.png" content-type="image/png">{data}</binary>' for n, data in pictures.items())))
     details = kindle.details()
     assert (details["title"], details["authors"], details["language"]) == ("Книга", ["Анна Петрова"], "ru")
     assert details["cover"] == 1 and len(kindle.pictures()) == 3  # the cover, the picture and the small cover

@@ -23,6 +23,7 @@ from tkinter import filedialog, scrolledtext, ttk
 import fb2_cancel
 import fb2_i18n
 import fb2_names
+import fb2_watch
 from fb2_i18n import LANGUAGES, message, tr
 import fb2_dialogs as messagebox  # own windows: the system's boxes ignore the chosen language
 from fb2_dialogs import Tick, Words, group, keys_in_every_layout, let_copy
@@ -217,7 +218,7 @@ def center(win, parent):
 
 
 def choice_box(parent, var, keys, width, rows=10):
-    """A drop-down list that shows the choices in the window language but keeps the
+    """A drop-down list that shows the choices in the interface language but keeps the
     English key of the chosen one in var.
 
     rows: how many choices the open list shows without scrolling. never_blue keeps the list from staying blue
@@ -302,6 +303,11 @@ class App:
         self.notes = []  # (file, notes) for each of many converted files that has some
         self.progress = None  # (done, total) while converting many books
         self.single = True  # one file is converted
+        self.watch = fb2_watch.Watch()  # the conversions of this press of Convert
+        self.finishing = False  # of many files, only slow ones are still being converted
+        self.slow = None  # the conversion that slow_window asks about
+        self.slow_window = self.slow_words = None
+        self.asking = threading.Lock()  # one question about a password at a time
         self.question = None  # what the conversion waits for: (text, list for the answer, event); see ask_password
         pdf_process.PASSWORDS = pdf_process.Passwords(self.ask_password)
         self.settings_window = None
@@ -686,7 +692,7 @@ class App:
         Tick(files, text=tr("Show the cover as the file thumbnail in Windows Explorer (DOCX only)"),
                         variable=self.cover_thumbnail).grid(row=4, column=0, columnspan=2, sticky="w", pady=(5, 0))
 
-        window = group(main, tr("Program window"), (10, 5))
+        window = group(main, tr("Interface"), (10, 5))
         window.grid(row=3, column=0, sticky="ew", pady=(10, 0))
         Words(window, text=tr("Language:")).grid(row=0, column=0, sticky="w")
         codes = list(LANGUAGES)
@@ -762,7 +768,7 @@ class App:
         win.box.box.focus_set()
 
     def set_language(self, code):
-        """Switch the window language at once, and remember it for the next start."""
+        """Switch the interface language at once, and remember it for the next start."""
         if code == fb2_i18n.language:
             return
         fb2_i18n.save_language(code)
@@ -957,8 +963,9 @@ class App:
 
     def busy(self, target, *args):
         self.result = None
-        self.cancelling = False
+        self.cancelling = self.finishing = False
         fb2_cancel.REQUEST.clear()
+        self.watch = fb2_watch.Watch()
         self.worker = threading.Thread(target=target, args=args, daemon=True)
         self.worker.start()
         self.show_button(True)
@@ -967,7 +974,7 @@ class App:
     def cancel(self):
         """Stop the running conversion. The conversion is asked to stop, and does so at its next
         check (each page, paragraph or picture; see fb2_cancel), where stopping is safe and leaves
-        nothing behind."""
+        nothing behind. One that does not is stopped from outside (see fb2_watch)."""
         worker = self.worker
         if worker is None or not worker.is_alive() or self.cancelling or self.result is not None:
             return
@@ -1009,9 +1016,11 @@ class App:
         window: the window asks in poll."""
         text = tr("{name} is protected with a password. Enter it to convert the file; it is not saved.", name=Path(name).name)
         answer, done = [], threading.Event()
-        self.question = tr("This password is not right. Try again.") + "\n\n" + text if wrong else text, answer, done
-        while not done.wait(0.1):
-            fb2_cancel.check()
+        conversion = getattr(fb2_cancel.OWN, "conversion", None)
+        with self.asking, fb2_watch.rest(conversion):
+            self.question = (tr("This password is not right. Try again.") + "\n\n" + text if wrong else text), answer, done
+            while not done.wait(0.1):
+                fb2_cancel.check()
         if answer[0] is None and self.single:
             raise Cancelled
         return answer[0]
@@ -1019,7 +1028,7 @@ class App:
     def run(self, src, out, options):
         report = []
         try:
-            self.result = ("ok", convert_file(src, out, report=report, options=options), report)
+            self.result = ("ok", self.watch.run(lambda: convert_file(src, out, report=report, options=options), src), report)
         except Cancelled:
             self.result = ("cancelled", None, None)
         except Exception as exc:  # report every failure in the window
@@ -1040,7 +1049,7 @@ class App:
         they are often the results of an earlier conversion."""
         try:
             unread = []
-            found = find_books(sources, kinds, subfolders, limit, unread)
+            found = self.watch.run(lambda: find_books(sources, kinds, subfolders, limit, unread))
             books, folder = books_for(found, fmt), sources[0].is_dir()
             if folder:
                 books = [book for book in books if output_format(book, fmt) == fmt]
@@ -1094,9 +1103,9 @@ class App:
     def run_plan(self, books, choices):
         options = choices["options"]
         try:
-            self.result = ("plan", plan_batch(books, choices["out_dir"], choices["fmt"], choices["pattern"],
-                                              options.input_encoding, options.deleted_text, choices["tidy"],
-                                              choices["root"]), options)
+            self.result = ("plan", self.watch.run(lambda: plan_batch(
+                books, choices["out_dir"], choices["fmt"], choices["pattern"], options.input_encoding,
+                options.deleted_text, choices["tidy"], choices["root"])), options)
         except Cancelled:
             self.result = ("cancelled", None, None)
         except Exception as exc:
@@ -1110,15 +1119,58 @@ class App:
         outcome = ([], [], [])  # filled book by book, so it is known what was done before Cancel
         self.notes = []
         try:
-            self.result = ("many", convert_many(plan, options, replace, progress, outcome, self.notes), None)
+            convert_many(plan, options, replace, progress, outcome, self.notes,
+                         run=lambda job, src: self.watch.run(job, src, aside=True))
+            self.progress, self.finishing = None, True
+            self.watch.finish()
+            self.result = ("many", outcome, None)
         except Cancelled:
+            self.watch.wait()  # a slow file that goes on beside the others is ended too
             self.result = ("cancelled", outcome, len(plan))
         except Exception as exc:
             self.result = ("error", str(exc), [])
         finally:
             self.progress = None
 
+    def ask_about_slow(self):
+        """Show the question about a file that takes much longer than usual, and close it when the file is done. The
+        conversions go on meanwhile."""
+        if self.slow is not None and (self.slow.stop.is_set() or self.slow not in self.watch.running):
+            self.slow_window.destroy()
+            self.slow = None
+        if self.slow is None:
+            conversion = None if self.cancelling else self.watch.slow()
+            if conversion is None:
+                return
+            self.slow = conversion
+            self.slow_window, self.slow_words = messagebox.show(
+                self.root, TITLE, self.slow_text(), "question",
+                [("Keep waiting", True), ("Stop" if self.single else "Stop this file", False)], answered=self.slow_answer)
+        elif self.slow_words.text != self.slow_text():
+            self.slow_words.set(self.slow_text())
+
+    def slow_text(self):
+        parts = [tr("{name} has been converting for {minutes} min. This is much longer than usual for a file of this kind "
+                    "and size.", name=Path(self.slow.src).name, minutes=int(self.slow.time // 60)),
+                 tr("The file may be unusually difficult, or something may be wrong with it. If you stop, no result is "
+                    "saved for this file.")]
+        if not self.single and not self.finishing:
+            parts.append(tr("The other files are being converted meanwhile."))
+        return "\n\n".join(parts)
+
+    def slow_answer(self, wait):
+        conversion, self.slow = self.slow, None
+        if wait:
+            conversion.wait_longer()
+        else:
+            conversion.end()
+            if self.single:
+                self.cancelling = True  # there is nothing else to cancel
+                self.button.state(["disabled"])
+                self.status.set(tr("Stopping…"))
+
     def poll(self):
+        self.ask_about_slow()
         if self.worker.is_alive():
             if self.question:
                 (text, answer, done), self.question = self.question, None
@@ -1127,9 +1179,11 @@ class App:
             if self.progress and not self.cancelling:
                 i, total = self.progress
                 self.status.set(tr("Converting file {number} of {total}…", number=i + 1, total=total))
+            elif self.finishing and not self.cancelling and self.watch.running:
+                self.status.set(tr("Still converting {name}…", name=Path(self.watch.running[0].src).name))
             self.root.after(100, self.poll)
             return
-        self.cancelling = False
+        self.cancelling = self.finishing = False
         self.show_button(False)
         if self.result is None:  # Cancel came after the work was done, while the thread was ending
             self.result = ("cancelled", None, None)
@@ -1196,14 +1250,21 @@ class App:
         self.status.set(tr("Converting {total} files…", total=len(plan)))
         self.busy(self.run_many, plan, options, replace)
 
-    def cancelled(self, outcome, total):
-        """After Cancel: clear away the half-written result and say what was done."""
+    @staticmethod
+    def clear_away():
+        """Remove the half-written results of what was stopped."""
         gc.collect()  # lets go of files the stopped conversion still held open, so they can be removed
         for part in list(IN_PROGRESS):
             if remove_part(part):
                 IN_PROGRESS.discard(part)
+
+    def cancelled(self, outcome, total):
+        """After Cancel: clear away the half-written result and say what was done."""
+        self.clear_away()
         if outcome is None:
             self.status.set(tr("Cancelled. Nothing was saved."))
+            if self.watch.left:
+                messagebox.showwarning(TITLE, tr(LEFT), parent=self.root)
             return
         done, skipped, failed = outcome
         if done:
@@ -1213,6 +1274,11 @@ class App:
     def show_summary(self, done, skipped, failed, left=None):
         self.status.set(tr("{done} converted, {kept} kept, {failed} failed.",
                            done=len(done), kept=len(skipped), failed=len(failed)))
+        stopped = self.watch.stopped if left is None else []  # after Cancel they count as left unprocessed
+        if stopped:
+            self.clear_away()
+            self.status.set(tr("{done} converted, {kept} kept, {failed} failed, {stopped} stopped.",
+                               done=len(done), kept=len(skipped), failed=len(failed), stopped=len(stopped)))
         lines = []
         if left is not None:  # cancelled half way
             self.status.set(tr("Cancelled: {done} converted, {kept} kept, {failed} failed, {left} left unprocessed.",
@@ -1228,14 +1294,22 @@ class App:
             lines.append(tr("1 file could not be converted:") if len(failed) == 1
                          else tr("{count} files could not be converted:", count=len(failed)))
             lines += bullets([f"{src.name}: {message(problem)}" for src, problem in failed], MAX_REPORT_LINES)
+        if stopped:
+            lines.append(tr("You stopped 1 file that took too long:") if len(stopped) == 1
+                         else tr("You stopped {count} files that took too long:", count=len(stopped)))
+            lines += bullets([Path(src).name for src in stopped], MAX_REPORT_LINES)
         lost, other = batch_report(self.notes)
         lines = lost + lines + other + [message(note) for note in batch_notes(done)]
         if self.unread:
             lines += ["", unread_text(self.unread)]
-        (messagebox.showwarning if failed or lost or self.unread else messagebox.showinfo)(
+        if self.watch.left:
+            lines += ["", tr(LEFT)]
+        (messagebox.showwarning if failed or lost or stopped or self.unread or self.watch.left else messagebox.showinfo)(
             TITLE, "\n".join(lines), parent=self.root)
 
 
+LEFT = ("A part of the stopped work could not be ended. It goes on in the background without saving anything, and ends "
+        "when you close Konvertum.")
 MAX_REPORT_LINES = 15
 MAX_UNREAD = 5
 MAX_LOST = 10  # places where text is missing that are named one by one

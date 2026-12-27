@@ -21,7 +21,7 @@ USUAL_KINDS = tuple(kind for kind in FILE_KINDS if kind != "pdf")  # ticked at t
 
 @pytest.fixture
 def start(tmp_path, monkeypatch):
-    """A function that starts the program window with its settings folder in tmp_path."""
+    """A function that starts the program with its settings folder in tmp_path."""
     monkeypatch.setenv("APPDATA", str(tmp_path))
     monkeypatch.setattr(fb2_i18n, "_settings_to_read", fb2_i18n.settings_file)
     monkeypatch.setattr(fb2_i18n, "language", "en")  # another test may have left Russian

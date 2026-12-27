@@ -41,7 +41,7 @@ def usable(pattern):
 
 
 def example_details():
-    """The details of an invented book, in the window language, for the example under the box."""
+    """The details of an invented book, in the interface language, for the example under the box."""
     book = {key: tr(value) for key, value in EXAMPLE_BOOK.items()}
     return {"title": book["title"], "series": book["series"], "number": "1",
             "authors": [{"first": book["first"], "last": book["last"]}]}

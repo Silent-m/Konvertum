@@ -19,6 +19,7 @@ import book_extras as extras
 import fb2_cancel
 import fb2_changes
 import fb2_math
+import fb2_pictures
 import office_math
 import symbol_fonts
 from fb2_lang import book_language
@@ -57,6 +58,7 @@ HIGHLIGHTS = {  # Word's marker colours
     "red": "#ff0000", "darkBlue": "#000080", "darkCyan": "#008080", "darkGreen": "#008000",
     "darkMagenta": "#800080", "darkRed": "#800000", "darkYellow": "#808000", "darkGray": "#808080",
     "lightGray": "#c0c0c0", "black": "#000000", "none": "", "white": "#ffffff"}
+PAGE_FIELD = re.compile(r"\s*(?:PAGE|NUMPAGES)\b", re.I)  # the instruction of a field that shows a page number
 MONOSPACE = re.compile(r"courier|consolas|mono|menlo|lucida console", re.I)
 SERIES_SUBJECT = re.compile(r"^(.+), (?:book|книга|кніга) (\S+)$")
 
@@ -101,6 +103,49 @@ def leave_out_deleted(root):
                 after.find(f"{w('pPr')}/{w('rPr')}/{w('moveFrom')}") is None:
             put_first(after, waiting)
             waiting, last = [], None
+
+
+def open_simple_fields(root):
+    """Write the fields that root holds as one element, <w:fldSimple>, in the longer form that Word uses itself, so that
+    all fields are read in one way. The numbers of the pages stay as they are: they are left out of the text."""
+    for field in list(root.iter(w("fldSimple"))):
+        fb2_cancel.check()
+        instruction = field.get(w("instr")) or ""
+        if PAGE_FIELD.match(instruction):
+            continue
+
+        def add(tag, kind=None):
+            run = etree.Element(w("r"))
+            el = etree.SubElement(run, w(tag))
+            if kind:
+                el.set(w("fldCharType"), kind)
+            field.addprevious(run)
+            return el
+        add("fldChar", "begin")
+        add("instrText").text = instruction
+        add("fldChar", "separate")
+        for child in list(field):
+            field.addprevious(child)
+        add("fldChar", "end")
+        field.getparent().remove(field)
+
+
+def field_instructions(root):
+    """The instructions of the fields in root. Word can cut one into several pieces."""
+    pieces, around = [], []  # of the field being read, and of those around it
+    for el in root.iter(w("fldChar"), w("instrText")):
+        kind = el.get(w("fldCharType"))
+        if el.tag == w("instrText"):
+            pieces.append(el.text or "")
+        elif kind == "begin":
+            around.append(pieces)
+            pieces = []
+        elif kind in ("separate", "end"):
+            if pieces:
+                yield "".join(pieces)[:MAX_INSTRUCTION]
+            pieces = around.pop() if kind == "end" and around else []
+    if pieces:
+        yield "".join(pieces)[:MAX_INSTRUCTION]
 
 
 def put_first(p, content):
@@ -496,28 +541,29 @@ class Book:
         self.lists_begun = set()
         self.in_toc = False  # inside Word's table of contents field
         body = self.doc.element.body
+        open_simple_fields(body)
         self.figure_lines = set()  # the paragraphs of lists of figures and the like
-        figures = self.figure_lists(body)
-        self.has_contents = any(re.match(r"\s*TOC\b", "".join(el.itertext())) for el in body.iter(w("instrText"))) or \
-            any(re.match(r"\s*TOC\b", el.get(w("instr")) or "") for el in body.iter(w("fldSimple")))
+        instructions = list(field_instructions(body))
+        figures = self.figure_lists(body, instructions)
+        self.has_contents = any(re.match(r"\s*TOC\b", text) for text in field_instructions(body))
         self.struck = False  # inside deleted text, which is kept only if the user chose so
         if not fb2_changes.kept():
             leave_out_deleted(body)
         # Bookmarks that links point to; Word's own table of contents marks (_Toc...) are left out.
         self.targets = {h.get(w("anchor")) for h in body.iter(w("hyperlink")) if h.get(w("anchor"))}
-        for instr in body.iter(w("instrText")):
-            m = re.match(r'\s*HYPERLINK\s+\\l\s+"([^"]+)"', instr.text or "")
+        for text in instructions:
+            m = re.match(r'\s*HYPERLINK\s+\\l\s+"([^"]+)"', text)
             if m:
                 self.targets.add(m.group(1))
         self.targets = {t for t in self.targets if not t.startswith("_Toc")} | figures
         self.ids = {}  # bookmark name -> FB2 id
         self.same_place = {}  # FB2 id -> that of the first bookmark in the same paragraph, the only one in the book
 
-    def figure_lists(self, body):
+    def figure_lists(self, body, instructions):
         """Make ordinary paragraphs of the lists of figures, tables and the like in the document; the names of the
         bookmarks that they lead to. Their lines become links without page numbers: the new book has pages of its own."""
         names, fields, lines = set(), [], {}  # lines: paragraph -> [the names that it leads to, its page numbers]
-        if not any("TOC" in (el.text or "").upper() for el in body.iter(w("instrText"))) and not any(
+        if not any("TOC" in text.upper() for text in instructions) and not any(
                 name.startswith("table of figures") for name in self.styles.values()):
             return names
         p = None
@@ -542,6 +588,9 @@ class Book:
                     field["result"] = True
                     found = re.match(r"\s*(TOC|PAGEREF)\b", field["instr"], re.I)
                     field["kind"] = found[1].upper() if found else ""
+                    place = re.match(r'\s*(?:PAGEREF\s+|HYPERLINK\s+\\l\s+)"?([^"\s]+)', field["instr"])
+                    if place and p in lines and inside:
+                        lines[p][0].append(place[1])
                     contents += field["kind"] == "TOC"
                     numbers += field["kind"] == "PAGEREF"
                     field["figures"] = extras.lists_figures(field["instr"]) or (  # made from paragraphs of a style
@@ -561,9 +610,6 @@ class Book:
                 if len(fields[-1]["instr"]) < MAX_INSTRUCTION:
                     fields[-1]["instr"] += el.text or ""
                 fields[-1]["marks"].append(el)
-                found = re.match(r'\s*(?:PAGEREF\s+|HYPERLINK\s+\\l\s+)"?([^"\s]+)', fields[-1]["instr"])
-                if found and p in lines and inside:
-                    lines[p][0].append(found[1])
             elif tag == "hyperlink" and p in lines and el.get(w("anchor")):
                 lines[p][0].append(el.get(w("anchor")))
             elif tag == "t" and numbers and p in lines:
@@ -767,6 +813,7 @@ class Book:
             if rel.reltype == reltype and not rel.is_external:
                 self.note_part[kind] = rel.target_part
                 root = etree.fromstring(rel.target_part.blob, safe_parser())
+                open_simple_fields(root)
                 if not fb2_changes.kept():
                     leave_out_deleted(root)
                 return {n.get(w("id")): n for n in root.iterfind(w(kind))
@@ -962,9 +1009,9 @@ class Book:
                 from fb2_to_docx import open_image
                 with open_image(data) as img:  # refuses decompression bombs, as for FB2 books
                     img.seek(0)
-                    out = io.BytesIO()
-                    img.convert("RGBA" if img.mode in ("P", "RGBA", "LA") else "RGB").save(out, "PNG")
-                ctype, data = "image/png", out.getvalue()
+                    img.load()
+                    data = fb2_pictures.pack(img, data)
+                ctype = fb2_pictures.kind_of(data)
             except Exception as exc:  # Pillow missing, or the picture is damaged or far too large
                 if type(exc).__name__ == "DecompressionBombError":
                     self.warnings.append(f'Picture "{shown}" is far too large (more than 80 million pixels), '
@@ -1031,15 +1078,6 @@ class Book:
                 self.struck = before
             elif child.tag in (w("del"), w("moveFrom")) or tag in ("pPr", "rPr", "proofErr"):
                 continue
-            elif child.tag == w("fldSimple"):
-                instr = (child.get(w("instr")) or "").strip()
-                m = re.match(r'HYPERLINK\s+(?:\\l\s+)?"([^"]+)"', instr)
-                if m and not out.link:
-                    out.open_link(field_link(instr, m, self))
-                    self.runs(child, out)
-                    out.close_link()
-                elif not instr.upper().startswith(("PAGE", "NUMPAGES")):
-                    self.runs(child, out)
             elif child.tag == "{%s}AlternateContent" % MC:
                 choice = child.find("{%s}Choice" % MC)
                 if choice is None:

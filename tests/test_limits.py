@@ -1,4 +1,4 @@
-"""Checks for the findings of the outside review of 0.18.0: archives listing very many files, deeply
+"""Checks for safety limits: archives listing very many files, deeply
 nested ODT files, pictures far too large, memory use, links in folders and putting results in place.
 Run with: python -m pytest"""
 import base64
@@ -54,7 +54,7 @@ def huge_jpeg():
     return bytes(data)
 
 
-# ---------- archives that list very many files (review points 4 and 7) ----------
+# ---------- archives that list very many files ----------
 @pytest.mark.parametrize("suffix", [".epub", ".docx", ".odt", ".cbz", ".zip"])
 def test_archive_with_too_many_files_is_refused_before_it_is_opened(tmp_path, monkeypatch, suffix):
     monkeypatch.setattr(zip_limits, "MAX_ZIP_ENTRIES", 50)
@@ -96,7 +96,7 @@ def test_ordinary_archives_still_open(tmp_path):
         assert len(zf.namelist()) == 11
 
 
-# ---------- ODT (review points 1, 2, 3 and 10) ----------
+# ---------- ODT ----------
 def test_deeply_nested_odt_sections_stop_at_the_depth_limit(tmp_path):
     deep = "<text:section>" * 230 + "<text:p>deep</text:p>" + "</text:section>" * 230
     src = odt(tmp_path / "deep.odt", deep)
@@ -157,7 +157,7 @@ def test_picture_text_in_a_web_page_is_measured_before_it_is_unpacked(tmp_path, 
     assert not [n for n in sizes if n > 2000]
 
 
-# ---------- pictures far too large (review point 5) ----------
+# ---------- pictures far too large ----------
 @pytest.mark.parametrize("fmt", ["docx", "odt", "rtf", "pdf", "epub", "html", "md"])
 def test_jpeg_with_far_too_many_pixels_is_left_out(tmp_path, fmt):
     pytest.importorskip("PIL")
@@ -212,7 +212,7 @@ def test_readers_leave_out_jpeg_with_far_too_many_pixels(tmp_path):
     assert "far too large" in " ".join(report) and b"<binary" not in out.read_bytes()
 
 
-# ---------- memory (review points 6 and 9) ----------
+# ---------- memory ----------
 def test_entity_check_makes_no_copy_of_the_book(monkeypatch):
     # A UTF-16 book, 44 MB (half its bytes are zeros); for UTF-8 books there was never a copy.
     raw = ("<FictionBook>" + "<p>text</p>" * 2_000_000 + "</FictionBook>").encode("utf-16")
@@ -252,7 +252,7 @@ def test_kindle_book_bytes_are_freed_before_the_epub_is_read(tmp_path, monkeypat
     m.convert_file(src, tmp_path / "book.fb2")
 
 
-# ---------- folders (review point 11) ----------
+# ---------- folders ----------
 def test_folder_skips_links_to_files_elsewhere(tmp_path):
     outside = tmp_path / "outside"
     outside.mkdir()
@@ -276,7 +276,7 @@ def test_folder_skips_unfinished_results(tmp_path):
     assert [p.name for p in m.find_books([tmp_path], kinds=tuple(m.FILE_KINDS))] == ["a.fb2"]
 
 
-# ---------- putting results in place (review point 8) ----------
+# ---------- putting results in place ----------
 def test_markdown_pictures_never_go_through_a_link(tmp_path):
     src = markdown_book(tmp_path, 2)
     elsewhere = tmp_path / "elsewhere"
@@ -342,7 +342,7 @@ def test_private_folder_is_only_for_this_user(tmp_path):
     assert work.stat().st_mode & 0o777 == 0o700
 
 
-# ---------- review part 2 ----------
+# ---------- more limits ----------
 def test_odt_document_type_is_refused_anywhere(tmp_path):
     content = ('<?xml version="1.0"?><!--' + "x" * 5000 + '--><!DOCTYPE x [<!ENTITY a "b">]>'
                f'<office:document-content {ODT_NS}><office:body><office:text><text:p>Hi</text:p>'
@@ -391,7 +391,7 @@ def test_cut_off_pictures_switch_is_set_right_before_use():
     cut = buf.getvalue()[:-2000]
     ImageFile.LOAD_TRUNCATED_IMAGES = True  # as if a cancelled conversion had left it on
     try:
-        png, note = m.to_png(cut)
+        png, note = m.to_png_or_jpeg(cut)
     finally:
         ImageFile.LOAD_TRUNCATED_IMAGES = False
     assert png is not None and note and "cut off" in note

@@ -130,6 +130,47 @@ def test_list_of_figures_of_a_word_file(tmp_path, linked):
     assert links(src) == {name: name for name in ("Figure 1: Boats 1950", "Figure 2: Nets")}
 
 
+def simple(instruction, inside, closed=True):
+    """The same as field, in the short form that some programs write."""
+    from xml.sax.saxutils import quoteattr
+    return f"<w:fldSimple w:instr={quoteattr(f' {instruction} ')}>{inside}</w:fldSimple>"
+
+
+@pytest.mark.parametrize("number", [field, simple])
+@pytest.mark.parametrize("whole", [field, simple])
+@pytest.mark.parametrize("linked", [True, False])
+@pytest.mark.parametrize("kind", ["Figure", "Table"])
+def test_list_of_figures_in_simple_fields(tmp_path, kind, linked, whole, number):
+    def change(doc):
+        line = text(f"{kind} 1: Boats") + "<w:r><w:tab/></w:r>" + number("PAGEREF _Toc2 \\h", text("12"))
+        paragraphs(doc, whole(f'TOC \\h \\z \\c "{kind}"',
+                              f'<w:hyperlink w:anchor="_Toc2">{line}</w:hyperlink>' if linked else line),
+                   caption(f"{kind} 1: Boats", "_Toc2"))
+    src = word(tmp_path / "a.docx", change)
+    assert lines(src)[0] == [f"{kind} 1: Boats"] * 2
+    assert links(src) == {f"{kind} 1: Boats": f"{kind} 1: Boats"}
+
+
+def test_simple_fields_are_read_as_the_others(tmp_path):
+    def change(doc):
+        paragraphs(doc, simple('TOC \\o "1-3" \\h', text("A chapter") + "<w:r><w:tab/></w:r>" + simple("PAGEREF _Toc1", text("5"))),
+                   text("See ") + simple('HYPERLINK \\l "place"', text("there")) + text(", page ")
+                   + simple("PAGEREF place", text("7")) + text(", table ") + simple("SEQ Table", text("3")),
+                   text("Page") + simple("PAGE", text("9")), caption("Here", "place"))
+    src = word(tmp_path / "a.docx", change)
+    assert lines(src)[0] == ["See there, page 7, table 3", "Page", "Here"]
+    assert links(src) == {"there": "Here"}
+
+
+def test_a_link_whose_field_is_cut_into_pieces(tmp_path):
+    def change(doc):
+        pieces = "".join(f'<w:r><w:instrText xml:space="preserve">{piece}</w:instrText></w:r>'
+                         for piece in (" HYPER", "LINK ", '\\l "pl', 'ace" '))
+        paragraphs(doc, FIELD.format("begin") + pieces + FIELD.format("separate") + text("there") + FIELD.format("end"),
+                   caption("Here", "place"))
+    assert links(word(tmp_path / "a.docx", change)) == {"there": "Here"}
+
+
 def test_figure_in_a_table(tmp_path):
     def change(doc):
         paragraphs(doc, field('TOC \\h \\c "Figure"', entry("_Toc2", "Figure 1: Boats", "12")))

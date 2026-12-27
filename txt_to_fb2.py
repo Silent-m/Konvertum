@@ -192,10 +192,103 @@ def word_before(text):
     return text[end:]
 
 
+SAME = 16  # so many equal signs say that two texts go on together
+MOST_CHANGES = 60  # signs that differ at one place, before a whole part is taken as missing
+
+
+def equal_length(one, two, i, j):
+    """How many signs are equal in the texts one from i on and two from j on."""
+    if one[i:i + 1] != two[j:j + 1]:
+        return 0
+    size, step = 0, 16
+    while True:
+        first, second = one[i + size:i + size + step], two[j + size:j + size + step]
+        if first == second and first:
+            size, step = size + len(first), step * 2
+        elif step > 1:
+            step //= 2
+        else:
+            return size
+
+
+def small_changes(one, two, i, j):
+    """The equal parts [(place in one, place in two, length)] behind i and j up to the first long one, with as few signs
+    left out between them as possible. If there is no long one, as with notes that follow one another closely, those of
+    the way that leads furthest; None if the texts have too little in common."""
+    ends, steps = {}, []  # ends: how much further one is than two: how far it is; steps: the same at each step
+    for changes in range(MOST_CHANGES + 1):
+        fb2_cancel.check()
+        steps.append(dict(ends))
+        for ahead in range(-changes, changes + 1, 2):
+            x = way_to(ends, changes, ahead)[0]
+            y = x - ahead
+            size = equal_length(one, two, i + x, j + y) if y >= 0 and i + x <= len(one) and j + y <= len(two) else 0
+            ends[ahead] = x + size
+            if size and (size >= SAME or j + y + size == len(two)):
+                return way_back(steps, changes, ahead, x + size, i, j)
+    ahead = max(range(-changes, changes + 1, 2), key=lambda ahead: 2 * ends[ahead] - ahead)
+    parts = way_back(steps, changes, ahead, ends[ahead], i, j)
+    if sum(part[2] for part in parts) < changes // 4 or parts[-1][0] + parts[-1][2] > len(one) or \
+            parts[-1][1] + parts[-1][2] > len(two):
+        return None
+    return parts
+
+
+def way_to(ends, changes, ahead):
+    """(how far one is, where it came from) after one more change on the way that ends ahead signs further in one."""
+    if not changes:
+        return 0, 0
+    if ahead == -changes or ahead != changes and ends[ahead - 1] < ends[ahead + 1]:
+        return ends[ahead + 1], ahead + 1
+    return ends[ahead - 1] + 1, ahead - 1
+
+
+def way_back(steps, changes, ahead, end, i, j):
+    """The equal parts on the way that small_changes found."""
+    parts = []
+    for step in range(changes, -1, -1):
+        x, before = way_to(steps[step], step, ahead)
+        parts.append((i + x, j + x - ahead, end - x))
+        if step:
+            ahead, end = before, steps[step][before]
+    return parts[::-1]
+
+
+def equal_parts(whole, page):
+    """[(place in whole, place in page, length)]: where page holds the signs of whole, in the same order. They are
+    compared from the end, as what page lacks stands mostly at the start: the title and the author."""
+    one, two = whole[::-1], page[::-1]
+    parts, i, j, looked = [], 0, 0, 0
+    while i < len(one) and j < len(two):
+        fb2_cancel.check()
+        size = equal_length(one, two, i, j)
+        if size:
+            parts.append((i, j, size))
+            i, j = i + size, j + size
+            continue
+        more = small_changes(one, two, i, j)
+        if more is None:  # a longer part is missing in one of them
+            for skip in range(0, 50 * SAME, SAME):  # the signs right here can be in neither
+                looked += 1
+                missing, added = one.find(two[j + skip:j + skip + SAME], i), two.find(one[i + skip:i + skip + SAME], j)
+                if missing >= 0 or added >= 0 or looked > 2000:
+                    break
+            if missing < 0 and added < 0 or looked > 2000:
+                break
+            if added < 0 or 0 <= missing - i <= added - j:
+                i, j = missing, j + skip
+            else:
+                i, j = i + skip, added
+            continue
+        parts += more
+        i, j = more[-1][0] + more[-1][2], more[-1][1] + more[-1][2]
+    return [(len(one) - i - size, len(two) - j - size, size) for i, j, size in reversed(parts) if size]
+
+
 def put_readings(body, text, places):
     """Give the words in the page body, made of text, their readings back (see without_readings) as <ruby> elements.
-    The page holds the signs of the text in the same order, but a title, a line that names the author or the notes can
-    be missing or stand at another place, so each word is found by what stands around it."""
+    The page holds the signs of the text in the same order, but a title, a line that names the author, the signs around
+    the number of a note and the like can be missing."""
     whole = SPACE_OR_MARK.sub("", text)
     pieces, ends, size = [], [], 0  # (element, "text" or "tail"), and where its text ends
     for el in body.iter():
@@ -206,28 +299,14 @@ def put_readings(body, text, places):
                 size += len(SPACE_OR_MARK.sub("", value))
                 ends.append(size)
     page = "".join(SPACE_OR_MARK.sub("", getattr(el, side)) for el, side in pieces)
-    missing = 0
-    found, moved = {}, 0  # piece: [(start in it, length, reading)]; how far the page has moved against the text
+    parts = equal_parts(whole, page)
+    starts = [part[0] for part in parts]
+    found = {}  # piece: [(start in it, length, reading)]
     for place, length, reading in places:
-        at = place + moved
-        word = whole[place:place + length]
-        before, after = whole[max(0, place - 12):place], whole[place + length:place + length + 12]
-        around = before + word + after
-        if at < 0 or page[max(0, at - len(before)):at + length + len(after)] != around:
-            near = page.find(around, max(0, at - 2000))
-            near = page.find(around) if near < 0 else near
-            if near >= 0:
-                at = near + len(before)
-            else:  # beside a place where the two differ
-                choices = [near + skip for near, skip in ((page.find(before + word, max(0, at - 2000)), len(before)),
-                                                          (page.find(word + after, max(0, at - 2000)), 0)) if near >= 0]
-                if not choices:
-                    missing += 1
-                    if missing > 1000:  # the page is not made of this text
-                        break
-                    continue
-                at = min(choices, key=lambda choice: abs(choice - at))
-        moved = at - place
+        k = bisect.bisect_right(starts, place) - 1
+        if k < 0 or place + length > parts[k][0] + parts[k][2]:
+            continue
+        at = place - parts[k][0] + parts[k][1]
         n = bisect.bisect_right(ends, at)
         if n < len(ends) and at + length <= ends[n]:
             found.setdefault(n, []).append((at - (ends[n - 1] if n else 0), length, reading))

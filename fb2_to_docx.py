@@ -23,6 +23,7 @@ import contextvars
 import copy
 import dataclasses
 import functools
+import hashlib
 import html
 import io
 import itertools
@@ -46,6 +47,7 @@ from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_BREAK
 from docx.opc.constants import CONTENT_TYPE as CT, RELATIONSHIP_TYPE as RT
 from docx.opc.packuri import PackURI
 from docx.opc.part import Part
+from docx.image.image import Image as WordImage
 from docx.oxml import OxmlElement, parse_xml
 from docx.oxml.ns import nsdecls, qn
 from docx.parts.story import StoryPart
@@ -63,11 +65,12 @@ import fb2_changes
 import fb2_encoding
 from fb2_cancel import Cancelled  # noqa: F401 (the window takes it from here)
 import fb2_lang
+import fb2_pictures
 from fb2_lang import LONG_CODES, XML_LANG, passages
 from zip_limits import RepeatedPictures, TooManyElements, check_elements, check_tree, open_zip
 
-__version__ = "0.33.0"
-__date__ = "2026-12-26"  # the release date of this version, shown in the About window and by --version
+__version__ = "0.34.0"
+__date__ = "2026-12-27"  # the release date of this version, shown in the About window and by --version
 MONTHS = ("January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
           "November", "December")
 
@@ -294,8 +297,9 @@ def open_image(data):
 
 def tidy_pictures(root):
     """Prepare the pictures of the book root before it is written: the code of a picture that lacks its
-    closing "=" signs gets them (readers show such pictures), and a photo with a note "turn me" (as
-    phones save them) is turned, so that it stands upright in every format."""
+    closing "=" signs gets them (readers show such pictures), a photo with a note "turn me" (as
+    phones save them) is turned, so that it stands upright in every format, and a picture that the book
+    holds several times is kept only once."""
     for el in root.iter():
         if local(el.tag) != "binary" or not el.text:
             continue
@@ -313,6 +317,27 @@ def tidy_pictures(root):
         if upright is not None:
             el.text = base64.b64encode(upright).decode("ascii")
             el.set("content-type", "image/jpeg")
+    join_copies(root)
+
+
+def join_copies(root):
+    """Keep a picture that the book holds under several names only once."""
+    binaries = [el for el in root if local(el.tag) == "binary" and el.get("id") and el.text]
+    names = collections.Counter(el.get("id") for el in binaries)
+    first, same = {}, {}  # {digest of a picture: its name}, {name of a copy: name of the first one}
+    for el in binaries:
+        name = el.get("id")
+        if names[name] > 1:
+            continue  # which of the two is shown is not decided here
+        digest = hashlib.sha256("".join(el.text.split()).encode("utf-8", "replace")).digest()
+        if first.setdefault(digest, name) != name:
+            same[name] = first[digest]
+            root.remove(el)
+    for el in root.iter() if same else ():
+        if local(el.tag) == "image":
+            for key, value in list(el.attrib.items()):
+                if local(key) == "href" and value.lstrip("#") in same:
+                    el.set(key, "#" + same[value.lstrip("#")])
 
 
 def turned_upright(data):
@@ -369,10 +394,10 @@ def too_many_pixels(data):
 TOO_MANY_PIXELS = "is far too large (more than 80 million pixels), so it was left out for safety."
 
 
-def to_png(data):
-    """Re-encode a picture that Word cannot take as PNG.
+def to_png_or_jpeg(data, dpi=None):
+    """Re-encode a picture that Word cannot take: a photo as JPEG, anything else without loss as PNG.
 
-    Returns (png_bytes, note) on success, where note describes a partial rescue or is None,
+    Returns (bytes, note) on success, where note describes a partial rescue or is None,
     and (None, problem) when the picture cannot be used.
     """
     fb2_cancel.check()  # pictures can take a while
@@ -404,13 +429,8 @@ def to_png(data):
             finally:
                 ImageFile.LOAD_TRUNCATED_IMAGES = False
             note = "is cut off in the book file; the part that is there is shown."
-        if image.mode not in ("1", "L", "LA", "P", "RGB", "RGBA"):
-            image = image.convert("RGBA")
-            images.append(image)
         fb2_cancel.check()
-        out = io.BytesIO()
-        image.save(out, "PNG")
-        return out.getvalue(), note
+        return fb2_pictures.pack(image, data, dpi), note
     except Image.DecompressionBombError:
         return None, TOO_MANY_PIXELS
     except Exception:  # Cancel (not an Exception) goes through
@@ -591,6 +611,7 @@ class Converter:
         self.warnings = []  # problems the user should know about, in plain words
         self.warned = set()
         self.sizes = {}  # name of a paragraph style: its text size
+        self.packed = {}  # {name: a BMP or TIFF picture packed well}
         self.sound = set()  # pictures already unpacked once and found whole
 
     def warn(self, href, problem):
@@ -627,6 +648,24 @@ class Converter:
         run._r.add_drawing(inline)
         return InlineShape(inline)
 
+    def smaller(self, href, data):
+        """BMP and TIFF pictures, which Word shows but which are hardly packed, as PNG or JPEG of the same size on the
+        page; any other picture as it is."""
+        if not data.startswith((b"BM", b"II*\0", b"MM\0*")):
+            return data
+        if href not in self.packed:
+            self.packed[href] = data
+            try:
+                shown = WordImage.from_blob(data)
+                packed = to_png_or_jpeg(data, (shown.horz_dpi, shown.vert_dpi))[0]
+                if packed and len(packed) < len(data):
+                    again = WordImage.from_blob(packed)
+                    if (again.width, again.height) == (shown.width, shown.height):
+                        self.packed[href] = packed
+            except Exception:  # Cancel (not an Exception) goes through
+                pass
+        return self.packed[href]
+
     def picture_shape(self, run, href, size):
         text = self.binary_text(href)
         if not text:
@@ -641,14 +680,15 @@ class Converter:
             return None
         if data.startswith(b"\xff\xd8") or href in self.sound or loads_fully(data):  # Word shows a cut-off JPEG as far as it goes
             self.sound.add(href)
+            data = self.smaller(href, data)
             try:
                 return self.shape(run, data, size)
             except Exception:
                 pass  # a format Word cannot take: try to convert it
-        png, problem = to_png(data)
-        if png is not None:
+        packed, problem = to_png_or_jpeg(data)
+        if packed is not None:
             try:
-                shape = self.shape(run, png, size)
+                shape = self.shape(run, packed, size)
             except Exception:
                 problem = "is damaged or in an unknown format, so it was left out."
             else:
@@ -2846,6 +2886,7 @@ def convert_file(src, out, footnotes=True, toc=True, report=None, options=None, 
         if not part.is_file():
             raise ConversionError(f"{out} could not be saved: the finished file disappeared before it got its name. "
                                   f"An antivirus program may have removed it.")
+        fb2_cancel.check()  # a result that is not wanted any more does not take the place of an earlier one
         while True:
             try:
                 put_in_place(part, out, part_files)
@@ -3409,23 +3450,14 @@ def plan_of(books, out_dir, fmt, pattern, tidy=False, root=None):
     return plan
 
 
-def convert_many(plan, options=None, replace=True, progress=None, outcome=None, notes=None):
+def convert_many(plan, options=None, replace=True, progress=None, outcome=None, notes=None, run=None):
     """Convert the books of plan_batch. Returns (done, skipped, failed): lists of
     (src, out) and (src, message). progress(i, total, src) is called before each book.
     outcome, if given, is the three lists to fill, so they hold the books done so far even
     when the conversion is cancelled half way. notes, if given, is a list to which (src, warnings)
-    is added for each converted book that has some; without it they are printed."""
-    done, skipped, failed = outcome if outcome is not None else ([], [], [])
-    for i, (src, out, error) in enumerate(plan):
-        fb2_cancel.check()
-        if progress:
-            progress(i, len(plan), src)
-        if out is None:
-            failed.append((src, str(error)))
-            continue
-        if out.exists() and not replace:
-            skipped.append((src, out))
-            continue
+    is added for each converted book that has some; without it they are printed. run(job, src), if given, does
+    job(), which converts src, and may return before it is done or raise Cancelled for this book alone."""
+    def convert(src, out):
         try:
             report = []
             convert_file(src, out, report=report, options=options, leftovers=False)
@@ -3438,6 +3470,25 @@ def convert_many(plan, options=None, replace=True, progress=None, outcome=None, 
             failed.append((src, str(exc)))
         except Exception as exc:  # an unforeseen fault in one book must not stop the others
             failed.append((src, f"{src_name(src)} could not be converted ({type(exc).__name__}: {exc})."))
+
+    done, skipped, failed = outcome if outcome is not None else ([], [], [])
+    for i, (src, out, error) in enumerate(plan):
+        fb2_cancel.check()
+        if progress:
+            progress(i, len(plan), src)
+        if out is None:
+            failed.append((src, str(error)))
+            continue
+        if out.exists() and not replace:
+            skipped.append((src, out))
+            continue
+        if run is None:
+            convert(src, out)
+            continue
+        try:
+            run(lambda src=src, out=out: convert(src, out), src)
+        except Cancelled:
+            fb2_cancel.check()  # everything was cancelled, not only this book
     return done, skipped, failed
 
 

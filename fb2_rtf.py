@@ -636,12 +636,14 @@ class RtfWriter:
         kind = r"\pngblip"
         if size is None and data[:2] == b"\xff\xd8":
             kind, size = r"\jpegblip", jpeg_size(data)
-        if size is None:  # GIF, BMP, TIFF: kept as PNG
-            from fb2_to_docx import to_png
-            png, _ = to_png(data)
-            if png is None:
+        if size is None:  # GIF, BMP, TIFF: kept as PNG or JPEG
+            from fb2_to_docx import to_png_or_jpeg
+            data, _ = to_png_or_jpeg(data)
+            if data is None:
                 return ""
-            data, size = png, png_size(png)
+            size = png_size(data)
+            if size is None:
+                kind, size = r"\jpegblip", jpeg_size(data)
         width = max(1, int(extent.get("cx", "0")) // EMU_PER_TWIP)
         height = max(1, int(extent.get("cy", "0")) // EMU_PER_TWIP)
         hexdata = data.hex()

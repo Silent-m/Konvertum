@@ -3,7 +3,8 @@
 The pages look like the Word document the program makes: the same page size, margins, fonts,
 font size and headings. Notes become footnotes at the bottom of the page, the table of
 contents gets page numbers and clickable entries, and the chapters appear in the PDF reader's
-bookmarks. Fonts are taken from the computer (on Windows, Word's Calibri and Cambria) and
+bookmarks. Comments of a document become small notes that open with a click, and its headers
+and footers stand in the margins of the pages. Fonts are taken from the computer (on Windows, Word's Calibri and Cambria) and
 embedded in the file, so the PDF looks the same everywhere. Characters that these fonts do not
 have, such as Chinese ones, are taken from other fonts of the computer.
 """
@@ -33,13 +34,13 @@ from reportlab import rl_config
 # made every picture a quarter larger in the file. PDF readers have read binary data since PDF 1.0.
 rl_config.useA85 = 0
 from reportlab.lib.abag import ABag
-from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase import pdfdoc, pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.platypus import (
     BaseDocTemplate, Flowable, Frame, Image, PageBreak, PageTemplate, Paragraph, Spacer, Table,
     TableStyle)
 from reportlab.platypus.doctemplate import LayoutError
-from reportlab.pdfgen.canvas import Canvas
+from reportlab.pdfgen.canvas import Canvas, _digester
 from reportlab.platypus.flowables import PageBreakIfNotEmpty
 from reportlab.platypus.paragraph import FragLine, ParaLines
 from reportlab.platypus.tableofcontents import TableOfContents
@@ -49,10 +50,12 @@ import fb2_bidi
 import fb2_cancel
 import fb2_formula
 import fb2_math
+import fb2_pictures
 import office_math
+from docx_to_fb2 import comments_note
 from fb2_to_docx import (
     ConversionError, INFO_LABELS, PAPER_SIZES, TOC_LABELS, book_info, clean, find, full_name, get_href, is_mark, local,
-    TOO_MANY_PIXELS, WEB_LINK, loads_fully, plain_text, table_layout, title_text, to_png,
+    TOO_MANY_PIXELS, WEB_LINK, loads_fully, plain_text, table_layout, title_text, to_png_or_jpeg,
     too_many_pixels)
 
 NOTE_HEADINGS = {"ru": "Примечания", "uk": "Примітки", "be": "Заўвагі", "fr": "Notes", "de": "Anmerkungen", "es": "Notas",
@@ -89,8 +92,11 @@ DEEP_HEADING = (11, "#4F81BD", True, True, 10)
 LINK_COLOR = "#0563C1"
 RUBY = '<onDraw name="ruby"'  # stands before a word with a reading mark, between the two, and after the reading
 FORMULA = '<onDraw name="formula"'  # the place of a formula in the markup of a paragraph
+COMMENT = '<onDraw name="comment"'  # the place of a comment in the margin
 MAX_NOTE_SHARE = 0.4  # a footnote taller than this part of the page goes to the notes at the end
 SEPARATOR = 10  # points above the footnotes, with a short line
+MAX_HEAD_SHARE = 0.2  # a header or footer taller than this part of the page is cut
+HEAD_CUT = "The header or footer of the document is too tall for the page, so only its first lines were kept."
 
 
 NO_FONT = ("No font for the PDF was found on this computer. Install a TrueType font such as DejaVu Sans or "
@@ -311,9 +317,36 @@ class Piece:
         self.whole = whole * size  # the width of the whole formula; a short one stays in one piece
 
 
+class PngPicture(pdfdoc.PDFImageXObject):
+    """A PNG picture in the PDF file with its pixels packed as in the PNG file. ReportLab packs the plain pixels
+    instead, which takes two to three times as much space for a photo."""
+
+    def __init__(self, name, layer):
+        super().__init__(name)
+        self.layer, self.width, self.height = layer, layer.width, layer.height
+
+    def format(self, document):
+        layer, name = self.layer, pdfdoc.PDFName
+        stream = pdfdoc.PDFStream(content=layer.pixels)
+        space = name("DeviceRGB" if layer.bands == 3 else "DeviceGray")
+        if layer.palette:
+            space = pdfdoc.PDFArray([name("Indexed"), name("DeviceRGB"), len(layer.palette) // 3 - 1,
+                                     f"<{layer.palette.hex()}>"])
+        values = {"Type": name("XObject"), "Subtype": name("Image"), "Width": layer.width, "Height": layer.height,
+                  "BitsPerComponent": layer.depth, "ColorSpace": space, "Filter": name("FlateDecode"),
+                  "DecodeParms": pdfdoc.PDFDictionary({"Predictor": 15, "Colors": layer.bands, "Columns": layer.width,
+                                                       "BitsPerComponent": layer.depth})}
+        for key, value in values.items():
+            stream.dictionary[key] = value
+        if getattr(self, "smask", None):
+            stream.dictionary["SMask"] = self.smask
+        return stream.format(document)
+
+
 class BookCanvas(Canvas):
     """A canvas that draws formulas among the words of a paragraph, where paragraphs otherwise have pictures."""
     current_text = None
+    comment_sign = None  # the drawing that all comments share
 
     def __init__(self, *args, **kw):
         super().__init__(*args, **kw)
@@ -324,7 +357,7 @@ class BookCanvas(Canvas):
         return self.current_text
 
     def drawImage(self, image, x, y, *args, **kw):
-        if isinstance(image, (Blank, Mark)):
+        if isinstance(image, (Blank, Mark, CommentMark)):
             return image.draw(self.current_text, x)
         if not isinstance(image, Piece):
             return self.draw_picture(image, x, y, *args, **kw)
@@ -337,7 +370,9 @@ class BookCanvas(Canvas):
     def draw_picture(self, image, x, y, width=None, height=None, mask=None):
         """Draw a picture. ReportLab unpacks a picture again at each of its places, only to see that it has it already."""
         path = getattr(image, "fileName", None)
-        key = (path, str(mask)) if isinstance(path, str) else None
+        key = path if isinstance(path, str) else None
+        if key and key not in self.drawn and path.endswith(".png"):
+            self.drawn[key] = self.add_png(path)
         if key in self.drawn and width is not None and height is not None:
             name, size = self.drawn[key]
             self._currentPageHasImages = 1
@@ -353,6 +388,20 @@ class BookCanvas(Canvas):
         if key:
             self.drawn[key] = found["name"], size
         return size
+
+    def add_png(self, path):
+        """Put the PNG picture into the file; (its name there, its size)."""
+        name = _digester(path.encode("utf-8", "surrogateescape"))
+        with open(path, "rb") as file:
+            layers = fb2_pictures.png_layers(file.read())
+        parts = [PngPicture(part, layer) for part, layer in zip((name, name + "-clear"), layers) if layer]
+        for picture in parts:
+            self._setXObjects(picture)
+            reference = self._doc.Reference(picture, self._doc.getXObjectName(picture.name))
+        if len(parts) == 2:
+            parts[0].smask = reference
+        self._doc.addForm(name, parts[0])
+        return name, (parts[0].width, parts[0].height)
 
 
 BLANK = re.compile("([ \t\n\r\f\v\u1680\u2000-\u200b\u2028\u2029\u202f\u205f\u3000]+)")
@@ -742,6 +791,53 @@ def blank(frag, width, char="", shift=(0, 0)):
     return new
 
 
+# ---------- comments ----------
+class CommentAnnotation(pdfdoc.Annotation):
+    """A note that PDF readers show as a small sign and open with a click."""
+    permitted = pdfdoc.Annotation.permitted + ("Name",)
+
+    def __init__(self, **entries):
+        self.entries = entries
+
+    def Dict(self):
+        return self.AnnotationDict(Subtype="/Text", Name="/Comment", **self.entries)
+
+
+# The sign of a comment, 10 units wide and high: a yellow bubble with two lines of writing.
+COMMENT_SIGN = b"""1 0.86 0.3 rg 0.55 0.42 0 RG 0.7 w 1 j
+0.5 3 m 0.5 9.5 l 9.5 9.5 l 9.5 3 l 5 3 l 2.6 0.6 l 2.6 3 l h B
+0.8 w 2.3 7.5 m 7.7 7.5 l S 2.3 5.3 m 6.3 5.3 l S"""
+
+
+class CommentMark:
+    """The place of a comment in a line of text."""
+
+    def __init__(self, writer, number, size):
+        self.writer, self.number, self.size = writer, number, size
+
+    def draw(self, text, x):
+        canvas, size = text._canvas, self.size * 0.8
+        x, y = x + self.size * 0.08, text.XtraState.cur_y + self.size * 0.08
+        author, date, lines = self.writer.comments[self.number]
+        entries = {"T": pdfdoc.PDFString(author)} if author else {}
+        if date:
+            entries["M"] = pdfdoc.PDFString("D:" + re.sub(r"\D", "", date[:19]))
+        canvas._addAnnotation(CommentAnnotation(
+            Rect=canvas._absRect((x, y, x + size, y + size), 1), Contents="\n".join(lines), C=pdfdoc.PDFArray([1, 0.86, 0.3]),
+            AP=pdfdoc.PDFDictionary({"N": self.sign(canvas)}), **entries))
+        self.writer.shown_comments.add(self.number)
+        return 0, 0
+
+    @staticmethod
+    def sign(canvas):
+        """The drawing of the sign, which is in the file once."""
+        if canvas.comment_sign is None:
+            canvas.comment_sign = canvas._doc.Reference(pdfdoc.PDFStream(pdfdoc.PDFDictionary({
+                "Type": pdfdoc.PDFName("XObject"), "Subtype": pdfdoc.PDFName("Form"),
+                "BBox": pdfdoc.PDFArray([0, 0, 10, 10])}), COMMENT_SIGN))
+        return canvas.comment_sign
+
+
 class Leveled(str):
     """Text that knows in which direction each of its characters runs."""
     levels = ()
@@ -1047,6 +1143,7 @@ class BookDoc(BaseDocTemplate):
         self.page_notes = []
         self.notes_shift = 0
         self.last_level = 0
+        self.page_count = self.pages_before = 0  # pages made this time, and the time before
         frame = Frame(self.leftMargin, self.bottomMargin, self.width, self.height, id="text",
                       leftPadding=0, rightPadding=0, topPadding=0, bottomPadding=0)
         self.addPageTemplates([PageTemplate("page", [frame], onPage=self.page_start,
@@ -1074,10 +1171,13 @@ class BookDoc(BaseDocTemplate):
                     y -= h
                     f.drawOn(canvas, self.leftMargin, y)
                     y -= f.getSpaceAfter()
+        self.page_count = canvas.getPageNumber()
+        if w.heads and not (canvas.getPageNumber() == 1 and w.has_cover):
+            w.draw_heads(canvas, canvas.getPageNumber(), self.pages_before or self.page_count)
         if w.page_numbers and not (canvas.getPageNumber() == 1 and w.has_cover):
             canvas.saveState()
             canvas.setFont("FbBody", w.size * 0.82)
-            canvas.drawCentredString(self.leftMargin + self.width / 2, self.bottomMargin / 2,
+            canvas.drawCentredString(self.leftMargin + self.width / 2, w.margin / 2,
                                      str(canvas.getPageNumber()))
             canvas.restoreState()
 
@@ -1097,6 +1197,12 @@ class BookDoc(BaseDocTemplate):
             self.last_level = outline_level
             if in_toc:
                 self.notify("TOCEntry", (level - 1, self.writer.contents_text(text), self.page, key))
+
+    def _allSatisfied(self):
+        """Called by multiBuild: False to make all pages once more, here because their number has changed."""
+        same = not self.writer.counts_pages or self.page_count == self.pages_before
+        self.pages_before = self.page_count
+        return super()._allSatisfied() and same
 
     def handle_documentBegin(self):
         self.last_level = -1
@@ -1127,7 +1233,6 @@ class PdfWriter:
         self.text_w = self.page_w - 2 * self.margin
         self.text_h = self.page_h - 2 * self.margin
         self.has_cover = False
-        self.page_numbers = True
         self.notes = {}  # note section id: section, for notes that may become footnotes
         if options.footnotes:
             for body in self.bodies[1:]:
@@ -1158,6 +1263,22 @@ class PdfWriter:
         self.rtl_book = self.has_rtl = False  # written from right to left; has some text that is
         self.readings = self.length = 0  # letters of the reading marks in the book, and of its text
         self.rtl_styles = {}  # a style -> the same one for paragraphs that start at the right
+        self.comments = extras.comments_of(root)
+        self.comment_places = {}  # number of a comment -> which of its marks shows it: "", "end" or "start"
+        self.shown_comments = set()
+        for el in (el for body in self.bodies for el in body.iter(extras.COMMENT)):
+            number, at = el.get("number"), el.get("at") or ""
+            if number in self.comments and at in ("", "end", "start"):
+                self.comment_places[number] = min(at, self.comment_places.get(number, at), key=("", "end", "start").index)
+        self.heads = {}  # (kind, page) -> lines, as extras.heads_of gives them
+        for kind, page, lines in extras.heads_of(root):
+            if any(piece if isinstance(piece, tuple) else piece.strip() for _, pieces in lines for piece in pieces) \
+                    or (kind, page) not in self.heads:
+                self.heads[kind, page] = lines
+        fields = {piece for lines in self.heads.values() for _, pieces in lines for piece in pieces if isinstance(piece, tuple)}
+        self.page_numbers = ("page",) not in fields  # otherwise the document numbers its pages itself
+        self.counts_pages = ("pages",) in fields
+        self.top = self.bottom = self.margin  # of the text; higher where a header or footer needs the room
 
     # ---------- helpers ----------
     def warn(self, href, problem):
@@ -1338,6 +1459,17 @@ class PdfWriter:
         return made
 
     def paragraph(self, markup, style):
+        """A paragraph with a font for each character, with the signs of its comments."""
+        made = self.plain_paragraph(markup, style)
+        if COMMENT in markup:
+            for frag in made.frags:
+                defn = getattr(frag, "cbDefn", None)
+                if getattr(defn, "name", None) == "comment":
+                    frag.cbDefn = ABag(kind="img", image=CommentMark(self, defn.label, self.size), width=self.size * 0.96,
+                                       height=0, valign=0)
+        return made
+
+    def plain_paragraph(self, markup, style):
         """A paragraph with a font for each character, and with line breaks between Chinese characters."""
         if '<font size="' in markup:  # lines as high as their largest letters
             style = self.look_styles.setdefault((id(style), "size"), ParagraphStyle(style.name, parent=style,
@@ -1354,7 +1486,7 @@ class PdfWriter:
             rtl = fb2_bidi.is_rtl(text, self.rtl_book)
             if rtl or fb2_bidi.RTL.search(text):
                 return self.rtl_paragraph(markup, style, rtl)
-        if FORMULA in markup:
+        if FORMULA in markup or COMMENT in markup:  # which stay with the word before them
             return self.formula_paragraph(self.with_fonts(markup, style.fontName), style)
         if not self.extra:
             return TextParagraph(self.with_fonts(markup, style.fontName), style)
@@ -1381,6 +1513,10 @@ class PdfWriter:
             "toc_head": ParagraphStyle("toc_head", fontName="FbHead-B", fontSize=14 * k, leading=14 * k * 1.25,
                                        textColor=colors.HexColor("#365F91"), spaceBefore=24 * k, spaceAfter=6 * k),
         }
+        for side, align in (("left", TA_LEFT), ("center", TA_CENTER), ("right", TA_RIGHT)):
+            self.st[f"head-{side}"] = ParagraphStyle(f"head-{side}", alignment=align, fontName="FbBody", fontSize=s * 0.82,
+                                                     leading=s * 0.82 * 1.2)
+            self.st[f"head-{side}"].at_right = side == "right"
         for level in range(0, 10):
             size, color, bold, italic, before = HEADING_LOOK.get(level, DEEP_HEADING)
             font = "FbHead" + ("-BI" if bold and italic else "-B" if bold else "-I" if italic else "")
@@ -1388,6 +1524,84 @@ class PdfWriter:
                 f"h{level}", fontName=font, fontSize=size * k, leading=size * k * 1.25, alignment=TA_LEFT,
                 textColor=colors.HexColor(color), spaceBefore=before * k, spaceAfter=(15 if level == 0 else 4) * k,
                 keepWithNext=1)
+
+    # ---------- headers and footers ----------
+    def head_rows(self, kind, page, number, total):
+        """The header or footer of a page as [(height, [paragraphs side by side])], not taller than the page allows."""
+        lines = [(align, [str({"page": number, "pages": total}[piece[0]]) if isinstance(piece, tuple) else piece
+                          for piece in pieces]) for align, pieces in self.heads.get((kind, page), ())]
+        lines = [(align, "".join(pieces)) for align, pieces in lines]
+        while lines and not lines[0][1].strip():
+            del lines[0]
+        while lines and not lines[-1][1].strip():
+            del lines[-1]
+        rows, room = [], self.page_h * MAX_HEAD_SHARE
+        for align, text in lines:
+            row = self.head_line(align, text)
+            height = max(par.wrap(self.text_w, 1e6)[1] for par in row)
+            if height > room:
+                parts = row[0].split(self.text_w, room) if len(row) == 1 else []
+                if len(parts) > 1:
+                    rows.append((parts[0].wrap(self.text_w, room)[1], parts[:1]))
+                if HEAD_CUT not in self.warnings:
+                    self.warnings.append(HEAD_CUT)
+                break
+            rows.append((height, row))
+            room -= height
+        return rows
+
+    def head_line(self, align, text):
+        """The paragraphs of a line of a header or footer. Tabs divide it into a left, a middle and a right part."""
+        parts = text.split("\t")
+        parts = [part.strip() for part in parts[:2] + [" ".join(parts[2:])]]
+        if align or not any(parts[1:]):
+            text = " ".join(part for part in parts if part)
+            return [self.head_part(text, align or None)]
+        style = self.st["head-left"]
+        left, middle, right = (sum(pdfmetrics.stringWidth(c, self.extra.get(c, style.fontName), style.fontSize) for c in part)
+                               for part in parts)
+        gap = style.fontSize
+        if middle and not right and (left + middle / 2 + gap > self.text_w / 2):
+            parts, middle, right = [parts[0], "", parts[1]], 0, middle  # the next tab stop, as in Word
+        fits = max(left, right) + middle / 2 + gap <= self.text_w / 2 if middle else left + right + gap <= self.text_w
+        if not fits:
+            return [self.head_part(" ".join(part for part in parts if part), None)]
+        sides = ("right", "center", "left") if self.rtl_book else ("left", "center", "right")
+        return [self.head_part(part, side) for part, side in zip(parts, sides) if part]
+
+    def head_part(self, text, side):
+        """A paragraph of a header or footer at that side of the page; None: where its text starts."""
+        made = self.paragraph(self.text(text) or "&nbsp;", self.st[f"head-{side or 'left'}"])
+        if side == "left" and getattr(made, "rtl", False):  # which would start at the right
+            made.style = ParagraphStyle(made.style.name + "-left", parent=made.style, alignment=TA_LEFT)
+        return made
+
+    def set_margins(self):
+        """Make room for the headers and footers. It is the same on all pages, whatever their numbers."""
+        gap = self.size * 0.5
+        self.foot_line = self.margin / 2 + (self.size if self.page_numbers else -self.size * 0.2)
+        for kind, page in self.heads:
+            height = sum(row[0] for row in self.head_rows(kind, page, 8888, 8888))
+            if height and kind == "header":
+                self.top = max(self.top, self.margin / 2 + height + gap)
+            elif height:
+                self.bottom = max(self.bottom, self.foot_line + height + gap)
+        self.text_h = self.page_h - self.top - self.bottom
+
+    def draw_heads(self, canvas, number, total):
+        """Draw the header and footer of the page. The page of a cover has none, so the first page is the one after it."""
+        page = "default"
+        if number == 1 + self.has_cover and any(p == "first" for _, p in self.heads):
+            page = "first"
+        elif number % 2 == 0 and any(p == "even" for _, p in self.heads):
+            page = "even"
+        for kind in ("header", "footer"):
+            rows = self.head_rows(kind, page, number, total)
+            y = self.page_h - self.margin / 2 if kind == "header" else self.foot_line + sum(height for height, _ in rows)
+            for height, row in rows:
+                for par in row:
+                    par.drawOn(canvas, self.margin, y - par.height)
+                y -= height
 
     # ---------- pictures ----------
     def picture(self, el):
@@ -1409,14 +1623,14 @@ class PdfWriter:
             self.warn(href, TOO_MANY_PIXELS)
         else:
             if not (data.startswith(b"\xff\xd8") or (data.startswith(b"\x89PNG") and loads_fully(data))):
-                png, problem = to_png(data)
-                if png is None:
+                packed, problem = to_png_or_jpeg(data)
+                if packed is None:
                     self.warn(href, problem)
                     data = None
                 else:
                     if problem:
                         self.warn(href, problem)
-                    data = png
+                    data = packed
             if data:
                 try:
                     reader = ImageReader(io.BytesIO(data))
@@ -1573,6 +1787,9 @@ class PdfWriter:
                 out.append(self.ruby(child))
             elif child.tag == extras.MATH:
                 out.append(self.formula(child))
+            elif child.tag == extras.COMMENT:
+                if self.comment_places.get(child.get("number")) == (child.get("at") or ""):
+                    out.append(f'{COMMENT} label="{int(child.get("number"))}"/>')
             else:
                 out.append(self.inline(child))
             out.append(self.text(child.tail or ""))
@@ -2058,6 +2275,8 @@ class PdfWriter:
                 for word in el.iter(extras.RUBY):
                     letters.update(word.get("reading") or "")
                     self.readings += len(word.get("reading") or "")
+        for head in self.root.iter(extras.HEAD):
+            letters.update(*head.itertext())
         titles = TOC_LABELS.get(self.short_lang, ""), NOTE_HEADINGS.get(self.short_lang, "")  # added by the program
         # The main fonts are chosen by the ordinary letters: a few Chinese characters or signs such as
         # \u211d come from other fonts and do not change the look of the whole book.
@@ -2090,6 +2309,7 @@ class PdfWriter:
             names = [name for name in ("FbMath", "FbHead", "FbBody") if name in pdfmetrics.getRegisteredFontNames()]
             self.formula_fonts = fb2_formula.Fonts(names, self.extra)
         self.styles()
+        self.set_margins()
         self.plan_ids()
         authors = ", ".join(n for n in map(full_name, self.details["authors"]) if n)
         subject = ""
@@ -2097,7 +2317,7 @@ class PdfWriter:
             seq = self.details["sequences"][0]
             subject = seq["name"] + (" " + seq["number"] if seq["number"] else "")
         kw = dict(pagesize=(self.page_w, self.page_h), leftMargin=self.margin, rightMargin=self.margin,
-                  topMargin=self.margin, bottomMargin=self.margin, title=self.details["title"],
+                  topMargin=self.top, bottomMargin=self.bottom, title=self.details["title"],
                   author=authors, subject=subject, creator="Konvertum", producer="Konvertum",
                   initialFontName="FbBody", initialFontSize=self.size)
         if self.lang:
@@ -2112,12 +2332,13 @@ class PdfWriter:
             self.check_glyphs()
             self.warnings += fb2_math.formula_note(sum(map(self.is_built, self.flat.values())))
             try:
-                if self.toc_flow is not None and self.toc_placed:
+                if self.toc_flow is not None and self.toc_placed or self.counts_pages:
                     self.doc.multiBuild(story, canvasmaker=BookCanvas)
                 else:
                     self.doc.build(story, canvasmaker=BookCanvas)
             except (LayoutError, ValueError) as exc:  # ValueError: something narrower than its padding
                 raise ConversionError(TOO_LARGE) from exc
+            self.warnings += comments_note(len(self.comments) - len(self.shown_comments))
         finally:
             if self.tmp:
                 shutil.rmtree(self.tmp, ignore_errors=True)
@@ -2183,7 +2404,7 @@ def split_markup(markup):
         size += len(token)
     if current:
         parts.append("".join(current))
-    return [p for p in parts if TAG.sub("", p).strip() or "<img" in p or FORMULA in p] or [markup]
+    return [p for p in parts if TAG.sub("", p).strip() or "<img" in p or FORMULA in p or COMMENT in p] or [markup]
 
 
 class Parts(list):
