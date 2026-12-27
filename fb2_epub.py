@@ -463,7 +463,7 @@ class EpubWriter:
             elif tag in ("text-author", "date"):
                 out.append(self.para(child, tag))
             elif tag == "empty-line":
-                out.append('<p class="empty-line"> </p>')
+                out.append("<hr/>" if child.get(extras.RULE) else '<p class="empty-line"> </p>')
             elif tag == "image":
                 name = self.picture(child)
                 if name:

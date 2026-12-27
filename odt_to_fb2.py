@@ -23,7 +23,7 @@ import fb2_bidi
 import fb2_cancel
 import fb2_changes
 import symbol_fonts
-from epub_to_fb2 import FIGURE, ITEM, MARK, SHOWN
+from epub_to_fb2 import FIGURE, ITEM, MARK, SHOWN, draw_lines
 
 from html_to_fb2 import EPUB_NS, MAX_PICTURE_SIZE, DocumentError, Pictures, looks_like_names, page_book, split_names, tidy
 from zip_limits import OFFICE_MARKS, ElementBudget, ZipTooLarge, check_elements, is_number, open_zip
@@ -66,7 +66,7 @@ def q(ns, name):
     return f"{{{ns}}}{name}"
 
 
-FIGURE_LISTS = q(TEXT, "illustration-index"), q(TEXT, "table-index"), q(TEXT, "object-index")
+FIGURE_LISTS = q(TEXT, "illustration-index"), q(TEXT, "table-index"), q(TEXT, "object-index"), q(TEXT, "user-index")
 
 
 def local_name(el):
@@ -142,6 +142,8 @@ class Reader:
         self.comment_numbers = {}
         self.in_cell = False
         self.boxes = []  # text boxes with lists or tables, waiting for the end of the paragraph they are in
+        self.lines = extras.LineFinder()
+        self.rules = []  # the elements of the page after which a line across it stands
         self.beside = None  # pictures beside the text of the paragraph being read; None where they stay in the text
 
     # ---------- styles ----------
@@ -190,6 +192,12 @@ class Reader:
                     para = el.find(q(STYLE, "paragraph-properties"))
                     if para is not None and para.get(q(FO, "text-align")):
                         style.props["align"] = para.get(q(FO, "text-align"))
+                    for side in ("", "-top", "-bottom", "-left", "-right") if para is not None else ():
+                        border = para.get(q(FO, "border" + side))
+                        for edge in ([side[1:]] if side else ["top", "bottom", "left", "right"]) if border else ():
+                            style.props["border " + edge] = border.split()[0] not in ("none", "hidden")
+                    if para is not None and para.get(q(FO, "margin-left")):
+                        style.props["left"] = para.get(q(FO, "margin-left"))
                     self.read_look(style, text, para)
                     if family == "table-cell":
                         cell = el.find(q(STYLE, "table-cell-properties"))
@@ -533,6 +541,7 @@ class Reader:
 
     def shape(self, el, dst, formats):
         """The text in a drawn shape, or in the parts of a group of them."""
+        self.lines.drawn += self.beside is not None and is_line(el)
         if el.tag == q(DRAW, "g"):
             for part in el:
                 if part.tag == q(DRAW, "frame"):
@@ -655,9 +664,19 @@ class Reader:
                     else:
                         self.nested_blocks(box, out, in_note)
 
+        def draw_line(shown):
+            """Note that a line across the page stands here."""
+            nonlocal poem, quote
+            if shown:
+                flush_titles()
+                poem = quote = None
+                self.rules += out[-1:]
+
         for el in container:
             put_boxes()
             tag = el.tag
+            if not in_note and tag in (q(TEXT, "p"), q(TEXT, "h"), q(TEXT, "list"), q(TABLE, "table")):
+                draw_line(self.line_before(el))
             if tag in (q(TEXT, "p"), q(TEXT, "h")):
                 around, self.beside = self.beside, None if in_note else []
                 kind, p = self.paragraph(el)
@@ -708,7 +727,7 @@ class Reader:
                     out.extend(table)
                 elif table is not None:
                     out.append(table)
-            elif tag in (*FIGURE_LISTS, q(TEXT, "section"), q(TEXT, "index-body"), q(TEXT, "alphabetical-index"), q(TEXT, "user-index"),
+            elif tag in (*FIGURE_LISTS, q(TEXT, "section"), q(TEXT, "index-body"), q(TEXT, "alphabetical-index"),
                          q(OFFICE, "text"), q(TEXT, "list-item"),
                          q(TEXT, "list-header"), q(TEXT, "numbered-paragraph"), q(TEXT, "bibliography"),
                          q(TEXT, "index-title")):
@@ -732,6 +751,15 @@ class Reader:
 
         put_boxes()
         flush_titles()
+
+    def line_before(self, el):
+        """True if a line across the page stands between el and the paragraph before it."""
+        if el.tag != q(TEXT, "p"):
+            return self.lines.paragraph()
+        name = el.get(q(TEXT, "style-name"))
+        borders = [side for side in ("top", "bottom", "left", "right") if self.prop("paragraph", name, "border " + side)]
+        return self.lines.paragraph(borders, self.prop("paragraph", name, "left") or 0,
+                                    self.kind(el)[0] in ("h", "title", "subtitle"))
 
     @staticmethod
     def poem_part(kind, p, poem, titles, out, quote):
@@ -979,11 +1007,14 @@ class Reader:
                     name = region.get(q(TEXT, "id")) or region.get("{http://www.w3.org/XML/1998/namespace}id")
                     self.deleted[name] = [el for el in found if el.tag != q(OFFICE, "change-info")]
         figure_lists(text)
+        cross_references(text)
         if extras.look_wanted():
             body.set("style", self.base_css())
         if extras.holds("comments"):
             self.ended_comments = {el.get(q(OFFICE, "name")) for el in text.iter(q(OFFICE, "annotation-end"))} - {None}
         self.blocks(text, body)
+        if self.lines.paragraph():
+            self.rules += body[-1:]
         for number, paragraphs in self.notes:
             aside = lxml_html.Element("aside", id=f"odtnote{number}")
             aside.set(f"{{{EPUB_NS}}}type", "footnote")
@@ -1035,6 +1066,19 @@ def with_signs(text, font):
     return "".join((symbol_fonts.sign(font, ord(c)) or c) if "\uf020" <= c <= "\uf0ff" else c for c in text)
 
 
+def is_line(el):
+    """True if the drawing el is a line across the page."""
+    def size(name):
+        return extras.points(el.get(q(SVG, name)))
+    if el.tag == q(DRAW, "line"):
+        ends = [size(name) for name in ("x1", "x2", "y1", "y2")]
+        return None not in ends and extras.is_rule(abs(ends[1] - ends[0]), abs(ends[3] - ends[2]))
+    if el.tag not in (q(DRAW, "rect"), q(DRAW, "custom-shape")) or "".join(el.itertext()).strip():
+        return False
+    sides = size("width"), size("height")
+    return None not in sides and extras.is_rule(*sides)
+
+
 def figure_lists(text):
     """Prepare the lists of figures, tables and objects in the text: their page numbers are left out, because the new
     book has pages of its own, and what their lines lead to gets a bookmark."""
@@ -1042,6 +1086,8 @@ def figure_lists(text):
     for index in text.iter(*FIGURE_LISTS):
         for p in index.iter(q(TEXT, "p")):
             fb2_cancel.check()
+            if index.tag == q(TEXT, "user-index") and next(p.iter(q(TEXT, "a")), None) is None:
+                continue  # entries that the author typed, as in an index
             for a in p.iter(q(TEXT, "a")):
                 a.set(FIGURE, "1")
                 href = unquote(a.get(q(XLINK, "href")) or "")
@@ -1070,6 +1116,38 @@ def figure_lists(text):
                 cell.insert(0, mark)
         elif el.getparent().tag != q(OFFICE, "text"):  # there it is in no paragraph
             el.addprevious(mark)
+
+
+def cross_references(text):
+    """Make links of the cross-references in the text whose place is there. One that shows a page number stays as it is."""
+    names = {q(TEXT, "bookmark-ref"): ("bookmark", "bookmark-start"), q(TEXT, "reference-ref"): ("reference-mark", "reference-mark-start"),
+             q(TEXT, "sequence-ref"): ("sequence",)}
+    found = [el for el in text.iter(*names) if el.get(q(TEXT, "reference-format")) != "page"
+             and next(el.iterancestors(q(TEXT, "a")), None) is None]
+    if not found:
+        return
+    places = {name: set() for name in ("bookmark", "reference-mark", "sequence")}
+    numbers = {}  # the names of figures and tables -> their numbers in the text
+    for el in text.iter(*(q(TEXT, name) for kinds in names.values() for name in kinds)):
+        kind = local_name(el).removesuffix("-start")
+        name = el.get(q(TEXT, "ref-name" if kind == "sequence" else "name"))
+        places[kind].add(name)
+        if kind == "sequence":
+            numbers.setdefault(name, el)
+    for el in found:
+        fb2_cancel.check()
+        kind, name = names[el.tag][0], el.get(q(TEXT, "ref-name"))
+        if not name or name not in places[kind]:
+            continue
+        if kind == "sequence":
+            if name in numbers:
+                mark = etree.Element(q(TEXT, "bookmark"))
+                mark.set(q(TEXT, "name"), "number " + name)
+                numbers.pop(name).addprevious(mark)
+            name = "number " + name
+        el.tag = q(TEXT, "a")
+        el.set(q(XLINK, "href"), "#" + name)
+        el.set(FIGURE, "1")
 
 
 def leave_out_page_number(p):
@@ -1236,6 +1314,7 @@ def odt_book(src, version="", labels=None, data=None):
             body.remove(nxt)
     pictures.comments = 0 if extras.holds("comments") else sum(1 for _ in content.iter(q(OFFICE, "annotation")))
     tidy(body, info, pictures, Path(src).stem)
+    draw_lines(reader.rules)
     for el in body.iter("h1"):
         el.attrib.pop("class", None)
     if not body.text_content().strip() and not pictures.files:

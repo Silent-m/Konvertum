@@ -273,7 +273,6 @@ class Pictures:
         self.missing = []
         self.outside = []  # pictures that a document links to outside itself, which are not read
         self.formulas = 0  # formulas with fractions, roots and the like, written in one line
-        self.lost_formulas = 0
         self.comments = 0  # comments in the margin, which are left out
         self.extras = Extras()  # comments, headers and footers that the result can hold
         self.css = ""  # the style sheets inside a web page
@@ -364,8 +363,6 @@ class Pictures:
         if self.other:
             out.append(f"{self.other} picture(s) are in a format that cannot be converted (such as SVG), "
                        f"so they were left out.")
-        if self.lost_formulas:
-            out.append(f"{self.lost_formulas} formula(s) could not be read and were left out.")
         return out + comments_note(self.comments) + fb2_math.formula_note(self.formulas)
 
 
@@ -1551,6 +1548,27 @@ def quick_link_text(processor):
     processor.getText = get_text
 
 
+# {#name}, also with classes and the like after it: {#name .class key=value}
+HEADING_NAME = re.compile(r"(?<!\\)\{#([^\s{}]+)(?:[ \t][^{}\n]*)?\}[ \t]*$")
+
+
+def join_places(body):
+    """Put the place of a link that stands in a paragraph of its own, <a id="name"></a>, at the start of the text that
+    follows, so that no empty line stands for it."""
+    for p in reversed(list(body.iter("p"))):
+        following = p.getnext()
+        if following is None or not len(p) or text_of(p) or "\xa0" in p.text_content() \
+                or any(tag(a) != "a" or a.get("href") or len(a) or not (a.get("id") or a.get("name")) for a in p):
+            continue
+        goal = next((el for el in following.iter() if tag(el) in ("p", *HEADINGS, "li", "td", "th")), None)
+        if goal is None:
+            continue
+        places = list(p)
+        places[-1].tail, goal.text = goal.text, None
+        goal[:0] = places
+        p.getparent().remove(p)
+
+
 def markdown_html(text):
     """The HTML of a Markdown text: CommonMark-style, with footnotes ([^1]), tables, fenced code and
     ~~struck-out~~ text."""
@@ -1561,6 +1579,16 @@ def markdown_html(text):
     from markdown.extensions.toc import TocExtension
     from markdown.extensions.smarty import SmartyExtension
     from markdown.inlinepatterns import LinkInlineProcessor, SimpleTagInlineProcessor
+    from markdown.treeprocessors import Treeprocessor
+
+    class HeadingNames(Treeprocessor):
+        """A name in braces after a heading, "## Second part {#part2}", is where links lead and no part of the text."""
+        def run(self, root):
+            for el in root.iter():
+                name = HEADING_NAME.search(el.text or "") if el.tag in HEADINGS else None
+                if name:
+                    el.text = el.text[:name.start()].rstrip()
+                    el.set("id", name.group(1))
 
     dashes = SmartyExtension(smart_dashes=True, smart_quotes=False, smart_angled_quotes=False,
                              smart_ellipses=False)  # --- and -- as dashes; quotes stay as written
@@ -1573,6 +1601,7 @@ def markdown_html(text):
     md = markdown.Markdown(extensions=[FootnoteExtension(BACKLINK_TEXT=""), TableExtension(), dashes,
                                        FencedCodeExtension(), TocExtension(slugify=heading_anchor, separator="-")],
                             output_format="html")
+    md.treeprocessors.register(HeadingNames(md), "heading_names", 30)  # before the text in the headings is read
     md.ESCAPED_CHARS.extend(c for c in "<>|~" if c not in md.ESCAPED_CHARS)
     for processor in md.inlinePatterns:
         if isinstance(processor, LinkInlineProcessor):
@@ -1592,6 +1621,7 @@ def markdown_book(src, version="", labels=None, data=None):
     check_markdown_size(text, src)
     root = parse_html(f"<html><body>{markdown_html(text)}</body></html>", notes, src)
     body = root.find("body")
+    join_places(body)
     pictures = Pictures(None if data is not None else Path(src).parent)
     found = {}
     tidy(body, found, pictures, Path(src).stem)

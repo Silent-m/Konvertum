@@ -108,7 +108,7 @@ def test_marked_paragraphs_and_headings(tmp_path):
     body, warnings, _ = read(path)
     assert texts(body, "h2") == [f"On the {n} tree" for n in ("alder", "birch", "cedar", "dogwood", "elm")]
     assert [t.split()[0] for t in texts(body)] == ["Alder", "Now", "Birch", "Now", "Cedar", "Now", "Dogwood", "Now", "Elm", "Now"]
-    assert any("these marks were used" in w for w in warnings) and not any("does not hold them" in w for w in warnings)
+    assert any("these marks were used" in w for w in warnings) and not any("does not mark them" in w for w in warnings)
 
 
 def test_a_paragraph_for_every_line_is_not_believed(tmp_path):
@@ -117,7 +117,7 @@ def test_a_paragraph_for_every_line_is_not_believed(tmp_path):
     plain = simple(tmp_path / "b.pdf", [block], ["P"])
     body, warnings, reader = read(whole)
     assert not reader.marked_breaks and texts(body) == texts(read(plain)[0])
-    assert any("does not hold them" in w for w in warnings)
+    assert any("does not mark them" in w for w in warnings)
 
 
 def test_text_marked_as_headings_stays_text(tmp_path):

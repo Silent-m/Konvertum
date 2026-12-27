@@ -33,6 +33,7 @@ W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 A = "http://schemas.openxmlformats.org/drawingml/2006/main"
 V = "urn:schemas-microsoft-com:vml"
+WPS = "http://schemas.microsoft.com/office/word/2010/wordprocessingShape"
 MC = "http://schemas.openxmlformats.org/markup-compatibility/2006"
 RT_FOOTNOTES = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes"
 RT_ENDNOTES = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/endnotes"
@@ -154,6 +155,12 @@ def put_first(p, content):
     p[start:start] = content
 
 
+def head_words(lines):
+    """What the lines of a header or footer say, without their look."""
+    return "\n".join("".join(piece if isinstance(piece, str) else f"<{piece[0]}>" for piece in pieces).strip()
+                     for _, pieces in lines).strip()
+
+
 class DocxError(Exception):
     """The file is not a Word document this converter can read."""
 
@@ -202,6 +209,29 @@ def drawing_parts(el):
             children = [next(c for c in children if c.tag == "{%s}Choice" % MC)]
         todo += reversed(children)
     return own, boxes
+
+
+SHAPES = {"wsp", "sp", "cxnSp", "pic", "graphicFrame", "rect", "line", "shape", "roundrect", "oval", "polyline", "arc", "curve"}
+
+
+def is_line(part):
+    """True if this part of a drawing is a line across the page: Word's own dividing line or a drawn one."""
+    if part.tag == "{%s}rect" % V:
+        return part.get("{urn:schemas-microsoft-com:office:office}hr") in ("t", "true", "1")
+    if part.tag == "{%s}line" % V:
+        ends = [re.fullmatch(r"\s*(-?\d{1,5}(?:\.\d*)?)(?:pt)?\s*,\s*(-?\d{1,5}(?:\.\d*)?)(?:pt)?\s*", part.get(name) or "")
+                for name in ("from", "to")]
+        if not all(ends):
+            return False
+        (x1, y1), (x2, y2) = [(float(end[1]), float(end[2])) for end in ends]
+        return extras.is_rule(abs(x2 - x1), abs(y2 - y1))
+    if part.tag == "{%s}spPr" % WPS:
+        kind, size = part.find("{%s}prstGeom" % A), part.find("{%s}xfrm/{%s}ext" % (A, A))
+        if kind is None or kind.get("prst") not in ("line", "straightConnector1") or size is None:
+            return False
+        sides = [size.get(side) or "" for side in ("cx", "cy")]
+        return all(map(is_number, sides)) and extras.is_rule(*(int(side) / 12700 for side in sides))
+    return False
 
 
 def leave_out_page_number(p, numbers):
@@ -530,6 +560,7 @@ class Book:
         self.word_notes = {"footnote": self.note_parts(RT_FOOTNOTES, "footnote"),
                            "endnote": self.note_parts(RT_ENDNOTES, "endnote")}
         self.pending = []  # paragraphs of text boxes, placed after the paragraph that holds them
+        self.lines = None  # the finder of lines across the page, while the text itself is read
         self.beside = []  # pictures beside the text, placed there, too
         self.built_formulas = 0  # formulas with fractions, roots and the like, written in one line
         self.extras = extras.Extras()  # comments, headers and footers
@@ -555,7 +586,10 @@ class Book:
             m = re.match(r'\s*HYPERLINK\s+\\l\s+"([^"]+)"', text)
             if m:
                 self.targets.add(m.group(1))
-        self.targets = {t for t in self.targets if not t.startswith("_Toc")} | figures
+        places = {mark.get(w("name")) for mark in body.iter(w("bookmarkStart"))}
+        self.references = places & set(map(extras.reference, instructions))  # those that cross-references lead to
+        self.targets = {t for t in self.targets if not t.startswith("_Toc")} | figures | self.references
+        self.counted = {}  # the name of a kind of figures or tables -> how many are numbered so far
         self.ids = {}  # bookmark name -> FB2 id
         self.same_place = {}  # FB2 id -> that of the first bookmark in the same paragraph, the only one in the book
 
@@ -563,7 +597,7 @@ class Book:
         """Make ordinary paragraphs of the lists of figures, tables and the like in the document; the names of the
         bookmarks that they lead to. Their lines become links without page numbers: the new book has pages of its own."""
         names, fields, lines = set(), [], {}  # lines: paragraph -> [the names that it leads to, its page numbers]
-        if not any("TOC" in text.upper() for text in instructions) and not any(
+        if not any("TOC" in text.upper() or extras.lists_figures(text) for text in instructions) and not any(
                 name.startswith("table of figures") for name in self.styles.values()):
             return names
         p = None
@@ -652,31 +686,47 @@ class Book:
                     note.get(w("author")) or "", note.get(w("date")) or "", lines)
 
     def read_heads(self):
-        """Take the headers and footers of the first part of the document that has any into the book."""
+        """Take the headers and footers of the first part of the document that has any into the book. A message says so
+        if later parts have others."""
         if not extras.holds("heads"):
             return
         settings = self.doc.settings.element
+        shown = set()  # what the headers and footers of that part say
         for section in self.doc.element.body.iter(w("sectPr")):
-            for ref in section:
-                kind = local(ref.tag).removesuffix("Reference")
-                page = ref.get(w("type")) or "default"
-                rel = self.part.rels.get(ref.get("{%s}id" % R))
-                if kind not in ("header", "footer") or rel is None or rel.is_external:
-                    continue
-                if page == "first" and not on(section.find(w("titlePg"))) or \
-                        page == "even" and not on(settings.find(w("evenAndOddHeaders"))):
-                    continue  # the document has it, but does not show it
-                root = etree.fromstring(rel.target_part.blob, safe_parser())
-                self.extras.head(kind, page, [self.head_line(p) for p in root.iter(w("p"))
-                                              if not any(local(a.tag) == "Fallback" for a in p.iterancestors())])
+            found = self.heads_of(section, settings)
+            fb2_cancel.check()
+            if shown:
+                if any((kind, words) not in shown for kind, _, lines in found if (words := head_words(lines)).strip()):
+                    self.warnings.append("Different parts of the document have different headers or footers. The result has "
+                                         "only the first ones, on all pages.")
+                    return
+                continue
+            for kind, page, lines in found:
+                self.extras.head(kind, page, lines)
             # Pages of their own kind that the document says nothing about have an empty header and footer.
             for page, own in (("first", on(section.find(w("titlePg")))),
                               ("even", on(settings.find(w("evenAndOddHeaders"))))):
                 for kind in ("header", "footer") if own else ():
                     if not any(entry[:2] == (kind, page) for entry in self.extras.heads):
                         self.extras.head(kind, page, [])
-            if any(lines for _, _, lines in self.extras.heads):
-                return
+            shown = {(kind, head_words(lines)) for kind, _, lines in self.extras.heads if lines}
+
+    def heads_of(self, section, settings):
+        """[("header" or "footer", page, lines)] that a part of the document has of its own and shows."""
+        found = []
+        for ref in section:
+            kind = local(ref.tag).removesuffix("Reference")
+            page = ref.get(w("type")) or "default"
+            rel = self.part.rels.get(ref.get("{%s}id" % R))
+            if kind not in ("header", "footer") or rel is None or rel.is_external:
+                continue
+            if page == "first" and not on(section.find(w("titlePg"))) or \
+                    page == "even" and not on(settings.find(w("evenAndOddHeaders"))):
+                continue  # the document has it, but does not show it
+            root = etree.fromstring(rel.target_part.blob, safe_parser())
+            found.append((kind, page, [self.head_line(p) for p in root.iter(w("p"))
+                                       if not any(local(a.tag) == "Fallback" for a in p.iterancestors())]))
+        return found
 
     def head_line(self, p):
         """(alignment, [pieces]) of a line of a header or footer, as Extras.head takes it."""
@@ -1040,6 +1090,9 @@ class Book:
                                             for side in ("cx", "cy")) if i < len(sizes) else ()))
         if boxes:
             self.pending += boxes
+        elif not blips and any(is_line(part) for part in own):
+            if self.lines and sum(local(part.tag) in SHAPES for part in own) == 1:
+                self.lines.drawn += 1
         elif not blips:
             self.warnings.append("A chart or shape drawn in Word cannot be converted, so it was left out.")
         return ids
@@ -1237,6 +1290,8 @@ class Book:
         items = []
         for el in container:
             fb2_cancel.check()
+            if self.lines and el.tag in (w("p"), w("tbl")) and self.line_before(el):
+                items.append(("empty", extras.wanted()))
             if el.tag == w("p"):
                 items += self.paragraph(el)
             elif el.tag == w("tbl"):
@@ -1258,6 +1313,21 @@ class Book:
             elif el.tag == "{%s}AlternateContent" % MC and len(el):  # the first way is the one wanted most
                 items += self.blocks(el[0])
         return items
+
+    def line_before(self, el):
+        """True if a line across the page stands between the paragraph or table el and the paragraph before it."""
+        if el.tag == w("tbl"):
+            return self.lines.paragraph()
+        sid, name = self.style_name(el)
+        own = el.find(f"{w('pPr')}/{w('pBdr')}")
+        shown = set()
+        for frame in (self.of_style(sid or self.normal, "pPr").get("pBdr"), own):
+            for side in frame if frame is not None else ():
+                name_of = {"start": "left", "end": "right"}.get(local(side.tag), local(side.tag))
+                (shown.discard if side.get(w("val")) in ("nil", "none") else shown.add)(name_of)
+        left = self.layout(el).get("left", 0) if shown else 0
+        return self.lines.paragraph(shown, left, name in ("title", "subtitle", "section subtitle") or
+                                    self.heading_level(el, sid, name) is not None)
 
     def after_contents(self, content):
         """The blocks that stand after the table of contents in its content control, where some documents hold
@@ -1292,7 +1362,9 @@ class Book:
         items = []
         while self.pending:
             box = self.pending.pop(0)
+            lines, self.lines = self.lines, None  # those in a text box do not divide the page
             items += self.blocks(box)
+            self.lines = lines
         return items
 
     def paragraph_items(self, p):
@@ -1492,7 +1564,11 @@ class Book:
         self.read_base()
         self.read_comments()
         self.read_heads()
+        self.lines = extras.LineFinder()
         items = self.blocks(self.doc.element.body)
+        if self.lines.paragraph():
+            items.append(("empty", extras.wanted()))
+        self.lines = None
         core = self.doc.core_properties
         author_text, comments = core_texts(core)
         title = (core.title or "").strip()
@@ -1517,9 +1593,10 @@ class Book:
             body_title = items.pop(0)[1]
             if not title:
                 title = body_title.plain()
-            if items and items[0][0] == "p" and authors and items[0][1].plain() in (
+            first = next((n for n, item in enumerate(items) if item[0] != "empty"), 0)
+            if items and items[first][0] == "p" and authors and items[first][1].plain() in (
                     ", ".join(authors), "; ".join(authors)):
-                items.pop(0)  # the authors line under the title, as fb2_to_docx writes it
+                items.pop(first)  # the authors line under the title, as fb2_to_docx writes it
         if not title:
             title = self.src.stem
         lang = self.language(items)
@@ -1698,7 +1775,7 @@ class Book:
             if kind != "cite":
                 cite = None
             if kind == "empty":
-                etree.SubElement(sec, fb("empty-line"))
+                etree.SubElement(sec, fb("empty-line"), {extras.RULE: "1"} if item[1:] == (True,) else {})
             elif kind == "image":
                 for n, bid in enumerate(item[1]):
                     put_picture(sec, bid)
@@ -1756,6 +1833,8 @@ def poems(items):
     out, i, n = [], 0, len(items)
 
     def kind(at):
+        if at < n and items[at] == ("empty", True):
+            return "line"
         return items[at][0] if at < n else None
 
     while i < n:
@@ -1842,15 +1921,17 @@ def fix_section(sec):
         return
     if subs:
         return
-    while content and local(content[-1].tag) == "empty-line":
+    while content and is_blank(content[-1]):
         sec.remove(content.pop())
-    found, content, previous = content, [], "empty-line"  # so those at the start go too
+    found, content, previous = content, [], True  # so those at the start go too
     for c in found:
-        if local(c.tag) == "empty-line" and previous == "empty-line":
+        if is_blank(c) and previous:
             sec.remove(c)
-        else:
-            content.append(c)
-        previous = local(c.tag)
+            continue
+        if local(c.tag) == "empty-line" and content and is_blank(content[-1]):
+            sec.remove(content.pop())  # a line across the page takes the place of the empty one before it
+        content.append(c)
+        previous = local(c.tag) == "empty-line"
     if content and local(content[0].tag) == "image":
         first = content.pop(0)  # one picture may stand at the top, after the title
         if content and local(content[0].tag) == "image":
@@ -1865,7 +1946,12 @@ def fix_section(sec):
 
 def last_block(sec):
     """The last child of sec that is not an empty line, or None."""
-    return next((c for c in reversed(sec) if local(c.tag) != "empty-line"), None)
+    return next((c for c in reversed(sec) if not is_blank(c)), None)
+
+
+def is_blank(el):
+    """True for an empty line of the book, unless a line across the page stands there."""
+    return local(el.tag) == "empty-line" and not el.get(extras.RULE)
 
 
 MAX_INSTRUCTION = 20_000  # characters of a field's instruction (a link's address, say) that are kept
@@ -2137,6 +2223,14 @@ class Inline:
             if m and self.link is None and not self.in_toc_field:
                 self.open_link(field_link(instr, m, book))
                 field[2] = True
+            elif self.link is None and not self.in_toc_field and extras.reference(instr) in book.references:
+                self.open_link("#" + book.fb2_id(extras.reference(instr)))
+                field[2] = self.link is not None
+            name = extras.numbered(instr)
+            if name:  # the number of a figure or table, which lists made by LibreOffice lead to
+                book.counted[name] = book.counted.get(name, -1) + 1
+                if f"{name}!{book.counted[name]}|sequence" in book.targets:
+                    self.anchors.append(book.fb2_id(f"{name}!{book.counted[name]}|sequence"))
         elif kind == "end":
             if self.field_stack:
                 field = self.field_stack.pop()
@@ -2267,7 +2361,7 @@ def docx_book(src, version="", labels=None):
             a.set(HREF, "#" + target)
     strip_unused_ids(root)
     if book.unknown_signs:
-        book.warnings.append(f"{book.unknown_signs} sign(s) from a font with signs of its own are not known, so they show as \ufffd.")
+        book.warnings.append(f"{book.unknown_signs} sign(s) from a special symbol font are unknown and are shown as \ufffd.")
     return root, book.warnings + comments_note(book.comments()) + fb2_math.formula_note(book.built_formulas)
 
 

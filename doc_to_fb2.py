@@ -10,6 +10,8 @@ because the converted book makes its own.
 
 The text of text boxes, and pictures that stand beside the text, come after the paragraph that they are fastened to.
 
+A line across the page between two paragraphs is kept in the formats that can show one; the others get an empty line.
+
 Not kept: formulas and drawings.
 Word 6 and Word 95 files and password-protected files cannot be read.
 
@@ -31,10 +33,10 @@ import fb2_cancel
 import fb2_changes
 import symbol_fonts
 from docx_to_fb2 import MACROS_MESSAGE
-from epub_to_fb2 import FIGURE
+from epub_to_fb2 import FIGURE, draw_lines
 
 from html_to_fb2 import EPUB_NS, DocumentError, Pictures, looks_like_names, page_book, split_names, tidy
-from rtf_to_fb2 import LANGUAGES, joined_text, paragraph_element, without_page_number
+from rtf_to_fb2 import LANGUAGES, Reference, joined_text, paragraph_element, without_page_number
 from zip_limits import MAX_ELEMENTS, ElementBudget, TooManyElements, too_many
 
 MAX_DOC_SIZE = 256 * 1024 * 1024
@@ -47,7 +49,7 @@ MAX_DIRECTORY = 100_000  # entries in the folder list of an OLE file; a Word doc
 OLE_SIGNATURE = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
 HEADING_STYLE = re.compile(r"^(?:heading|заголовок|überschrift|titre|título|titolo|nagłówek)\s*(\d)$", re.I)
 TITLE_STYLE = re.compile(r"^(?:title|название|заголовок|titel|titre|título|titolo|tytuł)$", re.I)
-SUBTITLE_STYLE = re.compile(r"^(?:subtitle|подзаголовок|untertitel|sous-titre)$", re.I)
+SUBTITLE_STYLE = re.compile(r"^(?:(?:section )?subtitle|подзаголовок|untertitel|sous-titre)$", re.I)
 QUOTE_STYLE = re.compile(r"quot|epigraph|цитата|эпиграф|zitat|citation", re.I)
 TOC_STYLE = re.compile(r"^(?:toc\s*\d*|toc heading|оглавление\s*\d*|заголовок оглавления|contents\s*\d*)$", re.I)
 
@@ -203,6 +205,10 @@ def color_of(raw):
     return "#%02x%02x%02x" % tuple(raw[:3]) if len(raw) >= 4 and raw[3] != 0xFF else ""
 
 
+# Borders of a paragraph, as Word 97 and as later versions write them.
+BORDERS = {0x6424: "top", 0x6425: "left", 0x6426: "bottom", 0x6427: "right", 0x6428: "between",
+           0xC64E: "top", 0xC64F: "left", 0xC650: "bottom", 0xC651: "right", 0xC652: "between"}
+
 CHAR_SPRMS = {0x083A: "small", 0x0800: "deleted", 0x0835: "b", 0x0836: "i", 0x0837: "s", 0x083C: "hidden", 0x0855: "spec"}
 
 
@@ -260,6 +266,10 @@ def para_props(grpprl, base=None):
             props["align"] = {1: "center", 2: "right", 3: "justify"}.get(op[0])
         elif sprm in (0x840F, 0x845E, 0x8411, 0x8460) and len(op) == 2:  # how far the text and its first line are set in
             props["left" if sprm in (0x840F, 0x845E) else "first"] = struct.unpack("<h", op)[0]
+        elif sprm in BORDERS and len(op) in (4, 8):
+            shown = op[1 if len(op) == 4 else 5] not in (0, 0xFF)
+            others = (props.get("borders") or frozenset()) - {BORDERS[sprm]}
+            props["borders"] = others | {BORDERS[sprm]} if shown else others
         elif sprm == 0xD612:  # the backgrounds of the first 22 cells of a row, ten bytes each
             props["fills"] = [color_of(op[at + 4:at + 8]) for at in range(0, len(op) - 9, 10)]
         elif sprm == 0x2416 and op:
@@ -676,6 +686,7 @@ class Document:
         if len(names) < 6 or names[:2] != b"\xff\xff" or count > MAX_NOTES:
             return {}
         wanted = set(re.findall(r'(?i)\\l\s+"([^"]+)"', self.text))
+        wanted.update(filter(None, map(extras.reference, re.findall("(?i)\x13(\\s*REF\\s[^\x13-\x15]*)", self.text))))
         found, at = {}, 6
         for place in struct.unpack_from(f"<{count}I", places):
             if at + 2 > len(names):
@@ -730,13 +741,19 @@ class Builder:
         self.doc = doc
         self.pictures = pictures
         self.budget = budget  # an ElementBudget, charged for each paragraph as it is made
-        self.blocks = []  # ("p" | "h" | "title" | "quote" | "table" | "subtitle", element)
+        self.blocks = []  # ("p" | "h" | "title" | "quote" | "table" | "subtitle" | "rule", element)
+        self.lines = extras.LineFinder()
+        self.rules = []  # the elements of the page after which a line across it stands
         self.notes = []  # (number, [elements])
         self.note_at = {}  # reference cp -> (start, end)
         # [kind, instruction characters, link, in a table of contents, in a list of figures], all but the first two with
         # those around it
         self.fields = []
         self.bookmarks = {}  # place in the text -> names of the places that links lead to
+        self.places = set()  # all these names
+        self.numbered = set()  # names of numbers of figures or tables that links lead to, such as "Table!0|sequence"
+        self.counted = {}  # the name of a kind of figures or tables -> how many are numbered so far
+        self.style_names = ()  # the names of the style of the paragraph being read
         self.figure_line = False  # True once the paragraph being read is a line of a list of figures
         self.other_pictures = 0
         self.floating = 0
@@ -819,6 +836,8 @@ class Builder:
         self.drawings = drawings(self.doc)
         self.boxes, last_boxes = text_boxes(self.doc, self.drawings)
         self.bookmarks = self.doc.bookmarks()
+        self.places = {name for names in self.bookmarks.values() for name in names}
+        self.numbered = set(re.findall(r'"([^"]+!\d+\|sequence)"', self.doc.text))
         self.has_contents = any(not extras.lists_figures(m[1]) for m in re.finditer(
             "\x13(\\s*TOC\\b[^\x13-\x15]*)", self.doc.text))
         doc = self.doc
@@ -860,9 +879,16 @@ class Builder:
             mark = stop if stop < end else end - 1
             pp, istd = doc.paragraph_at(mark)
             _, style_chars, names = doc.style_props(istd)
+            self.style_names = names
             in_table = main and pp.get("table") and stop < end and (text[stop] == "\x07" or pp.get("itap", 1) >= 1)
             if main and not in_table:
                 self.end_table()  # before this paragraph is read, so that its text boxes stay with it
+            if main:
+                outline = pp.get("outline")
+                if self.lines.paragraph() if in_table else self.lines.paragraph(
+                        pp.get("borders") or (), pp.get("left") or 0, outline is not None and outline < 9 or any(
+                            style.match(name) for name in names for style in (TITLE_STYLE, SUBTITLE_STYLE, HEADING_STYLE))):
+                    self.blocks.append(("rule", None))
             segments = waiting + self.segments(cp, stop, style_chars)
             if self.figure_line:
                 self.figure_line, segments, pp = False, without_page_number(segments), dict(pp, figures=True)
@@ -900,6 +926,8 @@ class Builder:
             if main and self.waiting_boxes and not in_table:
                 self.read_boxes()
             cp = stop + 1
+        if main and self.lines.paragraph():
+            self.blocks.append(("rule", None))
 
     def paragraph_end(self, cp, end):
         while cp < end - 1 and self.doc.text[cp] not in "\r\x07\x0c":
@@ -941,7 +969,7 @@ class Builder:
                     continue
                 instr = "".join(field[1]).strip()
                 field[0] = "result"
-                if extras.lists_figures(instr):
+                if extras.lists_figures(instr) or any(extras.lists_style(instr, name) for name in self.style_names):
                     field[4] = True
                 else:
                     field[3] = field[3] or re.match(r"(?i)toc\b", instr) is not None
@@ -950,6 +978,13 @@ class Builder:
                     field[2] = "#" + found.group(2)
                 elif found and not found.group(2).startswith("#"):
                     field[2] = found.group(2)
+                elif field[2] is None and extras.reference(instr) in self.places:
+                    field[2] = Reference("#" + extras.reference(instr))
+                name = extras.numbered(instr) if self.numbered else None
+                if name:  # the number of a figure or table, which lists made by LibreOffice lead to
+                    self.counted[name] = self.counted.get(name, -1) + 1
+                    if f"{name}!{self.counted[name]}|sequence" in self.numbered:
+                        out.append(("anchor", f"{name}!{self.counted[name]}|sequence"))
                 continue
             if ch == "\x15" and self.fields:
                 self.fields.pop()
@@ -991,8 +1026,10 @@ class Builder:
                 if cp in self.boxes:
                     self.waiting_boxes += self.boxes.pop(cp)
                     self.floating_pictures(cp, out)
-                elif not self.floating_pictures(cp, out) and says_something(self.drawings.get(cp, ())):
-                    self.floating += 1
+                elif not self.floating_pictures(cp, out):
+                    group = self.drawings.get(cp, ())
+                    self.floating += says_something(group)
+                    self.lines.drawn += len(group) == 1 and is_rule(group[0])
                 continue
             if ch == "(" and props.get("spec") and props.get("sign"):
                 font, code = props["sign"]
@@ -1088,8 +1125,11 @@ class Builder:
         found = find_blip(data, offset + cb_header, offset + lcb)
         if found is None:
             for shape in shapes(data, offset + cb_header, offset + lcb):
-                if shape.get(PSEUDO_INLINE, 0) & 0x10001 == 0x10001 or shape.get(GROUP_FLAGS, 0) & 0x8000800 == 0x8000800:
-                    return None  # it stands for a drawing in the text, counted there, or it is a dividing line
+                if shape.get(GROUP_FLAGS, 0) & 0x8000800 == 0x8000800:
+                    self.lines.drawn += 1  # a dividing line put in with Word's button for it
+                    return None
+                if shape.get(PSEUDO_INLINE, 0) & 0x10001 == 0x10001:
+                    return None  # it stands for a drawing in the text, counted there
             self.other_pictures += 1
             return None
         return self.pictures.add(found, "picture")  # None for a format it cannot take, which it counts
@@ -1260,6 +1300,10 @@ class Builder:
                 quote.append(el)
                 continue
             quote = None
+            if kind == "rule":
+                if len(body):
+                    self.rules.append(body[-1])
+                continue
             body.append(el)
         for number, paragraphs in self.notes:
             aside = lxml_html.Element("aside", id=f"docnote{number}")
@@ -1443,6 +1487,11 @@ def is_line(shape):
     return thin and not shape.get(SHAPE_TEXT) and not shape.get(SHAPE_PICTURE)
 
 
+def is_rule(shape):
+    """True for a line across the page, not down it or a short one."""
+    return is_line(shape) and extras.is_rule(*shape["size"]) and shape.get(GROUP_FLAGS, 0) & HIDDEN != HIDDEN
+
+
 def says_something(group):
     """True if something is missing without this drawing: it is not only lines and empty text boxes."""
     return not all("room" in shape or shape.get("kind") == TEXT_BOX or shape.get(GROUP_FLAGS, 0) & HIDDEN == HIDDEN
@@ -1530,6 +1579,7 @@ def doc_book(src, version="", labels=None, data=None):
     tidy(body, info, pictures, Path(src).stem)
     at = 1 if leading and len(body) and body[0] is leading[0] else 0
     body[at:at] = more
+    draw_lines(builder.rules)
     for el in body.iter("h1"):
         el.attrib.pop("class", None)
     if not body.text_content().strip() and not pictures.files:

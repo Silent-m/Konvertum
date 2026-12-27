@@ -25,7 +25,7 @@ BOOK = ('<?xml version="1.0" encoding="utf-8"?><FictionBook xmlns="http://www.gr
 @pytest.fixture(autouse=True)
 def quick(monkeypatch):
     monkeypatch.setattr(fb2_watch, "GRACE", 0.4)
-    monkeypatch.setattr(fb2_watch, "patience", lambda src: 0.5)
+    monkeypatch.setattr(fb2_watch, "patience", lambda src, pictures=False: 0.5)
     fb2_cancel.REQUEST.clear()
     yield
     fb2_cancel.REQUEST.clear()
@@ -233,7 +233,7 @@ def test_many_files_with_a_slow_one_in_the_window(app, tmp_path, monkeypatch):
     assert len(list((tmp_path / "out").glob("*.txt"))) == 4
     press(app.slow_window, "Stop this file")
     turn(app, lambda: app.said)
-    assert app.status.get() == "4 converted, 0 kept, 0 failed, 1 stopped."
+    assert app.status.get() == "4 converted, 0 skipped, 0 failed, 1 stopped."
     assert "You stopped 1 file that took too long:\n• 1.fb2" in app.said[0]
     assert not [p for p in (tmp_path / "out").iterdir() if p.suffix != ".txt"]
 
@@ -246,8 +246,8 @@ def test_cancel_with_a_slow_file_beside_the_others(app, tmp_path, monkeypatch):
     window = app.slow_window
     app.cancel()
     turn(app, lambda: app.said)
-    assert re.match(r"Cancelled: 4 converted, 0 kept, 0 failed, 1 left", app.status.get())
-    assert "could not be ended" in app.said[0] and "You stopped" not in app.said[0] and not window.winfo_exists()
+    assert re.match(r"Cancelled: 4 converted, 0 skipped, 0 failed, 1 left", app.status.get())
+    assert "could not be stopped completely" in app.said[0] and "You stopped" not in app.said[0] and not window.winfo_exists()
     app.single = True  # the next conversion is not disturbed by what was left
     app.said.clear()
     app.busy(app.run, str(tmp_path / "0.fb2"), str(tmp_path / "next.txt"), m.Options())
@@ -271,7 +271,7 @@ def test_cancel_also_ends_a_slow_file_while_others_are_converted(app, tmp_path, 
     slow = app.watch.running[0]
     app.cancel()
     turn(app, lambda: app.said)
-    assert re.match(r"Cancelled: 0 converted, 0 kept, 0 failed, 5 left", app.status.get())
+    assert re.match(r"Cancelled: 0 converted, 0 skipped, 0 failed, 5 left", app.status.get())
     assert not slow.thread.is_alive() and not app.slow_window.winfo_exists()
     assert not (tmp_path / "out").exists() or not list((tmp_path / "out").iterdir())
 

@@ -86,8 +86,7 @@ def test_running_text_in_links_comments_and_side_columns():
     "2 part(s) of the book's text are damaged, so some text is missing.",
     "2 page(s) are not stored in the book, so their text is missing: a.xhtml, b.xhtml.",
     "The PDF file is damaged: some of its text or pictures may be missing.",
-    "Damaged page(s) could not be read: 3, 4.", "12 letter(s) of text written sideways were left out.",
-    "3 formula(s) could not be read and were left out."])
+    "Damaged page(s) could not be read: 3, 4.", "12 letter(s) of text written sideways were left out."])
 def test_notes_about_lost_text_are_known_and_translated(note, monkeypatch):
     assert m.lost_and_other([PICTURE, note]) == ([note], [PICTURE])
     import fb2_i18n
@@ -109,7 +108,7 @@ def test_command_line_tells_lost_text_first_and_again_at_the_end(tmp_path, monke
     lines = capsys.readouterr().err.splitlines()
     at = lines.index("Some text is missing:")
     assert lines[at + 1:at + 3] == [f"Warning: {UNREAD}", f"Warning: {PICTURE}"]
-    assert lines[-3:] == ["Some text is missing in:", f"{tmp_path / 'a.fb2'}: {UNREAD}", "2 converted, 0 kept, 0 failed."]
+    assert lines[-3:] == ["Some text is missing in:", f"{tmp_path / 'a.fb2'}: {UNREAD}", "2 converted, 0 skipped, 0 failed."]
 
 
 def test_one_file_on_the_command_line_prints_its_notes_once(tmp_path, capsys):

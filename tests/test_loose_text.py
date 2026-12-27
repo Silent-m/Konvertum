@@ -13,7 +13,7 @@ import fb2_to_docx as m  # noqa: E402
 from test_kept_parts import fb2_of, lines, odt  # noqa: E402
 
 W = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
-MESSAGE = "Text outside the paragraphs of the book was put into paragraphs of its own."
+MESSAGE = "Text that was outside the paragraphs was put into separate paragraphs."
 
 
 @pytest.mark.parametrize("before, after", [

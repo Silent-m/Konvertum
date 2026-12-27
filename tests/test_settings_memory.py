@@ -160,6 +160,49 @@ def test_largest_number_of_files(start, tmp_path):
     assert start().limit() == 5000
 
 
+@pytest.mark.parametrize("language", ["en", "ru"])
+def test_size_of_very_large_pictures(start, language):
+    """The box has suggestions, and a number can be typed. What is no usable number does not count, and a note says so."""
+    app = start()
+    fb2_i18n.language = language
+    app.show_settings()
+    win = app.settings_window
+    box, hint = win.picture_box, win.picture_note.text
+    assert box.get() == fb2_i18n.tr("No") and app.options().picture_limit == 0
+    e_readers = fb2_i18n.tr("To 1700 pixels (e-readers)")
+    for typed, pixels, shown in (
+            ("2000", 2000, "2000"), (" 3 200 px", 3200, "3200"), ("300", 300, "300"), ("10,000", 10000, "10000"),
+            (e_readers.replace("1700", "1500"), 1500, "1500"), ("1700", 1700, e_readers), (fb2_i18n.tr("No"), 0, fb2_i18n.tr("No"))):
+        box.set(typed)
+        assert app.take_picture_size() and app.options().picture_limit == pixels, typed
+        assert box.get() == shown and win.picture_note.text == hint
+    box.set("1800")  # counts also when Convert is pressed at once
+    assert app.options().picture_limit == 1800 and box.get() == "1800"
+    for typed in ("", "299", "10001", "-500", "abc", "99999999999999999999", "2,5000", "To 1700 pix2000els"):
+        box.set(typed)
+        assert not app.take_picture_size(), typed
+        assert box.get() == "1800" and app.options().picture_limit == 1800 and win.picture_note.text != hint
+    box.current(0)
+    box.event_generate("<<ComboboxSelected>>")
+    assert app.options().picture_limit == 0 and win.picture_note.text == hint
+    box.set("1900")
+    app.take_picture_size()
+    win.destroy()
+    assert start().options().picture_limit == 1900
+
+
+def test_settings_stay_open_after_an_unusable_size(start):
+    app = start()
+    app.show_settings()
+    win = app.settings_window
+    close = app.root.tk.call("wm", "protocol", win, "WM_DELETE_WINDOW")
+    win.picture_box.set("20")
+    app.root.tk.eval(close)
+    assert win.winfo_exists() and win.picture_box.get() == "No"
+    app.root.tk.eval(close)
+    assert not win.winfo_exists()
+
+
 @pytest.fixture
 def convert(start, monkeypatch):
     """A function that converts a folder in the window: (results, every message shown)."""
@@ -217,7 +260,7 @@ def test_converting_a_folder(convert, tmp_path, monkeypatch):
     convert.answer = False
     results, shown = convert(folder, tmp_path / "no")
     assert results == [] and len(shown) == 1 and "without its subfolders: 2\n" in shown[0]  # c.txt is TXT already
-    assert "Web pages: 1" in shown[0] and "stay as they are: 1" in shown[0] and "Convert them to TXT?" in shown[0]
+    assert "Web pages: 1" in shown[0] and "left unchanged: 1" in shown[0] and "Convert them to TXT?" in shown[0]
     convert.answer = True
     assert convert(folder, tmp_path / "flat")[0] == ["a.txt", "b.txt"]
     app.keep_structure.set(True)  # has no meaning without subfolders
@@ -251,7 +294,7 @@ def test_unusable_saved_choices_fall_back_to_defaults(start, tmp_path):
     folder.mkdir()
     (folder / "settings.json").write_text(json.dumps({"language": "en", "settings": {
         "toc_levels": 7, "margins": "wide", "no_pictures": "yes", "font": "<b>", "file_kinds": ["x", 1], "file_limit": 5001,
-        "font_size": 14}}), encoding="utf-8")
+        "picture_limit": 50, "font_size": 14}}), encoding="utf-8")
     app = start()
     assert app.options() == Options(font_size=14)
     assert (app.folder_kinds(), app.limit()) == (USUAL_KINDS, 1000)

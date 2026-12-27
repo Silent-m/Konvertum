@@ -4,6 +4,25 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses [Semantic Versioning](https://semver.org/).
 
+## [0.35.0] - 2026-12-27
+
+### New
+- Settings, **Advanced** tab: very large pictures can be reduced, which makes files with large photos much smaller. Choose one of three sizes or type your own. It is off by default.
+- Settings, **Advanced** tab: comics (CBZ) can become PDF files whose pages have the size of the pictures, without margins. It is off by default.
+- Word, old Word, RTF and ODT files: horizontal lines between paragraphs are kept in DOCX, ODT, RTF, PDF, EPUB, Kobo and HTML files. The other formats get an empty line instead.
+- RTF files: formulas made in Word are read, as in Word files.
+- RTF files: poems and subtitles written by Konvertum come back as poems and subtitles.
+
+### Fixed
+- Cancel, "Stop this file" and closing Konvertum no longer damage an earlier result that is being replaced.
+- If an earlier result cannot be put back, for example because the disk is full, its copy is kept in the folder that the message names.
+- PDF files: photos that some cameras and photo programs save in an unusual way are no longer missing.
+- Word, old Word, RTF and ODT files: cross-references, such as "see Figure 1", stay links.
+- Lists of figures and tables made in LibreOffice and saved as DOCX, DOC or RTF keep their links and no longer show old page numbers.
+- RTF files: text marked as hidden is left out, as in Word files.
+- Word files (.docx): a message says when parts of the document have different headers or footers, because the result has only the first ones.
+- Markdown files: links to a line of a poem, a table cell or a line of a title also work, and a heading may have a name of its own for links, as in `## Second part {#part2}`.
+
 ## [0.34.0] - 2026-12-27
 
 ### New

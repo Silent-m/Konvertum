@@ -161,7 +161,7 @@ def work(folder):
         known = isinstance(exc, (DocumentError, TooManyElements))
         result = {"error": str(exc) if known else f"{job['name']} is not a valid PDF file: {type(exc).__name__}: {exc}"}
     if not limited and (blind.is_set() or used_memory() is None) and "warnings" in result:
-        result["warnings"].append("The memory that reading this PDF file may use could not be limited on this computer.")
+        result["warnings"].append("On this computer, the memory used for reading this PDF file could not be limited.")
     unfinished = folder / "result.part"
     unfinished.write_text(json.dumps(result), encoding="utf-8")
     unfinished.replace(folder / "result.json")

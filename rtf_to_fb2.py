@@ -3,9 +3,10 @@
 Reads Rich Text Format as Word, LibreOffice, WordPad and this program write it: headings (by their
 outline level or their style, such as "Heading 1" or "Заголовок 1") become chapters, footnotes and
 endnotes become FB2 notes, and bold, italic, underlined, struck-out, raised and lowered text,
-links, tables and PNG and JPEG pictures are kept. The title and authors come from the document's
-properties. A table of contents made by the word processor is left out, because the converted
-book makes its own. Text in any of the usual code pages (Russian, Western, Greek and others) and in
+links, tables and PNG and JPEG pictures are kept. Formulas made in Word are read like those of .docx
+files, and poems that this program wrote come back as poems. The title and authors come from the
+document's properties. A table of contents made by the word processor is left out, because the converted
+book makes its own, and so is text marked as hidden. Text in any of the usual code pages (Russian, Western, Greek and others) and in
 Unicode is read.
 """
 import binascii
@@ -21,11 +22,15 @@ import book_extras as extras
 import fb2_cancel
 import fb2_changes
 import fb2_encoding
+import fb2_math
+import office_math
 import symbol_fonts
-from epub_to_fb2 import FIGURE, ITEM, MARK
+from epub_to_fb2 import FIGURE, ITEM, MARK, draw_lines
 from zip_limits import MAX_ELEMENTS, ElementBudget, TooManyElements, too_many
 from html_to_fb2 import (
     EPUB_NS, DocumentError, Pictures, looks_like_names, page_book, read_document, split_names, tidy)
+from odt_to_fb2 import POEM_STYLES
+from odt_to_fb2 import Reader as OdtReader
 
 CONTROL = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]")
 # Old programs name a font with the letters it has at the end, such as "Arial Cyr", and give no number for them.
@@ -61,7 +66,7 @@ TITLE_STYLE = re.compile(r"^(?:title|название|заголовок|titel|t
 TOC_STYLE = re.compile(r"^(?:toc\s*\d*|toc heading|оглавление\s*\d*|заголовок оглавления|"
                        r"inhaltsverzeichnis\s*\d*|table des matières\s*\d*|contents\s*\d*)$", re.I)
 QUOTE_STYLE = re.compile(r"quote|epigraph|цитата|эпиграф|zitat|citation", re.I)
-SUBTITLE_STYLE = re.compile(r"^(?:subtitle|подзаголовок|untertitel|sous-titre)$", re.I)
+SUBTITLE_STYLE = re.compile(r"^(?:(?:section )?subtitle|подзаголовок|untertitel|sous-titre)$", re.I)
 MAX_CELLS = 1000  # cells of a table row that are described; Word allows 63
 MAX_DESCRIBED = 10 * MAX_ELEMENTS  # cells described in the whole file
 MAX_ENTRIES = 100_000  # fonts, colours or styles in one file
@@ -71,6 +76,21 @@ MAX_INSTRUCTION = 20_000  # letters in the instruction of a field, such as the a
 MAX_HEAD = 100_000  # letters in a line of a header or footer
 MAX_INFO = 1_000_000  # letters in one of the document's properties
 MAX_GROUP_DEPTH = 300
+MAX_FORMULA_DEPTH = 100  # parts of a formula inside each other
+# The control words of formulas are the names of Word's formula elements with an "m" before them. Parts hold other parts
+# or text; settings, inside a part whose name ends with "Pr", have a value.
+# The borders of a paragraph, and the beginnings of the words for those of cells, rows, pages and letters.
+BORDERS = {"brdrt": ("top",), "brdrb": ("bottom",), "brdrl": ("left",), "brdrr": ("right",), "brdrbtw": ("between",),
+           "box": ("top", "bottom", "left", "right")}
+EDGES = "shpleft", "shpright", "shptop", "shpbottom"
+OTHER_BORDERS = "clbrdr", "trbrdr", "pgbrdr", "chbrdr", "brdrbar"
+FORMULA_PARTS = {"acc", "bar", "borderBox", "box", "d", "deg", "den", "e", "eqArr", "f", "fName", "func", "groupChr", "lim",
+                 "limLow", "limUpp", "m", "mr", "nary", "num", "oMath", "oMathPara", "phant", "r", "rad", "sPre", "sSub",
+                 "sSubSup", "sSup", "sub", "sup"}
+FORMULA_PROPERTIES = {part + "Pr" for part in FORMULA_PARTS}
+FORMULA_SETTINGS = {"begChr", "chr", "degHide", "endChr", "limLoc", "pos", "sepChr", "subHide", "supHide", "type"}
+FORMULA_STYLES = ("p", "b", "i", "bi")  # \msty0 to \msty3
+FORMULA_LETTERS = ("roman", "script", "fraktur", "double-struck", "sans-serif", "monospace")  # \mscr0 to \mscr5
 HEADS = {"header": ("header", "default"), "headerr": ("header", "default"), "headerl": ("header", "even"),
          "headerf": ("header", "first"), "footer": ("footer", "default"), "footerr": ("footer", "default"),
          "footerl": ("footer", "even"), "footerf": ("footer", "first")}
@@ -85,6 +105,11 @@ class Field:
         self.toc = self.figures = False  # a table of contents, or a list of figures or tables
         self.word = False  # it shows a word with a reading mark
         self.page = None  # "page" or "pages": a field that shows the number of the page, or of all pages
+
+
+class Reference(str):
+    """The address of a link made from a cross-reference: a place in the document, which may be missing. Such a link,
+    often only a number, is no mark of a note."""
 
 
 class Text:
@@ -220,6 +245,8 @@ def paragraph_element(segments, label="", item=None, budget=None):
         el, have, have_link = node_stack[-1]
         if link and have_link != link:
             a = element("a", href=link)
+            if isinstance(link, Reference):
+                a.set(FIGURE, "1")
             el.append(a)
             node_stack.append((a, have, link))
             el, have_link = a, link
@@ -269,6 +296,17 @@ def paragraph_element(segments, label="", item=None, budget=None):
             word[0].text = seg[2]
             node_stack[-1][0].append(word)
             has = True
+        elif kind == "math":
+            open_for(frozenset(), seg[3])
+            formula = element("span")
+            if seg[2]:
+                formula.set(fb2_math.FORMULA, seg[2])
+            for text, level in seg[1]:
+                part = element(level or "span")
+                part.text = text
+                formula.append(part)
+            node_stack[-1][0].append(formula)
+            has = True
         elif kind == "note":
             open_for(frozenset(), None)
             a = element("a", href=f"#rtfnote{seg[1]}")
@@ -310,6 +348,16 @@ class RowCells:
             self.reader.described += len(self.cells)
             self.shared = tuple(self.cells) if self.reader.described <= MAX_DESCRIBED else ()
         return self.shared
+
+
+def leave_dead_references(body):
+    """Make plain text of the cross-references that lead to no place in the document."""
+    places = {el.get("id") for el in body.iter() if el.get("id")}
+    for a in body.iter("a"):
+        href = a.get("href") or ""
+        if a.get(FIGURE) and href.startswith("#") and href[1:] not in places:
+            a.tag = "span"
+            a.attrib.clear()
 
 
 def codepage(number):
@@ -367,20 +415,27 @@ class Reader:
         self.comment_author = Text(most=MAX_NAME)
         self.filled = set()  # the comments whose text was found
         self.heads = {}  # (kind, page) -> [[alignment, pieces]]
+        self.formula_texts = {}  # <m:t> elements of the formula being read -> their Text
+        self.counted = {}  # the name of a kind of figures or tables -> how many are numbered so far
         self.first_page, self.even_pages = False, False
+        self.lines = extras.LineFinder()
+        self.edges = {}  # where the edges of the shape being read are
+        self.drawn = 0  # lines drawn in the paragraph being read
+        self.side_now = ()  # the sides whose border is being described
+        self.rules = []  # the elements of the page after which a line across it stands
 
     @staticmethod
     def new_state():
         return {"dest": "text", "skip": False, "b": False, "i": False, "u": False, "s": False, "sup": False,
                 "sub": False, "font": None, "uc": 1, "field": None, "discard": False, "link": None,
-                "star": False, "pict": None,
+                "star": False, "pict": None, "hidden": False, "math": None,
                 "deleted": False, "moved": False, "label": False, "list": False, "shape": None, "box": False, "figures": False,
                 **NO_LOOK}
 
     @staticmethod
     def new_para():
         return {"style": 0, "align": "", "left": False, "rtl": False, "intbl": False, "outline": None,
-                "li": 0, "fi": 0, "itap": 1, "ls": 0, "ilvl": 0}
+                "li": 0, "fi": 0, "itap": 1, "ls": 0, "ilvl": 0, "borders": frozenset()}
 
     # ---------- reading ----------
     def run(self):
@@ -501,6 +556,8 @@ class Reader:
             self.cells_def, self.pending_flags = closing["outer_cells"], None
         elif dest == "pict" and self.state["dest"] != "pict":
             self.picture(closing["pict"])
+        elif dest == "math" and self.state["dest"] != "math":
+            self.end_formula(closing["math"])
         elif dest == "fldinst" and self.state["dest"] != "fldinst":
             self.field_instruction(closing["field"])
         elif dest == "stylesheet-entry" and self.state["dest"] == "stylesheet":
@@ -525,7 +582,7 @@ class Reader:
                 if 0xD800 <= code < 0xDC00:  # the first half of a character outside the basic range, such as 😀
                     self.high = code
                 elif state["dest"] in ("text", "footnote", "info", "stylesheet-entry", "fldinst", "head", "annotation",
-                                       "atnauthor", "picprop", "fonttbl-entry"):
+                                       "atnauthor", "picprop", "fonttbl-entry", "math"):
                     if 0xDC00 <= code < 0xE000 and high is not None:  # its second half
                         code = 0x10000 + ((high - 0xD800) << 10) + (code - 0xDC00)
                     elif high is not None:
@@ -542,7 +599,7 @@ class Reader:
         dest = state["dest"]
         star = state["star"]
         state["star"] = False
-        if self.wanted and self.beyond(word, arg, dest):
+        if self.formula_word(word, arg, dest) or self.picture_word(word, dest) or self.wanted and self.beyond(word, arg, dest):
             return
         if word in ("shp", "do", "shpinst") or dest == "shape":
             self.shape(word, arg)
@@ -551,8 +608,6 @@ class Reader:
             state["list"] = True
         if word == "annotation":
             self.pictures.comments += 1
-        elif word.lower() == "momath":  # a formula made in Word
-            self.pictures.lost_formulas += 1
         if word in SKIPPED or star and word not in ("shppict", "bkmkstart", "fldinst", "footnote", "cs", "ds"):
             state["skip"] = True
             return
@@ -599,14 +654,15 @@ class Reader:
     def format(self, word, arg):
         state, para = self.state, self.para
         on = arg is None or arg != 0
-        if self.left_out() and word in ("par", "line") or self.left_out() and word in SYMBOLS:
+        if self.left_out() and (word == "line" or word in SYMBOLS or word == "par" and not state["hidden"]):
             return  # a deleted end of a paragraph joins it with the next one
         if word == "par":
             self.end_paragraph()
         elif word == "pard":
             self.para = self.new_para()
         elif word == "plain":
-            state.update(b=False, i=False, u=False, s=False, sup=False, sub=False, deleted=False, moved=False, **NO_LOOK)
+            state.update(b=False, i=False, u=False, s=False, sup=False, sub=False, deleted=False, moved=False, hidden=False,
+                         **NO_LOOK)
         elif word == "b":
             state["b"] = on
         elif word == "i":
@@ -621,6 +677,8 @@ class Reader:
             state["deleted"] = on
         elif word == "mvf":  # moved away from here
             state["moved"] = on
+        elif word == "v":
+            state["hidden"] = on
         elif word == "super":
             state.update(sup=on, sub=False)
         elif word == "sub":
@@ -693,6 +751,11 @@ class Reader:
                 self.add_text(SYMBOLS[word])
         elif word in ("ls", "ilvl") and arg is not None:
             para[word] = arg
+        elif word in BORDERS or word.startswith(OTHER_BORDERS):
+            self.side_now = BORDERS.get(word, ())
+            para["borders"] = para["borders"].union(self.side_now)
+        elif word in ("brdrnone", "brdrnil"):
+            para["borders"] = para["borders"].difference(self.side_now)
         elif word == "titlepg":
             self.first_page = True
         elif word == "facingp":
@@ -724,6 +787,19 @@ class Reader:
         return self.pending_flags
 
     # ---------- what goes beyond FB2 (see book_extras) ----------
+    def picture_word(self, word, dest):
+        """Read the control word if it belongs to the properties of a picture, each a name and a value."""
+        state = self.state
+        if dest == "pict" and word == "picprop":
+            state.update(dest="picprop", part=None)
+        elif dest != "picprop":
+            return False
+        elif word in ("sn", "sv"):
+            state["part"] = word
+            if word == "sn":
+                state["pict"]["name"] = ""
+        return True
+
     def beyond(self, word, arg, dest):
         """Read the control word if it belongs to what only some results can hold; False if it is an ordinary one."""
         state = self.state
@@ -764,17 +840,8 @@ class Reader:
                 color[("red", "green", "blue").index(word)] = max(0, min(arg, 255))
                 self.color_now = color
             return True
-        if dest == "picprop":
-            if word in ("sn", "sv"):
-                state["part"] = word
-                if word == "sn":
-                    state["pict"]["name"] = ""
-            return True
         if dest == "pict":
-            if word == "picprop":
-                state["dest"] = "picprop"
-                state["part"] = None
-            elif word in ("picwgoal", "pichgoal", "picscalex", "picscaley") and arg is not None:
+            if word in ("picwgoal", "pichgoal", "picscalex", "picscaley") and arg is not None:
                 state["pict"][word] = arg
             else:
                 return False
@@ -843,12 +910,6 @@ class Reader:
             for _ in range(min(text.count(";"), MAX_ENTRIES - len(self.colors))):
                 self.colors.append("#%02x%02x%02x" % tuple(self.color_now) if self.color_now else None)
                 self.color_now = None
-        elif dest == "picprop":
-            pict = state["pict"]
-            if state["part"] == "sn" and len(pict["name"]) < 100:
-                pict["name"] += text.strip()
-            elif state["part"] == "sv" and pict.get("name") == "wzDescription" and len(pict["alt"]) < 2000:
-                pict["alt"] += text
         elif dest == "fonttbl-entry":
             if len(self.font_names.get(self.font_now, "")) < 100:
                 self.font_names[self.font_now] = self.font_names.get(self.font_now, "") + text
@@ -977,8 +1038,11 @@ class Reader:
                 return
             state.update(dest="shape", shape={"name": "", "part": ""})
             self.in_line = False
-        elif word == "shpbottom":  # what stands on the line goes up from it, and not down beside the text
-            self.in_line = arg is not None and arg <= 0
+            self.edges = {}
+        elif word in EDGES and arg is not None:
+            self.edges[word] = arg
+            if word == "shpbottom":  # what stands on the line goes up from it, and not down beside the text
+                self.in_line = arg <= 0
         elif word == "sp":  # one of its properties: a name and a value
             state["shape"] = {"name": "", "part": ""}
         elif word in ("sn", "sv"):
@@ -1080,7 +1144,14 @@ class Reader:
             if sub and not target.startswith("#"):
                 target += "#" + sub.group(1)
             field.link = target
-        elif extras.lists_figures(inst):
+        elif extras.reference(inst):
+            field.link = None if self.state["link"] else Reference("#" + extras.reference(inst))
+        elif extras.numbered(inst):  # the number of a figure or table, which lists made by LibreOffice lead to
+            name = extras.numbered(inst)
+            if self.state["dest"] in ("text", "footnote") and (name in self.counted or len(self.counted) < MAX_ENTRIES):
+                self.counted[name] = self.counted.get(name, -1) + 1
+                self.segments.add("anchor", f"{name}!{self.counted[name]}|sequence")
+        elif extras.lists_figures(inst) or extras.lists_style(inst, self.style_of()[0]):
             field.figures = True
         elif re.match(r"^TOC\b", inst, re.I):
             field.toc = self.has_contents = True
@@ -1094,6 +1165,9 @@ class Reader:
 
     def picture(self, pict):
         if pict is None or self.state["skip"] or self.state["discard"]:
+            return
+        if pict.get("line"):
+            self.draw_line()
             return
         if pict["kind"] not in ("pngblip", "jpegblip"):
             self.other_pictures += 1
@@ -1118,6 +1192,85 @@ class Reader:
             else:
                 self.segments.add(*piece)
 
+    # ---------- formulas ----------
+    def formula_word(self, word, arg, dest):
+        """Read the control word if it belongs to a formula made in Word; False if it is another one. The formula is
+        put together from the elements that a .docx file has for it."""
+        state = self.state
+        if word == "mmathPict":  # a picture of the formula, for old programs
+            state["skip"] = True
+            return True
+        if dest != "math":
+            if word not in ("moMath", "moMathPara") or dest not in ("text", "footnote") or state["discard"] or self.left_out():
+                return False
+            state.update(dest="math", math=self.formula_part(word[1:], None))
+            return True
+        el, name = state["math"], word[1:] if word[0] == "m" else ""
+        kind = fb2_math.local(el)
+        if name in FORMULA_PARTS or name in FORMULA_PROPERTIES:
+            if kind.endswith("Pr") or kind in FORMULA_SETTINGS:
+                state["skip"] = True
+            elif sum(1 for _ in el.iterancestors()) < MAX_FORMULA_DEPTH:
+                state["math"] = self.formula_part(name, el)
+            else:  # too deep: what it holds goes on where it is, its settings are left out
+                state["skip"] = name in FORMULA_PROPERTIES
+        elif name in FORMULA_SETTINGS and kind.endswith("Pr"):
+            state["math"] = self.formula_part(name, el)
+            state["math"].set("{%s}val" % fb2_math.M, "" if arg is None else str(arg))
+        elif name in ("nor", "sty", "scr") and kind == "r":
+            values = FORMULA_STYLES if name == "sty" else FORMULA_LETTERS if name == "scr" else ("on",)
+            props = fb2_math.part(el, "rPr")
+            if props is None:
+                props = self.formula_part("rPr", el)
+            self.formula_part(name, props).set("{%s}val" % fb2_math.M, values[arg if arg and 0 < arg < len(values) else 0])
+        elif name and kind.endswith("Pr") or name.endswith("Pr"):  # a setting that changes nothing here
+            state["skip"] = True
+        else:
+            return False
+        return True
+
+    def formula_part(self, name, parent):
+        """A new element of a formula, inside parent if there is one."""
+        self.spend()
+        name = "{%s}%s" % (fb2_math.M, name)
+        return etree.Element(name) if parent is None else etree.SubElement(parent, name)
+
+    def formula_text(self, text):
+        el = self.state["math"]
+        kind = fb2_math.local(el)
+        if kind in FORMULA_SETTINGS:
+            value = el.get("{%s}val" % fb2_math.M)
+            if len(value) < 20:
+                el.set("{%s}val" % fb2_math.M, value + text.strip())
+        elif not kind.endswith("Pr") and not self.left_out():
+            if kind != "r":
+                if not text.strip():
+                    return  # between two parts
+                last = next(reversed(el), None)
+                el = last if last is not None and last.get("loose") else self.formula_part("r", el)
+                el.set("loose", "1")
+            part = next(reversed(el), None)
+            if part is None or fb2_math.local(part) != "t":
+                part = self.formula_part("t", el)
+                self.formula_texts[part] = Text()
+            self.formula_texts[part].add(text)
+
+    def end_formula(self, el):
+        while el.getparent() is not None:
+            el = el.getparent()
+        for part, text in self.formula_texts.items():
+            part.text = str(text)
+        self.formula_texts = {}
+        pieces = fb2_math.formula(el)
+        if not fb2_math.plain(pieces).strip():
+            return
+        source = office_math.word_to_mathml(el) if extras.holds("math") else ""
+        if not source:
+            self.pictures.formulas += fb2_math.is_built(el)
+        for _ in pieces:
+            self.spend()
+        self.segments.add("math", pieces, source, self.state["link"])
+
     # ---------- text ----------
     def text_formats(self):
         """(formats, look) of the text that is being read now."""
@@ -1136,8 +1289,8 @@ class Reader:
         return fmt, key[-1]
 
     def left_out(self):
-        """True inside deleted text that is not kept, or text moved to another place."""
-        return self.state["moved"] or self.state["deleted"] and not fb2_changes.kept()
+        """True inside deleted text that is not kept, hidden text, or text moved to another place."""
+        return self.state["moved"] or self.state["hidden"] or self.state["deleted"] and not fb2_changes.kept()
 
     def add_text(self, text):
         state = self.state
@@ -1151,16 +1304,30 @@ class Reader:
             text = "\ufffd" + text
         if self.wanted and self.text_beyond(text):
             return
-        if dest == "fldinst":
+        if dest == "math":
+            self.formula_text(text)
+        elif dest == "fldinst":
             state["field"].inst.add(text)
         elif dest == "pict":
             state["pict"]["hex"].add(text)
+        elif dest == "picprop":
+            pict = state["pict"]
+            if state["part"] == "sn" and len(pict["name"]) < 100:
+                pict["name"] += text.strip()
+            elif state["part"] == "sv" and pict.get("name") == "wzDescription" and len(pict["alt"]) < 2000:
+                pict["alt"] += text
+            elif state["part"] == "sv" and pict.get("name") == "fHorizRule" and text.strip() == "1":
+                pict["line"] = True  # Word's own line across the page, stored as a picture
         elif dest == "info":
             if state.get("info"):
                 self.info[state["info"]].add(text)
         elif dest == "shape":
             if state["shape"]["part"] == "sn" and len(state["shape"]["name"]) < 100:
                 state["shape"]["name"] += text.strip()
+            elif state["shape"]["part"] == "sv" and state["shape"]["name"] == "shapeType" and text.strip() in ("1", "20") and \
+                    all(edge in self.edges for edge in EDGES):  # a rectangle, if thin, or a straight line
+                left, right, top, bottom = (self.edges[edge] / 20 for edge in EDGES)
+                self.draw_line(extras.is_rule(abs(right - left), abs(bottom - top)))
         elif dest == "fonttbl-entry":
             if len(self.font_names.get(self.font_now, "")) < 100:
                 self.font_names[self.font_now] = self.font_names.get(self.font_now, "") + text
@@ -1194,6 +1361,12 @@ class Reader:
 
     def end_paragraph(self):
         boxes, self.boxes = self.boxes, []
+        if self.target is self.blocks:
+            if self.line_before():
+                if not self.para["intbl"]:
+                    self.end_table()
+                self.blocks.append(("rule", None))
+            self.lines.drawn, self.drawn = self.drawn, 0
         self.finish_paragraph()
         for el in boxes:
             if self.para["intbl"] and self.target is self.blocks:
@@ -1203,6 +1376,19 @@ class Reader:
                 self.target.append(("p", el))
             else:
                 self.target.append(el)
+
+    def draw_line(self, drawn=True):
+        """Note a line across the page that is drawn in the paragraph being read."""
+        self.drawn += drawn and self.target is self.blocks and not self.para["intbl"]
+
+    def line_before(self):
+        """True if a line across the page stands between the paragraph that ends here and the one before it."""
+        if self.para["intbl"]:
+            return self.lines.paragraph()
+        name, outline = self.style_of()
+        level = self.para["outline"] if self.para["outline"] is not None else outline
+        return self.lines.paragraph(self.para["borders"], self.para["li"], level is not None and 0 <= level < 9 or any(
+            style.match(name or "") for style in (HEADING_STYLE, TITLE_STYLE, SUBTITLE_STYLE)))
 
     def put_in_cell(self, el):
         if self.table is None:
@@ -1223,7 +1409,11 @@ class Reader:
             return  # without a table of contents, the style may be used for headings
         label, item = self.list_label(segments)
         el = paragraph_element(segments, label, item, self.budget)
+        poem = POEM_STYLES.get((name or "").lower()) if self.target is self.blocks and not para["intbl"] else None
+        in_poem = self.target is self.blocks and self.blocks and isinstance(self.blocks[-1][0], tuple)
         if el is None:
+            if in_poem and not para["intbl"]:
+                self.blocks.append((("empty",), lxml_html.Element("p")))  # between two stanzas
             return
         for a in el.iter("a") if para.get("figures") else ():
             a.set(FIGURE, "1")
@@ -1234,6 +1424,13 @@ class Reader:
             return
         if self.target is self.blocks:
             self.end_table()
+        if poem and (poem[0] != "textauthor" or in_poem):  # see OdtReader.poem_part
+            if poem[0] == "poemtitle":
+                etree.strip_tags(el, "strong")  # bold by its look
+            elif poem == ("verse", True):
+                etree.strip_tags(el, "em")  # in italics by its look
+            self.blocks.append((poem, el))
+            return
         level = para["outline"] if para["outline"] is not None else outline
         heading = HEADING_STYLE.match(name or "")
         if self.target is self.blocks and (level is not None and 0 <= level < 9 or heading):
@@ -1354,8 +1551,33 @@ class Reader:
                                                        for align, pieces in lines])
         for number in [n for n in self.pictures.extras.comments if n not in self.filled]:
             del self.pictures.extras.comments[number]
-        quote = None
+        quote = poem = None
+        titles = []  # of a poem, waiting for its lines
+
+        def flush_titles():
+            for el in titles:  # titles with no lines after them stay paragraphs, bold as they were
+                el.attrib.pop("class", None)
+                bold = lxml_html.Element("strong")
+                bold.text, el.text = el.text, None
+                bold.extend(list(el))
+                el.append(bold)
+                body.append(el)
+            titles.clear()
+
         for kind, el in self.blocks:
+            if isinstance(kind, tuple):
+                poem, quote, done = OdtReader.poem_part(kind, el, poem, titles, body, quote)
+                if done or kind == ("empty",):
+                    continue
+                kind = "p"
+            if titles:
+                quote = None
+            flush_titles()
+            poem = None
+            if kind == "rule":
+                quote = None
+                self.rules += body[-1:]
+                continue
             if kind == "quote":
                 if quote is None:
                     quote = lxml_html.Element("blockquote")
@@ -1367,6 +1589,9 @@ class Reader:
                 el.tag = "h1"
                 el.set("class", "book-title")
             body.append(el)
+        flush_titles()
+        if self.lines.paragraph():
+            self.rules += body[-1:]
         for number, paragraphs in self.notes:
             aside = lxml_html.Element("aside", id=f"rtfnote{number}")
             aside.set(f"{{{EPUB_NS}}}type", "footnote")
@@ -1411,6 +1636,7 @@ def rtf_book(src, version="", labels=None, data=None):
     reader = Reader(raw.decode("latin-1"), pictures, ElementBudget(src))
     reader.run()
     body = reader.body()
+    leave_dead_references(body)
     info = reader.details()
     first = next((el for el in body if isinstance(el.tag, str)), None)
     if not info["title"] and first is not None and first.tag == "p" and "center" in (first.get("style") or "") \
@@ -1435,6 +1661,7 @@ def rtf_book(src, version="", labels=None, data=None):
                 info["authors"] = split_names(" ".join(nxt.text_content().split()))
             body.remove(nxt)
     tidy(body, info, pictures, Path(src).stem)
+    draw_lines(reader.rules)
     for el in body.iter("h1"):
         el.attrib.pop("class", None)
     if not body.text_content().strip() and not pictures.files:

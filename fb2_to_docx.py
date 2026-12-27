@@ -69,7 +69,7 @@ import fb2_pictures
 from fb2_lang import LONG_CODES, XML_LANG, passages
 from zip_limits import RepeatedPictures, TooManyElements, check_elements, check_tree, open_zip
 
-__version__ = "0.34.0"
+__version__ = "0.35.0"
 __date__ = "2026-12-27"  # the release date of this version, shown in the About window and by --version
 MONTHS = ("January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
           "November", "December")
@@ -98,6 +98,7 @@ EPUB_MAKERS = ("libreoffice", "builtin")
 EPUB_SPACINGS = ("standard", "1.5", "double", "reader")  # line spacing of the program's own EPUB
 PDF_MAKERS = ("libreoffice", "builtin")
 RTF_MAKERS = ("libreoffice", "builtin")
+FEWEST_PIXELS, MOST_PIXELS = 300, 10_000  # of the longer side that larger pictures can be reduced to
 PAPER_SIZES = {  # width and height in cm
     "a4": (21, 29.7),
     "a5": (14.8, 21),
@@ -340,6 +341,36 @@ def join_copies(root):
                     el.set(key, "#" + same[value.lstrip("#")])
 
 
+def reduce_pictures(root, limit, note_size=True):
+    """Give the very large pictures of the book root fewer pixels: limit is for the longer side. A picture that would
+    not take clearly less space, or that cannot be read, stays as it is. note_size: the reduced ones say how many pixels
+    they had, for the writers that size a picture on the page by them (not for a book that is saved as FB2)."""
+    for el in root:
+        if local(el.tag) != "binary" or not el.text:
+            continue
+        fb2_cancel.check()
+        try:
+            data = base64.b64decode(el.text)
+            packed = fb2_pictures.reduced(data, limit, resolution(data))
+            if packed is not None and note_size:
+                with open_image(data) as image:
+                    el.set(extras.PIXELS, "%d %d" % image.size)
+        except Exception:  # a damaged picture is reported when it is used; Cancel (not an Exception) goes through
+            continue
+        if packed is not None:
+            el.text = base64.b64encode(packed).decode("ascii")
+            el.set("content-type", fb2_pictures.kind_of(packed))
+
+
+def resolution(data):
+    """The resolution that Word takes the picture to have: (dots per inch across, down)."""
+    try:
+        shown = WordImage.from_blob(data)
+        return shown.horz_dpi, shown.vert_dpi
+    except Exception:  # a kind of picture that Word does not know
+        return 72, 72
+
+
 def turned_upright(data):
     """The JPEG picture data turned as its note "turn me" (EXIF orientation) says, or None if it needs
     no turning."""
@@ -472,6 +503,8 @@ class Options:
     text_look: bool = False  # keep the colours, fonts and text sizes of documents, web pages and e-books
     punctuation_spaces: str = "keep"  # "commas" or "all": take out spaces before punctuation (PUNCTUATION_SPACES)
     dashes: bool = False  # hyphens used as dashes ("word - word", "-- " at the start of dialogue) become dashes
+    picture_limit: int = 0  # larger pictures are reduced to this many pixels: FEWEST_PIXELS to MOST_PIXELS; 0: never
+    comic_pages: bool = False  # comic books as PDF: only the pictures, each on a page of its own size
 
     def __post_init__(self):
         self.font = (self.font or "").strip()
@@ -492,6 +525,8 @@ class Options:
             raise ValueError("pdf_maker must be one of " + ", ".join(PDF_MAKERS))
         if self.rtf_maker not in RTF_MAKERS:
             raise ValueError("rtf_maker must be one of " + ", ".join(RTF_MAKERS))
+        if self.picture_limit and not FEWEST_PIXELS <= self.picture_limit <= MOST_PIXELS:
+            raise ValueError(f"picture_limit must be 0 or a number from {FEWEST_PIXELS} to {MOST_PIXELS}")
         if self.paper not in PAPER_SIZES:
             raise ValueError("paper must be one of " + ", ".join(PAPER_SIZES))
         if not 0.5 <= self.margins <= min(PAPER_SIZES[self.paper]) / 4:
@@ -740,6 +775,22 @@ class Converter:
                 self.style_ids[style] = p.style
             p.style = self.style_ids[style]
         return par
+
+    @staticmethod
+    def line_under(par):
+        """Draw a line across the page under the paragraph par, as Word does for "---"."""
+        borders = OxmlElement("w:pBdr")
+        line = OxmlElement("w:bottom")
+        for name, value in (("val", "single"), ("sz", "6"), ("space", "1"), ("color", "auto")):
+            line.set(qn(f"w:{name}"), value)
+        borders.append(line)
+        props = par._p.get_or_add_pPr()
+        props.insert_element_before(borders, "w:shd", "w:tabs", "w:suppressAutoHyphens", "w:kinsoku", "w:wordWrap",
+                                    "w:overflowPunct", "w:topLinePunct", "w:autoSpaceDE", "w:autoSpaceDN", "w:bidi",
+                                    "w:adjustRightInd", "w:snapToGrid", "w:spacing", "w:ind", "w:contextualSpacing",
+                                    "w:mirrorIndents", "w:suppressOverlap", "w:jc", "w:textDirection", "w:textAlignment",
+                                    "w:textboxTightWrap", "w:outlineLvl", "w:divId", "w:cnfStyle", "w:rPr", "w:sectPr",
+                                    "w:pPrChange")
 
     def heading(self, text, level, title=None):
         """Add a heading. title: the <title> element of the text, for formulas, comments and notes in it."""
@@ -1279,7 +1330,9 @@ class Converter:
             elif tag == "subtitle":
                 self.para(child, "Section Subtitle", align=WD_ALIGN_PARAGRAPH.CENTER, fmt=frozenset({"bold"}))
             elif tag == "empty-line":
-                self.new_par()
+                par = self.new_par()
+                if child.get(extras.RULE):
+                    self.line_under(par)
             elif tag == "image":
                 self.image(child)
             elif tag in ("epigraph", "cite"):
@@ -2146,11 +2199,11 @@ def tidy_blocks(root):
     messages = []
     if found["unknown"]:
         shown = ", ".join(f"<{n}>" for n in sorted(found["unknown"])[:5])
-        messages.append(f"Parts of the book with names that FB2 does not have ({shown}) were read as ordinary text.")
+        messages.append(f"Parts of the book that do not exist in the FB2 format ({shown}) were read as ordinary text.")
     if found["nested"]:
-        messages.append("Paragraphs inside paragraphs were made paragraphs of their own.")
+        messages.append("Paragraphs nested in others were made separate.")
     if found["loose"]:
-        messages.append("Text outside the paragraphs of the book was put into paragraphs of its own.")
+        messages.append("Text that was outside the paragraphs was put into separate paragraphs.")
     return messages
 
 
@@ -2611,7 +2664,7 @@ def load_book(src, report=None):
     except (ET.ParseError, LookupError, ValueError) as exc:  # the last two: an encoding that cannot be read
         kind = Path(src).suffix.lower()
         if kind and kind not in (".fb2", ".zip", ".xml"):
-            raise ConversionError(f"{src} is a file of a kind that cannot be converted ({kind}).") from exc
+            raise ConversionError(f"{src}: files of this type ({kind}) cannot be converted.") from exc
         raise ConversionError(f"{src} is not a valid FB2 file: {exc}") from exc
 
 
@@ -2821,8 +2874,7 @@ LOST_TEXT = re.compile("|".join((
     r"\d+ part\(s\) of the book's text are damaged, so some text is missing\.",
     r"The PDF file is damaged: some of its text or pictures may be missing\.",
     r"Damaged page\(s\) could not be read: .*",
-    r"\d+ letter\(s\) of text written sideways were left out\.",
-    r"\d+ formula\(s\) could not be read and were left out\.")), re.S)
+    r"\d+ letter\(s\) of text written sideways were left out\.")), re.S)
 
 
 def lost_and_other(notes):
@@ -2879,6 +2931,7 @@ def convert_file(src, out, footnotes=True, toc=True, report=None, options=None, 
     part = work / f"result.part{KOBO_ENDING if format_of(out) == "kepub" else out.suffix}"
     part_files = part.with_name(part.stem + "_files")  # the pictures of a Markdown file
     IN_PROGRESS.add(part)
+    kept = False  # the folder holds the only copy of the earlier result
     try:
         with (fb2_encoding.using(options.input_encoding), fb2_changes.using(options.deleted_text),
               tidying(options.punctuation_spaces, options.dashes)):
@@ -2886,13 +2939,11 @@ def convert_file(src, out, footnotes=True, toc=True, report=None, options=None, 
         if not part.is_file():
             raise ConversionError(f"{out} could not be saved: the finished file disappeared before it got its name. "
                                   f"An antivirus program may have removed it.")
-        fb2_cancel.check()  # a result that is not wanted any more does not take the place of an earlier one
-        while True:
-            try:
-                put_in_place(part, out, part_files)
-                break
-            except Cancelled:
-                continue  # Cancel came while the finished result was being put in place: that is completed first
+        fb2_cancel.last_check()  # a result that is not wanted any more does not take the place of an earlier one
+        put_in_place(part, out, part_files)
+    except EarlierKept:
+        kept = True
+        raise
     except MemoryError as exc:
         raise ConversionError(f"{src} is too large to convert: the computer ran out of memory.") from exc
     except OSError as exc:  # writing the result: the disk, the folder or the file refused
@@ -2900,7 +2951,7 @@ def convert_file(src, out, footnotes=True, toc=True, report=None, options=None, 
             raise ConversionError(f"Cannot read {src}: {file_problem(exc, src)}") from exc
         raise ConversionError(f"{out} could not be saved: {file_problem(exc, out)}") from exc
     finally:
-        if remove_part(part):
+        if kept or remove_part(part):
             IN_PROGRESS.discard(part)
     if leftovers:
         report.extend(leftover_notes(out.parent))
@@ -2961,8 +3012,8 @@ def put_in_place(part, out, part_files):
     names. The pictures come first, so the Markdown file never points to pictures that are not there
     yet. Pictures of an earlier result with the same names are set aside first; if any step fails, the
     new pictures go back and the earlier ones are put back, so the earlier Markdown file and its
-    pictures stay together as they were. Other files in the pictures folder are never touched. The
-    whole step can be done again, so an interrupted run is finished by running it again."""
+    pictures stay together as they were. Other files in the pictures folder are never touched. Cancel
+    does not interrupt this step (see fb2_cancel.last_check)."""
     placed, kept = [], []  # new pictures put in place; earlier pictures set aside
     target = out.with_name(out.stem + "_files")
     old = part.with_name("earlier_files")
@@ -3038,6 +3089,10 @@ def read_problem(exc, src):
     return file_problem(exc, src) if isinstance(exc, OSError) and exc.errno else exc
 
 
+class EarlierKept(ConversionError):
+    """The earlier result could not be put back. Its copy stays in the work folder, which the message names."""
+
+
 def copy_over(part, out):
     """Copy part into the existing file out. If the copy fails half way, out gets its earlier
     contents back from a copy made first, so it is never left cut off."""
@@ -3057,9 +3112,9 @@ def copy_over(part, out):
     except BaseException:
         try:
             shutil.copyfile(backup, out)
-        except OSError:
-            raise ConversionError(f"{out} could not be replaced, and its earlier contents could not be put back; "
-                                  f"they are kept in {backup}") from None
+        except BaseException:
+            raise EarlierKept(f"{out} could not be replaced, and its earlier contents could not be put back; "
+                              f"they are kept in {backup}") from None
         remove_backup(backup)
         raise
     remove_backup(backup)
@@ -3126,6 +3181,8 @@ def write_result(src, out, options, report, root, final=None):
             report.extend(warnings)
         if fmt == "fb2":
             tidy_pictures(root)
+            if options.picture_limit:
+                reduce_pictures(root, options.picture_limit, note_size=False)
             out.parent.mkdir(parents=True, exist_ok=True)
             from docx_to_fb2 import write_fb2
             write_fb2(root, out)
@@ -3136,6 +3193,19 @@ def write_result(src, out, options, report, root, final=None):
     if root is None:
         root = load_book(src, report)
     tidy_pictures(root)
+    comic = []
+    if options.comic_pages and fmt == "pdf" and options.pictures and is_other(src) and kind_of(src) == "cbz":
+        from fb2_comic import comic_pages, write_comic
+        comic = comic_pages(root)  # measured before the pictures are reduced
+    if options.picture_limit and options.pictures and fmt != "txt":
+        reduce_pictures(root, options.picture_limit)
+    if comic:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        warnings = write_comic(root, comic, out, options)
+        if warnings is not None:
+            if report is not None:
+                report.extend(warnings)
+            return out
     if (fmt in ("kepub", "azw3", "txt", "html", "md") or (fmt == "epub" and options.epub_maker == "builtin")
             or (fmt == "pdf" and options.pdf_maker == "builtin")):
         if fmt == "txt":
@@ -3157,7 +3227,7 @@ def write_result(src, out, options, report, root, final=None):
             except ImportError as exc:  # run from the source code without the ReportLab package
                 raise ConversionError(
                     "Making PDF files needs the ReportLab package, which is not installed (pip install "
-                    "reportlab). Or choose LibreOffice: --pdf-maker libreoffice (in the window: Settings).") from exc
+                    "reportlab). Or choose LibreOffice: --pdf-maker libreoffice (in the interface: Settings).") from exc
         else:
             from fb2_epub import write_epub as write
         out.parent.mkdir(parents=True, exist_ok=True)
@@ -3197,7 +3267,7 @@ def write_result(src, out, options, report, root, final=None):
     soffice = find_soffice()
     if soffice is None:
         hint = (f" Or let this program make the {fmt.upper()} file itself: --{fmt}-maker builtin "
-                f"(in the window: Settings)." if fmt in ("pdf", "epub", "rtf") else "")
+                f"(in the interface: Settings)." if fmt in ("pdf", "epub", "rtf") else "")
         raise ConversionError(f"{fmt.upper()} output needs LibreOffice, which was not found. "
                               f"It is free: {LIBREOFFICE_URL}" + hint)
     with tempfile.TemporaryDirectory() as tmp:
@@ -3519,6 +3589,13 @@ def ask_password(given, name, wrong):
     return getpass.getpass("Password: ") or None
 
 
+def picture_pixels(text):
+    """The number of pixels given with --reduce-pictures."""
+    if text.isascii() and text.isdigit() and FEWEST_PIXELS <= int(text[:9]) <= MOST_PIXELS:
+        return int(text)
+    raise argparse.ArgumentTypeError(f"{text!r} is not a number from {FEWEST_PIXELS} to {MOST_PIXELS}")
+
+
 def main():
     ap = argparse.ArgumentParser(
         description="Convert FB2 books to DOCX, ODT, RTF, PDF, EPUB, Kobo (.kepub.epub), Kindle (.azw3), TXT, HTML or "
@@ -3586,6 +3663,12 @@ def main():
     ap.add_argument("--dashes", action="store_true",
                     help="put dashes for hyphens used as dashes, as in 'word - word' or '- ' at the start of a line "
                          "of dialogue (default: left as they are)")
+    ap.add_argument("--reduce-pictures", type=picture_pixels, default=0, metavar="PIXELS",
+                    help=f"reduce larger pictures so that their longer side has this many pixels, from {FEWEST_PIXELS} to "
+                         f"{MOST_PIXELS}; for example 2500 for large tablets and printing, 1700 for e-readers, 1200 for "
+                         f"phones; smaller pictures stay as they are (default: all pictures stay as they are)")
+    ap.add_argument("--comic-pages", action="store_true",
+                    help="comic books (.cbz) as PDF: only the pictures, each on a page of its own size, without margins")
     ap.add_argument("--epub-maker", choices=EPUB_MAKERS, default="builtin",
                     help="make EPUB files with this program's own writer (builtin, the default), which "
                          "needs no LibreOffice, or with LibreOffice")
@@ -3616,7 +3699,7 @@ def main():
             text_encoding=args.encoding, epub_maker=args.epub_maker, pdf_maker=args.pdf_maker,
             epub_spacing=args.epub_spacing, rtf_maker=args.rtf_maker, input_encoding=args.input_encoding,
             deleted_text=args.deleted_text, text_look=args.text_look, punctuation_spaces=args.punctuation_spaces,
-            dashes=args.dashes)
+            dashes=args.dashes, picture_limit=args.reduce_pictures, comic_pages=args.comic_pages)
     except ValueError as exc:
         ap.error(str(exc))
     inputs = args.input
@@ -3680,7 +3763,7 @@ def main():
         for src, texts in lost:
             for text in texts:
                 print(f"{src}: {text}", file=sys.stderr)
-    print(f"{len(done)} converted, {len(skipped)} kept, {len(failed)} failed.", file=sys.stderr)
+    print(f"{len(done)} converted, {len(skipped)} skipped, {len(failed)} failed.", file=sys.stderr)
     if failed:
         sys.exit(1)
 

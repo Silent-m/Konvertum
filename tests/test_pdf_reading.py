@@ -151,7 +151,7 @@ def test_a_file_marked_against_copying_gets_a_message(tmp_path):
     lock = StandardEncryption("", "owner", canCopy=0)
     src = drawn(tmp_path / "marked.pdf", [lambda page: page.drawString(72, 700, "Some readable words.")], encrypt=lock)
     root, warnings = m.fb2_source(src)
-    assert "Some readable words." in paragraphs(root) and any("not to be copied" in w for w in warnings)
+    assert "Some readable words." in paragraphs(root) and any("do not allow it to be copied" in w for w in warnings)
 
 
 @pytest.mark.skipif(sys.platform == "darwin", reason="no memory limit there")
@@ -200,7 +200,7 @@ def test_the_messages_have_russian_versions(monkeypatch):
     messages += [w for w in reader.warnings() if "\ufffd" in w]
     reader.marked = 1
     messages += [w for w in reader.warnings() if "these marks were used" in w]
-    messages.append("The memory that reading this PDF file may use could not be limited on this computer.")
+    messages.append("On this computer, the memory used for reading this PDF file could not be limited.")
     assert len(messages) == 18
     monkeypatch.setattr(fb2_i18n, "language", "ru")
     name = "C:\\books\\a.pdf "

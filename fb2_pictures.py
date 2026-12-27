@@ -1,4 +1,5 @@
-"""Packs pictures well: photos as JPEG, drawings without loss as PNG, and PNG pictures as they are into PDF files."""
+"""Packs pictures well: photos as JPEG, drawings without loss as PNG, and PNG pictures as they are into PDF files.
+Reduces very large pictures, if this is chosen in the settings."""
 import io
 import struct
 import zlib
@@ -8,6 +9,7 @@ import fb2_cancel
 PNG_START = b"\x89PNG\r\n\x1a\n"
 JPEG_START = b"\xff\xd8"
 KEPT_KINDS = {"jpeg": "image/jpeg", "png": "image/png"}
+COARSE = 900  # sum of the 64 steps in which a JPEG picture stores its brightness: 740 at quality 90, 1,100 at 85
 FEW_COLOURS = 4096  # a picture saved without loss that has no more colours stays without loss
 
 
@@ -21,15 +23,7 @@ def pack(image, data, dpi=None):
     without transparent parts and this takes less than half the space; everything else is kept without loss."""
     from PIL import Image
     source, lossy = image.format, is_lossy(image, data)
-    profile = image.info.get("icc_profile")
-    if image.mode.startswith("I;16"):  # 65,536 shades of grey; just converting them would leave little but white
-        image = image.point(lambda value: value / 256).convert("L")
-    elif image.mode not in ("1", "L", "LA", "P", "RGB", "RGBA"):
-        if image.mode in ("CMYK", "LAB"):
-            profile = None  # describes the inks, not the colours of the converted picture
-        image = image.convert("RGB" if image.mode in ("CMYK", "LAB", "YCbCr") else "RGBA")
-    if image.mode in ("LA", "RGBA") and image.getchannel("A").getextrema() == (255, 255):
-        image = image.convert(image.mode[:-1])  # nothing is transparent
+    image, profile = usual_colours(image)
     fb2_cancel.check()
     extra = {"dpi": dpi} if dpi else {}
     if profile:
@@ -51,6 +45,20 @@ def pack(image, data, dpi=None):
         del jpeg, quick
         fb2_cancel.check()
     return tight_png(image, photo, **extra)
+
+
+def usual_colours(image):
+    """(the picture in a kind of colours that a PNG file can hold, its colour profile or None)."""
+    profile = image.info.get("icc_profile")
+    if image.mode.startswith("I;16"):  # 65,536 shades of grey; just converting them would leave little but white
+        image = image.point(lambda value: value / 256).convert("L")
+    elif image.mode not in ("1", "L", "LA", "P", "RGB", "RGBA"):
+        if image.mode in ("CMYK", "LAB"):
+            profile = None  # describes the inks, not the colours of the converted picture
+        image = image.convert("RGB" if image.mode in ("CMYK", "LAB", "YCbCr") else "RGBA")
+    if image.mode in ("LA", "RGBA") and image.getchannel("A").getextrema() == (255, 255):
+        image = image.convert(image.mode[:-1])  # nothing is transparent
+    return image, profile
 
 
 def tight_png(image, photo, **extra):
@@ -130,7 +138,130 @@ def is_photo(image):
     return even <= 0.6 * total or sharp <= 0.04 * (total - even)
 
 
-# ---------- PNG pictures in PDF files ----------
+# ---------- reducing very large pictures ----------
+MOST_JUDGED = 1600  # pixels: of a larger picture, is_photo looks at a part of this width and height in the middle
+SMALLER = 0.9  # a reduced picture that takes more than this part of the space is not used
+
+
+def reduced_size(width, height, limit):
+    """The size in pixels of a picture that is reduced to the limit, or None if it is not larger. The limit is for the
+    longer side. A long strip, such as a web comic, may be longer: it would become too narrow to be read."""
+    scale = limit / max(1, min(max(width, height), 2 * min(width, height)))
+    return None if scale >= 1 else (max(1, round(width * scale)), max(1, round(height * scale)))
+
+
+def reduced(data, limit, dpi=None):
+    """The picture file data with fewer pixels (see reduced_size), or None if it stays as it is: it is small enough, a
+    moving or damaged picture, or would hardly take less space. dpi: the resolution that programs take the picture to have;
+    the new one is lower, so that the picture keeps its size on the page."""
+    from PIL import Image
+    from fb2_to_docx import open_image
+    with open_image(data) as image:
+        size = reduced_size(*image.size, limit)
+        if size is None or image.format in ("GIF", "PNG", "WEBP") and getattr(image, "is_animated", False):
+            return None
+        scale, source = size[0] / image.width, image.format
+        if source in ("JPEG", "MPO"):
+            image.draft(image.mode, (2 * size[0], 2 * size[1]))  # unpacks no more pixels than are needed
+        image.load()
+        fb2_cancel.check()
+        if image.getexif().get(0x0112, 1) != 1:  # a note "turn me", which would be lost
+            return None
+        if source in ("JPEG", "MPO") and image.mode in ("L", "RGB", "CMYK"):
+            packed = reduced_jpeg(image, size, dpi and tuple(value * scale for value in dpi))
+        else:
+            packed = reduced_other(image, size, is_lossy(image, data), dpi and tuple(value * scale for value in dpi))
+    return packed if len(packed) <= SMALLER * len(data) else None
+
+
+def looks_like_photo(image):
+    """is_photo() of the middle of the picture."""
+    left, top = max(0, image.width - MOST_JUDGED) // 2, max(0, image.height - MOST_JUDGED) // 2
+    return is_photo(image.crop((left, top, min(image.width, left + MOST_JUDGED), min(image.height, top + MOST_JUDGED))))
+
+
+def fewer_pixels(image, size):
+    from PIL import Image
+    small = image.resize(size, Image.Resampling.LANCZOS, reducing_gap=3)
+    fb2_cancel.check()
+    return small
+
+
+def reduced_jpeg(image, size, dpi):
+    """The JPEG picture image as a smaller JPEG file, in the same kind of colours."""
+    from PIL import JpegImagePlugin
+    photo = looks_like_photo(image)
+    fb2_cancel.check()
+    # Each step of quality costs space, and a picture that was saved coarsely does not get better by a fine one.
+    coarse = sum(image.quantization.get(0, ())) > COARSE
+    colours = JpegImagePlugin.get_sampling(image)
+    extra = {key: value for key, value in (("dpi", dpi), ("icc_profile", image.info.get("icc_profile"))) if value}
+    small = fewer_pixels(image, size)
+    small.info = {}
+    out = io.BytesIO()
+    small.save(out, "JPEG", quality=(85 if coarse else 90) + (0 if photo else 5),
+               subsampling=colours if photo and colours in (0, 1, 2) else 0, optimize=True, **extra)
+    return out.getvalue()
+
+
+def reduced_other(image, size, lossy, dpi):
+    """The picture image, which is not a JPEG one, as a smaller file: a photo as JPEG where this takes less than half the
+    space, everything else as PNG."""
+    from PIL import Image
+    listed, clear = image.mode in ("1", "P"), "transparency" in image.info
+    image, profile = usual_colours(image)
+    if clear and image.mode in ("1", "L", "P", "RGB"):
+        image = image.convert("LA" if image.mode in ("1", "L") else "RGBA")
+    elif image.mode in ("1", "P"):
+        image = image.convert("L" if image.mode == "1" else "RGB")
+    fb2_cancel.check()
+    photo = looks_like_photo(image)
+    fb2_cancel.check()
+    small = fewer_pixels(image, size)
+    small.info = {}
+    extra = {key: value for key, value in (("dpi", dpi), ("icc_profile", profile)) if value}
+    jpeg = None
+    if photo and (small.mode == "RGB" and small.getcolors(FEW_COLOURS) is None or small.mode == "L" and lossy):
+        out = io.BytesIO()
+        small.save(out, "JPEG", quality=92, subsampling=2 if lossy == "half colours" else 0, optimize=True, **extra)
+        jpeg = out.getvalue()
+        fb2_cancel.check()
+    elif listed and small.mode in ("L", "RGB"):  # the edges get colours in between: a few of them are enough
+        small = small.quantize(16 if small.mode == "L" else 256, dither=Image.Dither.NONE)
+    png = tight_png(small, photo, **extra)
+    return jpeg if jpeg and len(jpeg) * 2 < len(png) else png
+
+
+# ---------- pictures in PDF files ----------
+def jpeg_for_pdf(data):
+    """A JPEG picture that ReportLab can put into a PDF file. It would write an empty place, without a message, for one
+    with an unusual block of kind APP0, as some cameras and photo programs write it, or one packed in a rare way."""
+    from reportlab.pdfbase.pdfutils import readJPEGInfo
+
+    def readable(data):
+        try:
+            return bool(readJPEGInfo(io.BytesIO(data)))
+        except Exception:  # whatever it raises, it cannot use the picture
+            return False
+    if readable(data):
+        return data
+    lean, place = [data[:2]], 2
+    while data[place:place + 1] == b"\xff" and data[place + 1:place + 2] != b"\xda" and place + 4 <= len(data):
+        end = place + 2 + int.from_bytes(data[place + 2:place + 4], "big")
+        if data[place + 1] != 0xE0:
+            lean.append(data[place:end])
+        place = end
+    lean = b"".join(lean) + data[place:]
+    if readable(lean):
+        return lean
+    from fb2_to_docx import open_image
+    with open_image(data) as image:
+        extra = {"icc_profile": image.info["icc_profile"]} if image.info.get("icc_profile") else {}
+        out = io.BytesIO()
+        image.save(out, "JPEG", quality=95, subsampling=0, **extra)
+    return out.getvalue()
+
+
 class Layer:
     """The packed pixels of a PNG file, which a PDF file can hold as they are."""
 

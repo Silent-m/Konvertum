@@ -148,7 +148,7 @@ def test_unknown_parts_keep_their_text(tmp_path):
     text = to_text(tmp_path, fb2("<p>До.</p><foo><p>Внутри.</p></foo><div>Просто текст</div>"
                                  "<p>После <bar>слово</bar> конец.</p>").encode("utf-8"), report=report)
     assert [line for line in text.splitlines()[-4:]] == ["До.", "Внутри.", "Просто текст", "После слово конец."]
-    assert report == ["Parts of the book with names that FB2 does not have (<bar>, <div>, <foo>) were read "
+    assert report == ["Parts of the book that do not exist in the FB2 format (<bar>, <div>, <foo>) were read "
                       "as ordinary text."]
 
 
@@ -157,7 +157,7 @@ def test_paragraphs_inside_a_paragraph(tmp_path):
     text = to_text(tmp_path, fb2("<p>Начало <p>Первый.</p><p>Второй <emphasis>курсив</emphasis>.</p> хвост</p>"
                                  "<p>Третий.</p>").encode("utf-8"), report=report)
     assert text.splitlines()[-5:] == ["Начало", "Первый.", "Второй курсив.", "хвост", "Третий."]
-    assert report == ["Paragraphs inside paragraphs were made paragraphs of their own."]
+    assert report == ["Paragraphs nested in others were made separate."]
 
 
 def test_ordinary_books_are_not_changed_by_the_repairs():
@@ -246,7 +246,7 @@ def test_markdown_links_inside_the_book(tmp_path):
 
 def test_markdown_link_to_a_place_without_an_anchor_stays_plain_text(tmp_path):
     src = tmp_path / "a.fb2"
-    src.write_text(fb2('<title><p id="t">Заголовок</p></title><p>См. <a l:href="#t">заголовок</a>.</p>'),
+    src.write_text(fb2('<table><tr id="t"><td>Строка</td></tr></table><p>См. <a l:href="#t">заголовок</a>.</p>'),
                    encoding="utf-8")
     text = m.convert_file(src, tmp_path / "a.md").read_text(encoding="utf-8")
     assert "См. заголовок." in text and "fb2-t" not in text
@@ -350,9 +350,9 @@ def test_odt_picture_linked_outside_the_file(tmp_path):
 
 # ---------- messages in Russian ----------
 @pytest.mark.parametrize("english,russian", [
-    ("Parts of the book with names that FB2 does not have (<div>) were read as ordinary text.",
+    ("Parts of the book that do not exist in the FB2 format (<div>) were read as ordinary text.",
      "Элементы книги, которых нет в формате FB2 (<div>), прочитаны как обычный текст."),
-    ("Paragraphs inside paragraphs were made paragraphs of their own.",
+    ("Paragraphs nested in others were made separate.",
      "Абзацы, вложенные в другие абзацы, стали отдельными абзацами."),
     ("2 part(s) of the book's text are damaged, so some text is missing.",
      "Повреждённых частей текста книги: 2; часть текста пропала."),

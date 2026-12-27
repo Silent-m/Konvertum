@@ -1222,10 +1222,10 @@ def test_russian_pdf_messages(monkeypatch):
     monkeypatch.setattr(fb2_i18n, "language", "ru")
     assert fb2_i18n.message(
         "PDF output needs LibreOffice, which was not found. It is free: https://www.libreoffice.org/download/ "
-        "Or let this program make the PDF file itself: --pdf-maker builtin (in the window: Settings).") == (
+        "Or let this program make the PDF file itself: --pdf-maker builtin (in the interface: Settings).") == (
         "Для формата PDF нужна программа LibreOffice, а она не найдена. Её можно скачать бесплатно: "
         "https://www.libreoffice.org/download/ Кроме того, эта программа может создать файл PDF сама: "
-        "--pdf-maker builtin (в окне: «Настройки»).")
+        "--pdf-maker builtin (в интерфейсе: «Настройки»).")
     assert fb2_i18n.message('The font "X" was not found on this computer, so Arial was used.') == (
         "Шрифт «X» не найден на этом компьютере, поэтому использован Arial.")
     assert fb2_i18n.message("3 different characters are not in the font Arial, so they show as empty boxes "

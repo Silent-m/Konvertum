@@ -4206,31 +4206,31 @@ class PdfReader:
 
     def warnings(self):
         out = ["The PDF file is damaged: some of its text or pictures may be missing."] if self.damaged or self.notes_messages else []
-        out += ["The PDF file marks its headings, paragraphs or tables itself, and these marks were used. The rest is worked out "
-                "from the look of the pages: please look the result through." if self.marked or self.marked_breaks else
-                "Paragraphs, headings and notes are worked out from the look of the pages, because a PDF file does not "
-               "hold them: please look the result through."]
+        out += ["The PDF file marks its headings, paragraphs or tables, and these marks were used. The rest was determined "
+                "from the appearance of the pages. Please check the result." if self.marked or self.marked_breaks else
+                "Paragraphs, headings and notes were determined from the appearance of the pages, because the PDF file "
+                "does not mark them. Please check the result."]
         if self.dropped:
             out.append("Page numbers and repeated page headers were left out.")
         if self.locked:
-            out.append("The makers of this PDF file marked it as not to be copied: use the result only as they allow.")
+            out.append("The creators of this PDF file do not allow it to be copied. Use the result only as they permit.")
         if self.contents:
             out.append("The printed table of contents was left out.")
         if self.unread:
-            out.append(f"The letters of {len(self.unread)} page(s) have no meaning in the file, so these pages are "
+            out.append(f"The file does not say which letters are on {len(self.unread)} page(s), so these pages are "
                        f"kept as pictures: {', '.join(map(str, self.unread[:10]))}{' …' if len(self.unread) > 10 else ''}.")
         elif self.unknown > 10:
-            out.append(f"{self.unknown} letter(s) have no meaning in the file and are shown as \ufffd.")
+            out.append(f"{self.unknown} letter(s) could not be identified and are shown as \ufffd.")
         if self.scans:
             out.append(f"{self.scans} page(s) are only pictures (scans) and are kept as pictures.")
         if self.hidden:
-            out.append(f"{self.hidden} page(s) are scans with a recognised text laid over them: the text can hold mistakes.")
+            out.append(f"{self.hidden} page(s) are scans with recognised text, which may contain mistakes.")
         if self.table_pictures:
             out.append(f"{self.table_pictures} table(s) could not be read and are kept as pictures.")
         if self.formula_pictures:
             out.append(f"{self.formula_pictures} formula(s) are kept as pictures.")
         if self.unknown_signs and not self.unread and self.unknown <= 10:  # else one of the messages above tells it
-            out.append(f"{self.unknown_signs} sign(s) have no meaning in the file and are shown as \ufffd.")
+            out.append(f"{self.unknown_signs} sign(s) could not be identified and are shown as \ufffd.")
         if self.crowded:
             pages = sorted(set(self.crowded))
             out.append(f"Page(s) with too many drawn parts to read them all, so pictures or drawings may be missing: "

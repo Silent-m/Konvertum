@@ -20,7 +20,7 @@ NOTE_HEADINGS = {"ru": "Примечания", "uk": "Примітки", "be": "
 INLINE = {"strong": "**", "emphasis": "*", "strikethrough": "~~"}
 HTML_INLINE = {"strong": "strong", "emphasis": "em", "strikethrough": "del", "code": "code", "sup": "sup",
                "sub": "sub"}
-SPECIAL = re.compile(r"([\\`*_\[\]<>|~])")
+SPECIAL = re.compile(r"([\\`*_\[\]<>|~]|\{(?=#))")  # {#name} after a heading is its name for links
 LINE_START = re.compile(r"^(\s*)([#>+=-]|\d+[.)])(?=\s|$)")
 
 
@@ -51,7 +51,7 @@ def slug(text, used):
 
 # Parts of a book that the Markdown file can give an anchor, so that links inside the book lead there.
 TARGET_BLOCKS = {"section", "title", "p", "subtitle", "text-author", "date", "image", "epigraph", "cite", "poem",
-                 "stanza", "annotation", "table"}
+                 "stanza", "v", "annotation", "table", "td", "th"}
 
 
 class MarkdownWriter:
@@ -152,10 +152,18 @@ class MarkdownWriter:
             return f"[{text}](<{href}>)"
         return text
 
+    def anchor(self, el):
+        """The anchor in front of the text of el, if a link inside the book leads there."""
+        target = el.get("id")
+        if target not in self.targets or target in self.placed:
+            return ""
+        self.placed.add(target)
+        return f'<a id="{self.targets[target]}"></a>'
+
     def para(self, el, prefix="", before="", after=""):
         text = self.inline(el).strip()
         if text:
-            self.add([before + escape_start(text) + after], prefix)
+            self.add([self.anchor(el) + before + escape_start(text) + after], prefix)
 
     def heading(self, title_el, level, prefix=""):
         text = title_text(title_el)
@@ -164,6 +172,10 @@ class MarkdownWriter:
         anchor = slug(text, self.slugs)
         if 1 <= level <= self.options.toc_levels:
             self.toc.append((level, text, anchor))
+        for p in title_el:
+            place = self.anchor(p)
+            if place:
+                self.add([place], prefix)
         # A heading is one line in Markdown; a title of several lines keeps its breaks as <br>.
         inner = "<br>".join(t for t in (self.inline(p).strip() for p in title_el if local(p.tag) == "p") if t)
         self.add(["#" * max(1, min(level, 6)) + " " + inner.strip()], prefix)
@@ -174,10 +186,9 @@ class MarkdownWriter:
         for child in el:
             fb2_cancel.check()
             tag = local(child.tag)
-            target = child.get("id")
-            if target in self.targets and target not in self.placed:
-                self.placed.add(target)  # a link inside the book leads here
-                self.add([f'<a id="{self.targets[target]}"></a>'], prefix)
+            place = self.anchor(child)
+            if place:
+                self.add([place], prefix)
             if tag == "section":
                 if notes and child.get("id") in self.notes:
                     self.note(child)
@@ -219,11 +230,11 @@ class MarkdownWriter:
                     if local(v.tag) == "v":
                         text = self.inline(v).strip()
                         if text:
-                            verses.append(escape_start(text))
+                            verses.append(self.anchor(v) + escape_start(text))
                     elif local(v.tag) == "subtitle":
-                        verses.append("**" + self.inline(v).strip() + "**")
+                        verses.append(self.anchor(v) + "**" + self.inline(v).strip() + "**")
                     elif local(v.tag) == "title":
-                        verses.extend("**" + self.inline(p).strip() + "**" for p in v if local(p.tag) == "p")
+                        verses.extend(self.anchor(p) + "**" + self.inline(p).strip() + "**" for p in v if local(p.tag) == "p")
                 if verses:  # a backslash at the end of a line keeps the next verse on its own line
                     self.add([v + "\\" for v in verses[:-1]] + verses[-1:], prefix)
             elif tag == "annotation":
@@ -245,7 +256,7 @@ class MarkdownWriter:
             html = ["<table>"]
             for r in rows:
                 cells = "".join(f"<{local(c.tag)}{span_attr(c, 'colspan')}{span_attr(c, 'rowspan')}>"
-                                f"{self.html_inline(c).strip()}</{local(c.tag)}>" for c in r)
+                                f"{self.anchor(c)}{self.html_inline(c).strip()}</{local(c.tag)}>" for c in r)
                 html.append(f"<tr>{cells}</tr>")
             html.append("</table>")
             self.add(html, prefix)
@@ -253,7 +264,7 @@ class MarkdownWriter:
         width = max(len(r) for r in rows)
         lines = []
         for i, r in enumerate(rows):
-            cells = [self.inline(c).strip().replace("\n", " ") for c in r] + [""] * (width - len(r))
+            cells = [self.anchor(c) + self.inline(c).strip().replace("\n", " ") for c in r] + [""] * (width - len(r))
             lines.append("| " + " | ".join(cells) + " |")
             if i == 0:
                 lines.append("|" + "|".join(["---"] * width) + "|")

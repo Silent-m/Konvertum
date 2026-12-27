@@ -218,5 +218,5 @@ def test_the_window_asks_for_the_password_of_a_pdf_file(root, monkeypatch, tmp_p
             root.update()
             threading.Event().wait(0.01)
     assert got == ["word", "cancelled", None] and pdf_process.PASSWORDS.known == {}
-    assert all("a.pdf" in text and "folder" not in text and "not right" in text for text in asked)
+    assert all("a.pdf" in text and "folder" not in text and "Wrong password" in text for text in asked)
     win.destroy()

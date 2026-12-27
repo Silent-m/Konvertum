@@ -41,7 +41,7 @@ from reportlab.platypus import (
     TableStyle)
 from reportlab.platypus.doctemplate import LayoutError
 from reportlab.pdfgen.canvas import Canvas, _digester
-from reportlab.platypus.flowables import PageBreakIfNotEmpty
+from reportlab.platypus.flowables import HRFlowable, PageBreakIfNotEmpty
 from reportlab.platypus.paragraph import FragLine, ParaLines
 from reportlab.platypus.tableofcontents import TableOfContents
 
@@ -1636,6 +1636,11 @@ class PdfWriter:
                     reader = ImageReader(io.BytesIO(data))
                     w, h = reader.getSize()
                     del reader
+                    before = (binary.get(extras.PIXELS) or "").split()  # of a reduced picture, which keeps its size
+                    if len(before) == 2 and all(n.isascii() and n.isdigit() and 0 < int(n[:9]) < 10 ** 8 for n in before):
+                        w, h = int(before[0]), int(before[1])
+                    if data.startswith(b"\xff\xd8"):
+                        data = fb2_pictures.jpeg_for_pdf(data)
                     result = (self.picture_file(data), w * 0.75, h * 0.75)  # 96 pixels to the inch, as Word does
                 except Exception:
                     self.warn(href, "is damaged or in an unknown format, so it was left out.")
@@ -2030,7 +2035,8 @@ class PdfWriter:
             elif tag == "subtitle":
                 out.append(self.para(child, "center", "<b>", "</b>"))
             elif tag == "empty-line":
-                out.append(Spacer(1, self.size))
+                out.append(HRFlowable(width="100%", thickness=0.75, color="black", spaceBefore=self.size / 2,
+                                      spaceAfter=self.size / 2) if child.get(extras.RULE) else Spacer(1, self.size))
             elif tag == "image":
                 img = self.image(child)
                 if img is not None and not note:
@@ -2265,6 +2271,45 @@ class PdfWriter:
         math = office_math.from_text(el.get("mathml"))
         return math is None or any(local(e.tag) in fb2_math.MATHML_BUILT for e in math.iter())
 
+    def properties(self):
+        """(title, authors, series) of the book for the properties of the PDF file."""
+        authors = ", ".join(n for n in map(full_name, self.details["authors"]) if n)
+        subject = ""
+        if self.details["sequences"]:
+            seq = self.details["sequences"][0]
+            subject = seq["name"] + (" " + seq["number"] if seq["number"] else "")
+        return self.details["title"], authors, subject
+
+    def write_pages(self, pages, out):
+        """Write only pictures, each on a page of its size: pages is [(image element, width, height in points)], without a
+        size for a picture that cannot be read. Returns the warnings, or None if there is nothing to show."""
+        title, authors, subject = self.properties()
+        canvas = BookCanvas(str(out), lang=self.lang or None)
+        canvas.setTitle(title)
+        canvas.setAuthor(authors)
+        canvas.setSubject(subject)
+        canvas.setCreator("Konvertum")
+        canvas.setProducer("Konvertum")
+        shown = 0
+        try:
+            for el, width, height in pages:
+                fb2_cancel.check()
+                picture = self.picture(el)  # names the pictures that are left out
+                if picture is None:
+                    continue
+                if width is None:  # its size was not known, yet it can be shown
+                    _, width, height = picture
+                canvas.setPageSize((width, height))
+                canvas.drawImage(ImageReader(picture[0]), 0, 0, width, height)
+                canvas.showPage()
+                shown += 1
+            if shown:
+                canvas.save()
+        finally:
+            if self.tmp:
+                shutil.rmtree(self.tmp, ignore_errors=True)
+        return self.warnings if shown else None
+
     def write(self, out):
         letters = set()
         for el in [find(self.root, "description", "title-info")] + self.bodies:
@@ -2311,13 +2356,9 @@ class PdfWriter:
         self.styles()
         self.set_margins()
         self.plan_ids()
-        authors = ", ".join(n for n in map(full_name, self.details["authors"]) if n)
-        subject = ""
-        if self.details["sequences"]:
-            seq = self.details["sequences"][0]
-            subject = seq["name"] + (" " + seq["number"] if seq["number"] else "")
+        title, authors, subject = self.properties()
         kw = dict(pagesize=(self.page_w, self.page_h), leftMargin=self.margin, rightMargin=self.margin,
-                  topMargin=self.top, bottomMargin=self.bottom, title=self.details["title"],
+                  topMargin=self.top, bottomMargin=self.bottom, title=title,
                   author=authors, subject=subject, creator="Konvertum", producer="Konvertum",
                   initialFontName="FbBody", initialFontSize=self.size)
         if self.lang:

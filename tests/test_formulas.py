@@ -145,14 +145,12 @@ def test_odt_file_with_a_formula_and_a_comment(tmp_path):
 
 def test_rtf_file_with_a_formula_and_a_comment(tmp_path):
     out, report = convert(tmp_path, "b.rtf", rb"{\rtf1 One {\*\annotation remark}two {\mmath{\*\moMath {\mr x}}}three\par}")
-    assert "One two three" in out.read_text("utf-8")
-    assert "1 formula(s) could not be read and were left out." in report
+    assert "One two xthree" in out.read_text("utf-8")
     assert "The document has 1 comment(s) in the margin. They were left out." in report
 
 
 def test_messages_in_russian():
-    for text in ["The document has 3 comment(s) in the margin. They were left out.",
-                 "2 formula(s) could not be read and were left out.", *fb2_math.formula_note(4)]:
+    for text in ["The document has 3 comment(s) in the margin. They were left out.", *fb2_math.formula_note(4)]:
         assert any(re.fullmatch(pattern, text) for pattern, _ in fb2_i18n.ERRORS), text
 
 

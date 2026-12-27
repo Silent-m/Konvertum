@@ -29,3 +29,12 @@ def check():
     own = getattr(OWN, "stop", None)
     if REQUEST.is_set() or own is not None and own.is_set():
         raise Cancelled
+
+
+def last_check():
+    """check() before a finished result takes the place of an earlier one. From here on nothing stops the conversion any
+    more: whoever asks it to stop waits until the result is in place, or the earlier one is back."""
+    check()
+    conversion = getattr(OWN, "conversion", None)
+    if conversion is not None:
+        conversion.start_saving()

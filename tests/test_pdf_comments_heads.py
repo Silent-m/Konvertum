@@ -217,3 +217,46 @@ def test_cover_has_no_header(tmp_path):
     warnings = fb2_pdf.write_pdf(root, tmp_path / "b.pdf", m.Options())
     assert top(pdfium.PdfDocument(tmp_path / "b.pdf")) == ["", "opening"]
     assert any("1 comment(s)" in line for line in warnings)
+
+
+@pytest.mark.parametrize("heads, told", [
+    (["One", "Two"], True), (["One", None], False), (["One", "One"], False), (["", "Two"], False), (["One", ""], False),
+    ([None, "Two", "Three"], True)])
+def test_parts_of_a_document_with_different_headers(tmp_path, monkeypatch, heads, told):
+    """Every page has the headers of the first part that has any, and a message says when there are others."""
+    doc = Document()
+    for n, text in enumerate(heads):
+        section = doc.add_section() if n else doc.sections[0]
+        if text is not None:
+            section.header.is_linked_to_previous = False
+            section.header.paragraphs[0].text = text
+        doc.add_paragraph(f"Text {n}.")
+    pdf, report = convert(doc, tmp_path)
+    assert set(top(pdf)) == {next(text for text in heads if text)}
+    assert len(report) == told
+    if told:
+        assert "different headers or footers" in report[0]
+        monkeypatch.setattr(fb2_i18n, "language", "ru")
+        assert "колонтитулы" in fb2_i18n.message(report[0])
+
+
+def test_several_comments_on_the_same_words_and_in_a_nested_table(tmp_path):
+    doc = Document()
+    p = doc.add_paragraph()
+    first, second = p.add_run("Alpha beta"), p.add_run(" gamma")
+    for n in range(5):
+        doc.add_comment(first, text=f"note {n}", author="A")
+    doc.add_comment([first, second], text="overlapping", author="B")
+    inner = doc.add_table(1, 2).cell(0, 0).add_table(1, 2)
+    doc.add_comment(inner.cell(0, 1).paragraphs[0].add_run("deep"), text="nested", author="C")
+    runs = [doc.add_paragraph().add_run(text) for text in ("start", "end")]
+    doc.add_comment(runs, text="two paragraphs", author="D")
+    long = doc.add_paragraph()
+    for n in range(100):
+        doc.add_comment(long.add_run(f"word{n} "), text=f"many {n}", author="E")
+    pdf, report = convert(doc, tmp_path)
+    found = notes(pdf)
+    assert sorted(note[2] for note in found) == sorted(
+        [f"note {n}" for n in range(5)] + ["overlapping", "nested", "two paragraphs"] + [f"many {n}" for n in range(100)])
+    assert len({(page, box) for page, _, _, box in found}) == len(found) and not report  # none covers another one
+    assert all(0 <= box[0] and box[2] <= pdf[0].get_width() for _, _, _, box in found)

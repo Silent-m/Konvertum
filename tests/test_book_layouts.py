@@ -186,7 +186,7 @@ def test_a_file_of_an_unknown_kind(tmp_path, monkeypatch):
     import fb2_i18n
     src = tmp_path / "a.pdb"
     src.write_bytes(b"Book\0\0\1\2 not a book we know")
-    with pytest.raises(m.ConversionError, match=r"a kind that cannot be converted \(\.pdb\)") as caught:
+    with pytest.raises(m.ConversionError, match=r"files of this type \(\.pdb\) cannot be converted") as caught:
         m.convert_file(src, tmp_path / "out.docx")
     monkeypatch.setattr(fb2_i18n, "language", "ru")
     assert "такого вида (.pdb)" in fb2_i18n.message(str(caught.value))

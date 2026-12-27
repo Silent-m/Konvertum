@@ -115,6 +115,16 @@ RU = {
     "Make PDF files with:": "Чем создавать PDF:",
     "Make EPUB files with:": "Чем создавать EPUB:",
     "TXT file encoding:": "Кодировка файлов TXT:",
+    "Reduce very large pictures:": "Уменьшать очень большие рисунки:",
+    "To 2500 pixels (large tablets, printing)": "До 2500 пикселей (большие планшеты, печать)",
+    "To 1700 pixels (e-readers)": "До 1700 пикселей (устройства для чтения)",
+    "To 1200 pixels (phones)": "До 1200 пикселей (телефоны)",
+    "Or type your own number for the longer side, from {least} to {most} pixels.":
+        "Можно ввести и своё число: от {least} до {most} пикселей по длинной стороне.",
+    "Type a number from {least} to {most}. The previous choice has been kept.":
+        "Введите число от {least} до {most}. Пока остаётся прежний выбор.",
+    "Comics (CBZ) as PDF: pages the size of the pictures, without margins":
+        "Комиксы (CBZ) в PDF: страницы по размеру рисунков, без полей",
     "EPUB line spacing:": "Межстрочный интервал EPUB:",
     "Standard": "Стандартный",
     "1.5": "1,5",
@@ -127,21 +137,18 @@ RU = {
     "Windows-1251 (Cyrillic, for older e-book readers)": "Windows-1251 (кириллица, для старых программ для чтения электронных книг)",
     "KOI8-R (legacy Russian encoding)": "KOI8-R (устаревшая русская кодировка)",
     "UTF-16": "UTF-16",
-    "Making EPUB files with LibreOffice is chosen in Settings, but LibreOffice is not "
-    "installed on this computer.\n\nUse this program's own EPUB maker instead? "
-    "It needs no LibreOffice.":
-        "В настройках указано, что файлы EPUB создаёт LibreOffice, но на этом компьютере он не установлен.\n\n"
-        "Создавать файлы EPUB средствами самой программы? LibreOffice для этого не нужен.",
-    "Making PDF files with LibreOffice is chosen in Settings, but LibreOffice is not "
-    "installed on this computer.\n\nUse this program's own PDF maker instead? "
-    "It needs no LibreOffice.":
-        "В настройках указано, что файлы PDF создаёт LibreOffice, но на этом компьютере он не установлен.\n\n"
-        "Создавать файлы PDF средствами самой программы? LibreOffice для этого не нужен.",
-    "Making RTF files with LibreOffice is chosen in Settings, but LibreOffice is not "
-    "installed on this computer.\n\nUse this program's own RTF maker instead? "
-    "It needs no LibreOffice.":
-        "В настройках указано, что файлы RTF создаёт LibreOffice, но на этом компьютере он не установлен.\n\n"
-        "Создавать файлы RTF средствами самой программы? LibreOffice для этого не нужен.",
+    "LibreOffice is chosen in Settings for making EPUB files, but it is not installed on this "
+    "computer.\n\nMake them with Konvertum instead?":
+        "В настройках для создания файлов EPUB выбран LibreOffice, но на этом компьютере он не установлен.\n\n"
+        "Создавать их с помощью Konvertum?",
+    "LibreOffice is chosen in Settings for making PDF files, but it is not installed on this "
+    "computer.\n\nMake them with Konvertum instead?":
+        "В настройках для создания файлов PDF выбран LibreOffice, но на этом компьютере он не установлен.\n\n"
+        "Создавать их с помощью Konvertum?",
+    "LibreOffice is chosen in Settings for making RTF files, but it is not installed on this "
+    "computer.\n\nMake them with Konvertum instead?":
+        "В настройках для создания файлов RTF выбран LibreOffice, но на этом компьютере он не установлен.\n\n"
+        "Создавать их с помощью Konvertum?",
     "When converting many files at once": "При конвертировании сразу нескольких файлов",
     "Files to look for:": "Какие файлы искать:",
     "Web pages": "Веб-страницы",
@@ -174,7 +181,7 @@ RU = {
     "For example: {example}": "Например: {example}",
     "Language:": "Язык:",
     "Output formats shown:": "Показывать выходные форматы:",
-    "Untick the formats you never use to hide them in the main window. At least two stay.":
+    "Untick the formats you never use to hide them in the main window. At least two must stay ticked.":
         "Снимите галочки с форматов, которыми вы не пользуетесь, чтобы скрыть их в главном окне. Должно остаться не "
         "меньше двух.",
     "Interface": "Интерфейс",
@@ -183,9 +190,9 @@ RU = {
     "Close": "Закрыть",
     "Restore default settings": "Восстановить настройки по умолчанию",
     "Version {version}, {date}": "Версия {version} от {date} г.",
-    "A free e-book and document converter. It converts books and documents between FB2, EPUB, Kobo, Kindle, DOCX, ODT, "
-    "RTF, PDF, TXT, HTML and Markdown, keeping their chapters, footnotes, pictures, tables and table of contents. "
-    "It works offline and needs no other program.":
+    "A free converter for e-books and documents. It works with FB2, EPUB, Kobo, Kindle, DOCX, ODT, RTF, PDF, TXT, HTML "
+    "and Markdown, and keeps chapters, footnotes, pictures, tables and the table of contents. It needs neither the "
+    "internet nor any other program.":
         "Бесплатный конвертер электронных книг и документов. Работает с форматами FB2, EPUB, Kobo, Kindle, DOCX, ODT, RTF, "
         "PDF, TXT, HTML и Markdown и сохраняет главы, сноски, рисунки, таблицы и оглавление. Не требует ни "
         "интернета, ни других программ.",
@@ -287,16 +294,17 @@ RU = {
     "Nothing was converted.": "Ничего не конвертировано.",
     "Cancelling…": "Отмена…",
     "Stopping…": "Остановка…",
+    "{name} is already being saved…": "Файл {name} уже сохраняется…",
     "Still converting {name}…": "Файл {name} ещё конвертируется…",
     "Cancelled. Nothing was saved.": "Отменено. Ничего не сохранено.",
-    "Cancelled: {done} converted, {kept} kept, {failed} failed, {left} left unprocessed.":
-        "Отменено. Конвертировано: {done}, оставлено: {kept}, не удалось: {failed}, осталось необработанных: {left}.",
+    "Cancelled: {done} converted, {kept} skipped, {failed} failed, {left} left unprocessed.":
+        "Отменено. Конвертировано: {done}, пропущено: {kept}, не удалось: {failed}, осталось необработанных: {left}.",
     "The conversion was cancelled. Files left unprocessed: {count}.":
         "Конвертирование отменено. Осталось необработанных файлов: {count}.",
-    "{done} converted, {kept} kept, {failed} failed.":
-        "Конвертировано: {done}, оставлено: {kept}, не удалось: {failed}.",
-    "{done} converted, {kept} kept, {failed} failed, {stopped} stopped.":
-        "Конвертировано: {done}, оставлено: {kept}, не удалось: {failed}, остановлено: {stopped}.",
+    "{done} converted, {kept} skipped, {failed} failed.":
+        "Конвертировано: {done}, пропущено: {kept}, не удалось: {failed}.",
+    "{done} converted, {kept} skipped, {failed} failed, {stopped} stopped.":
+        "Конвертировано: {done}, пропущено: {kept}, не удалось: {failed}, остановлено: {stopped}.",
     # messages
     "{name} has been converting for {minutes} min. This is much longer than usual for a file of this kind and size.":
         "Файл {name} конвертируется уже {minutes} мин. Это намного дольше, чем обычно нужно для файла такого вида и размера.",
@@ -311,9 +319,9 @@ RU = {
     "You stopped 1 file that took too long:": "Вы остановили 1 файл, который конвертировался слишком долго:",
     "You stopped {count} files that took too long:":
         "Вы остановили файлы, которые конвертировались слишком долго ({count}):",
-    "A part of the stopped work could not be ended. It goes on in the background without saving anything, and ends "
+    "The conversion could not be stopped completely. It continues in the background without saving anything and ends "
     "when you close Konvertum.":
-        "Часть остановленной работы завершить не удалось. Она продолжается в фоновом режиме, но ничего не сохранит и "
+        "Полностью остановить конвертирование не удалось. Оно продолжается в фоновом режиме, но ничего не сохранит и "
         "прекратится, когда вы закроете Konvertum.",
     "{format} needs the free program LibreOffice, which is not installed on this computer.\n\n"
     "Open the LibreOffice download page?":
@@ -333,8 +341,8 @@ RU = {
         "настройках, на вкладке «Дополнительные».",
     "Files found in the folder and its subfolders: {count}": "Найдено файлов в папке и вложенных папках: {count}",
     "Files found in the folder, without its subfolders: {count}": "Найдено файлов в папке, без вложенных папок: {count}",
-    "Files that are {format} already and stay as they are: {count}":
-        "Файлов, которые уже имеют формат {format} (они останутся без изменений): {count}",
+    "Files already in {format} format, left unchanged: {count}":
+        "Файлов уже в формате {format} (они останутся без изменений): {count}",
     "Files and folders that could not be opened and are left out: {count}":
         "Файлов и папок, которые не удалось открыть (они пропущены): {count}",
     "Convert them to {format}?": "Конвертировать их в {format}?",
@@ -363,9 +371,9 @@ RU = {
     "Yes": "Да",
     "No": "Нет",
     "Cancel": "Отмена",
-    "{name} is protected with a password. Enter it to convert the file; it is not saved.":
+    "{name} is protected with a password. Enter the password to convert the file. Konvertum does not save the password.":
         "Файл {name} защищён паролем. Чтобы конвертировать его, введите пароль. Пароль не сохраняется.",
-    "This password is not right. Try again.": "Неверный пароль. Попробуйте ещё раз.",
+    "Wrong password. Try again.": "Неверный пароль. Попробуйте ещё раз.",
     "OK": "ОК",
 }
 
@@ -422,38 +430,38 @@ FILE_PROBLEMS = {
 }
 
 ERRORS = [
-    (r"Paragraphs, headings and notes are worked out from the look of the pages, because a PDF file does not hold them: "
-     r"please look the result through\.",
+    (r"Paragraphs, headings and notes were determined from the appearance of the pages, because the PDF file does not "
+     r"mark them\. Please check the result\.",
      "Абзацы, заголовки и сноски определены по виду страниц, потому что в файле PDF они не отмечены. Пожалуйста, "
      "проверьте результат."),
-    (r"The PDF file marks its headings, paragraphs or tables itself, and these marks were used\. The rest is worked out from the "
-     r"look of the pages: please look the result through\.",
+    (r"The PDF file marks its headings, paragraphs or tables, and these marks were used\. The rest was determined from the "
+     r"appearance of the pages\. Please check the result\.",
      "В самом файле PDF размечены заголовки, абзацы или таблицы, и эта разметка использована. Всё остальное определено "
      "по виду страниц. Пожалуйста, проверьте результат."),
     (r"Page numbers and repeated page headers were left out\.", "Номера страниц и повторяющиеся колонтитулы пропущены."),
-    (r"The makers of this PDF file marked it as not to be copied: use the result only as they allow\.",
+    (r"The creators of this PDF file do not allow it to be copied\. Use the result only as they permit\.",
      "Создатели этого файла PDF отметили, что копировать его нельзя. Используйте результат только так, как они "
      "разрешают."),
     (r"The printed table of contents was left out\.", "Напечатанное оглавление пропущено."),
-    (r"The letters of (\d+) page\(s\) have no meaning in the file, so these pages are kept as pictures: (.+)\.",
+    (r"The file does not say which letters are on (\d+) page\(s\), so these pages are kept as pictures: (.+)\.",
      r"В файле не указано, каким буквам соответствуют знаки на некоторых страницах (всего: \1), поэтому эти страницы "
      r"сохранены как рисунки: \2."),
-    (r"(\d+) letter\(s\) have no meaning in the file and are shown as \ufffd\.",
-     "Букв, значение которых в файле не указано: \\1; они показаны знаком \ufffd."),
+    (r"(\d+) letter\(s\) could not be identified and are shown as \ufffd\.",
+     "Букв, которые не удалось определить: \\1; они показаны знаком \ufffd."),
     (r"(\d+) page\(s\) are only pictures \(scans\) and are kept as pictures\.",
      r"Страниц, которые состоят только из рисунка (сканов): \1; они сохранены как рисунки."),
-    (r"(\d+) page\(s\) are scans with a recognised text laid over them: the text can hold mistakes\.",
+    (r"(\d+) page\(s\) are scans with recognised text, which may contain mistakes\.",
      r"Страниц-сканов с распознанным текстом: \1; в тексте могут быть ошибки."),
     (r"(\d+) table\(s\) could not be read and are kept as pictures\.",
      r"Таблицы, которые не удалось прочитать, сохранены как рисунки: \1."),
     (r"(\d+) formula\(s\) are kept as pictures\.", r"Формулы сохранены как рисунки: \1."),
-    (r"(\d+) sign\(s\) have no meaning in the file and are shown as \ufffd\.",
-     "Знаков, значение которых в файле не указано: \\1; они показаны знаком \ufffd."),
+    (r"(\d+) sign\(s\) could not be identified and are shown as \ufffd\.",
+     "Знаков, которые не удалось определить: \\1; они показаны знаком \ufffd."),
     (r"Page\(s\) with too many drawn parts to read them all, so pictures or drawings may be missing: (.+)\.",
      r"Страницы, на которых слишком много графических элементов (часть рисунков или чертежей могла пропасть): \1."),
     (r"Page\(s\) with too many links to keep them all: (.+)\.",
      r"Страницы, на которых слишком много ссылок (сохранены не все): \1."),
-    (r"The memory that reading this PDF file may use could not be limited on this computer\.",
+    (r"On this computer, the memory used for reading this PDF file could not be limited\.",
      "На этом компьютере не удалось ограничить память, которую может занять чтение этого файла PDF."),
     (r"(\d+) letter\(s\) of text written sideways were left out\.",
      r"Пропущен текст, повёрнутый набок (букв: \1)."),
@@ -477,16 +485,19 @@ ERRORS = [
     (r"(.+) has a page with (\d+) letters, too many to convert\.",
      r"\1: на одной из страниц слишком много букв (\2), конвертировать нельзя."),
     (r"(.+) output needs LibreOffice, which was not found\. It is free: (\S+) Or let this program make the "
-     r"\S+ file itself: (--\S+ builtin) \(in the window: Settings\)\.",
+     r"\S+ file itself: (--\S+ builtin) \(in the interface: Settings\)\.",
      r"Для формата \1 нужна программа LibreOffice, а она не найдена. Её можно скачать бесплатно: \2 Кроме того, эта "
-     r"программа может создать файл \1 сама: \3 (в окне: «Настройки»)."),
+     r"программа может создать файл \1 сама: \3 (в интерфейсе: «Настройки»)."),
     (r"(.+) output needs LibreOffice, which was not found\. It is free: (\S+)",
      r"Для формата \1 нужна программа LibreOffice, а она не найдена. Её можно скачать бесплатно: \2"),
     (r"The document has (\d+) comment\(s\) in the margin\. They were left out\.",
-     r"В документе есть примечания рецензентов на полях (\1). Они пропущены."),
+     r"В документе есть комментарии на полях (\1). Они пропущены."),
+    (r"Different parts of the document have different headers or footers\. The result has only the first ones, on all "
+     r"pages\.",
+     "В разных разделах документа разные колонтитулы. В готовом файле на всех страницах будут только колонтитулы "
+     "первого раздела, в котором они есть."),
     (r"The header or footer of the document is too tall for the page, so only its first lines were kept\.",
      "Колонтитул документа слишком высок для страницы, поэтому сохранены только его первые строки."),
-    (r"(\d+) formula\(s\) could not be read and were left out\.", r"Формулы не удалось прочитать, они пропущены: \1."),
     (r"(\d+) formula\(s\) were written in one line of text, for example a/b for a fraction\. "
      r"Compare them with the original\.",
      r"Формулы записаны одной строкой текста, например дробь как a/b (таких формул: \1). Сравните их с оригиналом."),
@@ -533,7 +544,7 @@ ERRORS = [
     (r"(.+) is not a valid FB2 file: the file declares XML entities, which FB2 books never use; "
      r"refused for safety",
      r"\1 отклонён из соображений безопасности: в файле объявлены сущности XML, которых в книгах FB2 не бывает"),
-    (r"(.+) is a file of a kind that cannot be converted \((.+)\)\.",
+    (r"(.+): files of this type \((.+)\) cannot be converted\.",
      r"\1: файлы такого вида (\2) конвертировать нельзя."),
     (r"(.+) is not a valid FB2 file: (.*)", r"\1 — повреждённый файл FB2: \2"),
     (r"(.+) is nested too deeply to convert\.", r"\1: слишком глубокая вложенность, конвертировать нельзя."),
@@ -581,15 +592,15 @@ ERRORS = [
      r"Выберите UTF-8, чтобы сохранить все символы."),
     (r"LibreOffice failed: (.*)", r"Ошибка LibreOffice: \1"),
     (r"Making PDF files needs the ReportLab package, which is not installed \(pip install reportlab\)\. "
-     r"Or choose LibreOffice: --pdf-maker libreoffice \(in the window: Settings\)\.",
+     r"Or choose LibreOffice: --pdf-maker libreoffice \(in the interface: Settings\)\.",
      "Для создания PDF нужен пакет ReportLab, а он не установлен (pip install reportlab). "
-     "Или выберите LibreOffice: --pdf-maker libreoffice (в окне: «Настройки»)."),
+     "Или выберите LibreOffice: --pdf-maker libreoffice (в интерфейсе: «Настройки»)."),
     (r"An? (Word file|web page|Markdown file|text file|RTF file|ODT file|comic book|EPUB book|Kindle book) can be "
      r"converted to (.+); the result's name "
      r"must end in (.+)\.",
      lambda m: f"{KINDS[m.group(1)][0].upper()}{KINDS[m.group(1)][1:]} можно конвертировать в {m.group(2).replace(' or ', ' или ')}; "
                f"имя результата должно оканчиваться на {m.group(3).replace(' or ', ' или ')}."),
-    (r"(.+) is not a valid comic book: (.*)", r"\1 — повреждённый комикс: \2"),
+    (r"(.+) is not a valid comic book: (.*)", r"\1 — повреждённый файл комикса: \2"),
     (r"(.+) has no pictures to convert\.", r"\1: в комиксе нет рисунков, конвертировать нечего."),
     (r"(.+) is a flat OpenDocument file \(\.fodt\); save it as \.odt to convert it\.",
      r"\1 — это «плоский» файл OpenDocument (.fodt); сохраните его как .odt, чтобы конвертировать."),
@@ -628,7 +639,7 @@ ERRORS = [
     (r"(.+) is protected with a password, so it cannot be read\.", r"\1 защищён паролем, поэтому его нельзя прочитать."),
     (r"(.+) is a new Word document \(\.docx\) with the wrong name\. Rename it to \.docx and convert it again\.",
      r"\1 — это новый документ Word (.docx) с неверным расширением. Переименуйте его в .docx и конвертируйте снова."),
-    (r"(\d+) sign\(s\) from a font with signs of its own are not known, so they show as \ufffd\.",
+    (r"(\d+) sign\(s\) from a special symbol font are unknown and are shown as \ufffd\.",
      "Неизвестных знаков из специальных шрифтов: \\1; вместо них показан знак \ufffd."),
     (r"(\d+) drawing\(s\) made in Word cannot be converted, so they were left out\.",
      r"Фигуры и схемы, нарисованные в Word, конвертировать нельзя, поэтому они пропущены: \1."),
@@ -653,7 +664,7 @@ ERRORS = [
      r"\1 — старая книга Kindle в формате Topaz, её прочитать нельзя."),
     (r"(.+) is not a valid Kindle book: it is damaged \((.*)\)\.",
      r"\1 — некорректная книга Kindle: она повреждена (\2)."),
-    (r"(.+) is not a valid Kindle book: it is damaged\.", r"\1 — некорректная книга Kindle: она повреждена."),
+    (r"The Kindle book (.+) is damaged\.", r"Книга Kindle \1 повреждена."),
     (r"(.+) is not a valid Kindle book: parts of it are missing\.",
      r"\1 — некорректная книга Kindle: в ней не хватает частей."),
     (r"(.+) is not a valid Kindle book: its text is packed in an unknown way\.",
@@ -668,11 +679,11 @@ ERRORS = [
      r"Конвертировать можно только книги Kindle без защиты от копирования."),
     (r'Page "(.*)" has errors; it was read as far as possible\.',
      r"На странице «\1» есть ошибки; она прочитана, насколько это возможно."),
-    (r"Parts of the book with names that FB2 does not have \((.*)\) were read as ordinary text\.",
+    (r"Parts of the book that do not exist in the FB2 format \((.*)\) were read as ordinary text\.",
      r"Элементы книги, которых нет в формате FB2 (\1), прочитаны как обычный текст."),
-    (r"Text outside the paragraphs of the book was put into paragraphs of its own\.",
+    (r"Text that was outside the paragraphs was put into separate paragraphs\.",
      "Текст, стоявший в книге вне абзацев, помещён в отдельные абзацы."),
-    (r"Paragraphs inside paragraphs were made paragraphs of their own\.",
+    (r"Paragraphs nested in others were made separate\.",
      "Абзацы, вложенные в другие абзацы, стали отдельными абзацами."),
     (r"(\d+) page\(s\) are not stored in the book, so their text is missing: (.*)\.",
      r"Некоторые страницы в файле книги отсутствуют (всего: \1), поэтому их текст пропал: \2."),

@@ -20,7 +20,9 @@ COMMENT = "{%s}comment" % K  # the place of a comment; at="start", "end" or "" a
 STYLE = "{%s}style" % K  # attribute: the look of a paragraph, a cell's first paragraph
 FILL = "{%s}fill" % K  # attribute: the background of a table cell
 LIST = "{%s}list" % K  # attribute: "kind level number sign list", or "more level" for an item's later paragraphs
+RULE = "{%s}rule" % K  # attribute of an empty line: a line across the page stands there
 WIDTH, HEIGHT = "{%s}width" % K, "{%s}height" % K  # attributes of a picture, in points
+PIXELS = "{%s}pixels" % K  # attribute of a reduced picture's data: "width height" in pixels before that
 COMMENTS, NOTE = "{%s}comments" % K, "{%s}note" % K  # the texts of the comments, in the root of the book
 HEAD, LINE, FIELD = "{%s}head" % K, "{%s}line" % K, "{%s}field" % K  # headers and footers, in the root
 FONT, SIZE = "{%s}font" % K, "{%s}size" % K  # attributes of the root: the font and size of ordinary text
@@ -452,6 +454,32 @@ class Extras:
 CONTENTS_LINE = re.compile(r"(?:\t|\.{3,}|…)\s*(?:\d{1,4}|[ivxlc]{1,7})\s*$", re.I)
 
 
+def is_rule(width, height):
+    """True if a drawn line of this size, in points, goes across the page: not down it, and not a short one."""
+    return width >= 100 and height <= 4.5
+
+
+class LineFinder:
+    """Finds the lines across the page that divide the text of a document: lines drawn between its paragraphs, and the
+    borders above and below paragraphs. A frame around a paragraph is no such line, nor is the border of a heading,
+    which belongs to its look."""
+    def __init__(self):
+        self.last = frozenset(), 0
+        self.drawn = 0  # lines drawn in the paragraph given last
+
+    def paragraph(self, borders=(), left=0, heading=False):
+        """True if a line stands between the paragraph given last and this one, which has these borders ("top", "left",
+        "bottom", "right", "between") and begins this far from the margin. Neighbours that are alike in both share
+        one border around them. Without borders: the text has come to a table or to its end."""
+        borders = frozenset(borders)
+        this = frozenset() if heading or borders & {"left", "right"} else borders, left
+        last, self.last = self.last, this
+        drawn, self.drawn = 0 < self.drawn <= 2, 0  # more of them are a drawing made of lines
+        if last == this:
+            return drawn or "between" in this[0]
+        return drawn or "bottom" in last[0] or "top" in this[0]
+
+
 def contents_line(text):
     """True if text looks like a line of a table of contents: something, then a page number after a tab or dots."""
     return CONTENTS_LINE.search(text) is not None
@@ -464,8 +492,30 @@ PAGE_NUMBER = re.compile(r"\s*(?:(?:[A-Z]|\d{1,3})[-.–])?(?:\d{1,5}|[ivxlc]{1,
 def lists_figures(instruction):
     """True if the TOC field with this instruction is a list of figures, tables or the like, not a table of contents."""
     switches = re.sub(r'"[^"]*"', "", instruction)
+    if re.match(r'\s*INDEX \\f ".*?"\\e "', instruction):  # a list the user made in LibreOffice, saved as a Word or RTF file
+        return True
     return re.match(r"\s*TOC\b", switches, re.I) is not None and re.search(r"\\[ac]\b", switches, re.I) is not None \
         and not re.search(r"\\[ou]\b", switches, re.I)
+
+
+def lists_style(instruction, style):
+    """True if the TOC field with this instruction, in a paragraph of the style called style, is a list of figures made
+    from the paragraphs of another style, not a table of contents."""
+    return (style or "").lower().startswith("table of figures") and re.match(r"\s*TOC\b", instruction, re.I) is not None \
+        and not re.search(r"\\[ou]\b", re.sub(r'"[^"]*"', "", instruction), re.I)
+
+
+def reference(instruction):
+    """The name of the bookmark that a cross-reference leads to, for the instruction of a field REF that Word shows as a
+    link; or None."""
+    m = re.match(r'\s*REF\s+(?:"([^"]+)"|([^\s"\\]+))', instruction, re.I)
+    return (m[1] or m[2]) if m and re.search(r"\\h\b", instruction[m.end():], re.I) else None
+
+
+def numbered(instruction):
+    """The name of the figures, tables or the like that the field SEQ with this instruction numbers, or None."""
+    m = re.match(r'\s*SEQ\s+(?:"([^"]+)"|([^\s"\\]+))', instruction, re.I)
+    return (m[1] or m[2]) if m else None
 
 
 def clean(text):

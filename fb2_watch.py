@@ -26,8 +26,9 @@ GRACE = 3.0  # seconds a conversion has to stop by itself, and then to stop from
 STEP = 5.0  # a longer pause between two looks at the clock is not counted: the computer slept
 
 
-def patience(src):
-    """Seconds after which the conversion of the file src has taken far longer than usual."""
+def patience(src, pictures=False):
+    """Seconds after which the conversion of the file src has taken far longer than usual. pictures: whether its pictures
+    count too, because very large ones are reduced."""
     try:
         size = Path(src).stat().st_size
         with open(src, "rb") as file:
@@ -35,7 +36,7 @@ def patience(src):
         if packed:
             import zip_limits
             with zip_limits.open_zip(src) as zf:  # text is packed to a tenth and less, pictures stay as they are
-                size = sum(info.file_size for info in zf.infolist() if not info.filename.lower().endswith(PICTURES))
+                size = sum(info.file_size for info in zf.infolist() if pictures or not info.filename.lower().endswith(PICTURES))
     except Exception:  # whatever a damaged file raises
         return SHORTEST  # the conversion says what is wrong with the file
     kind = Path(src).suffix.lower().lstrip(".")
@@ -57,14 +58,16 @@ def rest(conversion):
 class Conversion:
     """The work job() for the file src, in a thread of its own."""
 
-    def __init__(self, job, src=None):
+    def __init__(self, job, src=None, pictures=False):
         self.job, self.src = job, src
-        self.limit = float("inf") if src is None else patience(src)
+        self.limit = float("inf") if src is None else patience(src, pictures)
         self.time = 0.0  # how long it has taken
         self.seconds = 0.0  # the same, but only its share while others are converted beside it
         self.resting = False  # it waits for the user, who types a password
         self.stop = threading.Event()  # see fb2_cancel.OWN
         self.stopping = 0.0  # when it was asked to stop
+        self.saving = False  # its finished result is taking the place of an earlier one: it is not stopped any more
+        self.lock = threading.Lock()  # only one comes first: the request to stop, or saving
         self.pushed = False  # it was also stopped from outside
         self.left = False  # it could not be stopped, and goes on until the program ends
         self.outcome = None  # (what job returned, None) or (None, what it raised)
@@ -80,23 +83,36 @@ class Conversion:
 
     @property
     def slow(self):
-        return self.seconds >= self.limit and not self.stop.is_set() and not self.resting
+        return self.seconds >= self.limit and not self.stop.is_set() and not self.resting and not self.saving
 
     def wait_longer(self):
         """The user wants to wait: ask again when the same time has passed once more."""
         self.limit = max(self.limit, self.seconds) * 2
 
     def end(self):
-        """Stop it. It stops at its next check (see fb2_cancel), which leaves nothing behind."""
-        self.stopping = self.stopping or time.monotonic()
-        self.stop.set()
+        """Stop it. It stops at its next check (see fb2_cancel), which leaves nothing behind. Once it is saving, it
+        completes that instead. After this call saving does not change any more."""
+        if not self.stop.is_set():
+            with self.lock:
+                self.stopping = self.stopping or time.monotonic()
+                self.stop.set()
+
+    def start_saving(self):
+        """Called by the conversion itself, by way of fb2_cancel.last_check."""
+        with self.lock:
+            if self.stop.is_set():
+                raise Cancelled
+            self.saving = True
 
     def ended(self):
         """True when nothing more is to be waited for. One that was asked to stop and does not reach a check, because
         it is inside a long step, is stopped at the next line of the program that it runs. If that does not
-        help either, because it is inside a library, it is left alone: it can no longer save anything."""
+        help either, because it is inside a library, it is left alone: it can no longer save anything. One that is
+        saving is waited for, however long that takes: stopped half way, it would leave a damaged file."""
         if not self.thread.is_alive():
             return True
+        if self.saving:
+            return False
         waited = time.monotonic() - self.stopping if self.stopping else 0
         if waited > GRACE and not self.pushed:
             self.pushed = True
@@ -133,6 +149,14 @@ class Watch:
         for conversion in list(self.running):
             conversion.end()
 
+    def close(self):
+        """Konvertum is being closed: stop everything, but let a result that is being saved be completed."""
+        fb2_cancel.REQUEST.set()
+        self.cancel()
+        end = time.monotonic() + GRACE  # for the others, to remove their unfinished results
+        for conversion in list(self.running):
+            conversion.thread.join(None if conversion.saving else max(0, end - time.monotonic()))
+
     def look(self):
         """Count the time, and put away what has ended. Of several files each gets a part of the computer's speed."""
         now = time.monotonic()
@@ -151,11 +175,11 @@ class Watch:
                 conversion.time += passed
                 conversion.seconds += passed / len(self.running)
 
-    def run(self, job, src=None, aside=False):
+    def run(self, job, src=None, aside=False, pictures=False):
         """Do job() and return what it returns. src: the file it converts, if it may be asked about. aside: do not wait
-        for the end of a slow one, but return None; finish waits for it."""
+        for the end of a slow one, but return None; finish waits for it. pictures: see patience."""
         self.look()
-        conversion = Conversion(job, src)
+        conversion = Conversion(job, src, pictures)
         self.running.append(conversion)
         while conversion in self.running:
             conversion.thread.join(0.1)

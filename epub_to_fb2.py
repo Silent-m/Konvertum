@@ -17,7 +17,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import unquote, urlsplit
 
-from lxml import etree
+from lxml import etree, html as lxml_html
 
 import book_extras as extras
 import fb2_bidi
@@ -55,9 +55,11 @@ STYLED_TAGS = {"html", "body", "p", *TERMS}  # elements whose style sheet rules 
 BOLD = ("bold", "bolder", "600", "700", "800", "900")  # values of font-weight
 OWN_LOOK = {"subtitle", "subheading", "subhead", "cite", "quote", "blockquote", "epigraph", "poem", "stanza", "verse",
             "author", "signature", "text-author", "date", "sign"}  # classes of parts that have a look of their own
-MARK = "data-konvertum-mark"  # attribute: the place of a comment, in pages that the readers of ODT and RTF make
+# Attribute: the place of a comment, a line across the page and the like, in pages that the readers of ODT, RTF and
+# old Word files make.
+MARK = "data-konvertum-mark"
 SHOWN = "data-konvertum-label"  # attribute: the number of a list item as the file shows it
-FIGURE = "data-konvertum-figure"  # attribute: a link in a list of figures, which leads to no chapter
+FIGURE = "data-konvertum-figure"  # attribute: a link in a list of figures or a cross-reference: to no chapter and no note
 ITEM = "data-konvertum-item"  # attribute: the place of a paragraph in a list, in pages of the same kind
 FONT_SIZES = {"1": 7.5, "2": 10, "3": 12, "4": 13.5, "5": 18, "6": 24, "7": 36}  # <font size="4">
 WHITESPACE = re.compile(r"[ \t\r\n\f]+")  # not \s, which would also swallow non-breaking spaces
@@ -84,6 +86,14 @@ ISBN = re.compile(r"(?:urn:)?isbn:?\s*([0-9Xx-]{10,17})$", re.I)
 
 NAMED_CODE = re.compile(rb"&([A-Za-z][A-Za-z0-9]{1,31});")
 XML_NAMES = {b"amp", b"lt", b"gt", b"quot", b"apos"}
+
+
+def draw_lines(places):
+    """Put a line across the page after each of these elements. The readers of office files do so after tidy(): the
+    title and the authors are found without them."""
+    for el in dict.fromkeys(places):
+        if el.getparent() is not None:
+            el.addnext(lxml_html.Element("hr", {MARK: "rule"}))
 
 
 def web_codes(data):
@@ -1046,7 +1056,7 @@ class Epub:
 
     def note_target(self, a, target):
         """The element holding the note that the link a points to, or None if a is no note link."""
-        if target is None:
+        if target is None or a.get(FIGURE):
             return None
         flags = words(attr(a, "type")) | words(a.get("role")) | words(a.get("class"))
         label = "".join(a.itertext())
@@ -1488,7 +1498,7 @@ class Epub:
     # ---------- blocks ----------
     def blocks(self, el, page, ctx=None):
         """Block items of the content of el: ("heading", level, Inline), ("p"/"cite", Inline,
-        alignment), ("table", element), ("image", ids, anchors), ("empty",)."""
+        alignment), ("table", element), ("image", ids, anchors), ("empty",) or ("empty", True) for a line across the page."""
         ctx = ctx or {}
         name_of_el = tag(el)
         items = []
@@ -1625,7 +1635,7 @@ class Epub:
                 return [("cite", out, "")]
             return [("heading", HEADINGS[name], out)]
         if name == "hr":
-            return [("empty",)]
+            return [("empty", el.get(MARK) == "rule" and extras.wanted())]
         if name in ("img", "svg"):
             out = self.new_inline()
             self.inline_child(el, out, page, frozenset())
@@ -1640,11 +1650,13 @@ class Epub:
             above = [item for c in el if tag(c) == "caption" for item in self.block(c, page, ctx)]
             waiting, self.pending_anchors = self.pending_anchors, []
             table = self.table(el, page)
+            waiting += self.pending_anchors  # links to a place in a cell lead to the table
+            self.pending_anchors = []
             if waiting and table is not None:
                 table.set("id", waiting[0])
                 self.share_anchors(waiting)
             else:
-                self.pending_anchors = waiting + self.pending_anchors
+                self.pending_anchors = waiting
             return [item for item in above if item[0] != "empty"] + [("table", table)]
         if name == "pre":
             out = self.new_inline()
@@ -1932,6 +1944,8 @@ class Epub:
             for td in tr:
                 if tag(td) not in ("td", "th"):
                     continue
+                if td.get("id") and (page, td.get("id")) in self.targets:
+                    self.pending_anchors.append(self.fb2_id((page, td.get("id"))))
                 cell = etree.SubElement(row, fb(tag(td)))
                 look = self.cell_look(td, cell)
                 for key in ("colspan", "rowspan"):
@@ -1943,6 +1957,7 @@ class Epub:
                 out = Inline(self, cell)
                 self.inline(td, out, page, look | self.block_style(td))
                 out.finish_cell()
+                self.pending_anchors += out.anchors
                 rstrip_line(cell)
         drop_empty_rows(table)
         return table if len(table) else None

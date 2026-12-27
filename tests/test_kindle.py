@@ -442,7 +442,7 @@ def test_russian_messages():
                             "Only Kindle books without copy protection can be converted.").startswith(
             "Книга D:\\a.mobi защищена")
         assert "не книга Kindle" in i18n.message(r"D:\a.prc is not a Kindle book (.mobi, .prc, .azw or .azw3).")
-        assert "повреждена" in i18n.message(r"D:\a.mobi is not a valid Kindle book: it is damaged.")
+        assert "повреждена" in i18n.message(r"The Kindle book D:\a.mobi is damaged.")
         assert i18n.tr("Kindle books") == "Книги Kindle"
     finally:
         i18n.language = "en"

@@ -333,12 +333,12 @@ class Mobi:
             raise MobiError(f"{src} is not a Kindle book (.mobi, .prc, .azw or .azw3).")
         count, = struct.unpack_from(">H", data, 76)
         if count == 0 or count > MAX_RECORDS or 78 + 8 * count > len(data):
-            raise MobiError(f"{src} is not a valid Kindle book: it is damaged.")
+            raise MobiError(f"The Kindle book {src} is damaged.")
         offsets = [struct.unpack_from(">L", data, 78 + 8 * i)[0] for i in range(count)] + [len(data)]
         ends = [max(offsets[i], offsets[i + 1]) for i in range(count)]
         # Parts that overlap would each be a copy of much of the file: measured before they are copied.
         if sum(max(0, min(end, len(data)) - start) for start, end in zip(offsets, ends)) > len(data):
-            raise MobiError(f"{src} is not a valid Kindle book: it is damaged.")
+            raise MobiError(f"The Kindle book {src} is damaged.")
         self.records = [data[offsets[i]:ends[i]] for i in range(count)]
         self.plain = data[60:68] == b"TEXtREAd"
         self.title = data[:32].split(b"\0")[0].decode("cp1252", "replace").replace("_", " ")
@@ -376,7 +376,7 @@ class Mobi:
         """The facts of record base (0, or the first record of the KF8 half of a book)."""
         rec = self.records[base] if base < len(self.records) else b""
         if len(rec) < 16:
-            raise MobiError(f"{self.src} is not a valid Kindle book: it is damaged.")
+            raise MobiError(f"The Kindle book {self.src} is damaged.")
         compression, _, text_length, text_records, record_size, encryption = struct.unpack_from(">HHLHHH", rec, 0)
         if encryption:
             raise MobiError(f"{self.src} is copy-protected (DRM), so it cannot be read. "
@@ -419,7 +419,7 @@ class Mobi:
                 if 0 < number < len(self.records) and number != NO_INDEX:
                     h["kf8"] = number
         if h["version"] >= 8 and h["fdst"][0] == NO_INDEX:
-            raise MobiError(f"{self.src} is not a valid Kindle book: it is damaged.")
+            raise MobiError(f"The Kindle book {self.src} is damaged.")
         return h
 
     @staticmethod
@@ -969,7 +969,7 @@ def kf8_pages(book, package, pictures):
     if not flows:
         flows = [(0, len(raw))]
     if sum(max(0, min(end, len(raw)) - start) for start, end in flows) > 2 * len(raw):  # parts do not share text
-        raise MobiError(f"{book.src} is not a valid Kindle book: it is damaged.")
+        raise MobiError(f"The Kindle book {book.src} is damaged.")
     main = raw[flows[0][0]:flows[0][1]]
     base = h["base"]
     skeletons, _ = read_index(book.records, h["skel"] + base if h["skel"] != NO_INDEX else NO_INDEX, "utf-8")
@@ -1001,7 +1001,7 @@ def kf8_pages(book, package, pictures):
             parts.append((assembled, skeleton))
             assembled += len(skeleton)
             if assembled > 2 * len(main):  # pages do not share text
-                raise MobiError(f"{book.src} is not a valid Kindle book: it is damaged.")
+                raise MobiError(f"The Kindle book {book.src} is damaged.")
     else:
         parts = [(0, main)]
     # Style sheets are the other flows of the text.

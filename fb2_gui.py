@@ -5,6 +5,7 @@ Usage:
     python fb2_gui.py
 """
 import gc
+import re
 import sys
 
 import pdf_process
@@ -28,16 +29,16 @@ from fb2_i18n import LANGUAGES, message, tr
 import fb2_dialogs as messagebox  # own windows: the system's boxes ignore the chosen language
 from fb2_dialogs import Tick, Words, group, keys_in_every_layout, let_copy
 from fb2_to_docx import (
-    ALL_LEVELS, DEFAULT_FONT_SIZE, ALL_FORMATS, FILE_KINDS, FORMATS, IN_PROGRESS, LIBREOFFICE_URL, Cancelled, Options,
-    MONTHS, __version__, convert_file, release_date, batch_notes, books_for, convert_many, lost_and_other, default_output, ending, find_books, find_soffice,
+    ALL_LEVELS, DEFAULT_FONT_SIZE, ALL_FORMATS, FEWEST_PIXELS, FILE_KINDS, FORMATS, IN_PROGRESS, LIBREOFFICE_URL, Cancelled, Options,
+    MONTHS, MOST_PIXELS, __version__, convert_file, release_date, batch_notes, books_for, convert_many, lost_and_other, default_output, ending, find_books, find_soffice,
     format_of, formats_for, holds_books, is_kobo, is_other, kind_of, name_from_pattern, output_format, plan_batch,
     remove_part, TooManyFiles, with_format)
 from fb2_update import PROJECT_URL, RELEASES_URL, UpdateError, is_newer, latest_version
 
 TITLE = "Konvertum"
-DESCRIPTION = ("A free e-book and document converter. It converts books and documents between FB2, EPUB, Kobo, Kindle, "
-               "DOCX, ODT, RTF, PDF, TXT, HTML and Markdown, keeping their chapters, footnotes, pictures, tables "
-               "and table of contents. It works offline and needs no other program.")
+DESCRIPTION = ("A free converter for e-books and documents. It works with FB2, EPUB, Kobo, Kindle, DOCX, ODT, RTF, "
+               "PDF, TXT, HTML and Markdown, and keeps chapters, footnotes, pictures, tables and the table of contents. "
+               "It needs neither the internet nor any other program.")
 READY = {  # the line under the buttons once a file of each kind is chosen
     "word": "Ready. A Word file can become an FB2, EPUB, Kobo or Kindle book or an ODT, RTF, PDF, TXT, HTML or Markdown file.",
     "epub": "Ready. An EPUB book can become an FB2, Kobo or Kindle book or a DOCX, ODT, RTF, PDF, TXT, HTML or Markdown file.",
@@ -90,6 +91,12 @@ PUNCTUATION_CHOICES = {
     "Keep them": "keep",
     "Remove before commas": "commas",
     "Remove before , . ; : ! ?": "all",
+}
+PICTURE_CHOICES = {  # the longer side, in pixels, that larger pictures are reduced to; another number can be typed
+    "No": 0,
+    "To 2500 pixels (large tablets, printing)": 2500,
+    "To 1700 pixels (e-readers)": 1700,
+    "To 1200 pixels (phones)": 1200,
 }
 ENCODING_CHOICES = {
     "UTF-8 (recommended)": "utf-8",
@@ -169,6 +176,7 @@ REMEMBERED = {
     "font_size": SIZE_CHOICES, "margins": MARGIN_CHOICES, "paper": PAPER_CHOICES, "encoding": ENCODING_CHOICES,
     "epub_maker": EPUB_CHOICES, "epub_spacing": SPACING_CHOICES, "pdf_maker": EPUB_CHOICES,
     "rtf_maker": EPUB_CHOICES, "names": NAME_CHOICES, "subfolders": None, "keep_structure": None,
+    "picture_limit": PICTURE_CHOICES, "comic_pages": None,
 }
 
 
@@ -184,12 +192,32 @@ def limit_typed(text):
 def saved_choice(saved, name, default):
     """The label (or tick) of a remembered Settings choice, or default when nothing usable is saved."""
     value, choices = saved.get(name), REMEMBERED[name]
+    if name == "picture_limit" and type(value) is int:
+        return picture_choice(str(value)) or default
     if choices is None:
         return value if isinstance(value, bool) else default
     for label, choice in choices.items():
         if type(choice) is type(value) and choice == value:
             return label
     return default
+
+
+def picture_choice(text):
+    """What was typed in the box for very large pictures: a label of PICTURE_CHOICES, or another number of pixels, such as
+    "2000". None if it is neither. The number may have a space or a comma for thousands and words around it."""
+    for label in PICTURE_CHOICES:
+        if text.strip().casefold() == tr(label).casefold():
+            return label
+    found = re.findall(r"(?<![-\d.,])(?:[1-9][0-9]?[ \xa0\u202f.,][0-9]{3}|[0-9]+)(?!\d)", text)
+    number = int(re.sub("[^0-9]", "", found[0])[:9]) if len(found) == 1 else None
+    if number is None or number and not FEWEST_PIXELS <= number <= MOST_PIXELS:
+        return None
+    return next((label for label, pixels in PICTURE_CHOICES.items() if pixels == number), str(number))
+
+
+def picture_pixels(choice):
+    """The number of pixels for what picture_choice() returned."""
+    return PICTURE_CHOICES[choice] if choice in PICTURE_CHOICES else int(choice)
 
 
 def resource(name):
@@ -273,6 +301,8 @@ class App:
         self.text_look = tk.BooleanVar(value=False)
         self.punctuation = tk.StringVar(value=next(iter(PUNCTUATION_CHOICES)))
         self.dashes = tk.BooleanVar(value=False)
+        self.picture_limit = tk.StringVar(value=next(iter(PICTURE_CHOICES)))
+        self.comic_pages = tk.BooleanVar(value=False)
         self.font = tk.StringVar(value=next(iter(FONT_CHOICES)))
         self.font_size = tk.StringVar(value=str(DEFAULT_FONT_SIZE))
         self.margins = tk.StringVar(value="Normal (2 cm)")
@@ -367,7 +397,8 @@ class App:
         values = {}
         for name, choices in REMEMBERED.items():
             value = getattr(self, name).get()
-            values[name] = bool(value) if choices is None else choices[value]
+            values[name] = (bool(value) if choices is None else picture_pixels(value) if name == "picture_limit"
+                            else choices[value])
         values["own_name"] = self.own_name.get()
         values["formats"] = [fmt for fmt, var in self.shown.items() if var.get()]
         values["formats_known"] = list(SHOWN_FORMATS)
@@ -689,8 +720,13 @@ class App:
                 ("TXT file encoding:", self.encoding, list(ENCODING_CHOICES)))):
             Words(files, text=tr(label)).grid(row=row, column=0, sticky="w")
             choice_box(files, var, keys, 40).grid(row=row, column=1, sticky="w", padx=5, pady=3)
+        Words(files, text=tr("Reduce very large pictures:")).grid(row=4, column=0, sticky="w")
+        self.picture_box(win, files).grid(row=4, column=1, sticky="w", padx=5, pady=3)
+        win.picture_note.grid(row=5, column=0, columnspan=2, sticky="w")
         Tick(files, text=tr("Show the cover as the file thumbnail in Windows Explorer (DOCX only)"),
-                        variable=self.cover_thumbnail).grid(row=4, column=0, columnspan=2, sticky="w", pady=(5, 0))
+                        variable=self.cover_thumbnail).grid(row=6, column=0, columnspan=2, sticky="w", pady=(5, 0))
+        Tick(files, text=tr("Comics (CBZ) as PDF: pages the size of the pictures, without margins"),
+                        variable=self.comic_pages).grid(row=7, column=0, columnspan=2, sticky="w")
 
         window = group(main, tr("Interface"), (10, 5))
         window.grid(row=3, column=0, sticky="ew", pady=(10, 0))
@@ -710,7 +746,7 @@ class App:
             Tick(ticks, text=fmt.upper(), variable=var, takefocus=False).grid(
                 row=place // per_row, column=place % per_row, sticky="w", padx=(0, 6))
         Words(window, text=tr("Untick the formats you never use to hide them in the main window. At least two "
-                                  "stay."), foreground="gray", wraplength=px(520)).grid(
+                                  "must stay ticked."), foreground="gray", wraplength=px(520)).grid(
             row=2, column=0, columnspan=2, sticky="w")
 
         Words(frame, text=tr("These settings apply to the next conversion and are remembered, except the "
@@ -719,9 +755,67 @@ class App:
         buttons = ttk.Frame(frame)
         buttons.grid(row=6, column=0, sticky="ew", pady=(10, 0))
         ttk.Button(buttons, text=tr("Restore default settings"), command=self.usual_settings).pack(side="left")
-        ttk.Button(buttons, text=tr("Close"), command=win.destroy).pack(side="right")
+        def close():
+            if self.take_picture_size():  # otherwise the window stays, and says what is wrong
+                win.destroy()
+        ttk.Button(buttons, text=tr("Close"), command=close).pack(side="right")
+        win.protocol("WM_DELETE_WINDOW", close)
         center(win, self.root)
         win.after_idle(lambda: win.winfo_exists() and win.focus_set())  # nothing in the window has the focus
+
+    def picture_box(self, win, parent):
+        """The box for very large pictures: a list in which a number can be typed, too. It counts when the user leaves the
+        box, presses Enter, closes the window or starts a conversion (see take_picture_size)."""
+        box = win.picture_box = ttk.Combobox(parent, values=[tr(k) for k in PICTURE_CHOICES], width=40, takefocus=False)
+        win.picture_note = Words(parent, foreground="gray", wraplength=px(520))
+
+        def show(*_):
+            choice = self.picture_limit.get()
+            box.set(tr(choice) if choice in PICTURE_CHOICES else choice)
+            box.selection_clear()
+            win.picture_note.set(tr("Or type your own number for the longer side, from {least} to {most} pixels.",
+                                    least=FEWEST_PIXELS, most=MOST_PIXELS))
+            win.picture_note.box.configure(foreground="gray")
+
+        def select():
+            """Select the text when the box is entered, so that typing replaces it."""
+            if box.winfo_exists() and str(box.tk.call("focus")) == str(box):
+                box.selection_range(0, "end")
+
+        def released(event):  # the first click would only put the cursor into the text; the next ones do
+            if box.entered:
+                box.entered = False
+                select()
+
+        def entered(event):
+            box.entered = True
+            box.after_idle(select)
+        box.entered = False
+        show()
+        self.while_open(win, show, self.picture_limit)
+        box.bind("<FocusIn>", entered)
+        box.bind("<ButtonRelease-1>", released)
+        box.bind("<KeyPress>", lambda event: setattr(box, "entered", False))
+        box.bind("<FocusOut>", lambda event: self.take_picture_size())
+        box.bind("<Return>", lambda event: win.focus_set())
+        box.bind("<<ComboboxSelected>>", lambda event: (self.take_picture_size(), box.after_idle(win.focus_set)))
+        return box
+
+    def take_picture_size(self):
+        """Take over what stands in the box for very large pictures. If it is no usable number, the box shows the earlier
+        choice again, a note under it says so, and the answer is False."""
+        win = self.settings_window
+        if win is None or not win.winfo_exists():
+            return True
+        choice = picture_choice(win.picture_box.get())
+        if choice == self.picture_limit.get() and win.picture_box.get() in (choice, tr(choice)):
+            return True
+        self.picture_limit.set(choice or self.picture_limit.get())  # which also shows it in the box
+        if choice is None:
+            win.picture_note.set(tr("Type a number from {least} to {most}. The previous choice has been kept.",
+                                    least=FEWEST_PIXELS, most=MOST_PIXELS))
+            win.picture_note.box.configure(foreground="#a00000")
+        return choice is not None
 
     def name_example(self):
         """What a converted file would be called with the name put together for "My own"."""
@@ -779,6 +873,7 @@ class App:
         self.show_settings()
 
     def options(self):
+        self.take_picture_size()
         return Options(
             toc_levels=TOC_CHOICES[self.toc_levels.get()],
             page_breaks=BREAK_CHOICES[self.breaks.get()],
@@ -801,6 +896,8 @@ class App:
             text_look=self.text_look.get(),
             punctuation_spaces=PUNCTUATION_CHOICES[self.punctuation.get()],
             dashes=self.dashes.get(),
+            picture_limit=picture_pixels(self.picture_limit.get()),
+            comic_pages=self.comic_pages.get(),
         )
 
     def chosen(self):
@@ -907,15 +1004,12 @@ class App:
         builtin = fmt in makers and EPUB_CHOICES[makers[fmt].get()] == "builtin"
         if fmt in makers and not builtin and find_soffice() is None:
             question = {
-                "epub": "Making EPUB files with LibreOffice is chosen in Settings, but LibreOffice is not "
-                        "installed on this computer.\n\nUse this program's own EPUB maker instead? "
-                        "It needs no LibreOffice.",
-                "pdf": "Making PDF files with LibreOffice is chosen in Settings, but LibreOffice is not "
-                       "installed on this computer.\n\nUse this program's own PDF maker instead? "
-                       "It needs no LibreOffice.",
-                "rtf": "Making RTF files with LibreOffice is chosen in Settings, but LibreOffice is not "
-                       "installed on this computer.\n\nUse this program's own RTF maker instead? "
-                       "It needs no LibreOffice."}[fmt]
+                "epub": "LibreOffice is chosen in Settings for making EPUB files, but it is not installed on this "
+                        "computer.\n\nMake them with Konvertum instead?",
+                "pdf": "LibreOffice is chosen in Settings for making PDF files, but it is not installed on this "
+                       "computer.\n\nMake them with Konvertum instead?",
+                "rtf": "LibreOffice is chosen in Settings for making RTF files, but it is not installed on this "
+                       "computer.\n\nMake them with Konvertum instead?"}[fmt]
             if messagebox.askyesno(TITLE, tr(question), parent=self.root):
                 makers[fmt].set(next(k for k, v in EPUB_CHOICES.items() if v == "builtin"))
                 builtin = True
@@ -1014,11 +1108,11 @@ class App:
     def ask_password(self, name, wrong):
         """The password of the protected PDF file name, or None. Called by the conversion, which runs beside the
         window: the window asks in poll."""
-        text = tr("{name} is protected with a password. Enter it to convert the file; it is not saved.", name=Path(name).name)
+        text = tr("{name} is protected with a password. Enter the password to convert the file. Konvertum does not save the password.", name=Path(name).name)
         answer, done = [], threading.Event()
         conversion = getattr(fb2_cancel.OWN, "conversion", None)
         with self.asking, fb2_watch.rest(conversion):
-            self.question = (tr("This password is not right. Try again.") + "\n\n" + text if wrong else text), answer, done
+            self.question = (tr("Wrong password. Try again.") + "\n\n" + text if wrong else text), answer, done
             while not done.wait(0.1):
                 fb2_cancel.check()
         if answer[0] is None and self.single:
@@ -1028,7 +1122,8 @@ class App:
     def run(self, src, out, options):
         report = []
         try:
-            self.result = ("ok", self.watch.run(lambda: convert_file(src, out, report=report, options=options), src), report)
+            self.result = ("ok", self.watch.run(lambda: convert_file(src, out, report=report, options=options), src,
+                                                pictures=bool(options.picture_limit)), report)
         except Cancelled:
             self.result = ("cancelled", None, None)
         except Exception as exc:  # report every failure in the window
@@ -1091,7 +1186,7 @@ class App:
             lines += [f"• {tr(KIND_NAMES[kind])}: {counts[kind]}" for kind in KIND_NAMES if kind in counts]
             lines += ["", tr("Convert them to {format}?", format=choices["fmt"].upper())]
             if left:
-                lines.append(tr("Files that are {format} already and stay as they are: {count}",
+                lines.append(tr("Files already in {format} format, left unchanged: {count}",
                                 format=choices["fmt"].upper(), count=left))
             if unread:
                 lines += ["", unread_text(unread)]
@@ -1120,7 +1215,7 @@ class App:
         self.notes = []
         try:
             convert_many(plan, options, replace, progress, outcome, self.notes,
-                         run=lambda job, src: self.watch.run(job, src, aside=True))
+                         run=lambda job, src: self.watch.run(job, src, aside=True, pictures=bool(options.picture_limit)))
             self.progress, self.finishing = None, True
             self.watch.finish()
             self.result = ("many", outcome, None)
@@ -1135,7 +1230,8 @@ class App:
     def ask_about_slow(self):
         """Show the question about a file that takes much longer than usual, and close it when the file is done. The
         conversions go on meanwhile."""
-        if self.slow is not None and (self.slow.stop.is_set() or self.slow not in self.watch.running):
+        if self.slow is not None and (
+                self.slow.stop.is_set() or self.slow.saving or self.slow not in self.watch.running):
             self.slow_window.destroy()
             self.slow = None
         if self.slow is None:
@@ -1181,6 +1277,10 @@ class App:
                 self.status.set(tr("Converting file {number} of {total}…", number=i + 1, total=total))
             elif self.finishing and not self.cancelling and self.watch.running:
                 self.status.set(tr("Still converting {name}…", name=Path(self.watch.running[0].src).name))
+            elif self.cancelling:
+                saving = next((c for c in list(self.watch.running) if c.saving), None)
+                if saving is not None:
+                    self.status.set(tr("{name} is already being saved…", name=Path(saving.src).name))
             self.root.after(100, self.poll)
             return
         self.cancelling = self.finishing = False
@@ -1272,16 +1372,16 @@ class App:
         self.show_summary(done, skipped, failed, left=total - len(done) - len(skipped) - len(failed))
 
     def show_summary(self, done, skipped, failed, left=None):
-        self.status.set(tr("{done} converted, {kept} kept, {failed} failed.",
+        self.status.set(tr("{done} converted, {kept} skipped, {failed} failed.",
                            done=len(done), kept=len(skipped), failed=len(failed)))
         stopped = self.watch.stopped if left is None else []  # after Cancel they count as left unprocessed
         if stopped:
             self.clear_away()
-            self.status.set(tr("{done} converted, {kept} kept, {failed} failed, {stopped} stopped.",
+            self.status.set(tr("{done} converted, {kept} skipped, {failed} failed, {stopped} stopped.",
                                done=len(done), kept=len(skipped), failed=len(failed), stopped=len(stopped)))
         lines = []
         if left is not None:  # cancelled half way
-            self.status.set(tr("Cancelled: {done} converted, {kept} kept, {failed} failed, {left} left unprocessed.",
+            self.status.set(tr("Cancelled: {done} converted, {kept} skipped, {failed} failed, {left} left unprocessed.",
                                done=len(done), kept=len(skipped), failed=len(failed), left=left))
             lines.append(tr("The conversion was cancelled. Files left unprocessed: {count}.", count=left))
         lines.append(tr("1 file was converted.") if len(done) == 1
@@ -1308,7 +1408,7 @@ class App:
             TITLE, "\n".join(lines), parent=self.root)
 
 
-LEFT = ("A part of the stopped work could not be ended. It goes on in the background without saving anything, and ends "
+LEFT = ("The conversion could not be stopped completely. It continues in the background without saving anything and ends "
         "when you close Konvertum.")
 MAX_REPORT_LINES = 15
 MAX_UNREAD = 5
@@ -1480,8 +1580,9 @@ def main():
         white_fields(root)
     keys_in_every_layout(root)
     fb2_i18n.load_language()
-    App(root)
+    app = App(root)
     root.mainloop()
+    app.watch.close()
 
 
 if __name__ == "__main__":

@@ -233,28 +233,6 @@ def test_failed_copy_puts_the_earlier_result_back(tmp_path, monkeypatch):
     assert sorted(p.name for p in tmp_path.iterdir()) == ["book.fb2", "book.txt"]
 
 
-def test_cancel_while_the_result_is_put_in_place(tmp_path, monkeypatch):
-    """Cancel that comes while the finished result is being given its name: the result is
-    completed and reported as saved, never left half in place."""
-    real_replace = m.os.replace
-    calls = []
-
-    def cancelled_once(a, b):
-        real_replace(a, b)
-        calls.append(b)
-        if len(calls) == 1:
-            raise m.Cancelled
-
-    monkeypatch.setattr(m.os, "replace", cancelled_once)
-    src = tmp_path / "book.fb2"
-    src.write_text(FB2.format("<p>Hello</p>"), encoding="utf-8")
-    out = tmp_path / "book.txt"
-    out.write_text("an older result", encoding="utf-8")
-    assert m.convert_file(src, out) == out
-    assert "Hello" in out.read_text(encoding="utf-8")
-    assert sorted(p.name for p in tmp_path.iterdir()) == ["book.fb2", "book.txt"]
-
-
 def markdown_book(tmp_path, count):
     from test_fb2_to_docx import png
     import base64
@@ -265,24 +243,6 @@ def markdown_book(tmp_path, count):
     src.write_text(FB2.format(f"<p>Hello</p>{pictures}").replace("</FictionBook>", binaries + "</FictionBook>"),
                    encoding="utf-8")
     return src
-
-
-def test_cancel_while_markdown_pictures_are_put_in_place(tmp_path, monkeypatch):
-    src = markdown_book(tmp_path, 3)
-    real_replace = m.os.replace
-    calls = []
-
-    def cancelled_once(a, b):
-        real_replace(a, b)
-        calls.append(b)
-        if len(calls) == 1:
-            raise m.Cancelled
-
-    monkeypatch.setattr(m.os, "replace", cancelled_once)
-    out = m.convert_file(src, tmp_path / "book.md")
-    assert sorted(p.name for p in (tmp_path / "book_files").iterdir()) == ["img1.png", "img2.png", "img3.png"]
-    assert "img3.png" in out.read_text(encoding="utf-8")
-    assert not [p for p in tmp_path.iterdir() if p.name.startswith("~")]
 
 
 def test_markdown_file_is_replaced_only_after_its_pictures(tmp_path, monkeypatch):
