@@ -14,6 +14,7 @@ from xml.sax.saxutils import escape, quoteattr
 import book_extras as extras
 import fb2_cancel
 import office_math
+from docx_extras import GAP
 from fb2_rtf import EMU_PER_TWIP, R, W, A, WP, RtfWriter, on, only_page_break, png_size
 
 M = "{http://schemas.openxmlformats.org/officeDocument/2006/math}"
@@ -93,6 +94,7 @@ class OdtWriter(RtfWriter):
         self.files = {}  # name in the ODT file -> (bytes, media type)
         self.formulas = 0
         self.has_ruby = False  # words with reading marks
+        self.next_page = None  # the page style that begins with the next paragraph or table
         self.note_count = 0
         self.table_count = 0
         self.field = []  # stack of fields: True while their instruction is read, False in their result
@@ -247,8 +249,12 @@ class OdtWriter(RtfWriter):
         return level + 1 if 0 <= level <= 8 else None
 
     def auto_style(self, family, parent, props, extra=""):
-        """The name of an automatic style with these properties; extra is XML inside it."""
-        key = (family, parent, tuple(sorted(props.items())), extra)
+        """The name of an automatic style with these properties; extra is XML inside it. The first paragraph or table of a
+        part of the document says that pages of its kind begin there."""
+        page = ""
+        if self.next_page and family in ("paragraph", "table"):
+            page, self.next_page = f' style:master-page-name="{self.next_page}"', None
+        key = (family, parent, tuple(sorted(props.items())), extra, page)
         if key not in self.auto:
             prefix = {"paragraph": "P", "text": "T", "table": "Tb", "table-column": "Tc",
                       "table-cell": "Td", "graphic": "fr"}[family]
@@ -256,7 +262,7 @@ class OdtWriter(RtfWriter):
             name = f"{self.prefix}{prefix}{self.auto_count[family]}"
             self.auto[key] = name
             parent_attr = f' style:parent-style-name="{parent}"' if parent else ""
-            self.auto_xml.append(f'<style:style style:name="{name}" style:family="{family}"{parent_attr}>'
+            self.auto_xml.append(f'<style:style style:name="{name}" style:family="{family}"{parent_attr}{page}>'
                                  f'{extra}</style:style>')
         return self.auto[key]
 
@@ -297,7 +303,9 @@ class OdtWriter(RtfWriter):
             base_para, base_text = self.para_odf(plain_p), self.text_odf(plain_t)
         if new_page:
             own_para["fo:break-before"] = "page"
-        if own_para != base_para or own_text != base_text:
+        if self.next_page:  # which begins a new page itself
+            own_para.pop("fo:break-before", None)
+        if own_para != base_para or own_text != base_text or self.next_page:
             props = {k: v for k, v in own_para.items() if base_para.get(k) != v}
             texts = {k: v for k, v in own_text.items() if base_text.get(k) != v}
             name = self.auto_style("paragraph", named, props, self.props_xml(props, texts))
@@ -418,18 +426,37 @@ class OdtWriter(RtfWriter):
         return (f'<office:annotation office:name="c{number}"><dc:creator>{escape(clean(author))}</dc:creator>{date}{text}'
                 f"</office:annotation>")
 
-    def master_page(self):
-        """(automatic styles, properties of the page layout, content) of the headers and footers."""
-        sect = self.doc.element.body.find(W + "sectPr")
-        settings = self.doc.settings.element.find(W + "evenAndOddHeaders")
-        title = sect.find(W + "titlePg") if sect is not None else None
-        shown = {"default": True, "even": settings is not None and on(settings), "first": title is not None and on(title)}
+    def master_pages(self):
+        """(automatic styles, page layouts, master pages): one of the last two for each part of the document."""
         saved = self.auto, self.auto_count, self.auto_xml, self.prefix
         self.auto, self.auto_count, self.auto_xml, self.prefix = {}, {}, [], "M"
+        layouts, pages = [], []
+        for n, sect in enumerate(self.sections()):
+            layout, heads = self.master_page(sect)
+            layout = self.page_layout(layout, "pm%d")
+            if layout not in layouts:
+                layouts.append(layout)
+            pages.append(f'<style:master-page style:name="{self.page_name(n)}" '
+                         f'style:page-layout-name="pm{layouts.index(layout) + 1}"' + (
+                             f">{heads}</style:master-page>" if heads else "/>"))
+        styles = "".join(self.auto_xml)
+        self.auto, self.auto_count, self.auto_xml, self.prefix = saved
+        return styles, "".join(layout % n for n, layout in enumerate(layouts, 1)), "".join(pages)
+
+    @staticmethod
+    def page_name(n):
+        """The name of the page style for the part of the document with this number, counted from 0."""
+        return f"Part{n + 1}" if n else "Standard"
+
+    def master_page(self, sect):
+        """(properties of the page layout, content) of the headers and footers of a part of the document."""
+        settings = self.doc.settings.element.find(W + "evenAndOddHeaders")
+        title = sect.find(W + "titlePg")
+        shown = {"default": True, "even": settings is not None and on(settings), "first": title is not None and on(title)}
         layout, content = "", []
         for kind in ("header", "footer"):
             for page, tag in (("default", kind), ("even", f"{kind}-left"), ("first", f"{kind}-first")):
-                root = next((el for k, p, el in self.heads() if (k, p) == (kind, page)), None)
+                root = next((el for k, p, el in self.heads(sect) if (k, p) == (kind, page)), None)
                 if root is None or not shown[page]:
                     continue
                 lines = []
@@ -441,9 +468,7 @@ class OdtWriter(RtfWriter):
                                f'fo:min-height="{twips(self.head_room(kind))}" fo:margin-'
                                f'{"bottom" if kind == "header" else "top"}="0cm" style:dynamic-spacing="true"/>'
                                f"</style:{kind}-style>")
-        styles = "".join(self.auto_xml)
-        self.auto, self.auto_count, self.auto_xml, self.prefix = saved
-        return styles, layout, "".join(content)
+        return layout, "".join(content)
 
     def head_room(self, kind):
         """The height of the header or footer in twips. Word puts it into the margin of the page, ODF inside it."""
@@ -632,10 +657,17 @@ class OdtWriter(RtfWriter):
         height = cm(int(extent.get("cy", "0")) / EMU_PER_CM)
         alt = clean(self.description(drawing))
         alt = f"<svg:desc>{escape(alt)}</svg:desc>" if alt else ""
-        frame = self.auto_style("graphic", "Graphics", {}, '<style:graphic-properties style:vertical-pos="top" '
-                                'style:vertical-rel="baseline" fo:border="none" fo:padding="0cm"/>')
+        side = self.side_of(drawing)
+        place, anchor = 'style:vertical-pos="top" style:vertical-rel="baseline"', "as-char"
+        if side:
+            gap = cm(GAP / EMU_PER_CM)
+            place = (f'style:wrap="parallel" style:number-wrapped-paragraphs="no-limit" style:vertical-pos="top" '
+                     f'style:vertical-rel="paragraph" style:horizontal-pos="{side}" style:horizontal-rel="paragraph" '
+                     f'fo:margin-left="{gap if side == "right" else "0cm"}" fo:margin-right="{gap if side == "left" else "0cm"}"')
+            anchor = "paragraph"
+        frame = self.auto_style("graphic", "Graphics", {}, f'<style:graphic-properties {place} fo:border="none" fo:padding="0cm"/>')
         return (f'<draw:frame draw:style-name="{frame}" draw:name="Picture{len(self.files)}_{self.note_count}" '
-                f'text:anchor-type="as-char" svg:width="{width}" svg:height="{height}" draw:z-index="0">'
+                f'text:anchor-type="{anchor}" svg:width="{width}" svg:height="{height}" draw:z-index="0">'
                 f'<draw:image xlink:href="{name}" xlink:type="simple" xlink:show="embed" '
                 f'xlink:actuate="onLoad"/>{alt}</draw:frame>')
 
@@ -691,7 +723,7 @@ class OdtWriter(RtfWriter):
                        "fo:margin-left": twips(-margin) if margin else "0cm"}
         if tpr is not None and tpr.find(W + "bidiVisual") is not None:
             table_props["style:writing-mode"] = "rl-tb"
-        if new_page:
+        if new_page and not self.next_page:
             table_props["fo:break-before"] = "page"
         tstyle = self.auto_style("table", None, table_props, f"<style:table-properties{attrs(table_props)}/>")
         xml = [f'<table:table table:name="Table{self.table_count}" table:style-name="{tstyle}">']
@@ -767,6 +799,7 @@ class OdtWriter(RtfWriter):
         held = None  # a paragraph that holds only a page break
         toc = None  # the paragraphs of the table of contents while they are written
         last_style = None
+        part = 0  # of the document, counted from 0
         for el in self.doc.element.body:
             fb2_cancel.check()
             if el.tag == W + "p":
@@ -790,6 +823,9 @@ class OdtWriter(RtfWriter):
                                f'<text:index-body>{"".join(toc)}</text:index-body></text:table-of-content>')
                     toc = None
                 ppr = el.find(W + "pPr")
+                if ppr is not None and ppr.find(W + "sectPr") is not None:
+                    part += 1
+                    self.next_page = self.page_name(part)
                 style = ppr.find(W + "pStyle") if ppr is not None else None
                 last_style = style.get(W + "val") if style is not None else None
             elif el.tag == W + "tbl":
@@ -806,7 +842,7 @@ class OdtWriter(RtfWriter):
         return found.group(1) if found else "3"
 
     # ---------- the whole file ----------
-    def page_layout(self, heads=""):
+    def page_layout(self, heads="", name="pm1"):
         sect = self.doc.element.body.find(W + "sectPr")
         props = {}
         if sect is not None:
@@ -826,17 +862,16 @@ class OdtWriter(RtfWriter):
                 for kind, side in (("header", "top"), ("footer", "bottom")):
                     if f"<style:{kind}-style>" in heads:
                         props[f"fo:margin-{side}"] = twips(self.head_distance(kind))
+        percent = "%%" if "%" in name else "%"
         side = "right" if "style:writing-mode" in props else "left"
-        return (f'<style:page-layout style:name="pm1"><style:page-layout-properties{attrs(props)}>'
+        return (f'<style:page-layout style:name="{name}"><style:page-layout-properties{attrs(props)}>'
                 '<style:footnote-sep style:width="0.018cm" style:distance-before-sep="0.101cm" '
                 f'style:distance-after-sep="0.101cm" style:line-style="solid" style:adjustment="{side}" '
-                'style:rel-width="25%" style:color="#000000"/></style:page-layout-properties>'
+                f'style:rel-width="25{percent}" style:color="#000000"/></style:page-layout-properties>'
                 f"{heads}</style:page-layout>")
 
     def styles_xml(self):
-        head_styles, head_layout, heads = self.master_page()
-        master = (f'<style:master-page style:name="Standard" style:page-layout-name="pm1">{heads}</style:master-page>'
-                  if heads else '<style:master-page style:name="Standard" style:page-layout-name="pm1"/>')
+        head_styles, layouts, master = self.master_pages()
         settings = self.doc.settings.element
         default_p = self.para_odf(self.merged([self.default_ppr], "pPr"))
         default_t = self.text_odf(self.merged([self.default_rpr], "rPr"))
@@ -879,7 +914,7 @@ class OdtWriter(RtfWriter):
         return (f'<?xml version="1.0" encoding="UTF-8"?>\n<office:document-styles {NS_DECL} office:version="1.3">'
                 f"<office:font-face-decls>{fonts}</office:font-face-decls>"
                 f"<office:styles>{''.join(styles)}</office:styles>"
-                f"<office:automatic-styles>{head_styles}{self.page_layout(head_layout)}</office:automatic-styles>"
+                f"<office:automatic-styles>{head_styles}{layouts}</office:automatic-styles>"
                 f"<office:master-styles>{master}</office:master-styles></office:document-styles>")
 
     def meta_xml(self, generator):

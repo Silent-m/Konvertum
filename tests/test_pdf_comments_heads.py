@@ -219,11 +219,11 @@ def test_cover_has_no_header(tmp_path):
     assert any("1 comment(s)" in line for line in warnings)
 
 
-@pytest.mark.parametrize("heads, told", [
-    (["One", "Two"], True), (["One", None], False), (["One", "One"], False), (["", "Two"], False), (["One", ""], False),
-    ([None, "Two", "Three"], True)])
-def test_parts_of_a_document_with_different_headers(tmp_path, monkeypatch, heads, told):
-    """Every page has the headers of the first part that has any, and a message says when there are others."""
+@pytest.mark.parametrize("heads, shown", [
+    (["One", "Two"], ["One", "Two"]), (["One", None], ["One"]), (["One", "One"], ["One"]),
+    (["", "Two"], ["", "Two"]), (["One", ""], ["One", ""]), ([None, "Two", "Three"], ["", "Two", "Three"])])
+def test_parts_of_a_document_with_different_headers(tmp_path, heads, shown):
+    """The pages of each part have its own headers. Parts with the same ones follow each other on a page."""
     doc = Document()
     for n, text in enumerate(heads):
         section = doc.add_section() if n else doc.sections[0]
@@ -232,12 +232,7 @@ def test_parts_of_a_document_with_different_headers(tmp_path, monkeypatch, heads
             section.header.paragraphs[0].text = text
         doc.add_paragraph(f"Text {n}.")
     pdf, report = convert(doc, tmp_path)
-    assert set(top(pdf)) == {next(text for text in heads if text)}
-    assert len(report) == told
-    if told:
-        assert "different headers or footers" in report[0]
-        monkeypatch.setattr(fb2_i18n, "language", "ru")
-        assert "колонтитулы" in fb2_i18n.message(report[0])
+    assert top(pdf) == shown and not report
 
 
 def test_several_comments_on_the_same_words_and_in_a_nested_table(tmp_path):

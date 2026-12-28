@@ -14,7 +14,7 @@ from docx.opc.constants import RELATIONSHIP_TYPE as RT
 
 import book_extras as extras
 import fb2_cancel
-from docx_extras import MARKERS
+from docx_extras import GAP, MARKERS
 from fb2_to_docx import web_address
 from zip_limits import PictureCopies
 
@@ -135,6 +135,7 @@ class RtfWriter:
         self.footnotes = {}
         self.props_cache = {}
         self.copies = PictureCopies("RTF")
+        self.shapes = 0  # pictures beside the text
         self.theme_fonts = self.read_theme()
         self.font(self.theme_fonts["minor"])  # font 0, the default
         styles_el = doc.styles.element
@@ -177,11 +178,15 @@ class RtfWriter:
                 ["".join(t.text or "" for t in p.iter(W + "t")) for p in note.iter(W + "p")])
         return found
 
-    def heads(self):
-        """[(kind, page, its root element)] of the headers and footers; page is "default", "first" or "even"."""
-        sect = self.doc.element.body.find(W + "sectPr")
+    def sections(self):
+        """The properties (<w:sectPr>) of the parts of the document that have headers and footers of their own."""
+        body = self.doc.element.body
+        return [*body.iterfind(f"{W}p/{W}pPr/{W}sectPr"), *body.iterfind(W + "sectPr")]
+
+    def heads(self, sect):
+        """[(kind, page, its root element)] of the headers and footers of a part; page is "default", "first" or "even"."""
         found = []
-        for ref in sect if sect is not None else ():
+        for ref in sect:
             kind = ref.tag[len(W):].removesuffix("Reference")
             if kind in ("header", "footer") and ref.get(R + "id") in self.part.rels:
                 found.append((kind, ref.get(W + "type", "default"), self.part.related_parts[ref.get(R + "id")].element))
@@ -258,16 +263,15 @@ class RtfWriter:
         return (rf"{{\*\atnid {text(initials)}}}{{\*\atnauthor {text(author)}}}\chatn "
                 rf"{{\*\annotation{{\*\atnref {number}}}{when}\pard\plain {body}}}")
 
-    def heads_rtf(self):
+    def heads_rtf(self, sect):
         out = []
         settings = self.doc.settings.element.find(W + "evenAndOddHeaders")
         both = settings is not None and on(settings)
         if both:
             out.append(r"\facingp")
-        sect = self.doc.element.body.find(W + "sectPr")
-        if sect is not None and sect.find(W + "titlePg") is not None and on(sect.find(W + "titlePg")):
+        if sect.find(W + "titlePg") is not None and on(sect.find(W + "titlePg")):
             out.append(r"\titlepg")
-        for kind, page, root in self.heads():
+        for kind, page, root in self.heads(sect):
             letter = {"first": "f", "even": "l"}.get(page, "r" if both else "")
             lines = []
             for p in root.iter(W + "p"):
@@ -650,8 +654,34 @@ class RtfWriter:
         lines = "\n".join(hexdata[i:i + 128] for i in range(0, len(hexdata), 128))
         alt = text(self.description(drawing))
         shown = rf"{{\*\picprop{{\sp{{\sn wzDescription}}{{\sv {alt}}}}}}}" if alt else ""
-        return (rf"{{\pict{shown}{kind}\picw{size[0]}\pich{size[1]}\picwgoal{width}\pichgoal{height}"
+        pict = (rf"{{\pict{shown}{kind}\picw{size[0]}\pich{size[1]}\picwgoal{width}\pichgoal{height}"
                 f"\n{lines}\n}}")
+        side = self.side_of(drawing)
+        if side is None:
+            return pict
+        self.shapes += 1
+        room = self.text_width()
+        left = 0 if side == "left" else max(0, room - width)
+        gap = GAP  # in EMU, as the properties of a drawing have it
+        properties = "".join(rf"{{\sp{{\sn {name}}}{{\sv {value}}}}}" for name, value in (
+            ("shapeType", 75), ("fFlipH", 0), ("fFlipV", 0), ("pib", pict), ("fLine", 0), ("dxWrapDistLeft", gap),
+            ("dxWrapDistRight", gap), ("dyWrapDistTop", 0), ("dyWrapDistBottom", 0), ("posh", 1 if side == "left" else 3),
+            ("posrelh", 2), ("fAllowOverlap", 0), ("fBehindDocument", 0), ("fLayoutInCell", 1)))
+        return (rf"{{\shp{{\*\shpinst\shpleft{left}\shptop0\shpright{left + width}\shpbottom{height}\shpfhdr0"
+                rf"\shpbxcolumn\shpbxignore\shpbypara\shpbyignore\shpwr2\shpwrk0\shpfblwtxt0\shpz{self.shapes}"
+                rf"\shplid{1025 + self.shapes}{properties}}}}}")
+
+    @staticmethod
+    def side_of(drawing):
+        """"left" or "right" for a picture that stands beside the text (see docx_extras.stand_beside), else None."""
+        place = drawing.find(f"{WP}anchor/{WP}positionH/{WP}align")
+        return place.text if place is not None and place.text in ("left", "right") else None
+
+    def text_width(self):
+        """The width of the text on the page, in twips."""
+        sect = self.doc.element.body.find(W + "sectPr")
+        size, margins = sect.find(W + "pgSz"), sect.find(W + "pgMar")
+        return int(size.get(W + "w")) - int(margins.get(W + "left")) - int(margins.get(W + "right"))
 
     def table(self, tbl, out):
         self.depth += 1
@@ -743,10 +773,18 @@ class RtfWriter:
 
     def body(self):
         out = []
+        sections = self.sections()
         held = None  # a paragraph that holds only a page break
         for el in self.doc.element.body:
             fb2_cancel.check()
-            if el.tag == W + "p":
+            if el.tag == W + "p" and el.find(f"{W}pPr/{W}sectPr") is not None:
+                this = sections[sections.index(el.find(f"{W}pPr/{W}sectPr")) + 1]
+                kind = this.find(W + "type")
+                on_page = kind is not None and kind.get(W + "val") == "continuous"
+                self.paragraph(el, out, end=r"\sect\sectd" + (r"\sbknone" if on_page else r"\sbkpage") + self.heads_rtf(this),
+                               new_page=held is not None)
+                held = None
+            elif el.tag == W + "p":
                 if held is not None:  # the next page starts with this paragraph, without an empty line
                     self.paragraph(el, out, new_page=True)
                     held = None
@@ -791,7 +829,7 @@ class RtfWriter:
 
     def write(self, out):
         body = list(self.body())  # made first: it chooses the fonts and colours the head lists
-        heads = self.heads_rtf()
+        heads = "".join(map(self.heads_rtf, self.sections()[:1]))
         settings = self.doc.settings.element
         tab = settings.find(W + "defaultTabStop")
         head = [r"{\rtf1\ansi\ansicpg1252\deff0\uc1"]

@@ -25,7 +25,7 @@ import fb2_encoding
 import fb2_math
 import office_math
 import symbol_fonts
-from epub_to_fb2 import FIGURE, ITEM, MARK, draw_lines
+from epub_to_fb2 import BESIDE, FIGURE, FRAME, ITEM, MARK, draw_lines
 from zip_limits import MAX_ELEMENTS, ElementBudget, TooManyElements, too_many
 from html_to_fb2 import (
     EPUB_NS, DocumentError, Pictures, looks_like_names, page_book, read_document, split_names, tidy)
@@ -414,13 +414,21 @@ class Reader:
         self.comment_numbers = {}  # the file's number of a comment -> its number in the book
         self.comment_author = Text(most=MAX_NAME)
         self.filled = set()  # the comments whose text was found
-        self.heads = {}  # (kind, page) -> [[alignment, pieces]]
+        self.heads = {}  # (kind, page) -> [[alignment, pieces]], of the part of the document being read
+        self.own_heads = set()  # those that this part has of its own; the others are of the part before it
+        self.sections = []  # the parts before it: [(their self.heads, a first page of its own, begins on a new page)]
+        self.new_page = True  # this part begins on a new page
+        self.too_many_heads = False
+        self.parts = []  # [(element of the page or None, what stands for the part that begins after it)]
+        self.page = {"paperw": 12240, "margl": 1800, "margr": 1800}  # the width of the page and its margins
+        self.beside = []  # [(the edges of a drawing, the paragraph with its picture)] of the paragraph being read
+        self.apart = extras.LineFinder()  # finds the lines across a note or a text box
         self.formula_texts = {}  # <m:t> elements of the formula being read -> their Text
         self.counted = {}  # the name of a kind of figures or tables -> how many are numbered so far
         self.first_page, self.even_pages = False, False
         self.lines = extras.LineFinder()
         self.edges = {}  # where the edges of the shape being read are
-        self.drawn = 0  # lines drawn in the paragraph being read
+        self.drawn = self.drawn_apart = 0  # lines drawn in the paragraph being read, in the text and apart from it
         self.side_now = ()  # the sides whose border is being described
         self.rules = []  # the elements of the page after which a line across it stands
 
@@ -546,6 +554,7 @@ class Reader:
             self.end_box()
         elif dest == "footnote" and self.state["dest"] != "footnote":
             self.end_paragraph()
+            self.end_apart()
             self.target = self.saved_target
             self.segments, self.para = self.saved_segments, self.saved_para
         elif dest == "annotation" and self.state["dest"] != "annotation":
@@ -658,6 +667,16 @@ class Reader:
             return  # a deleted end of a paragraph joins it with the next one
         if word == "par":
             self.end_paragraph()
+        elif word == "sect":
+            self.end_section()
+        elif word == "sectd":
+            self.first_page, self.new_page = False, True
+        elif word in ("sbknone", "sbkcol"):
+            self.new_page = False
+        elif word in ("sbkpage", "sbkeven", "sbkodd"):
+            self.new_page = True
+        elif word in self.page and arg is not None:
+            self.page[word] = arg
         elif word == "pard":
             self.para = self.new_para()
         elif word == "plain":
@@ -851,9 +870,10 @@ class Reader:
         if word == "colortbl" and self.looks:
             state["dest"] = "colortbl"
         elif word in HEADS and extras.holds("heads"):
-            if HEADS[word] in self.heads:  # the next part of the document has other ones
+            if HEADS[word] in self.own_heads:
                 state["skip"] = True
             else:
+                self.own_heads.add(HEADS[word])
                 state["dest"] = "head"
                 state["lines"] = self.heads[HEADS[word]] = [["", []]]
         elif word in ("atrfstart", "atrfend", "atnauthor", "annotation") and extras.holds("comments"):
@@ -878,6 +898,36 @@ class Reader:
         else:
             return False
         return True
+
+    def end_section(self):
+        """A part of the document ends here, and with it a paragraph."""
+        self.end_paragraph()
+        if self.target is not self.blocks or not extras.holds("heads"):
+            return
+        self.end_table()
+        self.spend()
+        self.sections.append((dict(self.heads), self.first_page, self.new_page))
+        self.own_heads = set()
+        self.blocks.append(("part", len(self.sections)))
+
+    def read_heads(self):
+        """Take the headers and footers of the parts into the book: {number of a part, counted from 0: what stands for
+        its beginning}, for those that have others than the part before them."""
+        found, marks = extras.Heads(self.pictures.extras), {}
+        for n, (heads, first, new_page) in enumerate([*self.sections, (self.heads, self.first_page, self.new_page)]):
+            shown = {}
+            for page in ["default"] + ["first"] * first + ["even"] * self.even_pages:
+                for kind in ("header", "footer"):
+                    lines = [[align, [str(piece) if isinstance(piece, Text) else piece for piece in pieces]]
+                             for align, pieces in heads.get((kind, page), ())]
+                    while len(lines) > 1 and not lines[-1][1]:  # the end of the last paragraph is no new line
+                        lines.pop()
+                    shown[kind, page] = lines
+            mark = found.section(shown, new_page)
+            if mark:
+                marks[n] = mark
+        self.too_many_heads = found.full
+        return marks
 
     def add_to_head(self, piece):
         """Add a text, or the mark for the number of the page, to the header or footer being read."""
@@ -1043,6 +1093,10 @@ class Reader:
             self.edges[word] = arg
             if word == "shpbottom":  # what stands on the line goes up from it, and not down beside the text
                 self.in_line = arg <= 0
+        elif word in ("shpwr", "shpwrk") and arg is not None:
+            self.edges[word] = arg
+        elif word in ("shpbxpage", "shpbxmargin", "shpbxcolumn"):
+            self.edges["from"] = word
         elif word == "sp":  # one of its properties: a name and a value
             state["shape"] = {"name": "", "part": ""}
         elif word in ("sn", "sv"):
@@ -1052,6 +1106,7 @@ class Reader:
         elif word in ("shptxt", "dptxbxtext"):
             self.around.append((self.target, self.segments, self.para, self.table, self.row, self.cell, self.inner,
                                 self.cells_def, self.pending_flags, self.boxes))
+            self.apart, self.drawn_apart = extras.LineFinder(), 0
             self.target, self.segments, self.para, self.boxes = [], Segments(self.count_pieces), self.new_para(), []
             self.table = self.row = self.cell = self.pending_flags = None
             self.inner, self.cells_def = [], RowCells(self)
@@ -1062,10 +1117,29 @@ class Reader:
     def end_box(self):
         """The text of a text box is read: put it aside until the paragraph around the box ends."""
         self.end_paragraph()
+        self.end_apart()
         found = self.target
         (self.target, self.segments, self.para, self.table, self.row, self.cell, self.inner, self.cells_def,
          self.pending_flags, self.boxes) = self.around.pop()
         self.boxes += found
+
+    def end_apart(self):
+        """The text of a note or a text box has come to its end."""
+        if self.wanted and self.apart.paragraph():
+            self.rules += self.target[-1:]
+        self.apart, self.drawn_apart = extras.LineFinder(), 0
+
+    def side_of(self, edges):
+        """The side on which the picture of a drawing with these edges stands, if the text flows round it; else None."""
+        if edges.get("shpwr") not in (2, 4, 5) or not all(edge in edges for edge in EDGES) or edges.get("pictures") != 1:
+            return None
+        margin = self.page["margl"]
+        room = (self.page["paperw"] - margin - self.page["margr"]) / 20
+        align = {"1": "left", "2": "center", "3": "right", "4": "inside", "5": "outside"}.get(edges.get("posh"))
+        if edges.get("shpwrk") in (1, 2):  # the text stands on this side of it
+            align = {1: "right", 2: "left"}[edges["shpwrk"]]
+        start = edges["shpleft"] - (margin if edges.get("from") == "shpbxpage" else 0)
+        return extras.side_of(align, start / 20, (edges["shpright"] - edges["shpleft"]) / 20, room)
 
     # ---------- destinations ----------
     def dest_fonttbl(self, arg):
@@ -1094,6 +1168,7 @@ class Reader:
         self.segments.add("note", number)
         self.saved_target, self.saved_segments, self.saved_para = self.target, self.segments, self.para
         self.target = self.notes[-1][1]
+        self.apart, self.drawn_apart = extras.LineFinder(), 0
         self.segments, self.para = Segments(self.count_pieces), self.new_para()
 
     def dest_pict(self, arg):
@@ -1189,6 +1264,9 @@ class Reader:
             piece = "img", name, "; ".join(size), " ".join(pict["alt"].split())
             if self.state["dest"] == "shape" and not self.in_line and not self.para["intbl"]:
                 self.boxes.append(paragraph_element([piece], budget=self.budget))
+                if self.wanted and self.target is self.blocks:
+                    self.edges["pictures"] = self.edges.get("pictures", 0) + 1
+                    self.beside.append((self.edges, self.boxes[-1]))
             else:
                 self.segments.add(*piece)
 
@@ -1328,6 +1406,8 @@ class Reader:
                     all(edge in self.edges for edge in EDGES):  # a rectangle, if thin, or a straight line
                 left, right, top, bottom = (self.edges[edge] / 20 for edge in EDGES)
                 self.draw_line(extras.is_rule(abs(right - left), abs(bottom - top)))
+            elif state["shape"]["part"] == "sv" and state["shape"]["name"] == "posh":
+                self.edges["posh"] = text.strip()[:9]
         elif dest == "fonttbl-entry":
             if len(self.font_names.get(self.font_now, "")) < 100:
                 self.font_names[self.font_now] = self.font_names.get(self.font_now, "") + text
@@ -1361,13 +1441,32 @@ class Reader:
 
     def end_paragraph(self):
         boxes, self.boxes = self.boxes, []
+        beside = []
         if self.target is self.blocks:
+            beside, self.beside = self.beside, []
             if self.line_before():
                 if not self.para["intbl"]:
                     self.end_table()
                 self.blocks.append(("rule", None))
-            self.lines.drawn, self.drawn = self.drawn, 0
+            in_cell = self.para["intbl"]
+            self.lines.drawn, self.drawn = 0 if in_cell else self.drawn, self.drawn if in_cell else 0
+        elif self.wanted:
+            if self.line_before(self.apart):
+                self.rules += self.target[-1:]
+            self.apart.drawn, self.drawn_apart = self.drawn_apart, 0
+        before = len(self.blocks)
         self.finish_paragraph()
+        if beside and self.target is self.blocks and len(self.blocks) > before and self.blocks[-1][0] == "p" and \
+                self.blocks[-1][1].get("class") is None:
+            for edges, el in beside:
+                side = self.side_of(edges)
+                if side and el in boxes:
+                    img = next(el.iter("img"))
+                    img.set(BESIDE, side)
+                    img.set("style", "width: {:g}pt; height: {:g}pt".format(
+                        *(max(0, edges[b] - edges[a]) / 20 for a, b in (("shpleft", "shpright"), ("shptop", "shpbottom")))))
+                    boxes.remove(el)
+                    self.blocks.insert(-1, ("p", el))
         for el in boxes:
             if self.para["intbl"] and self.target is self.blocks:
                 self.put_in_cell(el)
@@ -1379,16 +1478,35 @@ class Reader:
 
     def draw_line(self, drawn=True):
         """Note a line across the page that is drawn in the paragraph being read."""
-        self.drawn += drawn and self.target is self.blocks and not self.para["intbl"]
+        if self.target is not self.blocks:
+            self.drawn_apart += drawn
+        else:
+            self.drawn += drawn and (self.wanted or not self.para["intbl"])
 
-    def line_before(self):
-        """True if a line across the page stands between the paragraph that ends here and the one before it."""
+    def line_before(self, lines=None):
+        """True if a line across the page stands between the paragraph that ends here and the one before it. lines: the
+        LineFinder of a text apart from that of the page."""
+        lines = lines or self.lines
         if self.para["intbl"]:
-            return self.lines.paragraph()
+            return lines.paragraph()
+        return lines.paragraph(self.para["borders"], self.para["li"], self.is_heading())
+
+    def is_heading(self):
+        """True if the paragraph is a heading, a title or a subtitle."""
         name, outline = self.style_of()
         level = self.para["outline"] if self.para["outline"] is not None else outline
-        return self.lines.paragraph(self.para["borders"], self.para["li"], level is not None and 0 <= level < 9 or any(
-            style.match(name or "") for style in (HEADING_STYLE, TITLE_STYLE, SUBTITLE_STYLE)))
+        return level is not None and 0 <= level < 9 or any(
+            style.match(name or "") for style in (HEADING_STYLE, TITLE_STYLE, SUBTITLE_STYLE))
+
+    def frame(self):
+        """The sides on which the paragraph has a line that belongs to its look, not to the page (see line_before)."""
+        sides = set(self.para["borders"]) - {"between"} if self.wanted else set()
+        in_cell = self.para["intbl"] and self.target is self.blocks
+        if in_cell and 0 < self.drawn <= 2:
+            sides.add("bottom")
+        if in_cell:
+            self.drawn = 0
+        return sides if in_cell or sides & {"left", "right"} or self.is_heading() else set()
 
     def put_in_cell(self, el):
         if self.table is None:
@@ -1409,6 +1527,11 @@ class Reader:
             return  # without a table of contents, the style may be used for headings
         label, item = self.list_label(segments)
         el = paragraph_element(segments, label, item, self.budget)
+        frame = self.frame()
+        if el is None and frame and para["intbl"] and self.target is self.blocks:
+            el = lxml_html.Element("p")
+        if el is not None and frame:
+            el.set(FRAME, " ".join(frame))
         poem = POEM_STYLES.get((name or "").lower()) if self.target is self.blocks and not para["intbl"] else None
         in_poem = self.target is self.blocks and self.blocks and isinstance(self.blocks[-1][0], tuple)
         if el is None:
@@ -1540,15 +1663,7 @@ class Reader:
         body = lxml_html.Element("body")
         if self.base_css():
             body.set("style", self.base_css())
-        for kind in ("header", "footer") if self.heads else ():  # pages of a kind of their own without a text for it
-            for page in ("first", "even"):
-                self.heads.setdefault((kind, page), [["", []]])
-        for (kind, page), lines in self.heads.items():
-            if page == "default" or page == "first" and self.first_page or page == "even" and self.even_pages:
-                while len(lines) > 1 and not lines[-1][1]:  # the end of the last paragraph is no new line
-                    lines.pop()
-                self.pictures.extras.head(kind, page, [[align, [str(piece) if isinstance(piece, Text) else piece for piece in pieces]]
-                                                       for align, pieces in lines])
+        marks = self.read_heads() if extras.holds("heads") else {}
         for number in [n for n in self.pictures.extras.comments if n not in self.filled]:
             del self.pictures.extras.comments[number]
         quote = poem = None
@@ -1574,6 +1689,11 @@ class Reader:
                 quote = None
             flush_titles()
             poem = None
+            if kind == "part":
+                if el in marks:
+                    quote = None
+                    self.parts.append((body[-1] if len(body) else None, marks[el]))
+                continue
             if kind == "rule":
                 quote = None
                 self.rules += body[-1:]
@@ -1661,7 +1781,7 @@ def rtf_book(src, version="", labels=None, data=None):
                 info["authors"] = split_names(" ".join(nxt.text_content().split()))
             body.remove(nxt)
     tidy(body, info, pictures, Path(src).stem)
-    draw_lines(reader.rules)
+    draw_lines(reader.rules, reader.parts, body)
     for el in body.iter("h1"):
         el.attrib.pop("class", None)
     if not body.text_content().strip() and not pictures.files:
@@ -1669,4 +1789,4 @@ def rtf_book(src, version="", labels=None, data=None):
     if reader.other_pictures:
         pictures.other += reader.other_pictures
     root, warnings = page_book(src, body, info, pictures, version, labels, "RTF file")
-    return root, fb2_encoding.replaced_note(reader.lost) + warnings
+    return root, fb2_encoding.replaced_note(reader.lost) + warnings + [extras.TOO_MANY_HEADS] * reader.too_many_heads

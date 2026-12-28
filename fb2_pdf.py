@@ -407,11 +407,76 @@ class BookCanvas(Canvas):
 BLANK = re.compile("([ \t\n\r\f\v\u1680\u2000-\u200b\u2028\u2029\u202f\u205f\u3000]+)")
 
 
+TALL = 'valign="0.0"'  # of a picture that makes its line higher; it stands on the line
+
+
 class TextParagraph(Paragraph):
     """A paragraph that keeps its line breaks. ReportLab asks for them again and again: for each try to place a table,
     and for the whole book once more when it has a table of contents."""
 
     broken = None  # (widths, parts of the text, line breaks) of the last time
+    above = None  # the space to the paragraph before it, in the same frame
+    listed = False  # it is the rest of a paragraph with a bullet or number
+    below = False  # its frame goes on in the paragraph after it
+
+    def draw(self):
+        sides = getattr(self.style, "frame", ())
+        if sides:
+            self.draw_frame(sides)
+        super().draw()
+
+    def draw_frame(self, sides):
+        """The lines on these sides of the paragraph. The left and right ones stand outside the text, as in Word."""
+        style, frame = self.style, getattr(self, "_frame", None)
+        start = min(style.leftIndent, style.leftIndent + style.firstLineIndent, *[style.bulletIndent] * bool(self.bulletText or self.listed))
+        left, right = start - 4, self.width - style.rightIndent + 4
+        top, bottom = self.height + 1, -2
+        if self.above is not None:
+            top = self.height + (0 if getattr(frame, "_atTop", False) else self.above)
+        if self.below:
+            bottom = 0
+        self.canv.saveState()
+        self.canv.setLineWidth(0.5)
+        self.canv.setStrokeColor(colors.black)
+        self.canv.setLineCap(2)
+        for side, line in (("left", (left, bottom, left, top)), ("right", (right, bottom, right, top)),
+                           ("top", (left, top, right, top)), ("bottom", (left, bottom, right, bottom))):
+            if side in sides and not (side == "top" and self.above is not None or side == "bottom" and self.below):
+                self.canv.line(*line)
+        self.canv.restoreState()
+
+    def split(self, *room):
+        parts = super().split(*room)
+        if len(parts) == 2:
+            parts[0].above, parts[0].below = self.above, True
+            parts[1].above, parts[1].below = 0, self.below
+            parts[1].listed = self.listed or bool(self.bulletText)
+        return parts
+
+    def line_heights(self):
+        """The heights of the lines, as wrap() counts them."""
+        leading, broken = self.style.leading, self.blPara
+        if getattr(self, "autoLeading", getattr(self.style, "autoLeading", "")) != "max":
+            return [leading] * len(broken.lines)
+        if broken.kind == 1:
+            return [max(line.ascent - line.descent, leading) for line in broken.lines]
+        return [max(broken.ascent - broken.descent, leading)] * len(broken.lines)
+
+    def lines_above(self, height):
+        """How many lines begin above this height, counted from the top; 0 if that is all of them."""
+        starts = [0, *itertools.accumulate(self.line_heights())][:-1]
+        count = sum(start < height for start in starts)
+        return count if count < len(starts) else 0
+
+    def split_after(self, count, narrow, wide):
+        """The paragraph in two: count lines of the narrow width, and the rest with lines of the full one."""
+        style = self.style
+        side = style.leftIndent + style.rightIndent
+        widths = [narrow - side - style.firstLineIndent] + [narrow - side] * (count - 1) + [wide - side]
+        self.width = narrow
+        self.blPara = (self.breakLinesCJK if style.wordWrap == "CJK" else self.breakLines)(widths)
+        self.allowOrphans = 1  # one line may stand beside the picture
+        return self.split(narrow, sum(self.line_heights()[:count]) + 0.01)
 
     def breakLines(self, width):
         widths = tuple(width) if isinstance(width, (list, tuple)) else (width,)
@@ -1095,6 +1160,7 @@ class WithNotes(Flowable):
         return out
 
     def drawOn(self, canvas, x, y, _sW=0):
+        self.para._frame = getattr(self, "_frame", None)
         self.para.drawOn(canvas, x, y + self.notes_height, _sW)
         self.doc.page_notes.extend(self.notes)
         for note in self.notes:
@@ -1106,6 +1172,86 @@ class WithNotes(Flowable):
 
     def getSpaceAfter(self):
         return self.para.getSpaceAfter()
+
+
+class Beside(Flowable):
+    """Pictures at the sides of the page and the lines of text beside them."""
+    room = 10  # between a picture and the text
+    least = 0.25  # of the width of the text: the room that the words of a paragraph beside a picture need
+
+    def __init__(self, left, right, width):
+        """left, right: the pictures of each side, from the top."""
+        super().__init__()
+        self.sides = left, right
+        self.text_width = width
+        wide = [max((img.drawWidth for img in side), default=-self.room) + self.room for side in self.sides]
+        self.start, self.narrow = wide[0], width - sum(wide)
+        self.high = max(sum(img.drawHeight + 4 for img in side) for side in self.sides)
+        self.lines = []  # (paragraph, how far its top is from the top)
+        self.used = self.after = 0
+
+    def add(self, para):
+        """Take the paragraph, or the lines of it for which there is room: (the lines taken, the paragraph with the rest)."""
+        top = self.used + (max(para.getSpaceBefore(), self.after) if self.lines else 0)
+        left = self.high - top
+        style = para.style
+        leading = style.leading
+        if left < leading * 0.4:
+            return None, para
+        # An indented paragraph may have too little room left for its words, and one that begins left of the lines
+        # would stand on the picture.
+        indents = style.leftIndent + style.rightIndent + max(style.firstLineIndent, 0)
+        if self.narrow - indents < self.text_width * self.least or style.leftIndent + min(style.firstLineIndent, 0) < 0:
+            return None, para
+        _, height = para.wrap(self.narrow, 1e6)
+        rest = None
+        count = para.lines_above(left - leading * 0.3)
+        if count:
+            parts = para.split_after(count, self.narrow, self.text_width)
+            if len(parts) == 2:
+                para, rest = parts
+            height = para.wrap(self.narrow, 1e6)[1]
+        self.lines.append((para, top))
+        self.used, self.after = top + height, para.getSpaceAfter() if rest is None else 0
+        return para, rest
+
+    def wrap(self, aw, ah):
+        return self.text_width, max(self.high, self.used)
+
+    def drawOn(self, canvas, x, y, _sW=0):
+        top = y + max(self.high, self.used)
+        for n, side in enumerate(self.sides):
+            down = 2
+            for img in side:
+                img.drawOn(canvas, x + self.text_width - img.drawWidth if n else x, top - down - img.drawHeight)
+                down += img.drawHeight + 4
+        for para, at in self.lines:
+            para.drawOn(canvas, x + self.start, top - at - para.height)
+
+    def getSpaceBefore(self):
+        return self.lines[0][0].getSpaceBefore() if self.lines else 0
+
+    def getSpaceAfter(self):
+        return self.after
+
+
+class PartStart(Flowable):
+    """The place where a part of the document with headers and footers of its own begins."""
+
+    def __init__(self, number, doc):
+        super().__init__()
+        self.number = number
+        self.doc = doc
+
+    def wrap(self, aw, ah):
+        return 0, 0
+
+    def draw(self):
+        """The headers of a page are those of the part at its top."""
+        doc = self.doc
+        doc.part = self.number
+        if self._frame._atTop:
+            doc.page_part, doc.part_begins = self.number, True
 
 
 def note_marks(para):
@@ -1143,6 +1289,8 @@ class BookDoc(BaseDocTemplate):
         self.page_notes = []
         self.notes_shift = 0
         self.last_level = 0
+        self.part = self.page_part = 1  # of the document: at this place, and at the top of the page
+        self.part_begins = False  # with this page
         self.page_count = self.pages_before = 0  # pages made this time, and the time before
         frame = Frame(self.leftMargin, self.bottomMargin, self.width, self.height, id="text",
                       leftPadding=0, rightPadding=0, topPadding=0, bottomPadding=0)
@@ -1152,6 +1300,8 @@ class BookDoc(BaseDocTemplate):
     def page_start(self, canvas, doc):
         self.page_notes = []
         self.notes_shift = 0
+        self.page_part = self.part
+        self.part_begins = self.part == 1 and canvas.getPageNumber() == 1 + self.writer.has_cover
         for frame in doc.pageTemplate.frames:
             frame._geom()  # undo the room the last page's footnotes took
 
@@ -1173,7 +1323,8 @@ class BookDoc(BaseDocTemplate):
                     y -= f.getSpaceAfter()
         self.page_count = canvas.getPageNumber()
         if w.heads and not (canvas.getPageNumber() == 1 and w.has_cover):
-            w.draw_heads(canvas, canvas.getPageNumber(), self.pages_before or self.page_count)
+            w.draw_heads(canvas, canvas.getPageNumber(), self.pages_before or self.page_count,
+                         self.page_part, self.part_begins)
         if w.page_numbers and not (canvas.getPageNumber() == 1 and w.has_cover):
             canvas.saveState()
             canvas.setFont("FbBody", w.size * 0.82)
@@ -1206,6 +1357,7 @@ class BookDoc(BaseDocTemplate):
 
     def handle_documentBegin(self):
         self.last_level = -1
+        self.part = 1
         super().handle_documentBegin()
 
 
@@ -1270,11 +1422,11 @@ class PdfWriter:
             number, at = el.get("number"), el.get("at") or ""
             if number in self.comments and at in ("", "end", "start"):
                 self.comment_places[number] = min(at, self.comment_places.get(number, at), key=("", "end", "start").index)
-        self.heads = {}  # (kind, page) -> lines, as extras.heads_of gives them
-        for kind, page, lines in extras.heads_of(root):
+        self.heads = {}  # (part of the document, kind, page) -> lines, as extras.heads_of gives them
+        for part, kind, page, lines in extras.heads_of(root):
             if any(piece if isinstance(piece, tuple) else piece.strip() for _, pieces in lines for piece in pieces) \
-                    or (kind, page) not in self.heads:
-                self.heads[kind, page] = lines
+                    or (part, kind, page) not in self.heads:
+                self.heads[part, kind, page] = lines
         fields = {piece for lines in self.heads.values() for _, pieces in lines for piece in pieces if isinstance(piece, tuple)}
         self.page_numbers = ("page",) not in fields  # otherwise the document numbers its pages itself
         self.counts_pages = ("pages",) in fields
@@ -1474,7 +1626,7 @@ class PdfWriter:
         if '<font size="' in markup:  # lines as high as their largest letters
             style = self.look_styles.setdefault((id(style), "size"), ParagraphStyle(style.name, parent=style,
                                                                                     autoLeading="max"))
-        if FORMULA in markup or RUBY in markup:
+        if FORMULA in markup or RUBY in markup or TALL in markup:
             style = self.look_styles.setdefault((id(style), "formula"), ParagraphStyle(
                 style.name, parent=style, autoLeading="max", allowOrphans=1))
         if RUBY in markup:
@@ -1486,7 +1638,7 @@ class PdfWriter:
             rtl = fb2_bidi.is_rtl(text, self.rtl_book)
             if rtl or fb2_bidi.RTL.search(text):
                 return self.rtl_paragraph(markup, style, rtl)
-        if FORMULA in markup or COMMENT in markup:  # which stay with the word before them
+        if FORMULA in markup or COMMENT in markup or TALL in markup:  # which stay with the word before them
             return self.formula_paragraph(self.with_fonts(markup, style.fontName), style)
         if not self.extra:
             return TextParagraph(self.with_fonts(markup, style.fontName), style)
@@ -1526,10 +1678,10 @@ class PdfWriter:
                 keepWithNext=1)
 
     # ---------- headers and footers ----------
-    def head_rows(self, kind, page, number, total):
+    def head_rows(self, part, kind, page, number, total):
         """The header or footer of a page as [(height, [paragraphs side by side])], not taller than the page allows."""
         lines = [(align, [str({"page": number, "pages": total}[piece[0]]) if isinstance(piece, tuple) else piece
-                          for piece in pieces]) for align, pieces in self.heads.get((kind, page), ())]
+                          for piece in pieces]) for align, pieces in self.heads.get((part, kind, page), ())]
         lines = [(align, "".join(pieces)) for align, pieces in lines]
         while lines and not lines[0][1].strip():
             del lines[0]
@@ -1580,23 +1732,24 @@ class PdfWriter:
         """Make room for the headers and footers. It is the same on all pages, whatever their numbers."""
         gap = self.size * 0.5
         self.foot_line = self.margin / 2 + (self.size if self.page_numbers else -self.size * 0.2)
-        for kind, page in self.heads:
-            height = sum(row[0] for row in self.head_rows(kind, page, 8888, 8888))
+        for part, kind, page in self.heads:
+            height = sum(row[0] for row in self.head_rows(part, kind, page, 8888, 8888))
             if height and kind == "header":
                 self.top = max(self.top, self.margin / 2 + height + gap)
             elif height:
                 self.bottom = max(self.bottom, self.foot_line + height + gap)
         self.text_h = self.page_h - self.top - self.bottom
 
-    def draw_heads(self, canvas, number, total):
-        """Draw the header and footer of the page. The page of a cover has none, so the first page is the one after it."""
+    def draw_heads(self, canvas, number, total, part, first):
+        """Draw the header and footer of the page, which belongs to this part of the document. first: it is the first page
+        of the part. The page of a cover has none."""
         page = "default"
-        if number == 1 + self.has_cover and any(p == "first" for _, p in self.heads):
+        if first and any((part, kind, "first") in self.heads for kind in ("header", "footer")):
             page = "first"
-        elif number % 2 == 0 and any(p == "even" for _, p in self.heads):
+        elif number % 2 == 0 and any((part, kind, "even") in self.heads for kind in ("header", "footer")):
             page = "even"
         for kind in ("header", "footer"):
-            rows = self.head_rows(kind, page, number, total)
+            rows = self.head_rows(part, kind, page, number, total)
             y = self.page_h - self.margin / 2 if kind == "header" else self.foot_line + sum(height for height, _ in rows)
             for height, row in rows:
                 for par in row:
@@ -1694,7 +1847,8 @@ class PdfWriter:
             width, height = shown[0] * scale, shown[1] * scale
         elif width > self.text_w:  # a very wide one would leave the page
             width, height = self.text_w, height * self.text_w / width
-        return f'<img src="{escape(path)}" width="{width:.1f}" height="{height:.1f}" valign="middle"/>'
+        place = TALL if height > self.size * 1.6 else 'valign="middle"'
+        return f'<img src="{escape(path)}" width="{width:.1f}" height="{height:.1f}" {place}/>'
 
     # ---------- inline content ----------
     def text(self, value):
@@ -1847,13 +2001,16 @@ class PdfWriter:
         flows = self.blocks(sec, 2, note=True)
         self.pending = saved
         self.in_cell -= 1
-        flows = [f for f in flatten(flows) if isinstance(f, Paragraph)] or [self.paragraph("", self.st["note"])]
+        flows = [f for f in flatten(flows) if isinstance(f, (Paragraph, HRFlowable))]
+        flows = join_frames(flows) or [self.paragraph("", self.st["note"])]
         mark = f'<a name="fbfn{number}"/><super><a href="#fbref{number}">{number}</a></super> '
         if sec.get("id") in self.ids:  # links to the note from other notes and from tables lead here
             mark = f'<a name="{self.ids[sec.get("id")]}"/>' + mark
-        if flows[0].style.name == "note-picture":
+        if isinstance(flows[0], HRFlowable) or flows[0].style.name == "note-picture":
             flows.insert(0, self.paragraph("", self.st["note"]))
-        flows[0] = self.paragraph(mark + flows[0].text, self.st["note"])
+        first = self.paragraph(mark + flows[0].text, self.place(self.st["note"], extras.framed("", getattr(flows[0].style, "frame", ()))))
+        first.below = flows[0].below
+        flows[0] = first
         return flows
 
     def with_formulas(self, el, style):
@@ -1934,6 +2091,8 @@ class PdfWriter:
             if "text-align" in found:
                 changes["alignment"] = TA_CENTER if found["text-align"] == "center" else TA_RIGHT
                 changes["at_right"] = found["text-align"] == "right"  # also where the text runs from right to left
+            if "border" in found:
+                changes["frame"] = extras.frame(look)
             if item is not None:
                 step = self.size * 1.8
                 changes.update(leftIndent=step * (item.level + 1), firstLineIndent=0, bulletIndent=step * item.level,
@@ -1965,6 +2124,8 @@ class PdfWriter:
                 last = ParagraphStyle(style.name + "-end", parent=style, spaceBefore=0)
                 flows = [self.paragraph(parts[0], ParagraphStyle(style.name + "-start", parent=style, spaceAfter=0))]
                 flows += [self.paragraph(x, inner) for x in parts[1:-1]] + [self.paragraph(parts[-1], last)]
+                for one, two in zip(flows, flows[1:]):
+                    one.below, two.above = True, 0
                 if self.pending and not self.in_cell:
                     notes, self.pending = self.pending, []
                     by_part = [[n for n in notes if f'"#fbfn{n.number}"' in x] for x in parts]
@@ -1987,7 +2148,7 @@ class PdfWriter:
             out.append(PageBreakIfNotEmpty())
         key = self.new_key()
         mark = f'<a name="{key}"/>' + (f'<a name="{anchor}"/>' if anchor else "")
-        para = self.make_para(mark + "<br/>".join(x for x in lines if x), f"h{min(level, 9)}", split=False)
+        para = self.make_para(mark + "<br/>".join(x for x in lines if x), self.place(f"h{min(level, 9)}", self.title_frame(title_el)), split=False)
         target = para.para if isinstance(para, WithNotes) else para
         if level >= 1:
             target.toc_entry = (level, text, key, in_toc and level <= self.options.toc_levels)
@@ -1996,6 +2157,12 @@ class PdfWriter:
                 self.toc_placed = True
         out.append(para)
         return out
+
+    @staticmethod
+    def title_frame(title_el):
+        """The look of a heading: only the lines around it."""
+        sides = [extras.frame(p.get(extras.STYLE)) for p in title_el if local(p.tag) == "p"]
+        return extras.framed("", sides[0]) if sides else ""
 
     def blocks(self, el, depth, style=None, note=False, headings=True):
         out = []
@@ -2036,13 +2203,19 @@ class PdfWriter:
                 out.append(self.para(child, "center", "<b>", "</b>"))
             elif tag == "empty-line":
                 out.append(HRFlowable(width="100%", thickness=0.75, color="black", spaceBefore=self.size / 2,
-                                      spaceAfter=self.size / 2) if child.get(extras.RULE) else Spacer(1, self.size))
+                                      spaceAfter=self.size / (2 if not note else 4)) if child.get(extras.RULE) else
+                           Spacer(1, self.size))
             elif tag == "image":
                 img = self.image(child)
                 if img is not None and not note:
                     out.append(img)
                 elif img is not None:
                     out.append(self.note_picture(img))
+                if img is not None and not note:
+                    img.side = extras.beside(child, self.text_w)
+            elif tag == "part" and child.tag == extras.PART and not note:
+                number, new_page = extras.part_of(child)
+                out += [PageBreakIfNotEmpty()] * new_page + [PartStart(number, self.doc)]
             elif tag in ("epigraph", "cite"):
                 out.extend(self.blocks(child, depth, self.quote_style(note), note))
             elif tag in ("poem", "annotation"):
@@ -2120,7 +2293,7 @@ class PdfWriter:
             else:
                 flows.append(self.paragraph(wrap[0] + (self.inline(part).strip() or "&nbsp;") + wrap[1],
                                             self.place(self.st["cell"], more[0])))
-        flows = flatten(flows)
+        flows = join_frames(flatten(flows))
         height = sum(flow.wrap(room, 1e6)[1] for flow in flows)
         return flows if height < self.text_h * 0.8 else None
 
@@ -2212,6 +2385,55 @@ class PdfWriter:
                 para.toc_entry = (1, title, key, False)
                 out.append(para)
             out.extend(self.end_notes(body))
+        return out
+
+    def beside(self, flows):
+        """The story with the text beside the pictures that it flows round."""
+        flows = list(reversed(flows))
+        out = []
+        while flows:
+            if not getattr(flows[-1], "side", None):
+                out.append(flows.pop())
+                continue
+            sides = {"left": [], "right": []}
+            pictures = []
+            while flows and getattr(flows[-1], "side", None):
+                pictures.append(flows.pop())
+                sides[pictures[-1].side].append(pictures[-1])
+            block = Beside(sides["left"], sides["right"], self.text_w)
+            marks, notes, taken = [], [], []
+            while flows and block.narrow >= self.text_w * 0.3 and block.high <= self.text_h * 0.7:
+                flow = flows.pop()
+                if isinstance(flow, AnchorFlowable):
+                    marks.append(flow)
+                    continue
+                para = flow.para if isinstance(flow, WithNotes) else flow
+                own = flow.notes if para is not flow else []
+                part = None
+                if isinstance(para, TextParagraph) and not hasattr(para, "toc_entry") and not getattr(para, "lone", False):
+                    part, rest = block.add(para)
+                if part is None:
+                    flows.append(flow)
+                    break
+                taken.append(flow)
+                if rest is not None:
+                    numbers = note_marks(part)
+                    left = [note for note in own if note.number not in numbers]
+                    own = [note for note in own if note.number in numbers]
+                    flows.append(WithNotes(rest, left, self.doc) if left else rest)
+                notes += own
+                if rest is not None:
+                    break
+            whole = WithNotes(block, notes, self.doc) if notes else block
+            if not taken or whole.wrap(self.text_w, 1e6)[1] > self.text_h * 0.95:
+                if taken and rest is not None:
+                    flows.pop()
+                for picture in pictures:
+                    picture.side = None
+                out += pictures
+                flows += reversed(marks + taken)
+            else:
+                out += marks + [whole]
         return out
 
     def end_notes(self, body):
@@ -2365,7 +2587,7 @@ class PdfWriter:
             kw["lang"] = self.lang
         try:
             self.doc = BookDoc(str(out), self, **kw)
-            story = flatten(self.story())
+            story = self.beside(join_frames(flatten(self.story())))
             for line, formula in zip(story, story[1:]):  # a line such as "It follows that:" stays with its formula
                 if getattr(formula, "lone", False) and isinstance(line, Paragraph) and not getattr(line, "lone", False) \
                         and len(plain_from(line.text)) <= 200:
@@ -2377,7 +2599,7 @@ class PdfWriter:
                     self.doc.multiBuild(story, canvasmaker=BookCanvas)
                 else:
                     self.doc.build(story, canvasmaker=BookCanvas)
-            except (LayoutError, ValueError) as exc:  # ValueError: something narrower than its padding
+            except (LayoutError, ValueError, TypeError) as exc:  # the last two: a cell narrower than its padding, or too high
                 raise ConversionError(TOO_LARGE) from exc
             self.warnings += comments_note(len(self.comments) - len(self.shown_comments))
         finally:
@@ -2460,6 +2682,17 @@ def flatten(flows):
         else:
             out.append(f)
     return out
+
+
+def join_frames(flows):
+    """The same flows; neighbours with lines on the same sides share one frame."""
+    paras = [flow.para if isinstance(flow, WithNotes) else flow for flow in flows]
+    for one, two in zip(paras, paras[1:]):
+        sides = [(style and getattr(style, "frame", ()), style and style.leftIndent)
+                 for style in (getattr(para, "style", None) if isinstance(para, TextParagraph) else None for para in (one, two))]
+        if sides[0][0] and sides[0] == sides[1] and not one.below:
+            one.below, two.above = True, max(one.getSpaceAfter(), two.getSpaceBefore())
+    return flows
 
 
 TOO_LARGE = ("A part of the book (such as a very large table) does not fit on a page, so the PDF could not be "

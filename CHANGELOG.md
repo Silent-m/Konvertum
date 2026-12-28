@@ -4,6 +4,17 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses [Semantic Versioning](https://semver.org/).
 
+## [0.36.0] - 2026-12-28
+
+### New
+- Word, old Word, RTF and ODT files: the text flows round pictures that stand beside it, in DOCX, ODT, RTF, PDF, EPUB, Kobo and HTML files.
+- Word, old Word, RTF and ODT files: each part of a document keeps its own headers and footers in DOCX, ODT, RTF and PDF files.
+- Word, old Word, RTF and ODT files: lines in tables and notes, frames around paragraphs and lines at headings are kept in DOCX, ODT, RTF, PDF, EPUB, Kobo and HTML files.
+
+### Fixed
+- PDF files: a large picture in a line of text no longer covers words.
+- Markdown files with many unclosed tags are read quickly.
+
 ## [0.35.0] - 2026-12-27
 
 ### New

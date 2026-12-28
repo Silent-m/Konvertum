@@ -57,6 +57,8 @@ OWN_LOOK = {"subtitle", "subheading", "subhead", "cite", "quote", "blockquote", 
             "author", "signature", "text-author", "date", "sign"}  # classes of parts that have a look of their own
 # Attribute: the place of a comment, a line across the page and the like, in pages that the readers of ODT, RTF and
 # old Word files make.
+FRAME = "data-konvertum-frame"  # the sides of a paragraph on which it has a line
+BESIDE = "data-konvertum-beside"  # the side on which a picture stands beside the paragraph after it
 MARK = "data-konvertum-mark"
 SHOWN = "data-konvertum-label"  # attribute: the number of a list item as the file shows it
 FIGURE = "data-konvertum-figure"  # attribute: a link in a list of figures or a cross-reference: to no chapter and no note
@@ -88,9 +90,16 @@ NAMED_CODE = re.compile(rb"&([A-Za-z][A-Za-z0-9]{1,31});")
 XML_NAMES = {b"amp", b"lt", b"gt", b"quot", b"apos"}
 
 
-def draw_lines(places):
+def draw_lines(places, parts=(), body=None):
     """Put a line across the page after each of these elements. The readers of office files do so after tidy(): the
-    title and the authors are found without them."""
+    title and the authors are found without them. parts: [(element or None, what Heads.section gave)], the parts of the
+    document that begin after these elements of the body, or at its beginning."""
+    for el, mark in reversed(parts):
+        new = lxml_html.Element("hr", {MARK: "part " + mark})
+        if el is None or el.getparent() is None:
+            body.insert(0, new)
+        else:
+            el.addnext(new)
     for el in dict.fromkeys(places):
         if el.getparent() is not None:
             el.addnext(lxml_html.Element("hr", {MARK: "rule"}))
@@ -1208,7 +1217,7 @@ class Epub:
             picture = self.image_name(el, page)
             bid = self.picture(picture) if picture else None
             if bid:
-                out.image(extras.Picture(bid, el.get("alt") or "", *self.picture_size(el)))
+                out.image(extras.Picture(bid, el.get("alt") or "", *self.picture_size(el), el.get(BESIDE)))
             elif picture and out.has_text() and len(el.get("alt") or "") <= MAX_FORMULA:
                 out.text(self.clean(el.get("alt")), fmt)  # such as a formula drawn as SVG in the middle of a sentence
             return
@@ -1391,7 +1400,7 @@ class Epub:
                 if body is not None and self.lengths(around)[0] < 0.5 * self.lengths(body)[0]:
                     left = self.indent(around)
         first = extras.points(self.style(el, "text-indent")) if self.document else 0
-        return extras.par_look(align, left, first)
+        return extras.framed(extras.par_look(align, left, first), (el.get(FRAME) or "").split())
 
     def outer_alignment(self, el):
         """The alignment that the blocks around el give it."""
@@ -1627,6 +1636,7 @@ class Epub:
         if name in HEADINGS:
             out = self.new_inline()
             out.heading = True
+            out.look = extras.framed("", (el.get(FRAME) or "").split()) if extras.wanted() else ""
             self.inline(el, out, page)
             self.finish(out)
             if not out.has_text():
@@ -1634,6 +1644,9 @@ class Epub:
             if ctx.get("cite"):
                 return [("cite", out, "")]
             return [("heading", HEADINGS[name], out)]
+        if name == "hr" and (el.get(MARK) or "").startswith("part ") and extras.wanted():
+            mark = el.get(MARK)[5:]
+            return [("part", mark)] if extras.PART_MARK.match(mark) else []
         if name == "hr":
             return [("empty", el.get(MARK) == "rule" and extras.wanted())]
         if name in ("img", "svg"):
@@ -1703,7 +1716,7 @@ class Epub:
             out.item = extras.list_item(el.get(ITEM))
         self.inline(el, out, page, self.block_format(el))
         if extras.wanted():
-            out.look = self.par_look(el, page) if out.item is None else ""
+            out.look = self.par_look(el, page) if out.item is None else extras.framed("", (el.get(FRAME) or "").split())
         if cls & {"subtitle", "subheading", "subhead"} or re.fullmatch(r"\s*(\*\s*){3}|\s*⁂\s*", out.plain()) or (
                 (cls & {"centered", "center"} or (self.style(el, "text-align") or "").strip() == "center")
                 and re.fullmatch(r"[*\s⁂•~-]+", out.plain() or "x")):
@@ -1846,7 +1859,8 @@ class Epub:
         if not out.has_text():
             return self.only_pictures(out) or [("empty",)]
         if ctx.get("cite") or ctx.get("subtitle"):  # these have a look of their own in every format
-            out.look = extras.par_look("center" if align == "center" and ctx.get("cite") else "")
+            out.look = extras.framed(extras.par_look("center" if align == "center" and ctx.get("cite") else ""),
+                                     extras.frame(out.look))
         if ctx.get("subtitle") and not ctx.get("cite"):
             return [("subtitle", out, align)]
         return [("cite" if ctx.get("cite") else "p", out, align)]
@@ -2289,7 +2303,9 @@ class Epub:
         levels = sorted({i[1] for i in items if i[0] == "heading"})
         rank = {level: n + 1 for n, level in enumerate(levels)}
         items = [("heading", rank[i[1]], i[2]) if i[0] == "heading" else i for i in items]
-        while items and items[0][0] == "empty":
+        parts = []  # what stands for new parts of the document before the title
+        while items and items[0][0] in ("empty", "part"):
+            parts += [items[0]] if items[0][0] == "part" else []
             items.pop(0)
 
         # The book information page that the program's own EPUB maker writes.
@@ -2297,6 +2313,7 @@ class Epub:
         start = next((n for n, i in enumerate(items[:40]) if i[0] == "heading"), None)
         fake_core = SimpleNamespace(author="", comments=info["description"])
         if start and Book.info_lines(SimpleNamespace(labels=self.labels), items[:start], fake_core, found):
+            parts += [item for item in items[:start] if item[0] == "part"]
             del items[:start]
         else:
             found = {}
@@ -2305,7 +2322,7 @@ class Epub:
         title = info["title"] or self.src.stem
         if items and items[0][0] == "heading":
             text = items[0][2].plain().lower()
-            following = next((n for n, i in enumerate(items[1:], 1) if i[0] not in ("cite", "empty", "image")), None)
+            following = next((n for n, i in enumerate(items[1:], 1) if i[0] not in ("cite", "empty", "image", "part")), None)
             named = re.search(rf"(?<!\w){re.escape(title.lower())}(?!\w)", text)  # as whole words
             if named and following is not None and items[following][0] == "heading":
                 body_title = items.pop(0)[2]
@@ -2362,6 +2379,8 @@ class Epub:
             desc[-1].set("info-type", name)
 
         body = etree.SubElement(root, fb("body"))
+        for item in parts:
+            body.append(extras.part_mark(item[1], etree.Element))
         if body_title is not None:
             body_title.into_title(etree.SubElement(body, fb("title")))
         self.sections(body, items)

@@ -131,7 +131,7 @@ def test_lines_of_old_word_in_word_and_odt(lined):
     found = [p for p in Document(str(m.convert_file(lined, lined.with_name("b.docx")))).element.body
              if p.tag.endswith("}p")]
     lines = [p for p in found if b"<w:pBdr>" in etree.tostring(p)]
-    assert len(lines) == 4 and not any("".join(p.itertext()).strip() for p in lines)
+    assert ["".join(p.xpath(".//w:t/text()")) for p in lines] == ["", "", "Boxed text", "", ""]
     with zipfile.ZipFile(m.convert_file(lined, lined.with_name("b.odt"))) as z:
         assert "border-bottom" in z.read("content.xml").decode()
     assert rb"\brdrb" in m.convert_file(lined, lined.with_name("b.rtf")).read_bytes()

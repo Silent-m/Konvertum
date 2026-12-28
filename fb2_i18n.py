@@ -191,11 +191,14 @@ RU = {
     "Restore default settings": "Восстановить настройки по умолчанию",
     "Version {version}, {date}": "Версия {version} от {date} г.",
     "A free converter for e-books and documents. It works with FB2, EPUB, Kobo, Kindle, DOCX, ODT, RTF, PDF, TXT, HTML "
-    "and Markdown, and keeps chapters, footnotes, pictures, tables and the table of contents. It needs neither the "
-    "internet nor any other program.":
+    "and Markdown, and keeps chapters, footnotes, pictures, tables and the table of contents. Its advanced settings "
+    "give demanding users precise control: choose the text encoding by hand, tidy up dashes and spaces, keep text deleted "
+    "with Track Changes, reduce large pictures and compose your own file names. It needs neither the internet nor any other program.":
         "Бесплатный конвертер электронных книг и документов. Работает с форматами FB2, EPUB, Kobo, Kindle, DOCX, ODT, RTF, "
-        "PDF, TXT, HTML и Markdown и сохраняет главы, сноски, рисунки, таблицы и оглавление. Не требует ни "
-        "интернета, ни других программ.",
+        "PDF, TXT, HTML и Markdown и сохраняет главы, сноски, рисунки, таблицы и оглавление. Расширенные "
+        "настройки рассчитаны на требовательных пользователей: можно вручную выбрать кодировку текста, исправить тире и "
+        "пробелы, сохранить текст, удалённый в режиме исправлений, уменьшить большие рисунки и составить собственный "
+        "шаблон для названий файлов. Не требует ни интернета, ни других программ.",
     "Check for updates…": "Проверить обновления…",
     "All the rights belong to their owners": "Все права принадлежат их владельцам",
     "Checking for updates…": "Проверка обновлений…",
@@ -492,10 +495,10 @@ ERRORS = [
      r"Для формата \1 нужна программа LibreOffice, а она не найдена. Её можно скачать бесплатно: \2"),
     (r"The document has (\d+) comment\(s\) in the margin\. They were left out\.",
      r"В документе есть комментарии на полях (\1). Они пропущены."),
-    (r"Different parts of the document have different headers or footers\. The result has only the first ones, on all "
-     r"pages\.",
-     "В разных разделах документа разные колонтитулы. В готовом файле на всех страницах будут только колонтитулы "
-     "первого раздела, в котором они есть."),
+    (r"The document has too many different headers and footers\. The result has those of its first parts, and the rest of "
+     r"the pages have the last of these\.",
+     "В документе слишком много разных колонтитулов. В готовом файле сохранены колонтитулы первых разделов, а на "
+     "остальных страницах повторяются последние из них."),
     (r"The header or footer of the document is too tall for the page, so only its first lines were kept\.",
      "Колонтитул документа слишком высок для страницы, поэтому сохранены только его первые строки."),
     (r"(\d+) formula\(s\) were written in one line of text, for example a/b for a fraction\. "

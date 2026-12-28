@@ -155,12 +155,6 @@ def put_first(p, content):
     p[start:start] = content
 
 
-def head_words(lines):
-    """What the lines of a header or footer say, without their look."""
-    return "\n".join("".join(piece if isinstance(piece, str) else f"<{piece[0]}>" for piece in pieces).strip()
-                     for _, pieces in lines).strip()
-
-
 class DocxError(Exception):
     """The file is not a Word document this converter can read."""
 
@@ -254,6 +248,16 @@ def in_the_line(drawing):
     if local(drawing.tag) == "drawing":
         return not any(local(c.tag) == "anchor" for c in drawing)
     return not any("position:absolute" in (c.get("style") or "").replace(" ", "").lower() for c in drawing)
+
+
+def lengths(style):
+    """The lengths in the style of a drawing of older versions of Word, in points, and its other values as they are."""
+    found = {}
+    for part in (style or "").lower().split(";"):
+        name, _, value = part.partition(":")
+        length = extras.points(value)
+        found[name.strip()] = value.strip() if length is None else length
+    return found
 
 
 def word_text(body):
@@ -562,6 +566,10 @@ class Book:
         self.pending = []  # paragraphs of text boxes, placed after the paragraph that holds them
         self.lines = None  # the finder of lines across the page, while the text itself is read
         self.beside = []  # pictures beside the text, placed there, too
+        self.sides = True  # the text may flow round them where it is read now
+        self.room = None  # the width of the text on the page, in points, and the margin at its left
+        self.part_ends = {}  # <w:sectPr> -> what stands for the part that begins after it (see read_heads)
+        self.head_lines = {}  # name of a header or footer in the file -> its lines
         self.built_formulas = 0  # formulas with fractions, roots and the like, written in one line
         self.extras = extras.Extras()  # comments, headers and footers
         self.comment_numbers = {}  # Word's number of a comment -> its number in the book
@@ -686,46 +694,43 @@ class Book:
                     note.get(w("author")) or "", note.get(w("date")) or "", lines)
 
     def read_heads(self):
-        """Take the headers and footers of the first part of the document that has any into the book. A message says so
-        if later parts have others."""
+        """Take the headers and footers of the parts of the document into the book. self.part_ends then holds the end of
+        each part after which others begin, and what stands for that in the text (see book_extras.Heads)."""
         if not extras.holds("heads"):
             return
-        settings = self.doc.settings.element
-        shown = set()  # what the headers and footers of that part say
+        heads = extras.Heads(self.extras)
+        both = on(self.doc.settings.element.find(w("evenAndOddHeaders")))
+        last, own = None, {}  # own: a part that says nothing about a header has that of the part before it
         for section in self.doc.element.body.iter(w("sectPr")):
-            found = self.heads_of(section, settings)
             fb2_cancel.check()
-            if shown:
-                if any((kind, words) not in shown for kind, _, lines in found if (words := head_words(lines)).strip()):
-                    self.warnings.append("Different parts of the document have different headers or footers. The result has "
-                                         "only the first ones, on all pages.")
-                    return
+            if local(section.getparent().tag) == "sectPrChange":
                 continue
-            for kind, page, lines in found:
-                self.extras.head(kind, page, lines)
-            # Pages of their own kind that the document says nothing about have an empty header and footer.
-            for page, own in (("first", on(section.find(w("titlePg")))),
-                              ("even", on(settings.find(w("evenAndOddHeaders"))))):
-                for kind in ("header", "footer") if own else ():
-                    if not any(entry[:2] == (kind, page) for entry in self.extras.heads):
-                        self.extras.head(kind, page, [])
-            shown = {(kind, head_words(lines)) for kind, _, lines in self.extras.heads if lines}
+            own.update(self.heads_of(section))
+            pages = ["default"] + ["first"] * on(section.find(w("titlePg"))) + ["even"] * both
+            kind = section.find(w("type"))
+            mark = heads.section({(name, page): own.get((name, page), []) for page in pages for name in ("header", "footer")},
+                                 kind is None or kind.get(w("val")) not in ("continuous", "nextColumn"))
+            if mark:
+                self.part_ends[last] = mark
+            last = section
+        if heads.full:
+            self.warnings.append(extras.TOO_MANY_HEADS)
 
-    def heads_of(self, section, settings):
-        """[("header" or "footer", page, lines)] that a part of the document has of its own and shows."""
-        found = []
+    def heads_of(self, section):
+        """{("header" or "footer", page): lines} that a part of the document has of its own."""
+        found = {}
         for ref in section:
             kind = local(ref.tag).removesuffix("Reference")
             page = ref.get(w("type")) or "default"
             rel = self.part.rels.get(ref.get("{%s}id" % R))
             if kind not in ("header", "footer") or rel is None or rel.is_external:
                 continue
-            if page == "first" and not on(section.find(w("titlePg"))) or \
-                    page == "even" and not on(settings.find(w("evenAndOddHeaders"))):
-                continue  # the document has it, but does not show it
-            root = etree.fromstring(rel.target_part.blob, safe_parser())
-            found.append((kind, page, [self.head_line(p) for p in root.iter(w("p"))
-                                       if not any(local(a.tag) == "Fallback" for a in p.iterancestors())]))
+            name = str(rel.target_part.partname)
+            if name not in self.head_lines:
+                root = etree.fromstring(rel.target_part.blob, safe_parser())
+                self.head_lines[name] = [self.head_line(p) for p in root.iter(w("p"))
+                                         if not any(local(a.tag) == "Fallback" for a in p.iterancestors())]
+            found[kind, page] = self.head_lines[name]
         return found
 
     def head_line(self, p):
@@ -1079,15 +1084,16 @@ class Book:
         own, boxes = drawing_parts(el)
         blips = [b.get("{%s}embed" % R) or b.get("{%s}link" % R) for b in own if b.tag == "{%s}blip" % A]
         blips += [d.get("{%s}id" % R) for d in own if d.tag == "{%s}imagedata" % V]
+        side = self.side(own) if not boxes and sum(map(bool, blips)) == 1 else None
         docs = [d for d in own if local(d.tag) == "docPr"]
         names = [d.get("name") or d.get("descr") for d in docs]
         sizes = [d for d in own if local(d.tag) == "extent"]
         for i, rid in enumerate(r for r in blips if r):
             bid = self.picture(rid, names[i] if i < len(names) and names[i] else f"picture {rid}")
             if bid:
-                ids.append(extras.Picture(bid, docs[i].get("descr") if i < len(docs) else "",
-                                          *(is_number(sizes[i].get(side)) and int(sizes[i].get(side)) / 12700
-                                            for side in ("cx", "cy")) if i < len(sizes) else ()))
+                size = [is_number(sizes[i].get(name)) and int(sizes[i].get(name)) / 12700 for name in ("cx", "cy")] \
+                    if i < len(sizes) else side[1:] if side else (None, None)
+                ids.append(extras.Picture(bid, docs[i].get("descr") if i < len(docs) else "", *size, side and side[0]))
         if boxes:
             self.pending += boxes
         elif not blips and any(is_line(part) for part in own):
@@ -1096,6 +1102,58 @@ class Book:
         elif not blips:
             self.warnings.append("A chart or shape drawn in Word cannot be converted, so it was left out.")
         return ids
+
+    def side(self, own):
+        """(side, width, height) of a picture that the text flows round, from the elements of its drawing; else None."""
+        if not self.sides or not extras.wanted():
+            return None
+        if self.room is None:
+            self.room = self.text_room()
+        room, margin = self.room
+        wrap = next((el for el in own if local(el.tag) in ("wrapSquare", "wrapTight", "wrapThrough", "wrap")), None)
+        if wrap is None:
+            return None
+        if local(wrap.tag) == "wrap":  # a drawing of older versions of Word
+            if wrap.get("type") not in ("square", "tight", "through"):
+                return None
+            place = next((lengths(el.get("style")) for el in own if "width" in (el.get("style") or "")), {})
+            width, height = place.get("width"), place.get("height")
+            align, start = place.get("mso-position-horizontal"), place.get("margin-left", place.get("left"))
+            base = place.get("mso-position-horizontal-relative")
+            around = wrap.get("side")
+        else:
+            at = next((el for el in own if local(el.tag) == "positionH"), None)
+            size = next((el for el in own if local(el.tag) == "extent"), None)
+            if at is None or size is None:
+                return None
+            width, height = (int(size.get(name)) / 12700 if is_number(size.get(name)) else None for name in ("cx", "cy"))
+            said = {local(el.tag): (el.text or "").strip() for el in at.iter() if isinstance(el.tag, str)}
+            align, start = said.get("align"), said.get("posOffset", "")
+            start = int(start) / 12700 if re.fullmatch(r"-?\d{1,9}", start) else None
+            base = at.get("relativeFrom")
+            around = wrap.get("wrapText")
+        if not isinstance(width, float) or not isinstance(height, (float, type(None))):
+            return None
+        align = align if align in ("left", "right", "center", "inside", "outside") else None
+        start = start if isinstance(start, float) else 0
+        if not align and base in ("rightMargin", "right-margin-area", "outsideMargin", "outer-margin-area"):
+            align = "right"
+        if around in ("left", "right"):  # the text stands on this side of it
+            align = {"left": "right", "right": "left"}[around]
+        side = extras.side_of(align, start - (margin if base == "page" else 0), width, room)
+        return (side, width, height) if side else None
+
+    def text_room(self):
+        """(the width of the text, the margin at its left) on the first pages, in points."""
+        section = next(self.doc.element.body.iter(w("sectPr")), None)
+        size, edges = (section.find(w(name)) if section is not None else None for name in ("pgSz", "pgMar"))
+        found = [el.get(w(name)) if el is not None else None for el, name in ((size, "w"), (edges, "left"), (edges, "right"))]
+        if not all(map(is_number, found)):
+            return extras.USUAL_ROOM, 72
+        wide, left, right = (int(value) / 20 for value in found)
+        columns = section.find(w("cols"))
+        count = columns.get(w("num")) if columns is not None else None
+        return (wide - left - right) / (int(count) if is_number(count) and 0 < int(count) < 20 else 1), left
 
     # ---------- text inside a paragraph ----------
     def runs(self, el, out):
@@ -1294,6 +1352,9 @@ class Book:
                 items.append(("empty", extras.wanted()))
             if el.tag == w("p"):
                 items += self.paragraph(el)
+                end = el.find(f"{w('pPr')}/{w('sectPr')}") if self.part_ends else None
+                if end is not None and end in self.part_ends:
+                    items.append(("part", self.part_ends[end]))
             elif el.tag == w("tbl"):
                 if not self.in_toc:
                     items.append(("table", self.table(el)))
@@ -1319,15 +1380,29 @@ class Book:
         if el.tag == w("tbl"):
             return self.lines.paragraph()
         sid, name = self.style_name(el)
-        own = el.find(f"{w('pPr')}/{w('pBdr')}")
+        shown = self.borders(el, sid)
+        left = self.layout(el).get("left", 0) if shown else 0
+        return self.lines.paragraph(shown, left, name in ("title", "subtitle", "section subtitle") or
+                                    self.heading_level(el, sid, name) is not None)
+
+    def borders(self, p, sid):
+        """The sides on which the paragraph p of the style sid has a line."""
+        own = p.find(f"{w('pPr')}/{w('pBdr')}")
         shown = set()
         for frame in (self.of_style(sid or self.normal, "pPr").get("pBdr"), own):
             for side in frame if frame is not None else ():
                 name_of = {"start": "left", "end": "right"}.get(local(side.tag), local(side.tag))
                 (shown.discard if side.get(w("val")) in ("nil", "none") else shown.add)(name_of)
-        left = self.layout(el).get("left", 0) if shown else 0
-        return self.lines.paragraph(shown, left, name in ("title", "subtitle", "section subtitle") or
-                                    self.heading_level(el, sid, name) is not None)
+        return shown
+
+    def blocks_apart(self, container):
+        """The blocks of a text that does not stand between the paragraphs of the page: a note or a text box."""
+        before, self.lines = self.lines, extras.LineFinder() if extras.wanted() else None
+        items = self.blocks(container)
+        if self.lines and self.lines.paragraph():
+            items.append(("empty", True))
+        self.lines = before
+        return items
 
     def after_contents(self, content):
         """The blocks that stand after the table of contents in its content control, where some documents hold
@@ -1337,7 +1412,7 @@ class Book:
             inside = self.in_toc
             made = self.blocks([el])
             if inside or self.in_toc or not found and not made or self.contents_entry(el):
-                found = [[]]
+                found = [[item for item in made if item[0] == "part"]]
             elif found:
                 found.append(made)
         return [item for made in found for item in made]
@@ -1353,7 +1428,11 @@ class Book:
     def paragraph(self, p):
         items = self.paragraph_items(p)
         if self.beside:
-            items = [item for item in items if item[0] != "empty"] + [("image", self.beside)]
+            text = bool(items) and items[0][0] == "p"
+            before = [bid for bid in self.beside if text and extras.SIDE in bid.details]
+            after = [bid for bid in self.beside if not (text and extras.SIDE in bid.details)]
+            items = [("image", [bid], (), "beside") for bid in before] + [item for item in items if item[0] != "empty"] \
+                + ([("image", after)] if after else [])
             self.beside = []
         return items + self.boxes()
 
@@ -1362,9 +1441,7 @@ class Book:
         items = []
         while self.pending:
             box = self.pending.pop(0)
-            lines, self.lines = self.lines, None  # those in a text box do not divide the page
-            items += self.blocks(box)
-            self.lines = lines
+            items += self.blocks_apart(box)
         return items
 
     def paragraph_items(self, p):
@@ -1411,14 +1488,15 @@ class Book:
         elif name in ("quote", "intense quote", "block text") or "quote" in name or "epigraph" in name:
             kind = "cite"
         if kind != "p":  # it has a look of its own in every format; only a centred quote stays centred
-            out.look = extras.par_look("center" if kind == "cite" and align == "center" else "")
+            out.look = extras.framed(extras.par_look("center" if kind == "cite" and align == "center" else ""),
+                                     extras.frame(out.look))
         return [(kind, out, align)]
 
     def share_place(self, anchors):
         """An element has room for one name only: links to the other names of its place will lead to that one."""
         self.same_place.update((other, anchors[0]) for other in anchors[1:] if other != anchors[0])
 
-    def start_look(self, p, out, sid, prefix="", item=None, heading=False):
+    def start_look(self, p, out, sid, prefix="", item=None, heading=False, in_cell=False):
         """Give out the look of the paragraph p and write the bullet or number of a list item."""
         out.heading = heading
         if not heading and not self.own_look(self.styles.get(sid, "")):
@@ -1428,6 +1506,9 @@ class Book:
             layout = self.layout(p)
             out.look = extras.par_look(layout.get("align", ""), *(() if item else (
                 layout.get("left"), layout.get("first"))))
+            sides = self.borders(p, sid)
+            if heading or in_cell or sides & {"left", "right"}:  # others are lines across the page (see line_before)
+                out.look = extras.framed(out.look, sides)
         if prefix:
             out.label(prefix, item)
 
@@ -1463,16 +1544,17 @@ class Book:
             sid, _ = self.style_name(el)
             prefix, item = self.list_prefix(el, sid)
             cell_look = out.look
-            self.start_look(el, out, sid)
-            if first:
-                out.first_in_cell(item)
-            else:
-                out.cell_paragraph(item)
+            self.start_look(el, out, sid, in_cell=True)
+            place = out.first_in_cell(item) if first else out.cell_paragraph(item)
             out.look = cell_look
             if prefix:
                 out.label(prefix, None)
             first = False
+            before, self.lines = self.lines, extras.LineFinder()
             self.runs(el, out)
+            if self.lines.paragraph() and place is not None:  # a line drawn in the cell
+                place.set(extras.STYLE, extras.framed(place.get(extras.STYLE), {*extras.frame(place.get(extras.STYLE)), "bottom"}))
+            self.lines = before
 
     def cell_blocks(self, tc):
         """The paragraphs and tables of a cell. A table nested too deeply is given as its paragraphs."""
@@ -1577,15 +1659,21 @@ class Book:
         authors = [a.strip() for a in re.split(r"[;\n]" if ";" in author_text else r"[,\n]",
                                                   author_text) if a.strip()]
         # A picture before any text is the cover; a Title paragraph at the start is the book title.
-        while items and items[0][0] == "empty":
-            items.pop(0)
-        if items and items[0][0] == "image" and len(items[0][1]) == 1:
+        parts = []  # what stands for new parts of the document before the title
+
+        def next_items():
+            while items and items[0][0] in ("empty", "part"):
+                if items[0][0] == "part":
+                    parts.append(items[0])
+                items.pop(0)
+        next_items()
+        if items and items[0][0] == "image" and len(items[0][1]) == 1 and items[0][3:] != ("beside",):
             cover = items.pop(0)[1][0]
-        while items and items[0][0] == "empty":
-            items.pop(0)
+        next_items()
         info = {}
         start = next((i for i, item in enumerate(items[:40]) if item[0] in ("title", "heading")), None)
         if start is not None and items[start][0] == "title" and self.info_lines(items[:start], core, info):
+            parts += [item for item in items[:start] if item[0] == "part"]
             del items[:start]  # the book information page that fb2_to_docx writes before the title
         else:
             info = {}
@@ -1643,10 +1731,13 @@ class Book:
                     etree.SubElement(publish, fb(key)).text = info[key]
 
         body = etree.SubElement(root, fb("body"))
+        for item in parts:
+            body.append(extras.part_mark(item[1], etree.Element))
         if body_title is not None:
             body_title.into_title(etree.SubElement(body, fb("title")))
         self.sections(body, items)
         # Notes, which may refer to further notes, so the list can grow while it is written.
+        self.sides = False
         if self.notes:
             notes = etree.SubElement(root, fb("body"), name="notes")
             head = etree.SubElement(notes, fb("title"))
@@ -1658,7 +1749,7 @@ class Book:
                 self.rel_part = self.note_part[kind]
                 sec = etree.SubElement(notes, fb("section"), id=f"n{number}")
                 etree.SubElement(etree.SubElement(sec, fb("title")), fb("p")).text = str(number)
-                self.sections_content(sec, self.blocks(source))
+                self.sections_content(sec, self.blocks_apart(source))
                 fix_section(sec)
         for bid, ctype, data in self.binaries.values():
             el = etree.SubElement(root, fb("binary"), id=bid)
@@ -1679,7 +1770,7 @@ class Book:
         annotation = " ".join(core_texts(core)[1].split())
         found = False
         for item in items:
-            if item[0] in ("empty", "image"):
+            if item[0] in ("empty", "image", "part"):
                 continue
             if item[0] != "p":
                 return False
@@ -1776,6 +1867,8 @@ class Book:
                 cite = None
             if kind == "empty":
                 etree.SubElement(sec, fb("empty-line"), {extras.RULE: "1"} if item[1:] == (True,) else {})
+            elif kind == "part":
+                sec.append(extras.part_mark(item[1], etree.Element))
             elif kind == "image":
                 for n, bid in enumerate(item[1]):
                     put_picture(sec, bid)
@@ -1921,8 +2014,11 @@ def fix_section(sec):
         return
     if subs:
         return
-    while content and is_blank(content[-1]):
-        sec.remove(content.pop())
+    for at in range(len(content) - 1, -1, -1):
+        if is_blank(content[at]):
+            sec.remove(content.pop(at))
+        elif content[at].tag != extras.PART:
+            break
     found, content, previous = content, [], True  # so those at the start go too
     for c in found:
         if is_blank(c) and previous:
@@ -1931,8 +2027,8 @@ def fix_section(sec):
         if local(c.tag) == "empty-line" and content and is_blank(content[-1]):
             sec.remove(content.pop())  # a line across the page takes the place of the empty one before it
         content.append(c)
-        previous = local(c.tag) == "empty-line"
-    if content and local(content[0].tag) == "image":
+        previous = local(c.tag) == "empty-line" or c.tag == extras.PART
+    if content and local(content[0].tag) == "image" and not content[0].get(extras.SIDE):
         first = content.pop(0)  # one picture may stand at the top, after the title
         if content and local(content[0].tag) == "image":
             content[0].addprevious(etree.Element(fb("empty-line")))
@@ -2093,19 +2189,20 @@ class Inline:
 
     def begun(self):
         """True if the table cell has any content yet."""
-        return len(self.current) > 0 or bool((self.current.text or "").strip())
+        return len(self.current) > 0 or bool((self.current.text or "").strip() or extras.frame(self.current.get(extras.STYLE)))
 
     def first_in_cell(self, item):
         self.in_list_cell = item is not None
         for name, value in ((extras.STYLE, self.look), (extras.LIST, item)):
             if value:
                 self.current.set(name, str(value))
+        return self.current
 
     def cell_paragraph(self, item=None):
         """A new paragraph in a table cell."""
         if self.link is not None or self.word is not None:
             self.text(" ")
-            return
+            return None
         self.in_list_cell = item is not None
         mark = etree.SubElement(self.current, extras.PAR)
         mark.text = " "
@@ -2113,6 +2210,7 @@ class Inline:
             if value:
                 mark.set(name, str(value))
         self.leaf = None
+        return mark
 
     def nested_table(self, table):
         """A table inside a table cell: the same as any table, under names that a writer can pass over."""

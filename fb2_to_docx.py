@@ -52,7 +52,7 @@ from docx.oxml import OxmlElement, parse_xml
 from docx.oxml.ns import nsdecls, qn
 from docx.parts.story import StoryPart
 from docx.shape import InlineShape
-from docx.shared import Cm, Inches, Pt, RGBColor
+from docx.shared import Cm, Emu, Inches, Pt, RGBColor
 from docx.text.paragraph import Paragraph
 
 import book_extras as extras
@@ -69,8 +69,8 @@ import fb2_pictures
 from fb2_lang import LONG_CODES, XML_LANG, passages
 from zip_limits import RepeatedPictures, TooManyElements, check_elements, check_tree, open_zip
 
-__version__ = "0.35.0"
-__date__ = "2026-12-27"  # the release date of this version, shown in the About window and by --version
+__version__ = "0.36.0"
+__date__ = "2026-12-28"  # the release date of this version, shown in the About window and by --version
 MONTHS = ("January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
           "November", "December")
 
@@ -641,6 +641,9 @@ class Converter:
         self.max_image_width = self.page_width - 2 * self.margin
         self.max_image_height = int((self.page_height - 2 * self.margin) * 0.9)
         self.cover_data = None  # the cover picture's bytes, for the file's thumbnail
+        self.beside = []  # [(picture, side)] of the pictures that stand beside the next paragraph
+        self.pictures_beside = 0
+        self.parts = [1]  # for each section of the document, the number of the part of the book that it holds
         self.lists = docx_extras.Lists(self.doc)
         self.comments = docx_extras.Comments(self.doc, root)
         self.warnings = []  # problems the user should know about, in plain words
@@ -779,21 +782,11 @@ class Converter:
     @staticmethod
     def line_under(par):
         """Draw a line across the page under the paragraph par, as Word does for "---"."""
-        borders = OxmlElement("w:pBdr")
-        line = OxmlElement("w:bottom")
-        for name, value in (("val", "single"), ("sz", "6"), ("space", "1"), ("color", "auto")):
-            line.set(qn(f"w:{name}"), value)
-        borders.append(line)
-        props = par._p.get_or_add_pPr()
-        props.insert_element_before(borders, "w:shd", "w:tabs", "w:suppressAutoHyphens", "w:kinsoku", "w:wordWrap",
-                                    "w:overflowPunct", "w:topLinePunct", "w:autoSpaceDE", "w:autoSpaceDN", "w:bidi",
-                                    "w:adjustRightInd", "w:snapToGrid", "w:spacing", "w:ind", "w:contextualSpacing",
-                                    "w:mirrorIndents", "w:suppressOverlap", "w:jc", "w:textDirection", "w:textAlignment",
-                                    "w:textboxTightWrap", "w:outlineLvl", "w:divId", "w:cnfStyle", "w:rPr", "w:sectPr",
-                                    "w:pPrChange")
+        docx_extras.set_borders(par, ("bottom",), 6)
 
     def heading(self, text, level, title=None):
         """Add a heading. title: the <title> element of the text, for formulas, comments and notes in it."""
+        sides = {side for p in title for side in extras.frame(p.get(extras.STYLE))} if title is not None else ()
         if title is not None and not any(el.tag in (extras.MATH, extras.COMMENT, extras.RUBY) or
                                          local(el.tag) == "a" and self.is_note(el) for el in title.iter()):
             title = None
@@ -823,10 +816,13 @@ class Converter:
                     add_text(par)  # the text sits inside the bookmark
                 else:
                     par._p.append(mark)
+            docx_extras.set_borders(par, sides)
             return par
         par = self.new_par("Title" if level == 0 else f"Heading {min(level, 9)}")
         par.paragraph_format.page_break_before = new_page or None
         add_text(par)
+        if level or sides != {"bottom"}:  # the style Title has a line of its own there
+            docx_extras.set_borders(par, sides)
         return par
 
     def add_title_runs(self, par, el):
@@ -1215,6 +1211,12 @@ class Converter:
         if pic is None:
             par._element.getparent().remove(par._element)  # drop the empty paragraph
             return False
+        self.fit(pic, el)
+        par.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        return True
+
+    def fit(self, pic, el):
+        """Give the picture pic the size that the element el says, but not more than the page has room for."""
         width, height = extras.picture_size(el)
         if width and height:
             pic.width, pic.height = Pt(width), Pt(height)
@@ -1225,8 +1227,31 @@ class Converter:
             scale = min(1, self.max_image_width / pic.width, most / pic.height)
             if scale < 1:
                 pic.width, pic.height = int(pic.width * scale), int(pic.height * scale)
-        par.alignment = WD_ALIGN_PARAGRAPH.CENTER
-        return True
+
+    def put_beside(self, par):
+        """Put the pictures that wait for it into the paragraph par, whose text flows round them."""
+        first = next((el for el in par._p if el.tag == qn("w:r")), None)
+        for el, side in self.beside:
+            run = par.add_run()
+            pic = self.add_picture(run, el)
+            if pic is None:
+                par._p.remove(run._r)
+                continue
+            self.fit(pic, el)
+            self.pictures_beside += 1
+            docx_extras.stand_beside(pic._inline, side, self.pictures_beside)
+            if first is not None:
+                first.addprevious(run._r)
+        self.beside = []
+
+    def new_part(self, el):
+        """Begin a part of the document with headers and footers of its own."""
+        number, new_page = extras.part_of(el)
+        if docx_extras.end_part(self.sect_pr, new_page):
+            self.parts.append(number)
+            self.at_page_start = self.at_page_start or new_page
+        else:
+            self.parts[-1] = number
 
     def table(self, el, into=None):
         """Add a table to the document, or to the table cell into."""
@@ -1324,7 +1349,9 @@ class Converter:
                         if local(p.tag) == "p":
                             self.para(p, own, WD_ALIGN_PARAGRAPH.CENTER, frozenset({"bold"}))
             elif tag == "p":
-                self.para(child, style, WD_ALIGN_PARAGRAPH.JUSTIFY)
+                par = self.para(child, style, WD_ALIGN_PARAGRAPH.JUSTIFY)
+                if self.beside and self.target is None:
+                    self.put_beside(par)
             elif tag == "v":  # a style of their own, so that the lines are known as verse when read back
                 self.para(child, "Verse" if style is None else "Verse Quote" if style == "Quote" else style)
             elif tag == "subtitle":
@@ -1334,7 +1361,13 @@ class Converter:
                 if child.get(extras.RULE):
                     self.line_under(par)
             elif tag == "image":
-                self.image(child)
+                side = extras.beside(child, Emu(self.max_image_width).pt) if self.target is None else None
+                if side:
+                    self.beside.append((child, side))
+                else:
+                    self.image(child)
+            elif child.tag == extras.PART and self.target is None:
+                self.new_part(child)
             elif tag in ("epigraph", "cite"):
                 self.block(child, depth, "Quote")
             elif tag in ("poem", "annotation"):
@@ -1391,7 +1424,7 @@ class Converter:
                 self.heading(NOTE_HEADINGS.get((self.lang or "").split("-")[0].lower(), "Notes"), 1)
             self.block(body, 1, headings=False)
         self.comments.finish()
-        docx_extras.add_heads(self.doc, self.root)
+        docx_extras.add_heads(self.doc, self.root, self.parts)
         self.set_fonts()
         found, rtl_book = fb2_bidi.directions(self.root)
         if found:

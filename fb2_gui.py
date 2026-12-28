@@ -38,7 +38,9 @@ from fb2_update import PROJECT_URL, RELEASES_URL, UpdateError, is_newer, latest_
 TITLE = "Konvertum"
 DESCRIPTION = ("A free converter for e-books and documents. It works with FB2, EPUB, Kobo, Kindle, DOCX, ODT, RTF, "
                "PDF, TXT, HTML and Markdown, and keeps chapters, footnotes, pictures, tables and the table of contents. "
-               "It needs neither the internet nor any other program.")
+               "Its advanced settings give demanding users precise control: choose the text encoding by hand, tidy up "
+               "dashes and spaces, keep text deleted with Track Changes, reduce large pictures and compose your own file "
+               "names. It needs neither the internet nor any other program.")
 READY = {  # the line under the buttons once a file of each kind is chosen
     "word": "Ready. A Word file can become an FB2, EPUB, Kobo or Kindle book or an ODT, RTF, PDF, TXT, HTML or Markdown file.",
     "epub": "Ready. An EPUB book can become an FB2, Kobo or Kindle book or a DOCX, ODT, RTF, PDF, TXT, HTML or Markdown file.",

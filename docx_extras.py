@@ -8,7 +8,7 @@ import docx
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.opc.constants import RELATIONSHIP_TYPE as RT
 from docx.opc.packuri import PackURI
-from docx.oxml import OxmlElement
+from docx.oxml import OxmlElement, parse_xml
 from docx.oxml.ns import qn
 from docx.parts.comments import CommentsPart
 from docx.package import ImageParts
@@ -153,9 +153,46 @@ def set_par_look(par, text):
         par.paragraph_format.left_indent = Pt(extras.length(look, "margin-left"))
     if "text-indent" in look:
         par.paragraph_format.first_line_indent = Pt(extras.length(look, "text-indent"))
+    set_borders(par, extras.frame(text))
     # "right" names the side of the page; in Word, a paragraph written from right to left starts there by itself.
     if "text-align" in look and not (look["text-align"] == "right" and fb2_bidi.is_rtl(par.text)):
         par.alignment = ALIGN[look["text-align"]]
+
+
+BEFORE_BORDERS = ("shd", "tabs", "suppressAutoHyphens", "kinsoku", "wordWrap", "overflowPunct", "topLinePunct", "autoSpaceDE",
+                  "autoSpaceDN", "bidi")  # what the schema puts after the borders of a paragraph, with AFTER_BIDI
+
+
+def set_borders(par, sides, size=4):
+    """Draw a line on these sides of the paragraph par. size: how thick, in eighths of a point."""
+    if not sides:
+        return
+    borders = element("pBdr")
+    for side in extras.SIDES:
+        if side in sides:
+            borders.append(element(side, val="single", sz=size, space=4 if side in ("left", "right") else 1, color="auto"))
+    insert_before(par._p.get_or_add_pPr(), borders, BEFORE_BORDERS + AFTER_BIDI)
+
+
+# ---------- pictures beside the text ----------
+WP = "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+GAP = 114300  # between the picture and the text beside it, as Word has it: 9 points
+MIDDLE_ANCHOR = """<wp:anchor xmlns:wp="%s" distT="0" distB="0" distL="%d" distR="%d" simplePos="0" relativeHeight="%d"
+ behindDoc="0" locked="0" layoutInCell="1" allowOverlap="0"><wp:simplePos x="0" y="0"/><wp:positionH
+ relativeFrom="column"><wp:align>%s</wp:align></wp:positionH><wp:positionV relativeFrom="paragraph"><wp:posOffset>0</wp:posOffset>
+</wp:positionV><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:wrapSquare wrapText="bothSides"/></wp:anchor>"""
+
+
+def stand_beside(inline, side, number):
+    """Make the picture inline, which stands in the line, stand at the side of the paragraph, whose text flows round it."""
+    anchor = parse_xml(MIDDLE_ANCHOR % (WP, GAP, GAP, 1024 + number, side))
+    before = anchor.find("{%s}effectExtent" % WP)
+    for child in list(inline):
+        if child.tag == "{%s}extent" % WP:
+            before.addprevious(child)
+        elif child.tag != before.tag:
+            anchor.append(child)
+    inline.getparent().replace(inline, anchor)
 
 
 # ---------- text written from right to left ----------
@@ -399,28 +436,59 @@ class Comments:
             self.doc.part._comments_part.element.append(note)
 
 
-def add_heads(doc, root):
-    """Write the headers and footers of the book root into the document."""
-    section = doc.sections[0]
-    for kind, page, lines in extras.heads_of(root):
-        if page == "first":
-            section.different_first_page_header_footer = True
-        elif page == "even":
-            doc.settings.odd_and_even_pages_header_footer = True
-        holder = getattr(section, {"default": "", "first": "first_page_", "even": "even_page_"}[page] + kind)
-        holder.is_linked_to_previous = False
-        for n, (align, pieces) in enumerate(lines):
-            par = holder.paragraphs[0] if n == 0 else holder.add_paragraph()
-            if align in ALIGN:
-                par.alignment = ALIGN[align]
-            for piece in pieces:
-                if isinstance(piece, str):
-                    par.add_run(piece)
-                    continue
-                field = element("fldSimple", instr=" NUMPAGES " if piece[0] == "pages" else " PAGE ")
-                run = par.add_run("1")
-                field.append(run._r)
-                par._p.append(field)
+def end_part(sect_pr, new_page):
+    """End the part of the document that sect_pr, the last element of its text, describes. A new one begins, on a new page
+    or on the same one. False if nothing stands before it."""
+    last = sect_pr.getprevious()
+    if last is None:
+        return False
+    if last.tag != qn("w:p") or last.pPr is not None and last.pPr.find(qn("w:sectPr")) is not None:
+        last = OxmlElement("w:p")
+        sect_pr.addprevious(last)
+    for br in last.xpath("./w:r/w:br[@w:type='page']") if new_page else ():
+        if not any(t.text for t in last.iter(qn("w:t"))):  # the new part begins on a new page anyway
+            br.getparent().getparent().remove(br.getparent())
+    last.get_or_add_pPr().append(copy.deepcopy(sect_pr))
+    for kind in sect_pr.findall(qn("w:type")):
+        sect_pr.remove(kind)
+    insert_before(sect_pr, element("type", val="nextPage" if new_page else "continuous"), (
+        "pgSz", "pgMar", "paperSrc", "pgBorders", "lnNumType", "pgNumType", "cols"))
+    return True
+
+
+def add_heads(doc, root, parts=(1,)):
+    """Write the headers and footers of the book root into the document. parts: the number of the part of the book that each
+    section of the document holds."""
+    used = set()  # those that a section takes over from the one before it, if it says nothing about them
+    every = extras.heads_of(root)
+    two_sided = any(page == "even" for _, _, page, _ in every)
+    for section, part in zip(doc.sections, parts):
+        heads = [head[1:] for head in every if head[0] == part]
+        found = {(kind, page) for kind, page, _ in heads}
+        if two_sided and not any(page == "even" for _, page in found):  # which Word has in all parts or in none
+            heads += [(kind, "even", lines) for kind, page, lines in heads if page == "default"]
+            found = {(kind, page) for kind, page, _ in heads}
+        for kind, page, lines in heads + [(kind, page, []) for kind, page in sorted(used - found)
+                                          if page != "first" or any(page == "first" for _, page in found)]:
+            used.add((kind, page))
+            if page == "first":
+                section.different_first_page_header_footer = True
+            elif page == "even":
+                doc.settings.odd_and_even_pages_header_footer = True
+            holder = getattr(section, {"default": "", "first": "first_page_", "even": "even_page_"}[page] + kind)
+            holder.is_linked_to_previous = False
+            for n, (align, pieces) in enumerate(lines):
+                par = holder.paragraphs[0] if n == 0 else holder.add_paragraph()
+                if align in ALIGN:
+                    par.alignment = ALIGN[align]
+                for piece in pieces:
+                    if isinstance(piece, str):
+                        par.add_run(piece)
+                        continue
+                    field = element("fldSimple", instr=" NUMPAGES " if piece[0] == "pages" else " PAGE ")
+                    run = par.add_run("1")
+                    field.append(run._r)
+                    par._p.append(field)
 
 
 def without_label(p):

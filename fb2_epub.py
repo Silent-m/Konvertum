@@ -8,6 +8,7 @@ import base64
 import copy
 import datetime
 import hashlib
+import itertools
 import re
 import uuid
 import zipfile
@@ -60,6 +61,28 @@ p.info { text-indent: 0; text-align: left; }
 div.cover { text-align: center; }
 div.cover img { max-width: 100%; max-height: 98vh; }
 """
+
+
+BORDER_ROOM = {"top": "0.1em", "left": "0.4em", "bottom": "0.1em", "right": "0.4em"}  # between a line and the text
+
+
+def border(sides):
+    """The style with lines on these sides of a block."""
+    return ";".join(f"border-{side}:1px solid;padding-{side}:{BORDER_ROOM[side]}" for side in sides)
+
+
+class Framed(str):
+    """A paragraph with lines around it. Its neighbours with the same frame stand together inside it."""
+    frame = ((), "")  # the sides with a line, and the style with the left margin
+
+
+def in_frames(parts):
+    """The parts of a page as one text, with their frames."""
+    out = []
+    for frame, group in itertools.groupby(parts, lambda part: getattr(part, "frame", None)):
+        text = "".join(group)
+        out.append(f'<div style="margin:0.3em 0;{frame[1]}{border(frame[0])}">{text}</div>' if frame else text)
+    return "".join(out)
 
 
 LIST_TYPES = {"lower-alpha": "a", "upper-alpha": "A", "lower-roman": "i", "upper-roman": "I"}
@@ -247,11 +270,13 @@ class EpubWriter:
         found = extras.looks(look)
         # Lengths are counted in the size of the text, so that they grow with it.
         lines = [f"{name}:{extras.length(found, name) / self.options.font_size:.3g}em" if name in (
-            "margin-left", "text-indent") else f"{name}:{value}" for name, value in found.items()]
+            "margin-left", "text-indent") else f"{name}:{value}" for name, value in found.items() if name != "border"]
         if mirrored:
             lines = [line.replace("margin-left", "margin-right") for line in lines]
         if "text-align" in found and "text-indent" not in found:
             lines.append("text-indent:0")
+        if "border" in found:
+            lines.append(border(extras.frame(look)))
         return f' style="{";".join(lines)}"' if lines else ""
 
     def look(self, el):
@@ -312,7 +337,7 @@ class EpubWriter:
                 out.append(self.para(el, look=more[0]))
         if held:
             out.append(self.lists(held))
-        return "".join(out)
+        return in_frames(out)
 
     def lists(self, held):
         """The paragraphs held, all of them items of lists, as <ul> and <ol> elements inside each other."""
@@ -398,8 +423,20 @@ class EpubWriter:
         mark = self.marked() if own_lang(el) is None else None  # a part the book marks as another language
         lang_attr = f' lang="{mark}" xml:lang="{mark}"' if mark else ""
         side = self.direction(el)
-        look = self.styled(el.get(extras.STYLE) if look is None else look, side == ' dir="rtl"' or self.rtl_book and not side)
-        return f"<{tag}{id_attr}{cls_attr}{lang_attr}{side}{look}>{self.inline(el)}</{tag}>"
+        look = el.get(extras.STYLE) if look is None else look
+        mirrored = side == ' dir="rtl"' or self.rtl_book and not side
+        sides = extras.frame(look) if tag == "p" else ()
+        if sides:  # the frame stands around the paragraph and begins at its margin
+            found = extras.looks(look)
+            room = f"margin-left:{extras.length(found, 'margin-left') / self.options.font_size:.3g}em;" \
+                if "margin-left" in found else ""
+            look = extras.css({name: value for name, value in found.items() if name not in ("border", "margin-left")})
+        text = f"<{tag}{id_attr}{cls_attr}{lang_attr}{side}{self.styled(look, mirrored)}>{self.inline(el)}</{tag}>"
+        if not sides:
+            return text
+        text = Framed(text)
+        text.frame = sides, room.replace("left", "right") if mirrored else room
+        return text
 
     def anchor(self, el):
         if el.get("id") in self.ids and self.id_owners.get(el.get("id")) is el:
@@ -416,6 +453,9 @@ class EpubWriter:
             self.toc.append((level, text, self.current, hid))
         lines = "<br/>".join(self.inline(p) for p in title_el if local(p.tag) == "p")
         side = self.direction(title_el)
+        sides = next((extras.frame(p.get(extras.STYLE)) for p in title_el if local(p.tag) == "p"), ())
+        if sides:
+            side += f' style="{border(sides)}"'
         if level == 0:
             return f'<h1 class="book-title" id="{hid}"{side}>{lines}</h1>'
         return f'<h{min(level, 6)} id="{hid}"{side}>{lines}</h{min(level, 6)}>'
@@ -432,6 +472,7 @@ class EpubWriter:
 
     def block_of(self, el, depth, notes=False):
         out, held = [], []  # held: the paragraphs of a list
+        beside = False
         for child in el:
             fb2_cancel.check()
             tag = local(child.tag)
@@ -468,7 +509,14 @@ class EpubWriter:
                 name = self.picture(child)
                 if name:
                     alt = next((v for k, v in child.attrib.items() if local(k) == "alt"), "")
-                    out.append(f'<div class="image"{self.anchor(child)}><img src={attr(name)} alt={attr(alt)}'
+                    side = extras.beside(child, extras.USUAL_ROOM)
+                    look = ""
+                    if side:  # the text after it flows round it
+                        beside = True
+                        room = "0.3em 1em 0.3em 0" if side == "left" else "0.3em 0 0.3em 1em"
+                        look = (f' style="float:{side};width:{extras.pt(extras.picture_size(child)[0])};max-width:65%;'
+                                f'margin:{room}"')
+                    out.append(f'<div class="image"{self.anchor(child)}{look}><img src={attr(name)} alt={attr(alt)}'
                                f'{self.picture_look(child)}/></div>')
             elif tag in ("epigraph", "cite"):
                 out.append(f'<blockquote class="{tag}"{self.anchor(child)}>{self.block(child, depth)}</blockquote>')
@@ -482,7 +530,9 @@ class EpubWriter:
                 out.append(self.table(child))
         if held:
             out.append(self.parts(held))
-        return "".join(out)
+        if beside:  # the next part of the book begins below the picture
+            out.append('<div style="clear:both"></div>')
+        return in_frames(out)
 
     def for_list(self, p):
         """A copy of the paragraph p, whose bullet or number a list takes out."""

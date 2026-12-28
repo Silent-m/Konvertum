@@ -22,6 +22,8 @@ FILL = "{%s}fill" % K  # attribute: the background of a table cell
 LIST = "{%s}list" % K  # attribute: "kind level number sign list", or "more level" for an item's later paragraphs
 RULE = "{%s}rule" % K  # attribute of an empty line: a line across the page stands there
 WIDTH, HEIGHT = "{%s}width" % K, "{%s}height" % K  # attributes of a picture, in points
+SIDE = "{%s}side" % K  # attribute of a picture that the text flows round: "left" or "right", the side it stands on
+PART = "{%s}part" % K  # stands between blocks: a part of the document with headers and footers of its own begins
 PIXELS = "{%s}pixels" % K  # attribute of a reduced picture's data: "width height" in pixels before that
 COMMENTS, NOTE = "{%s}comments" % K, "{%s}note" % K  # the texts of the comments, in the root of the book
 HEAD, LINE, FIELD = "{%s}head" % K, "{%s}line" % K, "{%s}field" % K  # headers and footers, in the root
@@ -116,7 +118,9 @@ VALUES = {
     "text-decoration": re.compile("^underline$"), "font-variant": re.compile("^small-caps$"),
     "color": COLOR, "background-color": COLOR, "font-size": POINTS, "font-family": FONT_NAME,
     "text-align": re.compile("^(center|right)$"), "margin-left": POINTS, "text-indent": POINTS,
+    "border": re.compile("^(?=.)(top)?( ?left)?( ?bottom)?( ?right)?$"),  # the sides of a paragraph that have a line
 }
+SIDES = ("top", "left", "bottom", "right")
 KEPT_ON_REQUEST = ("color", "background-color", "font-size", "font-family", "font-variant")
 UNITS = {"pt": 1, "px": 0.75, "in": 72, "cm": 72 / 2.54, "mm": 72 / 25.4, "pc": 12, "em": 12, "rem": 12, "ex": 6}
 MAX_INDENT = 240  # points; more would leave no room for the text
@@ -220,6 +224,34 @@ def par_look(align="", left=0, first=0):
     return css(found)
 
 
+def framed(look, sides):
+    """The look text with lines on these sides of the paragraph."""
+    sides = " ".join(side for side in SIDES if side in sides)
+    return joined(look, "border:" + sides) if sides else look or ""
+
+
+def frame(text):
+    """The sides of the paragraph with the look text that have a line, such as ("top", "bottom")."""
+    return tuple(looks(text).get("border", "").split())
+
+
+def frames(parts, place):
+    """The parts (paragraphs and others) in groups: [(sides, [parts])]. Neighbours that begin at the same place and have
+    lines on the same sides share one frame. place(part): its look text, None for what is no paragraph."""
+    found = []
+    last = None
+    for part in parts:
+        look = place(part)
+        sides = frame(look)
+        this = (sides, looks(look).get("margin-left")) if sides else None
+        if found and this == last:
+            found[-1][1].append(part)
+        else:
+            found.append((sides, [part]))
+        last = this
+    return found
+
+
 def length(look, name):
     """A length of a look, in points (0 if it has none)."""
     return float(look[name][:-2]) if name in look else 0
@@ -228,7 +260,7 @@ def length(look, name):
 class Picture(str):
     """The id of a picture in the book, with what is known about the place that shows it."""
 
-    def __new__(cls, name, alt="", width=None, height=None):
+    def __new__(cls, name, alt="", width=None, height=None, side=None):
         self = super().__new__(cls, name)
         self.details = {}
         alt = " ".join(clean((alt or "")[:2000]).split())
@@ -238,12 +270,45 @@ class Picture(str):
             for key, value in ((WIDTH, width), (HEIGHT, height)):
                 if value and 1 <= value <= 5000:
                     self.details[key] = pt(value)
+            if side in ("left", "right") and WIDTH in self.details:
+                self.details[SIDE] = side
         return self
 
 
 def picture_size(el):
     """(width, height) in points that the picture element el is shown with; None for what is not known."""
     return tuple(float(el.get(name)[:-2]) if POINTS.match(el.get(name) or "") else None for name in (WIDTH, HEIGHT))
+
+
+MOST_BESIDE = 0.65  # of the width of the text: beside a wider picture there is no room for words
+USUAL_ROOM = 453  # points: the width of the text on a page of A4 with ordinary margins
+
+
+def side_of(align, offset, width, room=None):
+    """"left" or "right" for a picture that the text flows round; None if it takes the whole width or stands in the
+    middle. align: what the document says of its place, or else offset: how far from the left end of the lines it begins.
+    All lengths are in points; room is the width of the text."""
+    room = room if room and room > 100 else USUAL_ROOM
+    if not width or not 0 < width <= room * MOST_BESIDE:
+        return None
+    if align:
+        return {"left": "left", "inside": "left", "right": "right", "outside": "right"}.get(align)
+    return "left" if (offset or 0) + width / 2 <= room / 2 else "right"
+
+
+def beside(el, room):
+    """The side on which the picture element el stands beside the paragraph after it, or None if it gets a place of its
+    own. room: the width of the text in points."""
+    side = el.get(SIDE)
+    width, _ = picture_size(el)
+    if side not in ("left", "right") or not width or width > room * MOST_BESIDE:
+        return None
+    after = el.getnext()
+    while after is not None and after.tag == el.tag and after.get(SIDE):
+        after = after.getnext()
+    if after is None or not isinstance(after.tag, str) or after.tag.rsplit("}", 1)[-1] != "p":
+        return None
+    return side
 
 
 # ---------- lists ----------
@@ -395,7 +460,7 @@ def cell_parts(cell):
                 part[1][-1].tail = (part[1][-1].tail or "").rstrip(" ")
             else:
                 part[1].text = part[1].text.rstrip(" ")
-    return [part for part in parts if part[0] == "table" or part[1].text or len(part[1])]
+    return [part for part in parts if part[0] == "table" or part[1].text or len(part[1]) or frame(part[2])]
 
 
 def has_parts(cell):
@@ -412,7 +477,8 @@ class Extras:
 
     def __init__(self):
         self.comments = {}  # number -> (author, date, [lines])
-        self.heads = []  # ("header" or "footer", "default", "first" or "even", [(alignment, [pieces])])
+        self.heads = []  # ("header" or "footer", "default", "first" or "even", [(alignment, [pieces])], part)
+        self.parts = 1  # how many parts of the document have headers and footers of their own
 
     def comment(self, author, date, lines):
         """The number of a new comment."""
@@ -429,9 +495,9 @@ class Extras:
         and of all pages."""
         if any(piece if isinstance(piece, str) and piece.strip() or isinstance(piece, tuple) else ""
                for _, pieces in lines for piece in pieces):
-            self.heads.append((kind, page, lines))
+            self.heads.append((kind, page, lines, self.parts))
         elif page != "default":  # an empty one keeps the header of the other pages off these
-            self.heads.append((kind, page, []))
+            self.heads.append((kind, page, [], self.parts))
 
     def attach(self, root):
         from lxml import etree
@@ -441,14 +507,112 @@ class Extras:
                 note = etree.SubElement(holder, NOTE, number=str(number), author=author, date=date)
                 for line in lines:
                     etree.SubElement(note, LINE).text = line
-        for kind, page, lines in self.heads if any(lines for _, _, lines in self.heads) else ():
+        shown = {part for *_, lines, part in self.heads if lines}
+        leave_out_parts(root, bool(shown))
+        for kind, page, lines, part in self.heads if shown else ():
             head = etree.SubElement(root, HEAD, kind=kind, page=page)
+            if part > 1:
+                head.set("part", str(part))
             for align, pieces in lines[:20]:
                 line = etree.SubElement(head, LINE)
                 if align in ("center", "right", "end"):
                     line.set("align", "center" if align == "center" else "right")
                 for piece in pieces:
                     etree.SubElement(line, FIELD, kind=piece[0]) if isinstance(piece, tuple) else add_text(line, clean(piece))
+
+
+class Heads:
+    """Finds where the headers and footers of a document change. A reader gives those of each section in turn."""
+
+    def __init__(self, found):
+        """found: the Extras that take them."""
+        self.extras = found
+        self.last = None  # {(kind, page): lines} of the section before
+        self.letters = 0
+        self.full = False  # there were too many
+
+    def section(self, heads, new_page=True):
+        """Take the headers and footers that a section shows, {(kind, page): lines}. Returns what stands for the
+        beginning of this section in the text if they are others than before: "2 page", "3 on" and so on; else None."""
+        heads = {key: lines for key, lines in heads.items() if key[1] != "default" or words_of(lines)}
+        if self.last is None:
+            self.last = heads
+            self.put(heads)
+            return None
+        words = {key: words_of(lines) for key, lines in heads.items()}
+        before = {key: words_of(lines) for key, lines in self.last.items()}
+        if not any(key[1] == "first" for key in words):  # the first page of the part before is behind us
+            before = {key: value for key, value in before.items() if key[1] != "first"}
+        same = words == before and not any(key[1] == "first" for key in words) or not any((*words.values(), *before.values()))
+        if same or self.full:
+            return None
+        size = sum(len(line) for lines in words.values() for line in lines)
+        if self.extras.parts >= MAX_PARTS or self.letters + size > MAX_HEAD_LETTERS:
+            self.full = True
+            return None
+        self.letters += size
+        self.last = heads
+        self.extras.parts += 1
+        self.put(heads)
+        return f"{self.extras.parts} {'page' if new_page else 'on'}"
+
+    def put(self, heads):
+        for (kind, page), lines in heads.items():
+            self.extras.head(kind, page, lines)
+
+
+MAX_PARTS = 1000
+MAX_HEAD_LETTERS = 1_000_000
+PART_MARK = re.compile(r"^(\d{1,4}) (page|on)$")
+TOO_MANY_HEADS = ("The document has too many different headers and footers. The result has those of its first parts, and "
+                  "the rest of the pages have the last of these.")
+
+
+def words_of(lines):
+    """What the lines of a header or footer say, line by line; nothing if that is only empty room."""
+    words = tuple("".join(piece if isinstance(piece, str) else f"\0{piece[0]}" for piece in pieces) + f"\1{align}"
+                  for align, pieces in lines)
+    return words if any(isinstance(piece, tuple) or piece.strip() for _, pieces in lines for piece in pieces) else ()
+
+
+def part_mark(text, make):
+    """An element PART for what Heads.section gave; make: the function that makes an element."""
+    m = PART_MARK.match(text)
+    el = make(PART)
+    el.set("number", m[1])
+    if m[2] == "page":
+        el.set("page", "1")
+    return el
+
+
+def part_of(el):
+    """(number, True if it begins on a new page) of the element PART."""
+    number = el.get("number") or ""
+    return int(number) if re.fullmatch(r"\d{1,4}", number) else 1, el.get("page") == "1"
+
+
+def leave_out_parts(root, wanted):
+    """Take out the marks PART after which nothing comes before the next one or the end, or all if none is wanted."""
+    marks = list(root.iter(PART))
+    if not marks:
+        return
+    held = None
+    for el in list(root.iter()):
+        if el.tag == PART:
+            if held is not None:
+                if held.get("page") == "1":  # the new page of an empty part is not lost
+                    el.set("page", "1")
+                held.getparent().remove(held)
+            held = el
+        elif el.tag == "binary" or not isinstance(el.tag, str):
+            continue
+        elif held is not None and (el.tag.rsplit("}", 1)[-1] == "image" or (el.text or "").strip() or (el.tail or "").strip()):
+            held = None
+    if held is not None:
+        held.getparent().remove(held)
+    for el in () if wanted else marks:
+        if el.getparent() is not None:
+            el.getparent().remove(el)
 
 
 CONTENTS_LINE = re.compile(r"(?:\t|\.{3,}|…)\s*(?:\d{1,4}|[ivxlc]{1,7})\s*$", re.I)
@@ -461,8 +625,9 @@ def is_rule(width, height):
 
 class LineFinder:
     """Finds the lines across the page that divide the text of a document: lines drawn between its paragraphs, and the
-    borders above and below paragraphs. A frame around a paragraph is no such line, nor is the border of a heading,
-    which belongs to its look."""
+    borders above and below paragraphs. A frame around a paragraph is no such line, nor is the border of a heading:
+    those belong to its look (see framed)."""
+
     def __init__(self):
         self.last = frozenset(), 0
         self.drawn = 0  # lines drawn in the paragraph given last
@@ -540,10 +705,13 @@ def comments_of(root):
 
 
 def heads_of(root):
-    """[(kind, page, [(alignment, [pieces])])] of the book root, as Extras.head takes them."""
+    """[(part, kind, page, [(alignment, [pieces])])] of the book root, as Extras.head takes them. part: the number of the
+    part of the document that has them."""
     found = []
     for head in root.iterfind(HEAD):
-        if head.get("kind") not in ("header", "footer") or head.get("page") not in ("default", "first", "even"):
+        part = head.get("part", "1")
+        if not re.fullmatch(r"\d{1,4}", part) or head.get("kind") not in ("header", "footer") \
+                or head.get("page") not in ("default", "first", "even"):
             continue
         lines = []
         for line in head.iterfind(LINE):
@@ -551,7 +719,7 @@ def heads_of(root):
             for field in line:
                 pieces += [("pages",) if field.get("kind") == "pages" else ("page",), field.tail or ""]
             lines.append((line.get("align", ""), [piece for piece in pieces if piece]))
-        found.append((head.get("kind"), head.get("page"), lines))
+        found.append((int(part), head.get("kind"), head.get("page"), lines))
     return found
 
 

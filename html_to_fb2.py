@@ -46,7 +46,8 @@ KEPT_ATTRIBUTES = {"id", "href", "src", "alt", "title", "class", "style", "colsp
                    "lang", "start", "type", "value", "data-konvertum-label",
                    "data-konvertum-figure"}
 LOOK_ATTRIBUTES = {"width", "height", "color", "face", "size", "bgcolor",
-                   fb2_math.FORMULA, "data-konvertum-mark", "data-konvertum-item"}  # for results that can show them
+                   fb2_math.FORMULA, "data-konvertum-mark", "data-konvertum-item", "data-konvertum-frame",
+                   "data-konvertum-beside"}  # for results that can show them
 # The tags of web pages. Some sites make up their own, such as <v> for a line of verse: see own_tags.
 HTML_TAGS = set("""
 a abbr acronym address applet area article aside audio b base basefont bdi bdo bgsound big blink blockquote body br
@@ -992,7 +993,7 @@ def leading_picture(body):
         if text_of(el):
             return None
         imgs = [i for i in el.iter("img")] if tag(el) != "img" else [el]
-        return el if len(imgs) == 1 else None
+        return el if len(imgs) == 1 and not imgs[0].get("data-konvertum-beside") else None  # that one stands beside the text
     return None
 
 
