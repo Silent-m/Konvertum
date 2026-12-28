@@ -381,6 +381,48 @@ def test_the_input_encoding_is_used_but_not_remembered(start, tmp_path):
     assert start().options().input_encoding == ""
 
 
+def choose_for_one_file(app):
+    app.input_encoding.set("KOI8-R (Russian)")
+    app.paragraphs.set(list(fb2_gui.PARAGRAPH_CHOICES)[1])
+    app.part_lines.set("Part 1")
+    app.chapter_lines.set("Day 1; Epilogue")
+    app.book_language.set(list(fb2_gui.LANGUAGE_CHOICES)[3])
+    return app.options()
+
+
+@pytest.mark.parametrize("first", ["tick", "choices"])
+def test_all_settings_are_kept_if_the_user_ticks_it(start, first):
+    app = start()
+    assert not app.keep_all.get()
+    if first == "tick":
+        app.keep_all.set(True)
+    chosen = choose_for_one_file(app)
+    assert chosen != Options()
+    app.keep_all.set(True)
+    again = start()
+    assert again.keep_all.get() and again.options() == chosen
+    again.keep_all.set(False)
+    assert again.options() == chosen  # they stay until the program is closed
+    third = start()
+    assert not third.keep_all.get() and third.options() == Options()
+
+
+def test_restore_default_settings_also_unticks_keeping_all(start):
+    app = start()
+    app.keep_all.set(True)
+    choose_for_one_file(app)
+    app.show_settings()
+    app.usual_settings()
+    assert not app.keep_all.get() and app.options() == Options()
+    assert start().options() == Options()
+
+
+def test_unusable_kept_choices_are_not_taken(start):
+    fb2_i18n.save_settings(settings={"keep_all": True, "input_encoding": "nope", "paragraphs": 5, "book_language": None,
+                                     "part_lines": ["x"], "chapter_lines": "x" * 100000})
+    assert start().options() == Options()
+
+
 def test_fb2_can_be_chosen_for_a_folder_of_every_kind(start, tmp_path):
     folder = tmp_path / "books"
     folder.mkdir()

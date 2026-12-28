@@ -37,7 +37,7 @@ from reportlab.lib.abag import ABag
 from reportlab.pdfbase import pdfdoc, pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.platypus import (
-    BaseDocTemplate, Flowable, Frame, Image, PageBreak, PageTemplate, Paragraph, Spacer, Table,
+    BaseDocTemplate, Flowable, Frame, Image, NextPageTemplate, PageBreak, PageTemplate, Paragraph, Spacer, Table,
     TableStyle)
 from reportlab.platypus.doctemplate import LayoutError
 from reportlab.pdfgen.canvas import Canvas, _digester
@@ -56,7 +56,7 @@ import office_math
 from docx_to_fb2 import comments_note
 from fb2_to_docx import (
     ConversionError, INFO_LABELS, PAPER_SIZES, TOC_LABELS, book_info, clean, find, full_name, get_href, is_mark, local,
-    TOO_MANY_PIXELS, WEB_LINK, loads_fully, plain_text, table_layout, title_text, to_png_or_jpeg,
+    TOO_MANY_PIXELS, WEB_LINK, loads_fully, plain_text, resolution, table_layout, title_text, to_png_or_jpeg,
     too_many_pixels)
 
 NOTE_HEADINGS = {"ru": "Примечания", "uk": "Примітки", "be": "Заўвагі", "fr": "Notes", "de": "Anmerkungen", "es": "Notas",
@@ -93,6 +93,7 @@ DEEP_HEADING = (11, "#4F81BD", True, True, 10)
 LINK_COLOR = "#0563C1"
 RUBY = '<onDraw name="ruby"'  # stands before a word with a reading mark, between the two, and after the reading
 FORMULA = '<onDraw name="formula"'  # the place of a formula in the markup of a paragraph
+TAB = '<onDraw name="tab"/>'
 COMMENT = '<onDraw name="comment"'  # the place of a comment in the margin
 MAX_NOTE_SHARE = 0.4  # a footnote taller than this part of the page goes to the notes at the end
 SEPARATOR = 10  # points above the footnotes, with a short line
@@ -358,7 +359,7 @@ class BookCanvas(Canvas):
         return self.current_text
 
     def drawImage(self, image, x, y, *args, **kw):
-        if isinstance(image, (Blank, Mark, CommentMark)):
+        if isinstance(image, (Blank, Mark, CommentMark, Leader)):
             return image.draw(self.current_text, x)
         if not isinstance(image, Piece):
             return self.draw_picture(image, x, y, *args, **kw)
@@ -408,7 +409,7 @@ class BookCanvas(Canvas):
 BLANK = re.compile("([ \t\n\r\f\v\u1680\u2000-\u200b\u2028\u2029\u202f\u205f\u3000]+)")
 
 
-TALL = 'valign="0.0"'  # of a picture that makes its line higher; it stands on the line
+TALL = "<img  "  # with two spaces: a picture that makes its line higher
 
 
 FRAME_ROOM = 4  # points between the text and the lines at its left and right
@@ -496,6 +497,43 @@ class TextParagraph(Paragraph):
         return super().breakLines(width)
 
 
+class TabWidth(float):
+    """The width of a tab and the sign that fills it."""
+
+    def __new__(cls, width, leader):
+        self = super().__new__(cls, width)
+        self.leader = leader
+        return self
+
+
+def leader_line(frag, width):
+    """The frag for a tab: empty room, or a row of its signs."""
+    new = blank(frag, width)
+    if width.leader:
+        new.cbDefn.image = Leader(frag, width)
+    elif getattr(frag, "us_lines", None):  # an underlined tab is a line to write on
+        new.cbDefn.image = Leader(frag, width, "_")
+    return new
+
+
+class Leader:
+    """The signs that fill the room of a tab up to what follows it."""
+
+    def __init__(self, frag, width, sign=""):
+        self.frag, self.width, self.sign = frag, width, sign or width.leader
+
+    def draw(self, text, x):
+        frag, one = self.frag, pdfmetrics.stringWidth(self.sign, self.frag.fontName, self.frag.fontSize)
+        count = int((self.width - (0 if self.sign == "_" else one)) / max(one, 0.1)) if self.sign else 0
+        if count > 0:
+            state = text.XtraState
+            text._setFont(frag.fontName, frag.fontSize)
+            text._code.append("1 0 0 1 %.4f %.4f Tm" % (x + self.width - count * one, state.cur_y))
+            text._textOut(self.sign * count)
+            text._code.append("1 0 0 1 %.4f %.4f Tm" % (text._x0, state.cur_y))
+        return 0, 0
+
+
 class FormulaParagraph(TextParagraph):
     """A paragraph with formulas. It finds its line breaks itself: ReportLab would let a line start with the comma
     after a formula, and could not break a long formula. self.frags becomes a list of the parts of the text:
@@ -526,6 +564,8 @@ class FormulaParagraph(TextParagraph):
                 formula = self.formulas[int(defn.label)]
                 for n, (lead, box) in enumerate(formula.pieces):
                     found.append(("formula", frag, Piece(frag, lead, box, frag.fontSize, n == 0, formula.width)))
+            elif defn is not None and defn.kind == "onDraw" and defn.name == "tab":
+                found.append(("tab", frag, ""))
             elif defn is not None:
                 found.append(("picture" if getattr(defn, "width", 0) else "mark", frag, ""))
             else:
@@ -568,6 +608,10 @@ class FormulaParagraph(TextParagraph):
                 finish()
                 words.append((None, [part], 0))
                 space = None
+            elif kind == "tab":
+                finish()
+                words.append((space, [part], 0))
+                space = None
             elif kind == "formula":
                 if not content.first and content.whole > room * 0.4:
                     finish()
@@ -602,18 +646,28 @@ class FormulaParagraph(TextParagraph):
 
         def finish(forced=False):
             nonlocal line, used
+            forced = forced or any(kind == "tab" for kind, _, _ in line)  # its words stay where the tabs put them
             lines.append(self.line(line, room(), used, forced))
             self._width_max = max(self._width_max, used)
             ended.extend(line)
             self.starts.append(len(ended))
             line, used = [], 0.0
         self.starts = [0]
-        for space, word, size in self.words(min(widths)):
+        words = self.words(min(widths))
+        for n, (space, word, size) in enumerate(words):
             if word[0][0] == "break":
                 line.append(word[0])
                 finish(True)
                 continue
             gap = pdfmetrics.stringWidth(" ", space[1].fontName, space[1].fontSize) if space and line else 0
+            if word[0][0] == "tab":
+                begins = self.style.leftIndent + (self.style.firstLineIndent if not lines else 0)
+                size = self.tab_width(words, n, begins + used + gap, begins + room())
+                if line and used + gap + size > room() + 1e-6:
+                    finish()
+                    gap = 0
+                    size = self.tab_width(words, n, self.style.leftIndent, self.style.leftIndent + room())
+                word = [("tab", word[0][1], size)]
             if line and used + gap + size > room() + 1e-6:
                 finish()
                 if space:  # it goes with the next line, so that a part split off after a page keeps its spaces
@@ -630,6 +684,24 @@ class FormulaParagraph(TextParagraph):
             finish()
         self.ended = ended
         return ParaLines(kind=1, lines=lines)
+
+    def tab_width(self, words, n, here, end):
+        """How wide the tab words[n] is, and what stands in it, for a tab that begins at the place here; the line ends at
+        the place end. What comes after it up to the next tab may stand left of the tab stop."""
+        width = up_to_sign = 0
+        for space, word, size in words[n + 1:]:
+            if word[0][0] in ("tab", "break"):
+                break
+            if space and width:
+                width += self.measure(" ", space[1])
+            for kind, frag, content in word if not up_to_sign else ():
+                m = re.search(r"[.,](?=\d*\D*$)", content) if kind == "text" else None
+                if m:
+                    up_to_sign = width + self.measure(content[:m.start()], frag)
+            width += size
+        place, kind, leader = extras.next_tab(here, self.style.leftIndent, getattr(self.style, "tabs", ()), end)
+        place -= {"r": width, "c": width / 2, "d": up_to_sign or width}.get(kind, 0)
+        return TabWidth(max(place - here, 0), leader)
 
     def line(self, parts, room, used, forced):
         """The FragLine for the parts of a line."""
@@ -649,6 +721,8 @@ class FormulaParagraph(TextParagraph):
                 high = max(high, content.box.h * size + rise + 1)
                 deep = max(deep, content.box.d * size - rise + 1)
                 words.append(new)
+            elif kind == "tab":
+                words.append(leader_line(frag, content))
             elif kind in ("text", "space"):
                 ascent, descent = pdfmetrics.getAscentDescent(frag.fontName, frag.fontSize)
                 if getattr(self.style, "autoLeading", "") == "max":
@@ -662,7 +736,8 @@ class FormulaParagraph(TextParagraph):
                 words.append(frag.clone(text=""))
                 if kind == "picture":
                     defn = frag.cbDefn
-                    low = {"middle": frag.fontSize - (1.2 * frag.fontSize + defn.height) / 2}.get(defn.valign, 0)
+                    low = frag.fontSize - (1.2 * frag.fontSize + defn.height) / 2 if defn.valign == "middle" else 0
+                    low = defn.valign if isinstance(defn.valign, (int, float)) else low
                     high, deep = max(high, low + defn.height), max(deep, -low)
             words[-1].source = frag if kind in ("text", "space") else None
             started = started or kind != "mark"
@@ -1323,8 +1398,14 @@ class BookDoc(BaseDocTemplate):
         self.labels, self.labels_before = {}, {}  # number of a page in the file -> how the document writes it, likewise
         frame = Frame(self.leftMargin, self.bottomMargin, self.width, self.height, id="text",
                       leftPadding=0, rightPadding=0, topPadding=0, bottomPadding=0)
-        self.addPageTemplates([PageTemplate("page", [frame], onPage=self.page_start,
-                                            onPageEnd=self.page_end)])
+        templates = [PageTemplate("page", [frame], onPage=self.page_start, onPageEnd=self.page_end)]
+        if writer.turned:
+            high, wide = self.pagesize
+            frame = Frame(self.leftMargin, self.bottomMargin, wide - 2 * writer.margin, high - self.topMargin - self.bottomMargin,
+                          id="text", leftPadding=0, rightPadding=0, topPadding=0, bottomPadding=0)
+            templates.append(PageTemplate(
+                "turned", [frame], onPage=self.page_start, onPageEnd=self.page_end, pagesize=(wide, high)))
+        self.addPageTemplates(templates)
 
     def page_start(self, canvas, doc):
         self.page_notes = []
@@ -1338,17 +1419,20 @@ class BookDoc(BaseDocTemplate):
 
     def page_end(self, canvas, doc):
         w = self.writer
+        if w.turned:
+            w.turn(self.page_part)
+        width = self.pageTemplate.frames[0].width
         if self.page_notes:
             y = self.bottomMargin + sum(n.height for n in self.page_notes)
             canvas.saveState()
             canvas.setLineWidth(0.5)
-            start = self.leftMargin + (self.width * 2 / 3 if w.rtl_book else 0)
-            canvas.line(start, y + SEPARATOR * 0.6, start + self.width / 3, y + SEPARATOR * 0.6)
+            start = self.leftMargin + (width * 2 / 3 if w.rtl_book else 0)
+            canvas.line(start, y + SEPARATOR * 0.6, start + width / 3, y + SEPARATOR * 0.6)
             canvas.restoreState()
             for note in self.page_notes:
                 w.note_pages[note.number] = (w.note_pages[note.number][0], canvas.getPageNumber())
                 for f in note.flows:
-                    _, h = f.wrap(self.width, 1e6)
+                    _, h = f.wrap(width, 1e6)
                     y -= h
                     f.drawOn(canvas, self.leftMargin, y)
                     y -= f.getSpaceAfter()
@@ -1360,7 +1444,7 @@ class BookDoc(BaseDocTemplate):
         if w.page_numbers and not (canvas.getPageNumber() == 1 and w.has_cover) and not self.empty_page:
             canvas.saveState()
             canvas.setFont("FbBody", w.size * 0.82)
-            canvas.drawCentredString(self.leftMargin + self.width / 2, w.margin / 2,
+            canvas.drawCentredString(self.leftMargin + width / 2, w.margin / 2,
                                      str(canvas.getPageNumber()))
             canvas.restoreState()
 
@@ -1397,11 +1481,59 @@ class BookDoc(BaseDocTemplate):
         self.last_level = -1
         self.part = 1
         first = self.writer.pages.get(1, extras.Pages()).start
-        self.shift = 0 if first is None else first - 1 - self.writer.has_cover
+        self.shift = 0 if first is None else first - 1  # a cover counts, as in the document
         super().handle_documentBegin()
 
 
 # ---------- the writer ----------
+EDGE_DASHES = {"dotted": (1, 1.5), "dashed": (4, 2)}
+
+
+def joined_lines(lines):
+    """The commands for the lines of the cells of a table, with the lines that continue each other in one command: a long
+    table with a command for every side of every cell takes very long to spread over its pages. Where two cells say
+    different things of the line between them, that of the cell to the right or below is drawn last, as it comes later."""
+    kinds = {}  # (name, how the line looks) -> [how it looks, {row or column: the cells along it}]
+    for name, start, end, *look in lines:
+        places = kinds.setdefault((name, repr(look)), [look, {}])[1]
+        if name in ("LINEABOVE", "LINEBELOW"):
+            places.setdefault(start[1], set()).update(range(start[0], end[0] + 1))
+        else:
+            places.setdefault(start[0], set()).update(range(start[1], end[1] + 1))
+    found = []
+    for wanted in ("LINEAFTER", "LINEBELOW", "LINEBEFORE", "LINEABOVE"):
+        for (name, _), (look, places) in kinds.items():
+            if name != wanted:
+                continue
+            for at in sorted(places):
+                cells = sorted(places[at])
+                first = last = cells[0]
+                for cell in [*cells[1:], None]:
+                    if cell != last + 1:
+                        corners = ((first, at), (last, at)) if name in ("LINEABOVE", "LINEBELOW") else ((at, first), (at, last))
+                        found.append((name, *corners, *look))
+                        first = cell
+                    last = cell
+    return found
+
+
+class BookTable(Table):
+    """A table whose parts on the following pages stand at the same place as the first one."""
+    whole = 0  # the rows with a height of their own stay in one piece, unless the place left is higher than this
+
+    def split(self, aw, ah):
+        parts = []
+        if self.whole:
+            self.splitInRow = 0
+            parts = super().split(aw, ah)
+            self.splitInRow = 1
+        if not parts and ah >= self.whole:
+            parts = super().split(aw, ah)
+        for part in parts:
+            part.hAlign, part.whole, part.spaceAfter = self.hAlign, self.whole, self.spaceAfter
+        return parts
+
+
 class PdfWriter:
     def __init__(self, root, options):
         self.root = root
@@ -1443,7 +1575,7 @@ class PdfWriter:
         self.look_fonts = {}  # name of a font that some of the text has -> its alias, or None if it is not here
         self.look_styles = {}  # (style, look) -> the style with that look
         self.text_size = self.size  # of the text being written
-        self.small_caps = False
+        self.small_caps = self.capitals = False
         self.formulas = {}  # MathML of a formula -> its number in self.shown, or None if it cannot be drawn
         self.shown = []  # the formulas as fb2_formula lays them out
         self.formula_room = fb2_formula.MAX_BOOK_SIZE  # characters of MathML that may still be laid out
@@ -1471,6 +1603,7 @@ class PdfWriter:
         fields = {piece[0] for lines in self.heads.values() for _, pieces in lines for piece in pieces if isinstance(piece, tuple)}
         self.page_numbers = "page" not in fields  # otherwise the document numbers its pages itself
         self.counts_pages = "pages" in fields
+        self.part = 1  # of the document, the one being written
         self.top = self.bottom = self.margin  # of the text; higher where a header or footer needs the room
 
     # ---------- helpers ----------
@@ -1671,6 +1804,7 @@ class PdfWriter:
             style = self.look_styles.setdefault((id(style), "formula"), ParagraphStyle(
                 style.name, parent=style, autoLeading="max", allowOrphans=1))
         if RUBY in markup:
+            markup = markup.replace(TAB, " ")
             made = RubyParagraph(self.with_fonts(markup, style.fontName), style)
             made.formulas = self.shown
             return made
@@ -1679,7 +1813,7 @@ class PdfWriter:
             rtl = fb2_bidi.is_rtl(text, self.rtl_book)
             if rtl or fb2_bidi.RTL.search(text):
                 return self.rtl_paragraph(markup, style, rtl)
-        if FORMULA in markup or COMMENT in markup or TALL in markup:  # which stay with the word before them
+        if FORMULA in markup or COMMENT in markup or TALL in markup or TAB in markup:  # which stay with the word before them
             return self.formula_paragraph(self.with_fonts(markup, style.fontName), style)
         if not self.extra:
             return TextParagraph(self.with_fonts(markup, style.fontName), style)
@@ -1768,7 +1902,7 @@ class PdfWriter:
 
     def head_part(self, text, side):
         """A paragraph of a header or footer at that side of the page; None: where its text starts."""
-        made = self.paragraph(self.text(text) or "&nbsp;", self.st[f"head-{side or 'left'}"])
+        made = self.paragraph(self.text(text) or "&nbsp;", self.st.get(f"head-{side}", self.st["head-left"]))
         if side == "left" and getattr(made, "rtl", False):  # which would start at the right
             made.style = ParagraphStyle(made.style.name + "-left", parent=made.style, alignment=TA_LEFT)
         return made
@@ -1788,6 +1922,17 @@ class PdfWriter:
     def page_label(self, page):
         """How the document writes the number of this page of the file, for the table of contents."""
         return self.doc.labels_before.get(page, str(page))
+
+    def is_turned(self, part):
+        """True if the pages of this part of the document are wider than high."""
+        return self.pages.get(part, extras.Pages()).turned == "1"
+
+    def turn(self, part):
+        """Take the size of the pages of this part of the document."""
+        if self.is_turned(part) != (self.page_w > self.page_h):
+            self.page_w, self.page_h = self.page_h, self.page_w
+            self.text_w = self.page_w - 2 * self.margin
+            self.text_h = self.page_h - self.top - self.bottom
 
     def draw_heads(self, canvas, number, total, part, first):
         """Draw the header and footer of the page with this number, which belongs to this part of the document. first: it is
@@ -1835,15 +1980,10 @@ class PdfWriter:
                     data = packed
             if data:
                 try:
-                    reader = ImageReader(io.BytesIO(data))
-                    w, h = reader.getSize()
-                    del reader
-                    before = (binary.get(extras.PIXELS) or "").split()  # of a reduced picture, which keeps its size
-                    if len(before) == 2 and all(n.isascii() and n.isdigit() and 0 < int(n[:9]) < 10 ** 8 for n in before):
-                        w, h = int(before[0]), int(before[1])
+                    w, h = (pixels * 72 / dots for pixels, dots in zip(ImageReader(io.BytesIO(data)).getSize(), resolution(data)))
                     if data.startswith(b"\xff\xd8"):
                         data = fb2_pictures.jpeg_for_pdf(data)
-                    result = (self.picture_file(data), w * 0.75, h * 0.75)  # 96 pixels to the inch, as Word does
+                    result = self.picture_file(data), w, h  # as large as in a Word file
                 except Exception:
                     self.warn(href, "is damaged or in an unknown format, so it was left out.")
         self.pictures[href] = result
@@ -1896,12 +2036,16 @@ class PdfWriter:
             width, height = shown[0] * scale, shown[1] * scale
         elif width > self.text_w:  # a very wide one would leave the page
             width, height = self.text_w, height * self.text_w / width
-        place = TALL if height > self.size * 1.6 else 'valign="middle"'
-        return f'<img src="{escape(path)}" width="{width:.1f}" height="{height:.1f}" {place}/>'
+        down = extras.reach(el, height / shown[1]) if all(shown) else 0
+        tall = height > self.size * 1.6 or abs(down) > self.size * 0.2
+        place = f"{-down:.2f}" if tall or down else "middle"
+        return f'{TALL if tall else "<img "}src="{escape(path)}" width="{width:.1f}" height="{height:.1f}" valign="{place}"/>'
 
     # ---------- inline content ----------
     def text(self, value):
         value = clean(value)
+        if self.capitals:
+            value = value.upper()
         if self.small_caps:
             self.chars.update(value.upper())
             return small_capitals(value, self.text_size)
@@ -1911,17 +2055,19 @@ class PdfWriter:
     def look(self, el):
         """The text of el with the look it asks for."""
         look = extras.looks(el.get("style"))
-        saved = self.text_size, self.small_caps
+        saved = self.text_size, self.small_caps, self.capitals
         self.text_size = extras.length(look, "font-size") or self.text_size
         self.small_caps = self.small_caps or "font-variant" in look
+        self.capitals = self.capitals or "text-transform" in look
         text = self.inline(el)
-        size, (self.text_size, self.small_caps) = self.text_size, saved
+        size, (self.text_size, self.small_caps, self.capitals) = self.text_size, saved
         font = self.look_font(look.get("font-family"))
         for name, value in (("size", f"{size:g}" if "font-size" in look else None), ("color", look.get("color")),
                             ("backColor", look.get("background-color")), ("face", font)):
             if value:
                 text = f'<font {name}="{value}">{text}</font>'
-        return f"<u>{text}</u>" if "text-decoration" in look else text
+        kind = ' kind="double"' if look.get("text-decoration") == "underline double" else ""
+        return f"<u{kind}>{text}</u>" if "text-decoration" in look else text
 
     def ruby(self, el):
         """A word with a reading mark, which RubyParagraph puts over it."""
@@ -1995,6 +2141,9 @@ class PdfWriter:
                 out.append(self.ruby(child))
             elif child.tag == extras.MATH:
                 out.append(self.formula(child))
+            elif child.tag == extras.TAB:
+                self.chars.update("._-")
+                out.append(" " if self.has_rtl else TAB)
             elif child.tag == extras.COMMENT:
                 if self.comment_places.get(child.get("number")) == (child.get("at") or ""):
                     out.append(f'{COMMENT} label="{int(child.get("number"))}"/>')
@@ -2137,8 +2286,18 @@ class PdfWriter:
         if key not in self.look_styles:
             changes = {"leftIndent": min(extras.length(found, "margin-left"), self.text_w / 2),
                        "firstLineIndent": extras.length(found, "text-indent")}
+            if "margin-right" in found:
+                changes["rightIndent"] = min(extras.length(found, "margin-right"), self.text_w / 3)
+            for name, side in (("spaceBefore", "margin-top"), ("spaceAfter", "margin-bottom")):
+                if side in found:
+                    changes[name] = extras.length(found, side)
+            height = extras.line_height(found, style.fontSize)
+            if height:
+                changes["leading"] = max(height, style.fontSize * 1.1)
+            if "tab-stops" in found:
+                changes["tabs"] = extras.tab_stops(found)
             if "text-align" in found:
-                changes["alignment"] = TA_CENTER if found["text-align"] == "center" else TA_RIGHT
+                changes["alignment"] = {"center": TA_CENTER, "right": TA_RIGHT, "left": TA_LEFT}.get(found["text-align"], TA_JUSTIFY)
                 changes["at_right"] = found["text-align"] == "right"  # also where the text runs from right to left
             if "border" in found:
                 changes["frame"] = extras.frame(look)
@@ -2158,7 +2317,7 @@ class PdfWriter:
                         if name in changes:
                             changes[name] += more
                 if "right" in sides:
-                    changes["rightIndent"] = FRAME_ROOM
+                    changes["rightIndent"] = max(FRAME_ROOM, changes.get("rightIndent", 0))
                 changes.update({name: 2 for name, side in (("spaceBefore", "top"), ("spaceAfter", "bottom")) if side in sides})
             self.look_styles[key] = ParagraphStyle(style.name + "-look", parent=style, **changes)
         return self.look_styles[key]
@@ -2221,9 +2380,9 @@ class PdfWriter:
 
     @staticmethod
     def title_frame(title_el):
-        """The look of a heading: only the lines around it."""
-        sides = [extras.frame(p.get(extras.STYLE)) for p in title_el if local(p.tag) == "p"]
-        return extras.framed("", sides[0]) if sides else ""
+        """The look of a heading: only the lines around it and its place."""
+        look = next((p.get(extras.STYLE) for p in title_el if local(p.tag) == "p"), "")
+        return extras.css({name: value for name, value in extras.looks(look).items() if name in ("border", "text-align")})
 
     def blocks(self, el, depth, style=None, note=False, headings=True):
         out = []
@@ -2265,7 +2424,7 @@ class PdfWriter:
             elif tag == "empty-line":
                 out.append(HRFlowable(width="100%", thickness=0.75, color="black", spaceBefore=self.size / 2,
                                       spaceAfter=self.size / (2 if not note else 4)) if child.get(extras.RULE) else
-                           Spacer(1, self.size))
+                           Spacer(1, self.empty_line(child.get(extras.STYLE))))
             elif tag == "image":
                 img = self.image(child)
                 if img is not None and not note:
@@ -2276,6 +2435,14 @@ class PdfWriter:
                     img.side = extras.beside(child, self.text_w)
             elif tag == "part" and child.tag == extras.PART and not note:
                 number, new_page = extras.part_of(child)
+                if number == 0:
+                    out.append(PageBreakIfNotEmpty())
+                    continue
+                if any(pages.turned for pages in self.pages.values()):
+                    new_page = new_page or self.is_turned(number) != self.is_turned(self.part)
+                    self.turn(number)
+                    out.append(NextPageTemplate("turned" if self.is_turned(number) else "page"))
+                self.part = number
                 out += [PageBreakIfNotEmpty()] * new_page
                 if new_page and number in self.pages and self.pages[number].side:
                     out.append(RightSide(self.pages[number]))
@@ -2295,6 +2462,12 @@ class PdfWriter:
                     out.append(table)
         return out
 
+    def empty_line(self, look):
+        """The height of an empty line with this look."""
+        found = extras.looks(look)
+        height = extras.line_height(found, self.size)
+        return height + extras.length(found, "margin-top") + extras.length(found, "margin-bottom") if height else self.size
+
     def quote_style(self, note):
         name = "quote_note" if note else "quote"
         if name not in self.st:
@@ -2303,27 +2476,40 @@ class PdfWriter:
         return self.st[name]
 
     def table(self, el, room=None):
-        """A table, as wide as the page or, in the cell of another one, as room."""
+        """A table, in the cell of another one not wider than room; as wide as the page if the book does not say its widths."""
         rows = [r for r in el if local(r.tag) == "tr"]
         if not rows:
             return None
         places, cols = table_layout(rows)
         grid = [["" for _ in range(cols)] for _ in rows]
-        commands = [("GRID", (0, 0), (-1, -1), 0.5, colors.black), ("VALIGN", (0, 0), (-1, -1), "TOP"),
-                    ("FONTNAME", (0, 0), (-1, -1), "FbBody")]
+        lined = any(cell_el.get(extras.LINES) for cell_el, *_ in places)
+        commands = [("VALIGN", (0, 0), (-1, -1), "TOP"), ("FONTNAME", (0, 0), (-1, -1), "FbBody")]
+        if not lined:
+            commands.insert(0, ("GRID", (0, 0), (-1, -1), 0.5, colors.black))
+        lines = []
         self.in_cell += 1
         outer = self.room
-        col_w = (room or self.text_w) / cols
+        widths = extras.columns_of(el, cols, (room or self.text_w) + 12 * (room is None))
+        known, widths = widths is not None, widths or [(room or self.text_w) / cols] * cols
+        if self.rtl_book:
+            widths.reverse()
+        narrowest = min(widths)
         for cell_el, r, c, rowspan, colspan in places:
             if self.rtl_book:
                 c = cols - c - colspan
+            area = (c, r), (c + colspan - 1, r + rowspan - 1)
             fill = cell_el.get(extras.FILL) or ""
             if extras.COLOR.match(fill):
-                commands.append(("BACKGROUND", (c, r), (c + colspan - 1, r + rowspan - 1), colors.HexColor(fill)))
+                commands.append(("BACKGROUND", *area, colors.HexColor(fill)))
             if rowspan > 1 or colspan > 1:
-                commands.append(("SPAN", (c, r), (c + colspan - 1, r + rowspan - 1)))
-            self.room = max(col_w * colspan - 12, 1)
-            parts = self.cell(cell_el, col_w * colspan - 12) if extras.has_parts(cell_el) and col_w >= 24 else None
+                commands.append(("SPAN", *area))
+            if lined:
+                lines += self.cell_lines(cell_el, *area)
+            if cell_el.get(extras.VALIGN) in ("center", "bottom"):
+                commands.append(("VALIGN", *area, "MIDDLE" if cell_el.get(extras.VALIGN) == "center" else "BOTTOM"))
+            wide = sum(widths[c:c + colspan]) - 12
+            self.room = max(wide, 1)
+            parts = self.cell(cell_el, wide) if extras.has_parts(cell_el) and narrowest >= 24 else None
             if parts:
                 grid[r][c] = parts
                 continue
@@ -2333,13 +2519,36 @@ class PdfWriter:
             grid[r][c] = self.paragraph(markup or "&nbsp;", self.st["cell"])
         self.in_cell -= 1
         self.room = outer
-        if col_w < 24:  # very many columns: the usual 6 pt padding would leave no room for the text
-            pad = max(0.5, col_w / 10)
+        commands += joined_lines(lines)
+        if narrowest < 24:  # very many columns: the usual 6 pt padding would leave no room for the text
+            pad = max(0.5, narrowest / 10)
             commands += [(side, (0, 0), (-1, -1), pad) for side in ("LEFTPADDING", "RIGHTPADDING")]
-        table = Table(grid, colWidths=[col_w] * cols, style=TableStyle(commands), hAlign="CENTER",
-                      splitInRow=1)
-        table.spaceAfter = self.size * 10 / 11 if room is None else 0
+        place = (extras.table_place(el) or "left").upper() if known else "CENTER"
+        heights = [extras.row_height(row) for row in rows]
+        shape = dict(colWidths=widths, style=TableStyle(commands), hAlign=place, splitInRow=1)
+        table = BookTable(grid, **shape)
+        if any(heights):  # which are the least that the rows have
+            table.wrap(sum(widths), 1e6)
+            most = self.text_h * 0.8
+            heights = [max(this, min(least or 0, most)) for this, least in zip(table._rowHeights, heights)]
+            table = BookTable(grid, rowHeights=heights, **shape)
+            table.whole = self.text_h * 0.6
+        table.spaceAfter = self.size * 10 / 11 if room is None and not lined else 0
         return table
+
+    @staticmethod
+    def cell_lines(cell_el, start, end):
+        """The commands that draw the lines of a table cell, which reaches from start to end."""
+        found = []
+        for side, (kind, size, colour) in (extras.edges(cell_el) or {}).items():
+            if kind == "none":
+                continue
+            corner, name = {"top": ((start, (end[0], start[1])), "LINEABOVE"), "bottom": (((start[0], end[1]), end), "LINEBELOW"),
+                            "left": ((start, (start[0], end[1])), "LINEBEFORE"),
+                            "right": (((end[0], start[1]), end), "LINEAFTER")}[side]
+            found.append((name, *corner, size, colors.HexColor(colour), "projecting" if kind != "dotted" else "butt",
+                          EDGE_DASHES.get(kind), None, *((2, size * 2) if kind == "double" else ())))
+        return found
 
     def cell(self, cell_el, room):
         """The paragraphs and tables of a table cell; None if they need more than a page, which only plain text can
@@ -2403,8 +2612,12 @@ class PdfWriter:
                 scale = min(self.text_w / w, self.text_h / h)
                 image = Image(path, width=w * scale, height=h * scale)
                 image.hAlign = "CENTER"
-                out.extend([image, PageBreak()])
+                out.extend([image, *[NextPageTemplate("turned")] * self.is_turned(1), PageBreak()])
                 self.has_cover = True
+        if self.is_turned(1):
+            self.turn(1)
+            if not self.has_cover:
+                self.doc.pageTemplates.reverse()
         if self.options.info_page:
             out.extend(self.info_page())
         if self.options.toc:
@@ -2432,9 +2645,9 @@ class PdfWriter:
             if i == 0:
                 self.main_body = True
                 if find(body, "title") is None and self.options.title_page:
-                    if self.details["title"]:
+                    if self.details["title"] and not extras.nameless(self.root):
                         out.append(self.paragraph(self.text(self.details["title"]), self.st["h0"]))
-                    authors = ", ".join(n for n in map(full_name, self.details["authors"]) if n)
+                    authors = ", ".join(n for n in map(full_name, self.details["authors"]) if n not in ("", "Unknown"))
                     if authors:
                         out.append(self.paragraph(self.text(authors), self.st["center"]))
                 out.extend(self.blocks(body, 0))
@@ -2642,6 +2855,7 @@ class PdfWriter:
             self.formula_fonts = fb2_formula.Fonts(names, self.extra)
         self.styles()
         self.set_margins()
+        self.turned = any(pages.turned for pages in self.pages.values())
         self.plan_ids()
         title, authors, subject = self.properties()
         kw = dict(pagesize=(self.page_w, self.page_h), leftMargin=self.margin, rightMargin=self.margin,

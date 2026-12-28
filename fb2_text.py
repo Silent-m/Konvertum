@@ -17,6 +17,12 @@ NOTE_HEADINGS = {"ru": "Примечания", "uk": "Примітки", "be": "
                  "it": "Note", "pl": "Przypisy", "he": "הערות", "ar": "الهوامش", "fa": "یادداشت‌ها", "ur": "حواشی"}
 
 
+def drawn_words(image):
+    """The words in a drawing, or what the book says of it. Of other pictures nothing is told."""
+    address = next((v for k, v in image.attrib.items() if local(k) == "href"), "")
+    return clean(image.get("alt") or "") if address.startswith("#drawing") else ""
+
+
 class TextWriter:
     def __init__(self, root, options):
         self.root = root
@@ -45,6 +51,10 @@ class TextWriter:
                 parts.append(f"[{mark}]" if mark and not mark.startswith("[") else mark)
             elif tag != "image":
                 parts.append(self.inline(child))
+            elif drawn_words(child):  # as words of their own, not joined with the neighbours
+                before, after = "".join(parts)[-1:], (child.tail or "")[:1]
+                parts.append((" " if before and not before.isspace() else "") + drawn_words(child)
+                             + ("" if after.isspace() or not after and child.getnext() is None else " "))
             parts.append(child.tail or "")
         return "".join(parts)
 
@@ -95,6 +105,8 @@ class TextWriter:
                 self.para(child, prefix)
             elif tag == "empty-line":
                 self.lines.append("")
+            elif tag == "image" and drawn_words(child):
+                self.lines.append(prefix + drawn_words(child))
             elif tag in ("epigraph", "cite"):
                 self.blank()
                 self.block(child, prefix + "    ", notes)

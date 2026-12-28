@@ -24,6 +24,9 @@ MODE = "--replace"  # how this program is told to be the second copy
 LONGEST, PER_MILLION = 60, 30  # seconds for all patterns: at least, and for every million letters of the book
 MAX_ROWS = 200
 MAX_LENGTH = 1000  # letters of a text to find or to write
+MAX_ADDED = 10_000_000  # letters that all replacements together may add to a book: some ten long novels
+TOO_LONG = ("The replacements would make the text far too long. Check in Settings that they do not write a long text for "
+            "something that is found very often.")
 MADE = re.compile(r"Replacements made: (\d+)\.")
 FLAGS = re.compile(r"(?:\(\?[aiLmsux]+\))*")
 
@@ -57,17 +60,25 @@ def wrong_row(rules):
     return None
 
 
-def changes_in(texts, find, new, rules):
-    """{number of the text: [(start, end, new text)]} for one replacement."""
-    pattern, found = finder(find, rules), {}
+def changes_in(texts, find, new, rules, room):
+    """({number of the text: [(start, end, new text)]} for one replacement, how many letters it adds), or a ReplaceError
+    if these are more than room."""
+    pattern, found, added = finder(find, rules), {}, 0
     for number, text in enumerate(texts):
         if number % 200 == 0:
             fb2_cancel.check()
-        here = [(m.start(), m.end(), m.expand(new) if rules.patterns else new) for m in pattern.finditer(text)]
-        here = [(start, end, put) for start, end, put in here if text[start:end] != put]
+        here = []
+        for m in pattern.finditer(text):
+            start, end = m.span()
+            put = m.expand(new) if rules.patterns else new
+            if text[start:end] != put:
+                here.append((start, end, put))
+                added += len(put) - (end - start)
+                if added > room:
+                    raise ReplaceError(TOO_LONG)
         if here:
             found[number] = here
-    return found
+    return found, added
 
 
 def changed_text(text, found):
@@ -79,14 +90,14 @@ def changed_text(text, found):
 
 
 def all_changes(texts, rules):
-    """The result of changes_in for every replacement; each finds what the ones before it have written."""
-    steps = []
+    """The changes for every replacement in turn; each finds what the ones before it have written."""
+    room = MAX_ADDED
     for find, new in rules.replacements:
-        found = changes_in(texts, find, new, rules)
+        found, added = changes_in(texts, find, new, rules, room)
+        room -= added
         for number, here in found.items():
             texts[number] = changed_text(texts[number], here)
-        steps.append(found)
-    return steps
+        yield found
 
 
 # ---------- in the second copy ----------
@@ -101,9 +112,12 @@ def work(folder):
     job = json.loads((folder / "job.json").read_text(encoding="utf-8"))
     pdf_process.limit_memory()
     threading.Thread(target=pdf_process.end_with, args=(job["parent"],), daemon=True).start()
-    steps = all_changes(job["texts"], fb2_rules.Rules(
-        replacements=tuple(map(tuple, job["replacements"])), ignore_case=job["ignore_case"],
-        whole_words=job["whole_words"], patterns=True))
+    try:
+        steps = list(all_changes(job["texts"], fb2_rules.Rules(
+            replacements=tuple(map(tuple, job["replacements"])), ignore_case=job["ignore_case"],
+            whole_words=job["whole_words"], patterns=True)))
+    except ReplaceError as exc:
+        steps = str(exc)
     unfinished = folder / "result.part"
     unfinished.write_text(json.dumps(steps), encoding="utf-8")
     unfinished.replace(folder / "result.json")
@@ -132,6 +146,8 @@ def changes_apart(texts, rules, run):
         except (OSError, ValueError):
             raise ReplaceError("The replacements could not be made: the regular expressions failed or need too much "
                                "memory.") from None
+    if isinstance(steps, str):
+        raise ReplaceError(steps)
     return [{int(number): here for number, here in found.items()} for found in steps]
 
 

@@ -359,9 +359,9 @@ def test_frames_in_a_pdf(tmp_path, by):
     for kind, left, bottom, right, top in drawn(page):
         if kind == "line":
             boxes["flat" if right - left > top - bottom else "upright"].append((left, bottom, right, top))
-    # the title, both ends of the frame that two paragraphs share, the line and the frame in the cell, and the table's own
-    assert len(boxes["flat"]) == 1 + 2 + 1 + 2 + 2
-    assert len(boxes["upright"]) == 2 * 2 + 1 + 2 + 2
+    # the title, both ends of the frame that two paragraphs share, the line and the frame in the cell; the table has none
+    assert len(boxes["flat"]) == 1 + 2 + 1 + 2
+    assert len(boxes["upright"]) == 2 * 2 + 1 + 2
 
 
 @pytest.mark.parametrize("by", ["odt", "rtf"])
@@ -440,7 +440,7 @@ def test_a_frame_in_a_cell_begins_where_the_other_text_of_the_cell_does_in_a_pdf
     page = pdfium.PdfDocument(convert(doc, tmp_path, "pdf", by)[0])[0]
     first = next(line for line in lines(page) if line[3].startswith("First"))
     upright = sorted(left for kind, left, bottom, right, top in drawn(page) if kind == "line" and top - bottom > right - left)
-    assert len(upright) == 4 and abs(upright[1] - first[0]) <= 2 and abs((upright[3] - upright[2]) - (upright[1] - upright[0])) <= 2
+    assert len(upright) == 2 and abs(upright[0] - first[0]) <= 2
 
 
 # ---------- room for pictures, page numbers ----------
@@ -553,6 +553,30 @@ def test_a_part_that_begins_on_an_odd_page(tmp_path):
     assert page_numbers(convert(numbered(*odd), tmp_path, "pdf", "rtf")[0]) == ["i", "", "1", "", "3", "4"]
 
 
+@pytest.mark.parametrize("by", WAYS)
+def test_numbers_that_begin_again_several_times(tmp_path, by):
+    """Also where a part has one page, and in the table of contents."""
+    page = WD_SECTION.NEW_PAGE
+    out, _ = convert(numbered(("lowerRoman", None, None, 50), (None, 1, page, 2), (None, 1, page, 50), (None, 1, page, 2),
+                              ("upperRoman", 1, page, 2)), tmp_path, "pdf", by, toc=True)
+    found = page_numbers(out)
+    assert found[-5:] == ["1", "1", "2", "1", "I"] and found[:-5] == ["i", "ii"]
+    first = pdfium.PdfDocument(out)[0].get_textpage().get_text_range()
+    assert re.findall(r"Chapter \d[ .]*?(\w+)\s", first.split("Text")[0])[:5] == ["i", "1", "1", "1", "I"]
+
+
+@pytest.mark.parametrize("lines, start, expected", [
+    (2, 1, ["", "ii", "1"]), (50, 1, ["", "ii", "iii", "", "1"]), (2, None, ["", "ii", "3"]), (50, None, ["", "ii", "iii", "", "5"])])
+@pytest.mark.parametrize("first", [None, 1])
+def test_an_odd_page_after_a_cover(tmp_path, lines, start, expected, first):
+    """A picture at the beginning is the cover: a page without a number, which counts."""
+    doc = numbered(("lowerRoman", first, None, lines), (None, start, WD_SECTION.ODD_PAGE, 2))
+    data = io.BytesIO()
+    Image.new("RGB", (50, 40), "red").save(data, "PNG")
+    doc.paragraphs[0].insert_paragraph_before().add_run().add_picture(data)
+    assert page_numbers(convert(doc, tmp_path, "pdf", title_page=True)[0]) == expected
+
+
 def test_numbers_that_begin_again_in_the_middle_of_a_page(tmp_path):
     out, _ = convert(numbered((None, 5, None, 20), (None, 1, WD_SECTION.CONTINUOUS, 60)), tmp_path, "pdf")
     assert page_numbers(out) == ["5", "2", "3"]
@@ -565,8 +589,9 @@ def test_a_field_has_a_number_format_of_its_own(tmp_path, by):
 
 def test_parts_without_page_numbers_are_not_divided(tmp_path):
     """Nobody sees in such a document that the numbers begin again."""
-    out, _ = convert(numbered((None, None, None, 2), (None, 1, WD_SECTION.NEW_PAGE, 2), field="NUMPAGES"), tmp_path, "pdf")
-    assert page_numbers(out) == ["1"]
+    for start, shown in ((WD_SECTION.CONTINUOUS, ["1"]), (WD_SECTION.NEW_PAGE, ["2", "2"])):
+        out, _ = convert(numbered((None, None, None, 2), (None, 1, start, 2), field="NUMPAGES"), tmp_path, "pdf")
+        assert page_numbers(out) == shown
 
 
 def test_an_odd_page_without_page_numbers(tmp_path):
@@ -600,3 +625,14 @@ def test_page_fields(instruction, piece):
     (99999, "upperLetter", "99999"), (3, "numberInDash", "- 3 -"), (12, "", "12")])
 def test_how_page_numbers_are_written(number, form, text):
     assert book_extras.page_number(number, form) == text
+
+
+@pytest.mark.parametrize("by", WAYS)
+@pytest.mark.parametrize("align", ["both", "distribute", "start"])
+def test_justified_headers_in_a_pdf(tmp_path, by, align):
+    doc = parts("One")
+    for holder in (doc.sections[0].header, doc.sections[0].footer):
+        holder.paragraphs[0]._p.get_or_add_pPr().append(parse_xml(f'<w:jc {W} w:val="{align}"/>'))
+    out, report = convert(doc, tmp_path, "pdf", by)
+    text = pdfium.PdfDocument(out)[0].get_textpage().get_text_range()
+    assert tops(out)[0] == "One" and "foot One" in text and not report

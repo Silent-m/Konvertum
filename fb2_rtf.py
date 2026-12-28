@@ -11,9 +11,11 @@ import re
 import struct
 
 from docx.opc.constants import RELATIONSHIP_TYPE as RT
+from lxml import etree
 
 import book_extras as extras
 import fb2_cancel
+import fb2_math
 from docx_extras import GAP, MARKERS
 from fb2_to_docx import web_address
 from zip_limits import PictureCopies
@@ -21,6 +23,7 @@ from zip_limits import PictureCopies
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 R = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
 A = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
+FORMULA = "{%s}oMath" % fb2_math.M
 WP = "{http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing}"
 EMU_PER_TWIP = 635
 # Windows language numbers for the language tags the converter uses (fb2_to_docx.LANG_TAGS).
@@ -97,6 +100,34 @@ def text(value):
     return "".join(map(CHARS.__getitem__, value))
 
 
+FORMULA_SETTINGS = {"begChr", "chr", "count", "degHide", "endChr", "limLoc", "mcJc", "pos", "sepChr", "subHide", "supHide", "type",
+                    "vertJc"}
+FORMULA_NUMBERS = {"sty": ("p", "b", "i", "bi"),  # \msty0 to \msty3, \mscr0 to \mscr5
+                   "scr": ("roman", "script", "fraktur", "double-struck", "sans-serif", "monospace")}
+
+
+def formula_words(el, font):
+    """The Word formula el as RTF. Its control words are the names of Word's formula elements with an "m" before them."""
+    name = fb2_math.local(el)
+    if name == "t":
+        return text(el.text or "")
+    if name == "r":
+        words = []
+        props = fb2_math.part(el, "rPr")
+        for prop in props if props is not None else ():
+            kind = fb2_math.local(prop)
+            if kind == "nor":
+                words.append(r"\mnor")
+            elif prop.get("{%s}val" % fb2_math.M) in FORMULA_NUMBERS.get(kind, ()):
+                words.append(rf"\m{kind}{FORMULA_NUMBERS[kind].index(prop.get('{%s}val' % fb2_math.M))}")
+        return rf"{{\mr{''.join(words)}\f{font} " + "".join(formula_words(t, font) for t in el if fb2_math.local(t) == "t") + "}"
+    if name in FORMULA_SETTINGS:
+        return rf"{{\m{name} {text(el.get('{%s}val' % fb2_math.M, '1'))}}}"
+    if name == "rPr" or not el.tag.startswith("{%s}" % fb2_math.M) or name != "oMath" and not len(el) and name.endswith("Pr"):
+        return ""
+    return rf"{{\m{name}" + "".join(formula_words(child, font) for child in el) + "}"
+
+
 def on(el):
     """True if a Word on/off property (<w:b/>, <w:b w:val="0"/>, ...) is on."""
     return el.get(W + "val", "true") not in ("0", "false", "off")
@@ -126,6 +157,16 @@ def jpeg_size(data):
     return None
 
 
+TAB_KINDS = {"left": "", "center": r"\tqc", "right": r"\tqr", "decimal": r"\tqdec"}
+TAB_LEADERS = {"dot": r"\tldot", "hyphen": r"\tlhyph", "underscore": r"\tlul"}
+UNDERLINES = {"double": r"\uldb", "dotted": r"\uld", "dash": r"\uldash", "wave": r"\ulwave"}
+
+
+def attribute(el, name, default=None):
+    """The attribute name of the element el, which may be None."""
+    return el.get(W + name, default) if el is not None else default
+
+
 class RtfWriter:
     def __init__(self, doc):
         self.doc = doc
@@ -153,7 +194,6 @@ class RtfWriter:
         self.footnotes_part = footnotes_part
         self.links_part = self.part  # the part whose links are being read: the body or the footnotes
         if footnotes_part is not None:
-            from lxml import etree
             root = getattr(footnotes_part, "element", None)
             if root is None:
                 root = etree.fromstring(footnotes_part.blob)
@@ -293,7 +333,6 @@ class RtfWriter:
             theme = self.part.part_related_by(RT.THEME)
         except KeyError:
             return fonts
-        from lxml import etree
         try:
             root = etree.fromstring(theme.blob)
         except etree.XMLSyntaxError:
@@ -405,6 +444,10 @@ class RtfWriter:
                            ("widowControl", r"\widctlpar"), ("contextualSpacing", r"\contextualspace")):
             if name in props and on(props[name]):
                 out.append(word)
+        for tab in props.get("tabs", ()):
+            if tab.get(W + "val") in TAB_KINDS and tab.get(W + "pos"):
+                out.append(TAB_KINDS[tab.get(W + "val")] + TAB_LEADERS.get(tab.get(W + "leader"), "")
+                           + rf"\tx{int(tab.get(W + 'pos'))}")
         outline = props.get("outlineLvl")
         if outline is not None and outline.get(W + "val", "9") not in ("9",):
             out.append(rf"\outlinelevel{int(outline.get(W + 'val'))}")
@@ -447,7 +490,7 @@ class RtfWriter:
                 out.append(word)
         u = props.get("u")
         if u is not None and u.get(W + "val", "single") != "none":
-            out.append(r"\uld" if u.get(W + "val") == "double" else r"\ul")
+            out.append(UNDERLINES.get(u.get(W + "val"), r"\ul"))
         va = props.get("vertAlign")
         if va is not None:
             out.append({"superscript": r"\super", "subscript": r"\sub"}.get(va.get(W + "val"), ""))
@@ -514,6 +557,8 @@ class RtfWriter:
             pprops.update(self.merged([ppr], "pPr"))
             if ppr.find(W + "rPr") is not None:  # the paragraph mark's own look, as for an empty line
                 rprops = dict(rprops, **self.merged([ppr.find(W + "rPr")], "rPr"))
+        if "jc" not in pprops and [child.tag for child in p if child.tag != W + "pPr"] == [FORMULA + "Para"]:
+            pprops["jc"] = etree.Element(W + "jc", {W + "val": "center"})  # as Word shows a formula on a line of its own
         number = self.style_number(style_id)
         nested = (rf"\itap{self.depth}" if self.depth > 1 else "") if in_table else ""
         out.append(r"\pard\plain" + (rf"\s{number}" if number else "") + (r"\intbl" if in_table else "") + nested
@@ -552,6 +597,8 @@ class RtfWriter:
             elif tag in (W + "commentRangeStart", W + "commentRangeEnd"):
                 word = "atrfstart" if tag.endswith("Start") else "atrfend"
                 out.append(rf"{{\*\{word} {child.get(W + 'id')}}}")
+            elif tag in (FORMULA, FORMULA + "Para"):
+                out.append(self.formula(child))
             elif tag in (W + "smartTag", W + "ins", W + "fldSimple", W + "customXml"):
                 if tag == W + "fldSimple" and child.get(W + "instr"):
                     out.append(r"{\field{\*\fldinst " + text(child.get(W + "instr")) + r"}{\fldrslt ")
@@ -559,6 +606,12 @@ class RtfWriter:
                     out.append("}}")
                 else:
                     self.inline(child, out, base)
+
+    def formula(self, el):
+        """A formula; programs that do not know formulas show the line of text that follows it."""
+        line = "".join(rf"{{\{'super' if level == 'sup' else level} {text(piece)}}}" if level else text(piece)
+                       for piece, level in fb2_math.formula(el))
+        return (r"{\mmath{\*" + formula_words(el, self.font("Cambria Math"))[1:] + r"{\mmathPict " + line + "}}")
 
     def run(self, r, out, base):
         rpr = r.find(W + "rPr")
@@ -596,7 +649,8 @@ class RtfWriter:
             elif tag == W + "commentReference":
                 out.append(self.comment(child.get(W + "id")))
             elif tag == W + "drawing":
-                parts.append(self.picture(child))
+                lower = self.reach(child)
+                parts.append(f"{{{'\\dn' if lower > 0 else '\\up'}{abs(lower)} {self.picture(child)}}}" if lower else self.picture(child))
             elif tag == W + "fldChar":
                 kind = child.get(W + "fldCharType")
                 parts.append({"begin": r"{\field{\*\fldinst ", "separate": r"}{\fldrslt ", "end": "}}"}[kind]
@@ -669,12 +723,13 @@ class RtfWriter:
         self.shapes += 1
         room = self.text_width()
         left = 0 if side == "left" else max(0, room - width)
+        top = self.top_of(drawing) // EMU_PER_TWIP
         gap = GAP  # in EMU, as the properties of a drawing have it
         properties = "".join(rf"{{\sp{{\sn {name}}}{{\sv {value}}}}}" for name, value in (
             ("shapeType", 75), ("fFlipH", 0), ("fFlipV", 0), ("pib", pict), ("fLine", 0), ("dxWrapDistLeft", gap),
             ("dxWrapDistRight", gap), ("dyWrapDistTop", 0), ("dyWrapDistBottom", 0), ("posh", 1 if side == "left" else 3),
             ("posrelh", 2), ("fAllowOverlap", 0), ("fBehindDocument", 0), ("fLayoutInCell", 1)))
-        return (rf"{{\shp{{\*\shpinst\shpleft{left}\shptop0\shpright{left + width}\shpbottom{height}\shpfhdr0"
+        return (rf"{{\shp{{\*\shpinst\shpleft{left}\shptop{top}\shpright{left + width}\shpbottom{top + height}\shpfhdr0"
                 rf"\shpbxcolumn\shpbxignore\shpbypara\shpbyignore\shpwr2\shpwrk0\shpfblwtxt0\shpz{self.shapes}"
                 rf"\shplid{1025 + self.shapes}{properties}}}}}")
 
@@ -683,6 +738,18 @@ class RtfWriter:
         """"left" or "right" for a picture that stands beside the text (see docx_extras.stand_beside), else None."""
         place = drawing.find(f"{WP}anchor/{WP}positionH/{WP}align")
         return place.text if place is not None and place.text in ("left", "right") else None
+
+    @staticmethod
+    def top_of(drawing):
+        """How far below the beginning of its paragraph a picture beside the text stands, in EMU."""
+        place = drawing.find(f"{WP}anchor/{WP}positionV/{WP}posOffset")
+        return int(place.text) if place is not None else 0
+
+    @staticmethod
+    def reach(drawing):
+        """How far a picture in the line reaches below it, in half points."""
+        moved = drawing.getparent().find(f"{W}rPr/{W}position")
+        return -int(moved.get(W + "val")) if moved is not None else 0
 
     def text_width(self):
         """The width of the text on the page, in twips."""
@@ -724,8 +791,12 @@ class RtfWriter:
             grid = [width // columns] * columns
         rows = [tr for tr in tbl if tr.tag == W + "tr"]
         rtl = tpr is not None and tpr.find(W + "bidiVisual") is not None
+        place = {"center": r"\trqc", "right": r"\trqr"}.get(
+            attribute(tpr.find(W + "jc") if tpr is not None else None, "val"), "")
         for n, tr in enumerate(rows):
-            defs, cells = [r"\trowd" + (r"\rtlrow" if rtl else "") + rf"\trgaph{margin}\trleft-{margin}"], []
+            height = attribute(tr.find(f"{W}trPr/{W}trHeight"), "val")
+            shape = (rf"\trrh{int(height)}" if height else "") + place
+            defs, cells = [r"\trowd" + (r"\rtlrow" if rtl else "") + rf"\trgaph{margin}\trleft-{margin}" + shape], []
             col, edge = 0, -margin
             for tc in (c for c in tr if c.tag == W + "tc"):
                 tcpr = tc.find(W + "tcPr")
@@ -749,8 +820,12 @@ class RtfWriter:
                     b = borders.get(side if outer else inner)
                     if b is None and outer and side in ("left", "right"):
                         b = borders.get("start" if side == "left" else "end")
+                    own = tcpr.find(f"{W}tcBorders/{W}{side}") if tcpr is not None else None
+                    b = own if own is not None else b
                     if b is not None and b.get(W + "val") not in (None, "nil", "none"):
                         cell += rf"\clbrdr{word}" + self.border(b)
+                cell += {"center": r"\clvertalc", "bottom": r"\clvertalb"}.get(
+                    attribute(tcpr.find(W + "vAlign") if tcpr is not None else None, "val"), "")
                 fill = self.cell_color(tcpr)
                 if fill:
                     cell += rf"\clcbpat{self.color(fill)}"
@@ -788,7 +863,7 @@ class RtfWriter:
                 this = sections[sections.index(el.find(f"{W}pPr/{W}sectPr")) + 1]
                 kind = this.find(W + "type")
                 begins = BREAKS.get(kind.get(W + "val") if kind is not None else None, r"\sbkpage")
-                self.paragraph(el, out, end=r"\sect\sectd" + begins + self.heads_rtf(this),
+                self.paragraph(el, out, end=r"\sect\sectd" + begins + self.shape(this) + self.heads_rtf(this),
                                new_page=held is not None)
                 held = None
             elif el.tag == W + "p":
@@ -824,6 +899,20 @@ class RtfWriter:
             if sect.find(W + "bidi") is not None:
                 out.append(r"\rtldoc")
         return "".join(out)
+
+    def shape(self, sect):
+        """The size of the pages of a part of the document, if not all have the same, and its columns."""
+        sizes = [part.find(W + "pgSz") for part in self.sections()]
+        out = ""
+        if len({attribute(size, "w") for size in sizes}) > 1:
+            size = sect.find(W + "pgSz")
+            out = rf"\pgwsxn{int(size.get(W + 'w'))}\pghsxn{int(size.get(W + 'h'))}"
+            if size.get(W + "orient") == "landscape":
+                out += r"\lndscpsxn"
+        count = attribute(sect.find(W + "cols"), "num", "1")
+        if count.isdigit() and int(count) > 1:
+            out += rf"\cols{int(count)}\colsx{int(attribute(sect.find(W + 'cols'), 'space', '708'))}"
+        return out
 
     def info(self):
         props = self.doc.core_properties
@@ -862,7 +951,7 @@ class RtfWriter:
                     r"{\*\ftnsepc \pard\plain\sa0\sl240\slmult1 {\chftnsepc}\par}")  # the short line above footnotes
         own = r"\pgn" in heads  # LibreOffice reads how the first part numbers its pages only without \sbknone
         head.append(r"\widowctrl\ftnbj\ftnnar\ftnrstcont\fet0\viewkind1\sectd" + ("" if own else r"\sbknone") + self.page()
-                    + heads + "\n")
+                    + "".join(map(self.shape, self.sections()[:1])) + heads + "\n")
         # Written piece by piece: joined into one text first, a book with many pictures (whose text form
         # is twice their size) would be held in memory twice more.
         with open(out, "w", encoding="ascii", newline="\r\n") as f:

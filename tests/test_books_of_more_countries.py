@@ -65,7 +65,7 @@ def test_chapters_known_only_from_links(tmp_path):
 
 
 def test_drawings_in_a_newer_kindle_book_leave_their_description(tmp_path):
-    data, _ = kf8_book(drawing=b'<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"><path d="M0 0h9"/></svg>')
+    data, _ = kf8_book(drawing=b'<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"><path d=""/></svg>')
     src = tmp_path / "b.azw3"
     src.write_bytes(data)
     found = [" ".join(t.strip("[]").replace("[", "").replace("]", "").split()) for t in texts(read(src), "p")]

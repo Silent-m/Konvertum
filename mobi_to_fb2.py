@@ -1061,6 +1061,11 @@ def kf8_pages(book, package, pictures):
             return f"images/{number:05d}.{pictures[number][1]}"
         return ""
 
+    for name in drawings.values():  # the pictures that a drawing shows, such as that of the cover, are in the same folder
+        data, kind = package.files[name]
+        package.files[name] = re.sub(rb"kindle:embed:([0-9A-Va-v]+)(?:\?mime=[\w/+.-]+)?", lambda m: posixpath.basename(image(
+            re.match("(.*)", m.group(1).decode()))).encode(), data), kind
+
     for n, text in enumerate(pieces):
         name = f"p{n:04d}.xhtml"
         title = re.search(r"(?i)<title>([^<]*)</title>", text)

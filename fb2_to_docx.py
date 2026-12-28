@@ -50,6 +50,7 @@ from docx.opc.part import Part
 from docx.image.image import Image as WordImage
 from docx.oxml import OxmlElement, parse_xml
 from docx.oxml.ns import nsdecls, qn
+from docx.oxml.shape import CT_Inline
 from docx.parts.story import StoryPart
 from docx.shape import InlineShape
 from docx.shared import Cm, Emu, Inches, Pt, RGBColor
@@ -71,7 +72,7 @@ import fb2_rules
 from fb2_lang import LONG_CODES, XML_LANG, passages
 from zip_limits import RepeatedPictures, TooManyElements, check_elements, check_tree, open_zip
 
-__version__ = "0.37.0"
+__version__ = "0.38.0"
 __date__ = "2026-12-28"  # the release date of this version, shown in the About window and by --version
 MONTHS = ("January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
           "November", "December")
@@ -343,10 +344,9 @@ def join_copies(root):
                     el.set(key, "#" + same[value.lstrip("#")])
 
 
-def reduce_pictures(root, limit, note_size=True):
+def reduce_pictures(root, limit):
     """Give the very large pictures of the book root fewer pixels: limit is for the longer side. A picture that would
-    not take clearly less space, or that cannot be read, stays as it is. note_size: the reduced ones say how many pixels
-    they had, for the writers that size a picture on the page by them (not for a book that is saved as FB2)."""
+    not take clearly less space, or that cannot be read, stays as it is. A reduced one is as large on the page as before."""
     for el in root:
         if local(el.tag) != "binary" or not el.text:
             continue
@@ -354,9 +354,6 @@ def reduce_pictures(root, limit, note_size=True):
         try:
             data = base64.b64decode(el.text)
             packed = fb2_pictures.reduced(data, limit, resolution(data))
-            if packed is not None and note_size:
-                with open_image(data) as image:
-                    el.set(extras.PIXELS, "%d %d" % image.size)
         except Exception:  # a damaged picture is reported when it is used; Cancel (not an Exception) goes through
             continue
         if packed is not None:
@@ -434,9 +431,12 @@ def to_png_or_jpeg(data, dpi=None):
     and (None, problem) when the picture cannot be used.
     """
     fb2_cancel.check()  # pictures can take a while
-    head = data[:300].lstrip()
-    if head.startswith(b"<") and b"<svg" in head:
-        return None, "is an SVG drawing, which cannot be converted, so it was left out."
+    import drawing
+    if drawing.kind_of(data):  # SVG, EMF or WMF
+        try:
+            return drawing.draw(data).data, None
+        except drawing.DrawingError as exc:
+            return None, str(exc)
     try:
         from PIL import Image, ImageFile
     except ImportError:
@@ -662,6 +662,7 @@ class Converter:
         self.toc = toc
         self.toc_levels = options.toc_levels
         self.at_page_start = True  # nothing written on the current page yet
+        self.page_waits = False  # what comes next begins on a new page
         self.in_main_body = False
         self.toc_anchors = []  # bookmark names for the chapter headings still to come
         self.lang = None
@@ -670,9 +671,11 @@ class Converter:
         self.page_width, self.page_height, self.margin = Cm(width), Cm(height), Cm(options.margins)
         self.max_image_width = self.page_width - 2 * self.margin
         self.max_image_height = int((self.page_height - 2 * self.margin) * 0.9)
+        self.pages = extras.pages_of(root)  # number of a part -> the shape of its pages
+        self.room = self.room_of(1)  # the width of the text
         self.cover_data = None  # the cover picture's bytes, for the file's thumbnail
         self.beside = []  # [(picture, side)] of the pictures that stand beside the next paragraph
-        self.pictures_beside = 0
+        self.pictures_beside = self.picture_count = 0
         self.parts = [1]  # for each section of the document, the number of the part of the book that it holds
         self.lists = docx_extras.Lists(self.doc)
         self.comments = docx_extras.Comments(self.doc, root)
@@ -704,15 +707,20 @@ class Converter:
         if shape is not None and size and shape.width > self.max_image_width:  # a very wide one would leave the page
             shape.height = max(1, int(shape.height * self.max_image_width / shape.width))
             shape.width = int(self.max_image_width)
+        if shape is not None and size and height and extras.reach(el):
+            docx_extras.lower(run, extras.reach(el, shape.height / Pt(height)))
         if shape is not None and el.get("alt"):
             shape._inline.docPr.set("descr", clean(el.get("alt")))
         return shape
 
     def shape(self, run, data, size):
         """The picture data put into run, in the text or in a footnote."""
-        if self.target is None:
-            return run.add_picture(io.BytesIO(data), **size)
-        inline = self.footnotes_part.new_pic_inline(io.BytesIO(data), **size)  # footnotes have a list of pictures of their own
+        part = self.doc.part if self.target is None else self.footnotes_part  # footnotes have a list of pictures of their own
+        link, image = part.get_or_add_image(io.BytesIO(data))
+        self.picture_count += 1  # python-docx would look through the whole document for the next free number
+        inline = CT_Inline.new_pic_inline(self.picture_count, link, image.filename, *image.scaled_dimensions(**size))
+        inline.set("distL", "0")  # LibreOffice takes some room at both sides if this is not said
+        inline.set("distR", "0")
         run._r.add_drawing(inline)
         return InlineShape(inline)
 
@@ -797,6 +805,9 @@ class Converter:
             # which makes long books take quadratic time.
             self.sect_pr.addprevious(p)
             self.at_page_start = False
+            if self.page_waits:
+                self.page_waits = False
+                Paragraph(p, self.doc._body).paragraph_format.page_break_before = True
         else:
             self.target.append(p)
             style = "footnote text" if style is None or style in BOOK_STYLES else style
@@ -816,7 +827,8 @@ class Converter:
 
     def heading(self, text, level, title=None):
         """Add a heading. title: the <title> element of the text, for formulas, comments and notes in it."""
-        sides = {side for p in title for side in extras.frame(p.get(extras.STYLE))} if title is not None else ()
+        lines = [p for p in title if local(p.tag) == "p"] if title is not None else ()
+        sides = {side for p in lines for side in extras.frame(p.get(extras.STYLE))}
         if title is not None and not any(el.tag in (extras.MATH, extras.COMMENT, extras.RUBY) or
                                          local(el.tag) == "a" and self.is_note(el) for el in title.iter()):
             title = None
@@ -832,7 +844,7 @@ class Converter:
             self.toc = False  # once, right before the first chapter heading
             self.table_of_contents()
         new_page = (self.in_main_body and self.target is None and not self.at_page_start
-                    and 1 <= level <= self.options.page_breaks)
+                    and 1 <= level <= self.options.page_breaks) or self.page_waits
         if self.toc_anchors and 1 <= level <= self.toc_levels and self.target is None:
             name = self.toc_anchors.pop(0)
             par = self.new_par("Title" if level == 0 else f"Heading {min(level, 9)}")
@@ -847,13 +859,22 @@ class Converter:
                 else:
                     par._p.append(mark)
             docx_extras.set_borders(par, sides)
+            self.align_heading(par, lines)
             return par
         par = self.new_par("Title" if level == 0 else f"Heading {min(level, 9)}")
         par.paragraph_format.page_break_before = new_page or None
         add_text(par)
         if level or sides != {"bottom"}:  # the style Title has a line of its own there
             docx_extras.set_borders(par, sides)
+        self.align_heading(par, lines)
         return par
+
+    @staticmethod
+    def align_heading(par, lines):
+        """Put a heading in the middle or on the right if the document has it there. lines: the paragraphs of the title."""
+        places = {extras.looks(p.get(extras.STYLE)).get("text-align") for p in lines}
+        if len(places) == 1 and places <= {"center", "right"}:
+            par.alignment = docx_extras.ALIGN[places.pop()]
 
     def add_title_runs(self, par, el):
         """The text of a heading without the looks of its parts, but with formulas, comments and footnotes."""
@@ -872,6 +893,7 @@ class Converter:
                 par.add_run(clean(child.tail))
 
     def page_break(self):
+        self.page_waits = False
         self.new_par().add_run().add_break(WD_BREAK.PAGE)
         self.at_page_start = True
 
@@ -1115,6 +1137,8 @@ class Converter:
                 pass
             elif child.tag == extras.RUBY:
                 self.ruby(par, child, fmt)
+            elif child.tag == extras.TAB:
+                self.put_run(par, "\t", fmt)
             elif child.tag == extras.LOOK:
                 before = next((entry for entry in fmt if isinstance(entry, tuple)), ("look", ""))
                 self.add_runs(par, child, fmt - {before} | {("look", extras.joined(before[1], child.get("style")))})
@@ -1261,6 +1285,7 @@ class Converter:
     def put_beside(self, par):
         """Put the pictures that wait for it into the paragraph par, whose text flows round them."""
         first = next((el for el in par._p if el.tag == qn("w:r")), None)
+        below = {}  # where the next picture at each side begins: several stand one under another
         for el, side in self.beside:
             run = par.add_run()
             pic = self.add_picture(run, el)
@@ -1269,19 +1294,34 @@ class Converter:
                 continue
             self.fit(pic, el)
             self.pictures_beside += 1
-            docx_extras.stand_beside(pic._inline, side, self.pictures_beside)
+            top = below.get(side, 0)
+            below[side] = top + int(pic.height) + docx_extras.GAP
+            docx_extras.stand_beside(pic._inline, side, self.pictures_beside, top)
             if first is not None:
                 first.addprevious(run._r)
         self.beside = []
 
+    def room_of(self, part):
+        """The width of the text in the part of the document with this number."""
+        pages = self.pages.get(part, extras.Pages())
+        room = (self.page_height if pages.turned else self.page_width) - 2 * self.margin
+        return int(room / int(pages.columns) * 0.93) if pages.columns else room
+
     def new_part(self, el):
         """Begin a part of the document with headers and footers of its own."""
         number, new_page = extras.part_of(el)
+        if number == 0:
+            if not self.at_page_start:
+                self.page_waits = True
+            return
+        if new_page:
+            self.page_waits = False
         if docx_extras.end_part(self.sect_pr, new_page):
             self.parts.append(number)
             self.at_page_start = self.at_page_start or new_page
         else:
             self.parts[-1] = number
+        self.room = self.room_of(number)
 
     def table(self, el, into=None):
         """Add a table to the document, or to the table cell into."""
@@ -1296,9 +1336,12 @@ class Converter:
                         par.add_run("\t")
                     self.add_runs(par, cell_el)
             return
+        if self.page_waits and into is None:  # a table cannot begin a page by itself
+            self.page_break()
         places, cols = table_layout(rows)
         table = self.doc.add_table(rows=len(rows), cols=cols) if into is None else into.add_table(len(rows), cols)
         table.style = "Table Grid"
+        room = Emu(self.room if into is None else into.width or self.room).pt
         if self.waiting_anchors:
             self.place_anchors(table._tbl.tr_lst[0].tc_lst[0].p_lst[0])
         if len(places) == sum(len(row_el) for row_el in rows) and \
@@ -1307,6 +1350,7 @@ class Converter:
                 for cell_el, cell in zip(row_el, row.cells):  # one cell lookup per row
                     fmt = frozenset({"bold"}) if local(cell_el.tag) == "th" else frozenset()
                     self.fill_cell(cell, cell_el, fmt)
+            docx_extras.set_table_shape(table, el, cols, room)
             return
         cells = table._cells  # looked up once: python-docx goes through the whole table for each table.cell()
         for cell_el, r, c, rowspan, colspan in places:  # joined cells, as colspan and rowspan ask
@@ -1316,11 +1360,13 @@ class Converter:
                 cell = cell.merge(cells[(r + rowspan - 1) * cols + c + colspan - 1])
             fmt = frozenset({"bold"}) if local(cell_el.tag) == "th" else frozenset()
             self.fill_cell(cell, cell_el, fmt)
+        docx_extras.set_table_shape(table, el, cols, room)
 
     def fill_cell(self, cell, cell_el, fmt):
         fill = cell_el.get(extras.FILL) or ""
         if extras.COLOR.match(fill):
             cell._tc.get_or_add_tcPr().append(docx_extras.shading(fill))
+        docx_extras.set_cell_lines(cell, cell_el)
         if not extras.has_parts(cell_el):
             self.add_runs(cell.paragraphs[0], cell_el, fmt)
             return
@@ -1390,6 +1436,7 @@ class Converter:
                 par = self.new_par()
                 if child.get(extras.RULE):
                     self.line_under(par)
+                self.set_place(par, child, None)
             elif tag == "image":
                 side = extras.beside(child, Emu(self.max_image_width).pt) if self.target is None else None
                 if side:
@@ -1437,7 +1484,7 @@ class Converter:
             if i == 0:
                 self.in_main_body = True
                 if find(body, "title") is None and self.options.title_page:
-                    if book_title:
+                    if book_title and not extras.nameless(self.root):
                         self.heading(book_title, 0)
                     if authors:
                         par = self.new_par()
@@ -3243,7 +3290,7 @@ def write_result(src, out, options, report, root, final=None):
         if fmt == "fb2":
             tidy_pictures(root)
             if options.picture_limit:
-                reduce_pictures(root, options.picture_limit, note_size=False)
+                reduce_pictures(root, options.picture_limit)
             out.parent.mkdir(parents=True, exist_ok=True)
             from docx_to_fb2 import write_fb2
             write_fb2(root, out)

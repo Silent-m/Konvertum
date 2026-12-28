@@ -1,6 +1,7 @@
 """Packs pictures well: photos as JPEG, drawings without loss as PNG, and PNG pictures as they are into PDF files.
 Reduces very large pictures, if this is chosen in the settings."""
 import io
+import math
 import struct
 import zlib
 
@@ -45,6 +46,77 @@ def pack(image, data, dpi=None):
         del jpeg, quick
         fb2_cancel.check()
     return tight_png(image, photo, **extra)
+
+
+def changed(data, crop=(0, 0, 0, 0), turn=0, flip=(False, False), size=(None, None)):
+    """(the picture file data, (width, height) on the page) after what a document does to a picture: crop: the parts, from
+    0 to 1, that are cut off at the left, top, right and bottom (less than 0: empty space is added); turn: degrees,
+    clockwise; flip: mirrored from side to side, from top to bottom. size: that of the cut picture before it is turned."""
+    from fb2_to_docx import open_image, resolution
+    crop = [part if math.isfinite(part) and abs(part) < 0.995 else 0 for part in crop]
+    turn = turn % 360 if math.isfinite(turn) else 0
+    if not any(abs(part) > 0.002 for part in crop) and not any(flip) and not 0.3 < turn < 359.7:
+        return data, size
+    from PIL import Image
+    fb2_cancel.check()
+    with open_image(data) as image:
+        image.load()
+        kind, dpi = image.format, resolution(data)
+        profile = image.info.get("icc_profile")
+        if image.mode == "P" or "transparency" in image.info:
+            image = image.convert("RGBA")
+        width, height = image.size
+        box = [round(crop[0] * width), round(crop[1] * height), width - round(crop[2] * width), height - round(crop[3] * height)]
+        if box[2] - box[0] < 1 or box[3] - box[1] < 1:
+            box = [0, 0, width, height]
+        if box != [0, 0, width, height]:
+            if min(box[0], box[1], width - box[2], height - box[3]) < 0:
+                image = image.convert("RGBA")
+            image = image.crop(box)
+        for wanted, way in zip(flip, (Image.Transpose.FLIP_LEFT_RIGHT, Image.Transpose.FLIP_TOP_BOTTOM)):
+            image = image.transpose(way) if wanted else image
+        quarter = round(turn / 90)
+        if abs(turn - quarter * 90) <= 0.3:
+            if quarter % 4:
+                image = image.transpose((Image.Transpose.ROTATE_270, Image.Transpose.ROTATE_180, Image.Transpose.ROTATE_90)[quarter % 4 - 1])
+                size = size[::-1] if quarter % 2 else size
+                dpi = dpi[::-1] if quarter % 2 else dpi
+        else:
+            across, down = abs(math.cos(math.radians(turn))), abs(math.sin(math.radians(turn)))
+            if all(size):  # the points of the picture may not be square on the page
+                shape = size[1] / size[0]
+                image = image.resize((image.width, max(1, min(round(image.width * shape), 4 * image.height))))
+                size = size[0] * across + size[1] * down, size[0] * down + size[1] * across
+            image = image.convert("RGBA").rotate(-turn, Image.Resampling.BICUBIC, expand=True)
+        out = io.BytesIO()
+        if kind == "JPEG" and image.mode in ("L", "RGB", "CMYK"):
+            image.save(out, "JPEG", quality=95, subsampling=0, dpi=dpi, **({"icc_profile": profile} if profile else {}))
+        else:
+            image.format = kind
+            if profile and image.mode in ("RGB", "RGBA"):
+                image.info["icc_profile"] = profile
+            return pack(image, data, dpi), size
+        return out.getvalue(), size
+
+
+def bitmap(data):
+    """The bytes of a BMP file for a bitmap that a document holds without the first 14 bytes of the file."""
+    if len(data) < 16:
+        return data
+    size, = struct.unpack_from("<I", data)
+    bits, = struct.unpack_from("<H", data, 10 if size == 12 else 14)
+    used = struct.unpack_from("<I", data, 32)[0] if size >= 40 and len(data) >= 40 else 0
+    colours = min(used, 256) or (1 << bits if bits <= 8 else 0)
+    masks = 12 if size == 40 and struct.unpack_from("<I", data, 16)[0] == 3 else 0
+    return b"BM" + struct.pack("<IHHI", len(data) + 14, 0, 0, min(14 + size + masks + colours * (3 if size == 12 else 4), len(data))) + data
+
+
+def size_of(data):
+    """(width, height) of the PNG or JPEG file data in pixels, as a page shows it: upright."""
+    from PIL import Image
+    with Image.open(io.BytesIO(data)) as image:
+        turned = image.format == "JPEG" and image.getexif().get(0x0112, 1) in (5, 6, 7, 8)
+        return image.size[::-1] if turned else image.size
 
 
 def usual_colours(image):

@@ -15,26 +15,34 @@ LOOK = "{%s}look" % K  # text with a look FB2 has no mark for; style="text-decor
 MATH = "{%s}math" % K  # a formula: its text in one line, and its MathML in the attribute mathml
 LABEL = "{%s}label" % K  # the bullet or number at the start of a list item
 PAR = "{%s}par" % K  # in a table cell: a new paragraph starts here (holds a space)
+TAB = "{%s}tab" % K  # a jump to the next tab stop (holds a space)
 TABLE, ROW, CELL = "{%s}table" % K, "{%s}tr" % K, "{%s}td" % K  # a table inside a table cell
 RUBY = "{%s}ruby" % K  # a word with a reading mark over it, which the attribute reading holds
 COMMENT = "{%s}comment" % K  # the place of a comment; at="start", "end" or "" and the comment's number
 STYLE = "{%s}style" % K  # attribute: the look of a paragraph, a cell's first paragraph
 FILL = "{%s}fill" % K  # attribute: the background of a table cell
+LINES = "{%s}lines" % K  # attribute of a table cell: the lines at its sides, as edges() reads them
+VALIGN = "{%s}valign" % K  # attribute of a table cell: "center" or "bottom", where its text stands
+COLUMNS = "{%s}columns" % K  # attribute of a table: the widths of its columns in points, "72 100.5 60"
+PLACE = "{%s}place" % K  # attribute of a table: "center" or "right"
 LIST = "{%s}list" % K  # attribute: "kind level number sign list", or "more level" for an item's later paragraphs
 RULE = "{%s}rule" % K  # attribute of an empty line: a line across the page stands there
 WIDTH, HEIGHT = "{%s}width" % K, "{%s}height" % K  # attributes of a picture, in points
 SIDE = "{%s}side" % K  # attribute of a picture that the text flows round: "left" or "right", the side it stands on
-PART = "{%s}part" % K  # stands between blocks: a part of the document with headers and footers of its own begins
+DOWN = "{%s}down" % K  # attribute of a picture in a line of text: how far it reaches below the line, in points
+PART = "{%s}part" % K  # stands between blocks: a part of the document with headers and footers of its own begins,
+# or, with the number 0, only a new page
+NAMELESS = "{%s}nameless" % K  # attribute of the root: the document has no title, the name of its file stands for it
 PAGES = "{%s}pages" % K  # in the root: how a part of the document numbers its pages
-PIXELS = "{%s}pixels" % K  # attribute of a reduced picture's data: "width height" in pixels before that
 COMMENTS, NOTE = "{%s}comments" % K, "{%s}note" % K  # the texts of the comments, in the root of the book
 HEAD, LINE, FIELD = "{%s}head" % K, "{%s}line" % K, "{%s}field" % K  # headers and footers, in the root
 FONT, SIZE = "{%s}font" % K, "{%s}size" % K  # attributes of the root: the font and size of ordinary text
 
 HOLDS = {  # what each kind of result can hold beyond underlining, alignment, lists and the like
-    "docx": {"math", "comments", "heads"}, "odt": {"math", "comments", "heads"}, "rtf": {"comments", "heads"},
-    "epub": {"math"}, "kepub": {"math"}, "html": {"math"}, "pdf": {"math", "comments", "heads"}, "libreoffice": {"heads"},
-}
+    "docx": {"math", "comments", "heads", "space"}, "odt": {"math", "comments", "heads", "space"},
+    "rtf": {"math", "comments", "heads", "space"}, "epub": {"math"}, "kepub": {"math"}, "html": {"math", "space"},
+    "pdf": {"math", "comments", "heads", "space"}, "libreoffice": {"heads", "space"},
+}  # "space": the room between lines and paragraphs, and text that is not justified; an e-reader has its own
 WITH_READINGS = {"docx", "odt", "epub", "kepub", "azw3", "html", "pdf"}  # results that show reading marks over the words
 MAX_LEVEL = 8  # list levels are counted from 0, as in Word
 MAX_NESTED = 8  # tables inside each other; deeper ones become text
@@ -61,8 +69,13 @@ def wanted():
     return NOW.get()[0] is not None
 
 
+def sizes():
+    """True if the result has pages of a fixed width, on which a picture is as large as the book shows it."""
+    return NOW.get()[0] in ("docx", "odt", "rtf", "pdf", "libreoffice")
+
+
 def holds(what):
-    """True if the result can hold "math", "comments" or "heads" (headers and footers)."""
+    """True if the result can hold "math", "comments", "heads" (headers and footers) or "space" (see HOLDS)."""
     return what in HOLDS.get(NOW.get()[0], ())
 
 
@@ -117,9 +130,13 @@ COLOR = re.compile(r"^#[0-9a-f]{6}$")
 POINTS = re.compile(r"^-?\d{1,4}(\.\d{1,2})?pt$")
 FONT_NAME = re.compile(r"^[^\W_][\w .+-]{0,62}$")
 VALUES = {
-    "text-decoration": re.compile("^underline$"), "font-variant": re.compile("^small-caps$"),
+    "text-decoration": re.compile("^underline( (double|dotted|dashed|wavy))?$"), "font-variant": re.compile("^small-caps$"),
+    "text-transform": re.compile("^uppercase$"), "letter-spacing": POINTS,
     "color": COLOR, "background-color": COLOR, "font-size": POINTS, "font-family": FONT_NAME,
-    "text-align": re.compile("^(center|right)$"), "margin-left": POINTS, "text-indent": POINTS,
+    "text-align": re.compile("^(left|center|right|justify)$"), "margin-left": POINTS, "margin-right": POINTS,
+    "text-indent": POINTS, "margin-top": POINTS, "margin-bottom": POINTS,
+    "line-height": re.compile(r"^\d{1,3}(\.\d{1,3})?(pt)?$"),  # so many times the usual height, or exactly so high
+    "tab-stops": re.compile(r"^\d{1,4}(\.\d{1,2})?[lcrd][ ._-]?(,\d{1,4}(\.\d{1,2})?[lcrd][ ._-]?){0,39}$"),  # see tab_stops
     "border": re.compile("^(?=.)(top)?( ?left)?( ?bottom)?( ?right)?$"),  # the sides of a paragraph that have a line
 }
 SIDES = ("top", "left", "bottom", "right")
@@ -193,10 +210,15 @@ def family(value):
     return None
 
 
-def text_look(under=False, fore=None, back=None, font=None, size=None, small=False):
+def text_look(under=False, fore=None, back=None, font=None, size=None, small=False, caps=False, apart=0):
     """The look of a piece of text as an entry for the formats of Inline.text, or None if it is an ordinary one.
-    Black text and a white background are the ordinary look of a page."""
-    found = {"text-decoration": "underline"} if under else {}
+    Black text and a white background are the ordinary look of a page. under: True or the kind of the line; caps: shown in
+    capital letters; apart: how much farther than usual the letters stand from each other, in points."""
+    found = {"text-decoration": "underline" + (f" {under}" if isinstance(under, str) else "")} if under else {}
+    if caps:
+        found["text-transform"] = "uppercase"
+    if apart and abs(apart) >= 0.1 and abs(apart) <= 50:
+        found["letter-spacing"] = pt(apart)
     if look_wanted():
         if fore and fore != "#000000":
             found["color"] = fore
@@ -212,18 +234,270 @@ def text_look(under=False, fore=None, back=None, font=None, size=None, small=Fal
     return ("look", text) if text else None
 
 
-def par_look(align="", left=0, first=0):
-    """The look of a paragraph: centred or on the right, set in from the left, its first line set in."""
+def par_look(align="", left=0, first=0, right=0, before=None, after=None, line=None, tabs=()):
+    """The look of a paragraph: its alignment, set in from the left and right, its first line set in. All lengths are in
+    points. before, after: the room above and below, None if the document says nothing. line: how high its lines are, a
+    number of usual lines, or (points,). tabs: its tab stops, [(place, "l", "c", "r" or "d", leader)]."""
     found = {}
-    align = {"end": "right"}.get(align, align)
-    if align in ("center", "right"):
+    align = {"end": "right", "both": "justify", "distribute": "justify", "start": "left"}.get(align, align)
+    if align in ("center", "right") or align in ("left", "justify") and holds("space"):
         found["text-align"] = align
     left, first = max(0, min(left or 0, MAX_INDENT)), max(-MAX_INDENT, min(first or 0, MAX_INDENT))
     if left >= 1:
         found["margin-left"] = pt(left)
     if abs(first) >= 1 and left + first >= -1 and align not in ("center", "right"):
         found["text-indent"] = pt(first)
+    if right and right >= 1:
+        found["margin-right"] = pt(min(right, MAX_INDENT))
+    if holds("space"):
+        for name, value in (("margin-top", before), ("margin-bottom", after)):
+            if value is not None:
+                found[name] = pt(max(0, min(value, MAX_SPACE)))
+        if isinstance(line, tuple):
+            found["line-height"] = pt(max(4, min(line[0], 200)))
+        elif line:
+            found["line-height"] = f"{max(0.5, min(line, 10)):.3g}"
+    stops = [f"{place:.1f}".removesuffix(".0") + kind + leader.strip() for place, kind, leader in sorted(set(tabs))
+             if 1 <= place <= 1500 and kind in "lcrd" and leader in ("", " ", ".", "_", "-")]
+    if stops:
+        found["tab-stops"] = ",".join(stops[:40])
     return css(found)
+
+
+MAX_SPACE = 400  # points above or below a paragraph
+STOP = re.compile(r"([\d.]+)([lcrd])([._-]?)")
+TAB_EVERY = 36  # points: where the text goes on after a tab if the paragraph has no stops of its own
+
+
+def tab_stops(look):
+    """[(place in points, "l", "c", "r" or "d", leader such as "." or "")] of the look (as looks() gives it)."""
+    return [(float(place), kind, leader) for place, kind, leader in STOP.findall(look.get("tab-stops", ""))]
+
+
+def settle(root):
+    """Word adds the room below a paragraph to that above the next one; ODF, web pages and the program's PDF take the larger
+    of the two. So where both stand together in the book root, all of it goes to the next one."""
+    def meet(one, two):
+        if one is None or two is None:
+            return
+        above, below = looks(two.get(STYLE)), looks(one.get(STYLE))
+        if "border" in above or "border" in below or not length(above, "margin-top") or not length(below, "margin-bottom"):
+            return
+        room = min(length(above, "margin-top") + length(below, "margin-bottom"), MAX_SPACE)
+        two.set(STYLE, joined(two.get(STYLE), "margin-top:" + pt(room)))
+        one.set(STYLE, joined(one.get(STYLE), "margin-bottom:0pt"))
+    if not holds("space"):
+        return
+    last = None
+    for el in root.iter():
+        name = el.tag.rsplit("}", 1)[-1] if isinstance(el.tag, str) else ""
+        if name in ("td", "th"):
+            place = el
+            for mark in el:
+                if mark.tag == PAR:
+                    meet(place, mark)
+                    place = mark
+                elif mark.tag == TABLE:
+                    place = None
+            last = None
+        elif name in ("p", "empty-line") and el.get(STYLE):
+            meet(last, el)
+            last = el
+        elif name in BLOCKS:
+            last = None
+
+
+BLOCKS = {"section", "title", "image", "table", "cite", "poem", "epigraph", "subtitle", "body", "p", "empty-line", "part"}
+
+
+def has_tabs(el):
+    return next(el.iter(TAB), None) is not None
+
+
+def tab_pieces(el):
+    """The text of the paragraph el between its tabs: a list of copies of el, or [el] if it has none."""
+    if not has_tabs(el):
+        return [el]
+    return cut_at_tabs(el)
+
+
+def cut_at_tabs(el):
+    import copy
+
+    def another():
+        return el.makeelement(el.tag, {name: value for name, value in el.attrib.items() if name != "id" or not pieces})
+    pieces = []
+    pieces.append(another())
+    pieces[0].text = el.text
+    for child in el:
+        if child.tag == TAB:
+            pieces.append(another())
+            pieces[-1].text = child.tail
+            continue
+        inner = cut_at_tabs(child) if has_tabs(child) else [copy.deepcopy(child)]
+        for n, piece in enumerate(inner):
+            if n:
+                pieces.append(another())
+            piece.tail = None
+            pieces[-1].append(piece)
+        pieces[-1][-1].tail = child.tail
+    return pieces
+
+
+def next_tab(here, left, stops, room):
+    """(place, kind, leader) of the tab stop that a tab at the place here leads to. left: where the paragraph begins; stops:
+    as tab_stops gives them; room: the width of the text. All places are in points from the margin of the page."""
+    place, kind, leader = next(((min(place, room) if kind == "r" else place, kind, leader) for place, kind, leader in stops
+                                if place > here + 0.5), (0, "l", ""))
+    if here < left - 0.5 and (not place or left < place - 1):  # the end of a hanging first line is a tab stop too
+        return left, "l", ""
+    return (place, kind, leader) if place else ((here + 0.5) // TAB_EVERY * TAB_EVERY + TAB_EVERY, "l", "")
+
+
+def tab_places(widths, look, room):
+    """Where the pieces of a line with tabs begin: [(place, leader, kind of the tab stop before it)], in points from the
+    margin of the page. widths: how wide each piece is; look: the look of the paragraph, as looks() gives it; room: the
+    width of the text."""
+    left = length(look, "margin-left")
+    stops = tab_stops(look)
+    here = left + length(look, "text-indent")
+    found = [(here, "", "l")]
+    here += widths[0]
+    for width in widths[1:]:
+        place, kind, leader = next_tab(here, left, stops, room)
+        here = max(here, place - {"r": width, "d": width, "c": width / 2}.get(kind, 0))
+        found.append((here, leader, kind))
+        here += width
+    return found
+
+
+def line_height(look, size):
+    """How high the lines of a paragraph with the look are if its letters have this size, in points; None if the document
+    says nothing."""
+    text = look.get("line-height")
+    return None if text is None else float(text[:-2]) if text.endswith("pt") else float(text) * size * 1.17
+
+
+def without(look, *names):
+    """The look text without the properties with these names."""
+    return css({name: value for name, value in looks(look).items() if name not in names})
+
+
+def cut_lines(look, count):
+    """The looks of the lines, count of them, that a paragraph with the look text becomes where it has line breaks: only the
+    first is set in and has the room above it, only the last the room below."""
+    if count < 2:
+        return [look] * count
+    found = looks(look)
+    said = "margin-top" in found or "margin-bottom" in found
+    zero = {"margin-top": "0pt", "margin-bottom": "0pt"} if said else {}
+    made = []
+    for n in range(count):
+        this = dict(found)
+        if n:
+            this.update({name: value for name, value in zero.items() if name == "margin-top"})
+            this.pop("text-indent", None)
+        if n < count - 1:
+            this.update({name: value for name, value in zero.items() if name == "margin-bottom"})
+        made.append(css(this))
+    return made
+
+
+# ---------- the lines of table cells ----------
+EDGE = re.compile(r"^(none|single|double|dotted|dashed) (\d{1,2}(?:\.\d{1,2})?) (#[0-9a-f]{6})$")
+NO_EDGE = "none 0 #000000"
+EDGE_KINDS = {"dotted": "dotted", "dotDash": "dashed", "dotDotDash": "dashed", "dashed": "dashed", "dashSmallGap": "dashed",
+              "double": "double", "triple": "double", "nil": "none", "none": "none"}  # Word's names; others are single
+
+
+def edge(kind, size, colour=None):
+    """The text for a line of this kind ("single", "double", "dotted", "dashed" or "none"), size points thick."""
+    if kind == "none" or not size:
+        return NO_EDGE
+    return f"{kind} {max(0.25, min(size, 20)):.2f} {colour or '#000000'}"
+
+
+def edges(cell):
+    """{side: (kind, thickness in points, colour)} of a table cell for all four SIDES, or None if the document says nothing
+    of its lines."""
+    parts = (cell.get(LINES) or "").split(",")
+    if len(parts) != 4:
+        return None
+    found = {}
+    for side, part in zip(SIDES, parts):
+        m = EDGE.match(part)
+        if not m:
+            return None
+        found[side] = m[1], float(m[2]), m[3]
+    return found
+
+
+def set_edges(cell, sides):
+    """Write the lines {side: text as edge() gives it} into the element cell; a side that is not there has none."""
+    cell.set(LINES, ",".join(sides.get(side, NO_EDGE) for side in SIDES))
+
+
+def share_edges(cells):
+    """Where two cells meet, both get the line that is seen there: the thicker one, or the only one. cells: {cell:
+    ((first row, last row, first column, span), {side: line})}; the lines are changed in place."""
+    places = {}
+    for (first, last, col, span), sides in cells.values():
+        for r in range(first, last + 1):
+            for c in range(col, col + span):
+                places[r, c] = sides
+
+    def weight(line):
+        return float(line.split(" ")[1]) if line else -1
+    for (first, last, col, span), sides in cells.values():
+        for here, there, spots in (("bottom", "top", [(last + 1, c) for c in range(col, col + span)]),
+                                   ("right", "left", [(r, col + span) for r in range(first, last + 1)])):
+            others = [other for other in {id(places[at]): places[at] for at in spots if at in places}.values()
+                      if other is not sides]
+            for other in others:
+                if weight(sides.get(here)) >= weight(other.get(there)):
+                    if sides.get(here):
+                        other[there] = sides[here]
+                elif len(others) == 1:
+                    sides[here] = other[there]
+
+
+def columns_of(table, count, room):
+    """The widths in points of the columns, count of them, of the element table, which has room points of room; None if the
+    document does not say them, or says them for fewer columns."""
+    try:
+        widths = [float(width) for width in (table.get(COLUMNS) or "").split()]
+    except ValueError:
+        return None
+    if not 0 < count <= len(widths) or not all(1 <= width < 5000 for width in widths):
+        return None
+    widths[count - 1:] = [sum(widths[count - 1:])]  # no cell begins in those after the last
+    scale = min(1, room / sum(widths))
+    return [width * scale for width in widths]
+
+
+def set_columns(table, widths):
+    if widths and len(widths) <= 200 and all(width and 1 <= width < 5000 for width in widths):
+        table.set(COLUMNS, " ".join(pt(width)[:-2] for width in widths))
+
+
+def is_row(el):
+    return isinstance(el.tag, str) and el.tag.rsplit("}", 1)[-1] == "tr"
+
+
+def table_place(table):
+    place = table.get(PLACE)
+    return place if place in ("center", "right") else None
+
+
+def row_height(row):
+    """How high the row of a table is at least, in points, or None."""
+    text = row.get(HEIGHT) or ""
+    return min(float(text[:-2]), 600) if POINTS.match(text) and float(text[:-2]) > 0 else None
+
+
+def set_height(row, height):
+    if height and 1 <= height <= 2000:
+        row.set(HEIGHT, pt(height))
 
 
 def framed(look, sides):
@@ -262,7 +536,7 @@ def length(look, name):
 class Picture(str):
     """The id of a picture in the book, with what is known about the place that shows it."""
 
-    def __new__(cls, name, alt="", width=None, height=None, side=None):
+    def __new__(cls, name, alt="", width=None, height=None, side=None, down=0):
         self = super().__new__(cls, name)
         self.details = {}
         alt = " ".join(clean((alt or "")[:2000]).split())
@@ -274,12 +548,20 @@ class Picture(str):
                     self.details[key] = pt(value)
             if side in ("left", "right") and WIDTH in self.details:
                 self.details[SIDE] = side
+            elif down and 0.3 < abs(down) < 500 and WIDTH in self.details and HEIGHT in self.details:
+                self.details[DOWN] = pt(down)
         return self
 
 
 def picture_size(el):
     """(width, height) in points that the picture element el is shown with; None for what is not known."""
     return tuple(float(el.get(name)[:-2]) if POINTS.match(el.get(name) or "") else None for name in (WIDTH, HEIGHT))
+
+
+def reach(el, scale=1):
+    """How far the picture el, shown scale times as large as it says, reaches below its line of text, in points."""
+    value = el.get(DOWN) or ""
+    return float(value[:-2]) * scale if POINTS.match(value) else 0
 
 
 MOST_BESIDE = 0.65  # of the width of the text: beside a wider picture there is no room for words
@@ -515,7 +797,8 @@ class Extras:
         numbered = any(isinstance(piece, tuple) and piece[0] == "page" for *_, lines, _ in self.heads for _, pieces in lines
                        for piece in pieces)
         if not numbered:  # then only the page on which a part begins counts
-            self.pages = {part: Pages(side=pages.side) for part, pages in self.pages.items() if pages.side}
+            self.pages = {part: pages._replace(format="", start=None) for part, pages in self.pages.items()
+                          if pages.side or pages.turned or pages.columns}
         leave_out_parts(root, bool(shown or self.pages), () if numbered else self.renumbered - set(self.pages))
         for part, pages in self.pages.items():
             etree.SubElement(root, PAGES, {name: str(value) for name, value in zip(Pages._fields, pages) if value not in ("", None)},
@@ -541,15 +824,17 @@ FIELD_FORMAT = re.compile(r"\\\*\s*(roman|alphabetic|arabicdash|arabic)\b", re.I
 MAX_PAGE = 1_000_000  # the largest number that a part may begin with
 
 
-class Pages(namedtuple("Pages", "format start side", defaults=("", None, ""))):
-    """How a part of the document numbers its pages: one of NUMBERS ("" is the usual 1, 2, 3), the number of its first page
-    (None goes on from the part before), and "odd" or "even" if it begins on such a page."""
+class Pages(namedtuple("Pages", "format start side turned columns", defaults=("", None, "", "", ""))):
+    """The pages of a part of the document. How it numbers them: one of NUMBERS ("" is the usual 1, 2, 3), the number of its
+    first page (None goes on from the part before), and "odd" or "even" if it begins on such a page. turned: "1" if they
+    are wider than high. columns: "2" to "9" if the text runs in so many columns side by side."""
 
     @classmethod
-    def of(cls, form, start, side=""):
+    def of(cls, form, start, side="", turned=False, columns=1):
         """The same from what a file says, which may be anything."""
         return cls(form if form in NUMBERS and form != "decimal" else "",
-                   start if start is not None and 0 <= start <= MAX_PAGE else None, side)
+                   start if start is not None and 0 <= start <= MAX_PAGE else None, side,
+                   "1" if turned else "", str(columns) if columns and 2 <= columns <= 9 else "")
 
 
 def page_field(instruction):
@@ -596,34 +881,39 @@ class Heads:
         self.extras = found
         self.last = None  # {(kind, page): lines} of the section before
         self.form = ""  # how its pages are numbered
+        self.shape = ("", "")  # the last two members of its Pages
         self.letters = 0
         self.full = False  # there were too many
 
     def section(self, heads, new_page=True, pages=Pages()):
         """Take the headers and footers that a section shows, {(kind, page): lines}. Returns what stands for the
         beginning of this section in the text if they, or its page numbers, are others than before: "2 page", "3 on" and so
-        on; else None. pages: how it numbers its pages."""
+        on. If only a new page begins, that is NEW_PAGE, and otherwise None. pages: how it numbers its pages, and their shape."""
+        if not holds("heads"):  # an e-book or a web page has pages neither to number nor to turn
+            heads, pages = {}, Pages()
         heads = {key: lines for key, lines in heads.items() if key[1] != "default" or words_of(lines)}
         if self.last is None:
-            self.last, self.form = heads, pages.format
+            self.last, self.form, self.shape = heads, pages.format, pages[3:]
             self.put(heads, pages)
             return None
+        usual = NEW_PAGE if new_page else None
         words = {key: words_of(lines) for key, lines in heads.items()}
         before = {key: words_of(lines) for key, lines in self.last.items()}
         if not any(key[1] == "first" for key in words):  # the first page of the part before is behind us
             before = {key: value for key, value in before.items() if key[1] != "first"}
         same = words == before and not any(key[1] == "first" for key in words) or not any((*words.values(), *before.values()))
         renumbered = pages.start is not None or pages.format != self.form or pages.side
-        if same and not renumbered or self.full:
-            return None
+        turned = pages[3:] != self.shape
+        if same and not renumbered and not turned or self.full:
+            return usual
         size = sum(len(line) for lines in words.values() for line in lines)
         if self.extras.parts >= MAX_PARTS or self.letters + size > MAX_HEAD_LETTERS:
             self.full = True
-            return None
+            return usual
         self.letters += size
-        self.last, self.form = heads, pages.format
+        self.last, self.form, self.shape = heads, pages.format, pages[3:]
         self.extras.parts += 1
-        if same:
+        if same and not turned:
             self.extras.renumbered.add(self.extras.parts)
         self.put(heads, pages)
         return f"{self.extras.parts} {'page' if new_page else 'on'}"
@@ -638,6 +928,7 @@ class Heads:
 MAX_PARTS = 1000
 MAX_HEAD_LETTERS = 1_000_000
 PART_MARK = re.compile(r"^(\d{1,4}) (page|on)$")
+NEW_PAGE = "0 page"  # as Heads.section gives it: only a new page begins
 TOO_MANY_HEADS = ("The document has too many different headers and footers. The result has those of its first parts, and "
                   "the rest of the pages have the last of these.")
 
@@ -659,6 +950,16 @@ def part_mark(text, make):
     return el
 
 
+def nameless(root):
+    """True if the document had no title, so that the book has the name of its file."""
+    return root.get(NAMELESS) == "1"
+
+
+def is_new_page(el):
+    """True if the element PART is only a new page."""
+    return part_of(el)[0] == 0
+
+
 def part_of(el):
     """(number, True if it begins on a new page) of the element PART."""
     number = el.get("number") or ""
@@ -667,9 +968,12 @@ def part_of(el):
 
 def leave_out_parts(root, wanted, needless=()):
     """Take out the marks PART after which nothing comes before the next one or the end, those of the parts with a number in
-    needless, or all if none is wanted."""
+    needless, or all if none is wanted. New pages stay."""
     for el in [el for el in root.iter(PART) if part_of(el)[0] in needless]:
-        el.getparent().remove(el)
+        if part_of(el)[1]:
+            el.set("number", "0")
+        else:
+            el.getparent().remove(el)
     marks = list(root.iter(PART))
     if not marks:
         return
@@ -677,6 +981,10 @@ def leave_out_parts(root, wanted, needless=()):
     for el in list(root.iter()):
         if el.tag == PART:
             if held is not None:
+                if is_new_page(el):
+                    held.set("page", "1")
+                    el.getparent().remove(el)
+                    continue
                 if held.get("page") == "1":  # the new page of an empty part is not lost
                     el.set("page", "1")
                 held.getparent().remove(held)
@@ -688,7 +996,11 @@ def leave_out_parts(root, wanted, needless=()):
     if held is not None:
         held.getparent().remove(held)
     for el in () if wanted else marks:
-        if el.getparent() is not None:
+        if el.getparent() is None:
+            continue
+        if part_of(el)[1]:
+            el.set("number", "0")
+        else:
             el.getparent().remove(el)
 
 
@@ -808,7 +1120,8 @@ def pages_of(root):
         part, start = el.get("part") or "", el.get("start") or ""
         if re.fullmatch(r"\d{1,4}", part):
             found[int(part)] = Pages.of(el.get("format"), int(start) if re.fullmatch(r"\d{1,7}", start) else None,
-                                        el.get("side") if el.get("side") in ("odd", "even") else "")
+                                        el.get("side") if el.get("side") in ("odd", "even") else "", el.get("turned") == "1",
+                                        int(el.get("columns")) if re.fullmatch("[2-9]", el.get("columns") or "") else 1)
     return found
 
 

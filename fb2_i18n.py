@@ -267,10 +267,7 @@ RU = {
         "Снимите галочки с форматов, которыми вы не пользуетесь, чтобы скрыть их в главном окне. Должно остаться не "
         "меньше двух.",
     "Interface": "Интерфейс",
-    "These settings apply to the next conversion and are remembered, except the language of the book and the choices on "
-    "the Text files tab.":
-        "Настройки применяются при следующем конвертировании и сохраняются, кроме языка книги и настроек на вкладке "
-        "«Текстовые файлы».",
+    "Keep the settings": "Сохранять настройки",
     "Close": "Закрыть",
     "Restore default settings": "Восстановить настройки по умолчанию",
     "Version {version}, {date}": "Версия {version} от {date} г.",
@@ -465,16 +462,20 @@ PICTURE_PROBLEMS = {
         "отсутствует в файле книги, поэтому он пропущен.",
     "is damaged or in an unknown format, so it was left out.":
         "повреждён или имеет неизвестный формат, поэтому он пропущен.",
-    "is an SVG drawing, which cannot be converted, so it was left out.":
-        "— это рисунок SVG, его нельзя конвертировать, поэтому он пропущен.",
+    "is a drawing that is damaged or empty, so it was left out.":
+        "повреждён или пуст, поэтому он пропущен.",
+    "is a drawing with far too many parts, so it was left out for safety.":
+        "состоит из слишком большого числа элементов, поэтому пропущен из соображений безопасности.",
+    "has text, but no font was found on this computer, so it was left out.":
+        "содержит текст, но на этом компьютере не найдено ни одного шрифта, поэтому он пропущен.",
+    "is an EMF+ drawing of a kind that cannot be converted, so it was left out.":
+        "сохранён в такой разновидности формата EMF+, которую нельзя конвертировать, поэтому он пропущен.",
     "is in a format that Word cannot show, so it was left out.":
         "имеет формат, который Word не поддерживает, поэтому он пропущен.",
     "is not stored in the book, so it was left out.":
         "не хранится в книге, поэтому он пропущен.",
     "is not stored in the Word file, so it was left out.":
         "не хранится в файле Word, поэтому он пропущен.",
-    "is a drawing in a format that FB2 cannot hold (such as EMF or WMF), so it was left out.":
-        "— это рисунок в формате, который FB2 не поддерживает (например, EMF или WMF), поэтому он пропущен.",
     "is cut off in the book file; the part that is there is shown.":
         "обрезан в файле книги; показана сохранившаяся часть.",
     "is far too large (more than 80 million pixels), so it was left out for safety.":
@@ -604,6 +605,10 @@ ERRORS = [
      r"Settings\.",
      "Замены с регулярными выражениями выполняются в этой книге слишком долго. Упростите выражения или отключите их в "
      "настройках."),
+    (r"The replacements would make the text far too long\. Check in Settings that they do not write a long text for something "
+     r"that is found very often\.",
+     "Файл не конвертирован: после замен текст стал бы слишком длинным. Скорее всего, длинным текстом заменяется слово или "
+     "знак, которые встречаются в файле очень часто. Исправьте список замен в настройках."),
     (r"The replacements could not be made: the regular expressions failed or need too much memory\.",
      "Не удалось выполнить замены: регулярные выражения вызвали ошибку или требуют слишком много памяти."),
     (r"The book was read as (.+?), as chosen in Settings, although the file says (.+?)\.",
@@ -709,8 +714,10 @@ ERRORS = [
      r"Рисунки, которых нет рядом с файлом, пропущены (всего: \1): \2."),
     (r"(\d+) picture\(s\) are only linked to, outside the file, so they were left out: (.*)\.",
      r"Рисунки, на которые файл только ссылается (они хранятся вне файла), пропущены (всего: \1): \2."),
-    (r"(\d+) picture\(s\) are in a format that cannot be converted \(such as SVG\), so they were left out\.",
-     r"Рисунки в формате, который нельзя конвертировать (например, SVG), пропущены: \1."),
+    (r"(\d+) picture\(s\) are in a format that cannot be converted, so they were left out\.",
+     r"Рисунки в формате, который нельзя конвертировать, пропущены: \1."),
+    (r"(\d+) drawing\(s\) are damaged, empty or have far too many parts, so they were left out\.",
+     r"Рисунки, которые повреждены, пусты или состоят из слишком большого числа элементов, пропущены: \1."),
     (r"Reading Markdown files needs the Markdown package, which is not installed \(pip install markdown\)\.",
      "Для чтения файлов Markdown нужен пакет Markdown, а он не установлен (pip install markdown)."),
     (r"(.+) is not a valid Word file: (.*)", r"\1 — повреждённый файл Word: \2"),

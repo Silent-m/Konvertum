@@ -142,13 +142,13 @@ INPUT_ENCODING_CHOICES = {  # encoding of the text files read; the first one (au
     "Big5 (Traditional Chinese)": "big5",
     "EUC-KR (Korean)": "euc-kr",
 }
-PARAGRAPH_CHOICES = {  # what begins a paragraph in a text file; not remembered either
+PARAGRAPH_CHOICES = {  # what begins a paragraph in a text file; see KEPT_IF_TICKED
     "Automatic (recommended)": "auto",
     "Each line": "line",
     "An empty line": "empty-line",
     "An indent": "indent",
 }
-LANGUAGE_CHOICES = {  # the language of the book; not remembered. The list shows all but the first three by the alphabet
+LANGUAGE_CHOICES = {  # the language of the book; see KEPT_IF_TICKED. The list shows all but the first three by the alphabet
     "Automatic (recommended)": "", "English": "en", "Russian": "ru",
     "Arabic": "ar", "Belarusian": "be", "Bulgarian": "bg", "Chinese": "zh", "Czech": "cs", "Danish": "da", "Dutch": "nl",
     "Estonian": "et", "Finnish": "fi", "French": "fr", "German": "de", "Greek": "el", "Hebrew": "he", "Hungarian": "hu",
@@ -199,8 +199,12 @@ REMEMBERED = {
     "font_size": SIZE_CHOICES, "margins": MARGIN_CHOICES, "paper": PAPER_CHOICES, "encoding": ENCODING_CHOICES,
     "epub_maker": EPUB_CHOICES, "epub_spacing": SPACING_CHOICES, "pdf_maker": EPUB_CHOICES,
     "rtf_maker": EPUB_CHOICES, "names": NAME_CHOICES, "subfolders": None, "keep_structure": None,
-    "picture_limit": PICTURE_CHOICES, "comic_pages": None, "replace": None,
+    "picture_limit": PICTURE_CHOICES, "comic_pages": None, "replace": None, "keep_all": None,
 }
+# The same for the choices that are kept only if the user ticks "Keep the settings": usually an encoding chosen for one
+# odd file must not apply to the files of next month.
+KEPT_IF_TICKED = {"input_encoding": INPUT_ENCODING_CHOICES, "paragraphs": PARAGRAPH_CHOICES, "book_language": LANGUAGE_CHOICES}
+TYPED_KEPT_IF_TICKED = ("part_lines", "chapter_lines")
 
 
 SHOWN_FORMATS = FORMATS + ("fb2",)  # in the order of the buttons of the main window
@@ -214,7 +218,7 @@ def limit_typed(text):
 
 def saved_choice(saved, name, default):
     """The label (or tick) of a remembered Settings choice, or default when nothing usable is saved."""
-    value, choices = saved.get(name), REMEMBERED[name]
+    value, choices = saved.get(name), {**REMEMBERED, **KEPT_IF_TICKED}[name]
     if name == "picture_limit" and type(value) is int:
         return picture_choice(str(value)) or default
     if choices is None:
@@ -335,8 +339,7 @@ class App:
         self.epub_spacing = tk.StringVar(value=next(iter(SPACING_CHOICES)))
         self.pdf_maker = tk.StringVar(value=next(iter(EPUB_CHOICES)))
         self.rtf_maker = tk.StringVar(value=next(iter(EPUB_CHOICES)))
-        # Not remembered: an encoding chosen for one odd file must not apply to the files of next month.
-        # The same goes for the language and for what begins a paragraph, a part or a chapter.
+        self.keep_all = tk.BooleanVar(value=False)  # also keep the next five between starts; see KEPT_IF_TICKED
         self.input_encoding = tk.StringVar(value=next(iter(INPUT_ENCODING_CHOICES)))
         self.paragraphs = tk.StringVar(value=next(iter(PARAGRAPH_CHOICES)))
         self.part_lines = tk.StringVar()
@@ -385,6 +388,14 @@ class App:
             var = getattr(self, name)
             var.set(saved_choice(saved, name, var.get()))
             var.trace_add("write", lambda *_: self.save_choices())
+        for name in (*KEPT_IF_TICKED, *TYPED_KEPT_IF_TICKED):
+            var = getattr(self, name)
+            self.usual[name] = var.get()
+            if self.keep_all.get():
+                text = saved.get(name)
+                var.set(saved_choice(saved, name, var.get()) if name in KEPT_IF_TICKED
+                        else text if isinstance(text, str) and len(text) <= MARKS_LENGTH else "")
+            var.trace_add("write", lambda *_: self.keep_all.get() and self.save_choices())
         if fb2_names.usable(saved.get("own_name")):
             self.own_name.set(saved["own_name"])
         self.own_name.trace_add("write", lambda *_: self.save_choices())
@@ -429,11 +440,6 @@ class App:
         for kind, var in self.kinds.items():
             var.set(kind not in UNTICKED)
         self.file_limit.set(str(FILE_LIMIT))
-        self.input_encoding.set(next(iter(INPUT_ENCODING_CHOICES)))
-        self.paragraphs.set(next(iter(PARAGRAPH_CHOICES)))
-        self.part_lines.set("")
-        self.chapter_lines.set("")
-        self.book_language.set(next(iter(LANGUAGE_CHOICES)))
         self.settings_tab = self.settings_window.tabs.index("current")
         self.settings_window.destroy()
         self.show_settings()
@@ -445,6 +451,9 @@ class App:
             value = getattr(self, name).get()
             values[name] = (bool(value) if choices is None else picture_pixels(value) if name == "picture_limit"
                             else choices[value])
+        if self.keep_all.get():
+            values.update({name: choices[getattr(self, name).get()] for name, choices in KEPT_IF_TICKED.items()})
+            values.update({name: getattr(self, name).get() for name in TYPED_KEPT_IF_TICKED})
         values["own_name"] = self.own_name.get()
         values["replacements"] = {"rows": self.replacements,
                                   **{name: bool(var.get()) for name, var in self.replace_how.items()}}
@@ -842,9 +851,8 @@ class App:
                                   "must stay ticked."), foreground="gray", wraplength=px(520)).grid(
             row=2, column=0, columnspan=2, sticky="w")
 
-        Words(frame, text=tr("These settings apply to the next conversion and are remembered, except the language of the "
-                                 "book and the choices on the Text files tab."),
-                  foreground="gray", wraplength=px(520)).grid(row=5, column=0, sticky="w", pady=(10, 0))
+        Tick(frame, text=tr("Keep the settings"), variable=self.keep_all).grid(
+            row=4, column=0, sticky="w", pady=(10, 0))
         buttons = ttk.Frame(frame)
         buttons.grid(row=6, column=0, sticky="ew", pady=(10, 0))
         ttk.Button(buttons, text=tr("Restore default settings"), command=self.usual_settings).pack(side="left")

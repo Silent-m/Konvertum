@@ -4,6 +4,29 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses [Semantic Versioning](https://semver.org/).
 
+## [0.38.0] - 2026-12-28
+
+### New
+- Word, ODT and RTF files keep more of their layout in DOCX, ODT, RTF and PDF files: tab stops with their dots, page breaks, the spacing of lines and paragraphs, alignment, landscape pages, and the column widths, row heights and lines of tables. Text in columns stays in columns, except in PDF files.
+- SVG, EMF and WMF drawings are kept as pictures, in all kinds of input files.
+- Charts, SmartArt and drawn shapes in Word, RTF and ODT files become pictures. The words in them are kept as the description of the picture, and TXT files show them. The text of WordArt is kept.
+- EPUB and HTML files: text flows round pictures that stand beside it.
+- RTF files: formulas are written as formulas, not as text.
+- Formulas made with the old Equation Editor or MathType are read from Word and RTF files.
+- Formulas drawn as pictures stand at the right height in their line.
+- Settings: tick **Keep the settings** to keep the language of the book and the settings on the **Text files** tab too. It is off by default.
+
+### Fixed
+- Old Word `.doc` files: a table inside a table cell stays a table.
+- Old Word files: Greek letters and other signs put in with Insert Symbol are kept.
+- Capital letters set as formatting in Word, ODT and RTF files stay capitals.
+- A document without a title no longer gets its file name as a heading.
+- Pictures cut or turned in Word, RTF and ODT files are shown cut and turned.
+- Pictures have the same size in PDF files as in DOCX, ODT and RTF files.
+- RTF files: several pictures at one side of a paragraph stand one under another.
+- Own replacements that would make the text far too long are stopped with a message, instead of using up the computer's memory.
+- PDF files: a cover counts as a page when a document numbers its pages from 1 itself.
+
 ## [0.37.0] - 2026-12-28
 
 ### New

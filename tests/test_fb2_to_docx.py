@@ -208,7 +208,7 @@ def test_webp_picture_is_converted(tmp_path):
 @pytest.mark.parametrize("data, words", [
     (None, "missing from the book file"),
     (b"this is not a picture", "damaged or in an unknown format"),
-    (b'<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg"/>', "SVG drawing"),
+    (b'<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg"/>', "damaged or empty"),
 ])
 def test_unusable_picture_is_reported_once(tmp_path, data, words):
     doc, report = convert_report(tmp_path, picture_book(data))
@@ -498,9 +498,8 @@ def test_russian_window_texts(monkeypatch):
     ("A text file can be converted to FB2, DOCX or Markdown; the result's name must end in .fb2, .docx or .md.",
      "Текстовый файл можно конвертировать в FB2, DOCX или Markdown; имя результата должно оканчиваться на "
      ".fb2, .docx или .md."),
-    ('Picture "a.emf" is a drawing in a format that FB2 cannot hold (such as EMF or WMF), so it was left out.',
-     "Рисунок «a.emf» — это рисунок в формате, который FB2 не поддерживает (например, EMF или WMF), "
-     "поэтому он пропущен."),
+    ('Picture "a.emf" is a drawing that is damaged or empty, so it was left out.',
+     "Рисунок «a.emf» повреждён или пуст, поэтому он пропущен."),
     ("Something new", "Something new"),
 ])
 def test_russian_messages(monkeypatch, english, russian):

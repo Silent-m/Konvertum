@@ -5,7 +5,9 @@ import re
 from pathlib import Path
 
 import docx
-from docx.enum.text import WD_ALIGN_PARAGRAPH
+from docx.enum.section import WD_ORIENT
+from docx.enum.table import WD_TABLE_ALIGNMENT
+from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_LINE_SPACING, WD_UNDERLINE
 from docx.opc.constants import RELATIONSHIP_TYPE as RT
 from docx.opc.packuri import PackURI
 from docx.oxml import OxmlElement, parse_xml
@@ -19,7 +21,12 @@ from docx.text.run import Run
 import book_extras as extras
 import fb2_bidi
 
-ALIGN = {"center": WD_ALIGN_PARAGRAPH.CENTER, "right": WD_ALIGN_PARAGRAPH.RIGHT}
+ALIGN = {"center": WD_ALIGN_PARAGRAPH.CENTER, "right": WD_ALIGN_PARAGRAPH.RIGHT, "left": WD_ALIGN_PARAGRAPH.LEFT,
+         "justify": WD_ALIGN_PARAGRAPH.JUSTIFY}
+UNDERLINES = {"": WD_UNDERLINE.SINGLE, "double": WD_UNDERLINE.DOUBLE, "dotted": WD_UNDERLINE.DOTTED,
+              "dashed": WD_UNDERLINE.DASH, "wavy": WD_UNDERLINE.WAVY}
+TABS = {"l": "left", "c": "center", "r": "right", "d": "decimal"}
+LEADERS = {".": "dot", "-": "hyphen", "_": "underscore"}
 FORMATS = {"bullet": "bullet", "decimal": "decimal", "lower-alpha": "lowerLetter", "upper-alpha": "upperLetter",
            "lower-roman": "lowerRoman", "upper-roman": "upperRoman"}
 MARKERS = {"#ffff00": "yellow", "#00ff00": "green", "#00ffff": "cyan", "#ff00ff": "magenta", "#0000ff": "blue",
@@ -115,7 +122,12 @@ def set_text_look(run, text):
     if back in MARKERS:
         run._r.get_or_add_rPr()._insert_highlight(element("highlight", val=MARKERS[back]))
     if "text-decoration" in look:
-        run.font.underline = True
+        run.font.underline = UNDERLINES[look["text-decoration"][len("underline "):]]
+    if "text-transform" in look:
+        run.font.all_caps = True
+    if "letter-spacing" in look:
+        insert_before(run._r.get_or_add_rPr(), element("spacing", val=round(20 * extras.length(look, "letter-spacing"))), (
+            "w", "kern", "position", "sz", "szCs", "highlight", "u", "effect", "bdr", "shd", "fitText", "vertAlign", *AFTER_RTL))
     if back and back not in MARKERS:  # the schema puts it behind all of the above
         pr = run._r.rPr if run._r.rPr is not None else run._r.get_or_add_rPr()
         after = next((el for el in pr if el.tag in (qn("w:vertAlign"), qn("w:lang"))), None)
@@ -149,10 +161,30 @@ def ruby(runs, marks, size, lang):
 
 def set_par_look(par, text):
     look = extras.looks(text)
+    place = par.paragraph_format
     if "margin-left" in look:
-        par.paragraph_format.left_indent = Pt(extras.length(look, "margin-left"))
+        place.left_indent = Pt(extras.length(look, "margin-left"))
+    if "margin-right" in look:
+        place.right_indent = Pt(extras.length(look, "margin-right"))
     if "text-indent" in look:
-        par.paragraph_format.first_line_indent = Pt(extras.length(look, "text-indent"))
+        place.first_line_indent = Pt(extras.length(look, "text-indent"))
+    if "margin-top" in look:
+        place.space_before = Pt(extras.length(look, "margin-top"))
+    if "margin-bottom" in look:
+        place.space_after = Pt(extras.length(look, "margin-bottom"))
+    if "line-height" in look:
+        height = look["line-height"]
+        if height.endswith("pt"):  # letters that are higher still have room, as in a line that Word calls "at least" so high
+            place.line_spacing = Pt(float(height[:-2]))
+            place.line_spacing_rule = WD_LINE_SPACING.AT_LEAST
+        else:
+            place.line_spacing = float(height)
+    stops = extras.tab_stops(look)
+    if stops:
+        tabs = element("tabs")
+        for at, kind, leader in stops:
+            tabs.append(element("tab", val=TABS[kind], **{"leader": LEADERS[leader]} if leader else {}, pos=round(at * 20)))
+        insert_before(par._p.get_or_add_pPr(), tabs, BEFORE_BORDERS[2:] + AFTER_BIDI)
     sides = extras.frame(text)
     set_borders(par, sides)
     if par._p.getparent().tag == qn("w:tc"):
@@ -176,7 +208,7 @@ def keep_in_cell(par, sides):
         left, first = ((value.pt if value is not None else 0) for value in (place.left_indent, place.first_line_indent))
         place.left_indent = Pt(left + max(0, room - left - min(first, 0)))
     if "right" in sides:
-        place.right_indent = Pt(room)
+        place.right_indent = Pt(max(room, place.right_indent.pt if place.right_indent is not None else 0))
 
 
 BEFORE_BORDERS = ("shd", "tabs", "suppressAutoHyphens", "kinsoku", "wordWrap", "overflowPunct", "topLinePunct", "autoSpaceDE",
@@ -199,13 +231,14 @@ WP = "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
 GAP = 114300  # between the picture and the text beside it, as Word has it: 9 points
 MIDDLE_ANCHOR = """<wp:anchor xmlns:wp="%s" distT="0" distB="0" distL="%d" distR="%d" simplePos="0" relativeHeight="%d"
  behindDoc="0" locked="0" layoutInCell="1" allowOverlap="0"><wp:simplePos x="0" y="0"/><wp:positionH
- relativeFrom="column"><wp:align>%s</wp:align></wp:positionH><wp:positionV relativeFrom="paragraph"><wp:posOffset>0</wp:posOffset>
+ relativeFrom="column"><wp:align>%s</wp:align></wp:positionH><wp:positionV relativeFrom="paragraph"><wp:posOffset>%d</wp:posOffset>
 </wp:positionV><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:wrapSquare wrapText="bothSides"/></wp:anchor>"""
 
 
-def stand_beside(inline, side, number):
-    """Make the picture inline, which stands in the line, stand at the side of the paragraph, whose text flows round it."""
-    anchor = parse_xml(MIDDLE_ANCHOR % (WP, GAP, GAP, 1024 + number, side))
+def stand_beside(inline, side, number, top=0):
+    """Make the picture inline, which stands in the line, stand at the side of the paragraph, whose text flows round it;
+    top is how far below the beginning of the paragraph, in EMU."""
+    anchor = parse_xml(MIDDLE_ANCHOR % (WP, GAP, GAP, 1024 + number, side, top))
     before = anchor.find("{%s}effectExtent" % WP)
     for child in list(inline):
         if child.tag == "{%s}extent" % WP:
@@ -213,6 +246,12 @@ def stand_beside(inline, side, number):
         elif child.tag != before.tag:
             anchor.append(child)
     inline.getparent().replace(inline, anchor)
+
+
+def lower(run, points):
+    """Let the picture in the run reach some points below the line of text, as those of formulas do."""
+    insert_before(run._r.get_or_add_rPr(), element("position", val=str(-round(points * 2))),
+                  ("sz", "szCs", "highlight", "u", "effect", "bdr", "shd", "fitText", "vertAlign") + AFTER_RTL)
 
 
 # ---------- text written from right to left ----------
@@ -456,6 +495,51 @@ class Comments:
             self.doc.part._comments_part.element.append(note)
 
 
+EDGE_KINDS = {"single": "single", "double": "double", "dotted": "dotted", "dashed": "dashed", "none": "nil"}
+
+
+def set_cell_lines(cell, cell_el):
+    """Draw the lines of the table cell that the element cell_el says, and put its text in the middle or at the bottom."""
+    props = cell._tc.get_or_add_tcPr()
+    sides = extras.edges(cell_el)
+    if sides:
+        borders = element("tcBorders")
+        for side, (kind, size, colour) in sides.items():
+            borders.append(element(side, val=EDGE_KINDS[kind], **({} if kind == "none" else {
+                "sz": max(2, round(size * 8)), "space": 0, "color": "auto" if colour == "#000000" else colour[1:].upper()})))
+        insert_before(props, borders, ("shd", "noWrap", "tcMar", "textDirection", "tcFitText", "vAlign", "hideMark"))
+    place = cell_el.get(extras.VALIGN)
+    if place in ("center", "bottom"):
+        insert_before(props, element("vAlign", val=place), ("hideMark",))
+
+
+def set_table_shape(table, el, count, room):
+    """Give the table of the document the widths of its columns, the heights of its rows and the place on the page that the
+    table el of the book says. room: the width of the text in points."""
+    widths = extras.columns_of(el, count, room)
+    if widths:
+        table.autofit = False
+        for col, width in zip(table._tbl.tblGrid.gridCol_lst, widths):
+            col.w = Pt(width)
+        for tr in table._tbl.tr_lst:
+            at = 0
+            for tc in tr.tc_lst:
+                span = tc.grid_span
+                tc.width = Pt(sum(widths[at:at + span]))
+                at += span
+        width = table._tbl.tblPr.find(qn("w:tblW"))
+        if width is not None:
+            width.set(qn("w:type"), "dxa")
+            width.set(qn("w:w"), str(round(20 * sum(widths))))
+    place = extras.table_place(el)
+    if place:
+        table.alignment = {"center": WD_TABLE_ALIGNMENT.CENTER, "right": WD_TABLE_ALIGNMENT.RIGHT}[place]
+    for tr, row in zip(table._tbl.tr_lst, (row for row in el if extras.is_row(row))):
+        height = extras.row_height(row)
+        if height:
+            tr.get_or_add_trPr().append(element("trHeight", val=round(20 * height)))
+
+
 def end_part(sect_pr, new_page):
     """End the part of the document that sect_pr, the last element of its text, describes. A new one begins, on a new page
     or on the same one. False if nothing stands before it."""
@@ -476,6 +560,10 @@ def end_part(sect_pr, new_page):
     return True
 
 
+AFTER_COLUMNS = ("formProt", "vAlign", "noEndnote", "titlePg", "textDirection", "bidi", "rtlGutter", "docGrid",
+                 "printerSettings", "sectPrChange")
+
+
 def add_heads(doc, root, parts=(1,)):
     """Write the headers and footers of the book root into the document. parts: the number of the part of the book that each
     section of the document holds."""
@@ -489,8 +577,17 @@ def add_heads(doc, root, parts=(1,)):
         if pages.format or pages.start is not None:
             said = element("pgNumType", **{"fmt": pages.format} if pages.format else {},
                            **{"start": pages.start} if pages.start is not None else {})
-            insert_before(section._sectPr, said, ("cols", "formProt", "vAlign", "noEndnote", "titlePg", "textDirection",
-                                                  "bidi", "rtlGutter", "docGrid", "printerSettings", "sectPrChange"))
+            insert_before(section._sectPr, said, ("cols", *AFTER_COLUMNS))
+        if pages.turned:
+            section.page_width, section.page_height = section.page_height, section.page_width
+            section.orientation = WD_ORIENT.LANDSCAPE
+        if pages.columns:
+            columns = section._sectPr.find(qn("w:cols"))
+            if columns is None:
+                columns = element("cols")
+                insert_before(section._sectPr, columns, AFTER_COLUMNS)
+            columns.set(qn("w:num"), pages.columns)
+            columns.set(qn("w:space"), "708")
         kind = section._sectPr.find(qn("w:type"))
         if pages.side and kind is not None and kind.get(qn("w:val")) == "nextPage":
             kind.set(qn("w:val"), pages.side + "Page")

@@ -28,7 +28,9 @@ from lxml import html as lxml_html
 import fb2_cancel
 import fb2_encoding
 import fb2_math
+import page_pictures
 import zip_limits
+import book_extras as extras_names
 from book_extras import Extras, wanted
 from docx_to_fb2 import comments_note
 from fb2_lang import book_language
@@ -276,13 +278,59 @@ class Pictures:
         self.formulas = 0  # formulas with fractions, roots and the like, written in one line
         self.comments = 0  # comments in the margin, which are left out
         self.extras = Extras()  # comments, headers and footers that the result can hold
+        self.office = ""  # "sum" or "larger" for a file of a word processor: the room between two paragraphs is the sum of
+        # that below the first and that above the second, or the larger of the two
         self.css = ""  # the style sheets inside a web page
         self.notes = []  # other things to tell about the document
         self.other = 0
+        self.damaged = 0  # drawings that cannot be drawn
+        self.drawn = {}  # name in the book -> the drawing.Drawn of an SVG, EMF or WMF picture
 
-    def add(self, data, label=""):
-        """The name of the picture data in the book, or None if it is no picture the reader knows."""
+    def draw(self, data, size=None, load=None):
+        """The drawing.Drawn of an SVG, EMF or WMF picture; None for anything else, or if it cannot be drawn. size: how
+        large the document shows it, in points."""
+        import drawing
+        if len(data) > MAX_PICTURE_SIZE or drawing.kind_of(data) is None:
+            return None
+        try:
+            return drawing.draw(data, size, load)
+        except drawing.DrawingError:
+            self.damaged += 1
+            return None
+
+    def placed(self, data, label="", size=(None, None), crop=(0, 0, 0, 0), turn=0, flip=(False, False)):
+        """(the name of the picture data in the book or None, its size on the page) as a document shows it: size: in points,
+        of the cut picture before it is turned; crop, turn, flip: see fb2_pictures.changed."""
+        import drawing
+        import fb2_pictures
+        plain = not any(crop) and not turn and not any(flip)
+        if plain or len(data) > MAX_PICTURE_SIZE:
+            return self.add(data, label, size), size
+        if drawing.kind_of(data):
+            whole = [side / max(0.01, 1 - crop[k] - crop[k + 2]) if side else 0 for k, side in enumerate(size)]
+            drawn = self.draw(data, whole)
+            if drawn is None:
+                return None, size
+        else:
+            drawn = None
+        try:
+            changed, size = fb2_pictures.changed(drawn.data if drawn else data, crop, turn, flip, size)
+        except Exception:  # damaged: it is kept as it is, and looked at again when the result is written
+            return self.add(data, label, size), size
+        return self.add(changed, label, drawn=drawn), size
+
+    def add(self, data, label="", size=None, load=None, drawn=None):
+        """The name of the picture data in the book, or None if it is no picture the reader knows. size, load: see draw;
+        drawn: the drawing that data is made from."""
         mtype, ext = media_type(data)
+        if mtype is None:
+            before = self.damaged
+            drawn = self.draw(data, size, load)
+            if drawn is not None:
+                data = drawn.data
+                mtype, ext = media_type(data)
+            elif self.damaged > before:
+                return None
         if mtype is None:
             self.other += 1
             return None
@@ -292,10 +340,22 @@ class Pictures:
         if len(self.files) >= zip_limits.MAX_ZIP_ENTRIES:  # the book is built as an EPUB file, which could not be read then
             raise ZipTooLarge(f"The document lists too many files inside ({len(self.files) + 1:,}; at most "
                               f"{zip_limits.MAX_ZIP_ENTRIES:,} can be read), so it was not opened, for safety")
-        name = f"images/{len(self.files) + 1:04d}.{ext}"
+        name = f"images/{'drawing-' if drawn else ''}{len(self.files) + 1:04d}.{ext}"
         self.files[name] = (data, mtype)
         self.total += len(data)
+        if drawn:
+            self.drawn[name] = drawn
         return name
+
+    def beside(self, folder):
+        """A function that reads the picture files that an SVG file in the folder shows, or None without a folder."""
+        def load(name):
+            path = self.local(posixpath.join(folder, name) if folder else name)
+            try:
+                return path.read_bytes() if path is not None and path.stat().st_size <= MAX_PICTURE_SIZE else None
+            except OSError:
+                return None
+        return load if self.base is not None else None
 
     def load(self, src):
         """The name in the book for an <img> source: a data: address or a file next to the page."""
@@ -329,7 +389,7 @@ class Pictures:
                 try:
                     if path.stat().st_size > MAX_PICTURE_SIZE:
                         raise OSError("too large")
-                    name = self.add(path.read_bytes(), path.name)
+                    name = self.add(path.read_bytes(), path.name, load=self.beside(posixpath.dirname(unquote(urlsplit(src).path))))
                 except OSError:
                     self.missing.append(path.name)
         self.by_source[src] = name
@@ -362,12 +422,16 @@ class Pictures:
             out.append(f"{len(self.outside)} picture(s) are only linked to, outside the file, so they were left "
                        f"out: {shown}.")
         if self.other:
-            out.append(f"{self.other} picture(s) are in a format that cannot be converted (such as SVG), "
-                       f"so they were left out.")
+            out.append(f"{self.other} picture(s) are in a format that cannot be converted, so they were left out.")
+        if self.damaged:
+            out.append(f"{self.damaged} drawing(s) are damaged, empty or have far too many parts, so they were left out.")
         return out + comments_note(self.comments) + fb2_math.formula_note(self.formulas)
 
 
 # ---------- the page and the book ----------
+OWN = "{%s}" % extras_names.K
+
+
 def xhtml_copy(el, parent=None):
     """A clean XHTML copy of the HTML element el: only known tags and attributes, so the page is always
     well-formed. Unknown tags are left out, their text kept."""
@@ -384,6 +448,9 @@ def xhtml_copy(el, parent=None):
                 new = etree.SubElement(dst, f"{{{XHTML}}}{name}")
                 for key, value in child.attrib.items():
                     local = key.rsplit("}", 1)[-1].lower()
+                    if key.startswith(OWN) and wanted():  # what the readers of office files know of its look
+                        new.set(key, value)
+                        continue
                     if key.endswith("}type") or key.lower() == "epub:type":
                         new.set(f"{{{EPUB_NS}}}type", clean(value) or "")
                     elif (local in KEPT_ATTRIBUTES or wanted() and local in LOOK_ATTRIBUTES) and "}" not in key and ":" not in key:
@@ -424,6 +491,14 @@ def page_book(src, body, info, pictures, version="", labels=None, kind="file"):
     from mobi_to_fb2 import Package
 
     page = xhtml_copy(body)
+    for img in page.iter(f"{{{XHTML}}}img") if pictures.drawn else ():
+        drawn = pictures.drawn.get(img.get("src"))
+        if drawn is None:
+            continue
+        if wanted():
+            page_pictures.sized(img, drawn.width, drawn.height)
+        if drawn.text and not (img.get("alt") or "").strip():
+            img.set("alt", drawn.text)
     html = etree.Element(f"{{{XHTML}}}html", nsmap={None: XHTML, "epub": EPUB_NS})
     head = etree.SubElement(html, f"{{{XHTML}}}head")
     etree.SubElement(head, f"{{{XHTML}}}title").text = info.get("title") or ""
@@ -443,6 +518,11 @@ def page_book(src, body, info, pictures, version="", labels=None, kind="file"):
                                    document=True)
     except EpubError as exc:
         raise DocumentError(str(exc).replace("valid EPUB book", f"valid {kind}").replace("EPUB book", kind)) from exc
+    if pictures.office and wanted():
+        if not info.get("title"):
+            root.set(extras_names.NAMELESS, "1")
+        if pictures.office == "sum":
+            extras_names.settle(root)
     pictures.extras.attach(root)
     return root, pictures.warnings() + warnings
 
@@ -1434,8 +1514,10 @@ def html_book(src, version="", labels=None, data=None):
     if body is None:
         body = root
     pictures = Pictures(None if data is not None else Path(src).parent)
+    styles = "\n".join(style.text or "" for style in root.iter("style") if tag(style.getparent()) != "svg")[:MAX_STYLES]
     if wanted():
-        pictures.css = "\n".join(style.text or "" for style in root.iter("style"))[:MAX_STYLES]
+        pictures.css = styles
+    page_pictures.prepare(body, lambda data: pictures.add(data, load=pictures.beside("")), styles=styles, web=True)
     typed_pages(body, text, src)
     own_tags(body)
     tidy(body, info, pictures, Path(src).stem)

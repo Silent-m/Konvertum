@@ -6,6 +6,7 @@ are kept. The title, authors, language, annotation, series and publisher come fr
 details. Copy-protected (DRM) books cannot be read.
 """
 import base64
+import binascii
 import datetime
 import itertools
 import posixpath
@@ -15,16 +16,18 @@ import zipfile
 from bisect import bisect_left, bisect_right
 from pathlib import Path
 from types import SimpleNamespace
-from urllib.parse import unquote, urlsplit
+from urllib.parse import unquote, unquote_to_bytes, urlsplit
 
 from lxml import etree, html as lxml_html
 
 import book_extras as extras
+import drawing
 import fb2_bidi
 import fb2_cancel
 from fb2_genres import genre_codes
 import fb2_math
 import fb2_pictures
+import page_pictures
 from fb2_lang import LONG_CODES, book_language
 from zip_limits import AttributeCount, TooManyElements, ZipTooLarge, check_elements, is_number, open_zip
 from html_to_fb2 import NOTE_TITLES
@@ -59,10 +62,14 @@ OWN_LOOK = {"subtitle", "subheading", "subhead", "cite", "quote", "blockquote", 
 # old Word files make.
 FRAME = "data-konvertum-frame"  # the sides of a paragraph on which it has a line
 BESIDE = "data-konvertum-beside"  # the side on which a picture stands beside the paragraph after it
+PLAIN_FRAMES = {"p", "div", "figure", "span", "a", "center", "picture"}  # round a picture, they say how it stands
+KEEPS_PICTURES = {"td", "th", "li", "dd", "dt", "pre", "figure", "aside", "h1", "h2", "h3", "h4", "h5", "h6"}  # pictures stay in these
+SMALL_PICTURE = 40  # points: a lower one, such as the first letter of a chapter, stays in its line
 MARK = "data-konvertum-mark"
 SHOWN = "data-konvertum-label"  # attribute: the number of a list item as the file shows it
 FIGURE = "data-konvertum-figure"  # attribute: a link in a list of figures or a cross-reference: to no chapter and no note
 ITEM = "data-konvertum-item"  # attribute: the place of a paragraph in a list, in pages of the same kind
+OF_LETTERS = ("text-decoration", "text-transform", "letter-spacing")  # what a word processor's text has beside its font
 FONT_SIZES = {"1": 7.5, "2": 10, "3": 12, "4": 13.5, "5": 18, "6": 24, "7": 36}  # <font size="4">
 WHITESPACE = re.compile(r"[ \t\r\n\f]+")  # not \s, which would also swallow non-breaking spaces
 NOTE_LABEL = re.compile(r"^\s*[\[({]?(\d{1,4}|[*†‡]{1,3}|[a-z])[\])}]?\s*$", re.I)
@@ -90,12 +97,21 @@ NAMED_CODE = re.compile(rb"&([A-Za-z][A-Za-z0-9]{1,31});")
 XML_NAMES = {b"amp", b"lt", b"gt", b"quot", b"apos"}
 
 
+def add_rule(parts, el):
+    """Note among the parts for draw_lines that a line across the page stands after the element el; not at the beginning."""
+    if el is not None and not (parts and parts[-1][0] is el and parts[-1][1] == "rule"):
+        parts.append((el, "rule"))
+
+
 def draw_lines(places, parts=(), body=None):
     """Put a line across the page after each of these elements. The readers of office files do so after tidy(): the
     title and the authors are found without them. parts: [(element or None, what Heads.section gave)], the parts of the
-    document that begin after these elements of the body, or at its beginning."""
+    document that begin after these elements of the body, or at its beginning; (look,) stands for an empty line there, and "rule" for a line across the page."""
     for el, mark in reversed(parts):
-        new = lxml_html.Element("hr", {MARK: "part " + mark})
+        if isinstance(mark, tuple):  # an empty line, with its look
+            new = lxml_html.Element("hr", {MARK: "space", extras.STYLE: mark[0]})
+        else:
+            new = lxml_html.Element("hr", {MARK: mark if mark == "rule" else "part " + mark})
         if el is None or el.getparent() is None:
             body.insert(0, new)
         else:
@@ -413,6 +429,7 @@ class Epub:
         self.labels = labels or {}
         self.warnings = []
         self.built_formulas = 0  # formulas with fractions, roots and the like, written in one line
+        self.office = False  # made from the file of a word processor
         self.document = False  # made from a document or a web page (see epub_book)
         self.nested = 0  # tables inside the cells of tables
         self.lists = 0  # the lists met so far
@@ -435,6 +452,7 @@ class Epub:
         for info in infos:
             self.real.setdefault(info.filename.replace("\\", "/"), info.filename)
         self.names = set(self.real)
+        self.styles = ""  # the text of the style sheets, for the drawings inside the pages
         self.by_lower = {}
         for name in sorted(self.names):
             self.by_lower.setdefault(name.lower(), name)
@@ -451,6 +469,9 @@ class Epub:
         self.read_package()
         self.binaries = {}  # file name in the book -> (binary id, content type, bytes)
         self.refused = set()  # pictures that cannot be shown
+        self.inside = {}  # name -> the SVG file data of a drawing that stands inside a page
+        self.drawings = {}  # name of an SVG, EMF or WMF picture -> its drawing.Drawn
+        self.pixels = {}  # name of any other picture -> (width, height) in pixels, which is how large a page shows it
         self.ids = {}  # (file, id) -> FB2 id
         self.notes = []  # (number, element)
         self.note_numbers = {}  # note element -> number
@@ -511,9 +532,19 @@ class Epub:
         flatten_deep(root)
         free_table_text(root)
         free_false_readings(root)
+        self.page_drawings(root, name)
         self.built_formulas += fb2_math.write_out(root)
         drop_page_numbers(root)
         return root
+
+    def page_drawings(self, root, page):
+        """Turn the drawings and other special pictures of the page into plain ones."""
+        def keep(data):
+            name = f"konvertum-drawing-{len(self.inside) + 1}.svg"
+            self.inside[name] = data
+            return name
+        own = "\n".join(el.text or "" for el in root.iter("{*}style") if tag(el.getparent()) == "head")
+        page_pictures.prepare(root, keep, lambda name: self.resolve(page, name)[0], self.styles + own)
 
     def parsed_page(self, name, data):
         from html_to_fb2 import MOST_LEVELS, cut_short, decode_html, deeper_than, parse_html
@@ -764,7 +795,7 @@ class Epub:
         self.tag_css = {}  # the styles of whole kinds of elements, such as body
         known = ("font-style", "font-weight", "text-align", "vertical-align", "text-decoration", "text-decoration-line")
         if extras.wanted():
-            known += ("margin", "margin-left", "text-indent", "width", "height")
+            known += ("margin", "margin-left", "text-indent", "width", "height", "float")
         if extras.look_wanted():
             known += ("color", "background", "background-color", "font-family", "font-size", "font-variant")
         room = MAX_STYLES
@@ -780,6 +811,7 @@ class Epub:
                 text = data.decode("utf-8", "replace")
             except (KeyError, ZipTooLarge):
                 continue
+            self.styles += text + "\n"
             text = re.sub(r"/\*.*?(?:\*/|\Z)", "", text, flags=re.S)  # an unclosed comment goes on to the end
             for rule in text.split("}")[:-1]:
                 head, brace, body = rule.rpartition("{")
@@ -816,25 +848,47 @@ class Epub:
         return value
 
     # ---------- pictures ----------
-    def picture(self, name):
-        """The binary id for the picture file name in the book, or None, with one warning however often it is shown."""
+    def picture(self, name, size=None):
+        """The binary id for the picture file name in the book, or None, with one warning however often it is shown.
+        size: how large the page shows it, in points, if it says so."""
         if name in self.binaries:
             return self.binaries[name][0]
         if name in self.refused:
             return None
-        found = self.load_picture(name)
+        found = self.load_picture(name, size)
         if found is None:
             self.refused.add(name)
         return found
 
-    def load_picture(self, name):
+    def picture_data(self, name):
+        """The file data of the picture name: a file in the book, a drawing inside a page, or an address that holds it."""
+        if name in self.inside:
+            return self.inside[name]
+        if name.startswith("data:"):
+            head, _, text = name.partition(",")
+            try:
+                return base64.b64decode(unquote(text), validate=False) if ";base64" in head.lower() else unquote_to_bytes(text)
+            except (binascii.Error, ValueError):
+                return b""
+        return self.read(name)
+
+    def drawn(self, name, data, size):
+        """The drawing.Drawn of the SVG, EMF or WMF picture data."""
+        base = "" if name in self.inside or name.startswith("data:") else name
+
+        def load(other):
+            other = self.resolve(base, other)[0] if base else other
+            return self.read(other) if other in self.names else None
+        return drawing.draw(data, size, load)
+
+    def load_picture(self, name, size=None):
         from fb2_to_docx import too_many_pixels
-        shown = posixpath.basename(name)
-        if name not in self.names:
+        shown = posixpath.basename(name) if not name.startswith("data:") else "picture inside the page"
+        if name not in self.names and name not in self.inside and not name.startswith("data:"):
             self.warnings.append(f'Picture "{shown}" is not stored in the book, so it was left out.')
             return None
         try:
-            data = self.read(name)
+            data = self.picture_data(name)
         except ZipTooLarge:
             self.warnings.append(f'Picture "{shown}" unpacks to far more than its size, so it was left out for safety.')
             return None
@@ -846,9 +900,15 @@ class Epub:
             ctype = "image/jpeg"
         elif data.startswith(b"\x89PNG"):
             ctype = "image/png"
-        elif b"<svg" in data[:1024]:
-            self.warnings.append(f'Picture "{shown}" is an SVG drawing, which cannot be converted, so it was left out.')
-            return None
+        elif drawing.kind_of(data):
+            try:
+                done = self.drawn(name, data, size)
+            except (drawing.DrawingError, ZipTooLarge) as exc:
+                reason = exc if isinstance(exc, drawing.DrawingError) else drawing.TOO_MUCH
+                self.warnings.append(f'Picture "{shown}" {reason}')
+                return None
+            self.drawings[name] = done
+            data, ctype = done.data, fb2_pictures.kind_of(done.data)
         else:
             try:
                 from fb2_to_docx import open_image
@@ -866,15 +926,23 @@ class Epub:
                     return None
                 self.warnings.append(f'Picture "{shown}" is damaged or in an unknown format, so it was left out.')
                 return None
-        bid = f"img{len(self.binaries) + 1}.{KEPT_PICTURES[ctype]}"
+        if name not in self.drawings and extras.wanted():
+            try:
+                self.pixels[name] = fb2_pictures.size_of(data)
+            except Exception:  # damaged: that is said when the result is written
+                pass
+        kind = "drawing" if name in self.drawings or posixpath.basename(name).startswith("drawing-") else "img"
+        bid = f"{kind}{len(self.binaries) + 1}.{KEPT_PICTURES[ctype]}"
         self.binaries[name] = (bid, ctype, data)
         return bid
 
     def image_name(self, el, base):
         """The file name of the picture an <img> or SVG <image> element shows, or None."""
         href = el.get("src") if tag(el) == "img" else (el.get(HREF) or el.get("href"))
-        if not href or href.startswith("data:"):
+        if not href:
             return None
+        if href.startswith("data:") or href in self.inside:
+            return href
         return self.resolve(base, href)[0]
 
     # ---------- notes and links ----------
@@ -1184,6 +1252,12 @@ class Epub:
             if el.get(MARK) == "label":
                 out.label(el.text or "", out.item)
                 return
+            if el.get(MARK) == "tab":
+                out.tab(fmt)
+                return
+            if el.get(MARK) == "page":
+                out.new_page()
+                return
         if name == "a":
             if el in self.note_of_link:
                 words_before = NOTE_WORDS.match("".join(el.itertext()))
@@ -1215,9 +1289,20 @@ class Epub:
             return
         if name in ("img", "image"):
             picture = self.image_name(el, page)
-            bid = self.picture(picture) if picture else None
+            size = self.picture_size(el)
+            bid = self.picture(picture, size) if picture else None
             if bid:
-                out.image(extras.Picture(bid, el.get("alt") or "", *self.picture_size(el), el.get(BESIDE)))
+                alt = el.get("alt") or ""
+                if picture in self.drawings:
+                    done = self.drawings[picture]
+                    alt = alt.strip() or done.text
+                    if extras.wanted():
+                        size = done.size(*size)
+                elif picture in self.pixels and (extras.sizes() or el.get(BESIDE)):
+                    size = drawing.shown_size(*(side * 0.75 for side in self.pixels[picture]), *size, True)
+                down = self.style(el, "vertical-align") if extras.wanted() else ""
+                down = size[1] / 2 - 3 if down == "middle" and size[1] > 14 else -(extras.points(down) or 0) if down[-1:] != "%" else 0
+                out.image(extras.Picture(bid, alt, *size, el.get(BESIDE), down))
             elif picture and out.has_text() and len(el.get("alt") or "") <= MAX_FORMULA:
                 out.text(self.clean(el.get("alt")), fmt)  # such as a formula drawn as SVG in the middle of a sentence
             return
@@ -1269,10 +1354,11 @@ class Epub:
             if not any(tag(c) in BLOCKS for c in el):
                 out.look = self.par_look(el, page)
                 item = extras.list_item(el.get(ITEM))
-                if out.begun():
+                if out.begun() or out.first_seen:
                     out.cell_paragraph(item)
                 else:
                     out.first_in_cell(item)
+                    out.first_seen = el.get(extras.STYLE) is not None  # it stays, even if it is empty
             self.inline(el, out, page, frozenset(new))
             return
         if name in BLOCKS and name not in ("span",):
@@ -1289,6 +1375,8 @@ class Epub:
         name = tag(el)
         if name in ("u", "ins") or "underline" in self.style(el, "text-decoration"):
             found["text-decoration"] = "underline"
+        if name == "span" and el.get(extras.STYLE):
+            found.update({key: value for key, value in extras.looks(el.get(extras.STYLE)).items() if key in OF_LETTERS})
         if extras.look_wanted():
             back = extras.color(self.style(el, "background-color") or self.style(el, "background")
                                 or ("#ffff00" if name == "mark" else ""))
@@ -1390,6 +1478,8 @@ class Epub:
 
     def par_look(self, el, page):
         """The look of the paragraph el: its alignment, and how far it is set in."""
+        if el.get(extras.STYLE) is not None:  # from the file of a word processor
+            return extras.framed(extras.css(extras.looks(el.get(extras.STYLE))), (el.get(FRAME) or "").split())
         align = self.alignment(el) or self.outer_alignment(el)
         left = self.indent(el)
         if tag(el) in ("p", "div") and not left:  # a block around several paragraphs may set them in
@@ -1430,8 +1520,61 @@ class Epub:
         for side in ("width", "height"):
             value = self.style(el, side) or el.get(side) or ""
             value += "px" if is_number(value) else ""  # an attribute counts in pixels
-            found.append(0 if value.endswith("%") else extras.points(value) or 0)
+            if value.endswith("%"):
+                found.append(self.part_of_width(el, value) if side == "width" else 0)
+            else:
+                found.append(extras.points(value) or 0)
         return found
+
+    def stand_beside(self, body):
+        """Mark the pictures that the text of the page flows round. One at the side of a paragraph that it stands in gets
+        a place of its own before it."""
+        for img in [el for el in body.iter() if tag(el) == "img" and not el.get(BESIDE)]:
+            node, side = img, None
+            while True:
+                side = side or {"left": "left", "right": "right"}.get(self.style(node, "float") or (node.get("align") or "").strip().lower()
+                                                                      if node is img or tag(node) != "p" else self.style(node, "float"))
+                around = node.getparent()
+                if around is None or around is body or len(around) != 1 or (around.text or "").strip() or (node.tail or "").strip() \
+                        or tag(around) not in PLAIN_FRAMES or around.get("id"):
+                    break
+                node = around
+            height = self.picture_size(img)[1]
+            if not side or 0 < height < SMALL_PICTURE or node is body:
+                continue
+            around = node.getparent()  # the last one, whatever it is: the picture is not alone in it
+            if any(tag(el) in KEEPS_PICTURES for el in node.iterancestors()):
+                continue
+            img.set(BESIDE, side)
+            if tag(node) not in ("img", "a", "span", "picture"):  # a block already
+                continue
+            line = next((el for el in node.iterancestors() if tag(el) == "p"), None)
+            own = etree.Element(img.tag[:-3] + "p")
+            if line is None:
+                own.tail, node.tail = node.tail, None
+                node.addprevious(own)
+            else:
+                before = node.getprevious()
+                if before is not None:
+                    before.tail = (before.tail or "") + (node.tail or "")
+                else:
+                    around.text = (around.text or "") + (node.tail or "")
+                node.tail = None
+                line.addprevious(own)
+            own.append(node)
+
+    def part_of_width(self, el, value):
+        """A width in % in points, for a page of the usual width; 0 if it says nothing: in a table, a column is as wide
+        as what is in it."""
+        part = 1
+        while el is not None and tag(el) not in ("body", "html"):
+            if tag(el) in ("td", "th"):
+                return 0
+            m = re.fullmatch(r"(\d{1,3}(?:\.\d+)?)%", value.strip())
+            part *= min(float(m[1]), 100) / 100 if m else 1
+            el = el.getparent()
+            value = self.style(el, "width") or el.get("width") or "" if el is not None else ""
+        return extras.USUAL_ROOM * part if part > 0.02 else 0
 
     def cell_list(self, el, out, page, fmt, level=0):
         """Write a list inside a table cell."""
@@ -1636,18 +1779,23 @@ class Epub:
         if name in HEADINGS:
             out = self.new_inline()
             out.heading = True
-            out.look = extras.framed("", (el.get(FRAME) or "").split()) if extras.wanted() else ""
+            out.look = "" if not extras.wanted() else self.par_look(el, page) if el.get(extras.STYLE) is not None else \
+                extras.framed("", (el.get(FRAME) or "").split())
             self.inline(el, out, page)
             self.finish(out)
             if not out.has_text():
                 return self.only_pictures(out)
+            before, after = out.page_marks()
             if ctx.get("cite"):
-                return [("cite", out, "")]
-            return [("heading", HEADINGS[name], out)]
+                return [*before, ("cite", out, ""), *after]
+            return [*before, ("heading", HEADINGS[name], out), *after]
         if name == "hr" and (el.get(MARK) or "").startswith("part ") and extras.wanted():
             mark = el.get(MARK)[5:]
             return [("part", mark)] if extras.PART_MARK.match(mark) else []
         if name == "hr":
+            if el.get(MARK) == "space" and extras.wanted():
+                self.office = True
+                return [("empty", False, self.par_look(el, page))]
             return [("empty", el.get(MARK) == "rule" and extras.wanted())]
         if name in ("img", "svg"):
             out = self.new_inline()
@@ -1716,12 +1864,14 @@ class Epub:
             out.item = extras.list_item(el.get(ITEM))
         self.inline(el, out, page, self.block_format(el))
         if extras.wanted():
-            out.look = self.par_look(el, page) if out.item is None else extras.framed("", (el.get(FRAME) or "").split())
+            out.look = self.par_look(el, page) if out.item is None or el.get(extras.STYLE) is not None else \
+                extras.framed("", (el.get(FRAME) or "").split())
         if cls & {"subtitle", "subheading", "subhead"} or re.fullmatch(r"\s*(\*\s*){3}|\s*⁂\s*", out.plain()) or (
                 (cls & {"centered", "center"} or (self.style(el, "text-align") or "").strip() == "center")
                 and re.fullmatch(r"[*\s⁂•~-]+", out.plain() or "x")):
             ctx = {**ctx, "subtitle": True}
-        return self.paragraph_item(out, ctx, self.alignment(el))
+        before, after = out.page_marks()
+        return [*before, *self.paragraph_item(out, ctx, self.alignment(el)), *after]
 
     def poem(self, el, page, skip=()):
         """An FB2 <poem> from a block marked as a poem, or None if it has no lines. The children in skip, if
@@ -1924,6 +2074,8 @@ class Epub:
             else:
                 out = self.new_inline()
                 out.label(prefix, item)
+                if li.get(extras.STYLE) and extras.wanted():
+                    out.look = self.par_look(li, page)
                 self.inline(li, out, page, self.block_format(li))
                 items += self.paragraph_item(out, ctx, "")
         if len(el) and (el[-1].tail or "").strip():
@@ -1952,9 +2104,11 @@ class Epub:
 
     def table(self, el, page):
         table = etree.Element(fb("table"))
+        self.copy_own(el, table)
         rows = [tr for tr in el.iter() if tag(tr) == "tr" and self.owner_table(tr) is el]
         for tr in rows:
             row = etree.SubElement(table, fb("tr"))
+            self.copy_own(tr, row)
             for td in tr:
                 if tag(td) not in ("td", "th"):
                     continue
@@ -1962,6 +2116,7 @@ class Epub:
                     self.pending_anchors.append(self.fb2_id((page, td.get("id"))))
                 cell = etree.SubElement(row, fb(tag(td)))
                 look = self.cell_look(td, cell)
+                self.copy_own(td, cell)
                 for key in ("colspan", "rowspan"):
                     if is_number(td.get(key)) and int(td.get(key)) > 1:
                         cell.set(key, td.get(key))
@@ -1975,6 +2130,13 @@ class Epub:
                 rstrip_line(cell)
         drop_empty_rows(table)
         return table if len(table) else None
+
+    @staticmethod
+    def copy_own(el, made):
+        """Take over what the reader of an office file found out about a table or a part of it."""
+        for name in (extras.COLUMNS, extras.PLACE, extras.HEIGHT, extras.LINES, extras.VALIGN) if extras.wanted() else ():
+            if el.get(name):
+                made.set(name, el.get(name))
 
     def holds_chapters(self, table):
         """True for a table that only lays out the page, with chapters in a cell: a book in two columns, or in one."""
@@ -2280,6 +2442,8 @@ class Epub:
                 continue
             if (name, "") in self.targets:
                 self.pending_anchors.append(self.fb2_id((name, "")))
+            if extras.wanted():
+                self.stand_beside(body)
             page_items = self.blocks(body, name)
             if name not in headed and name in toc_titles and any(i[0] != "empty" for i in page_items):
                 title, depth = toc_titles[name]
@@ -2451,6 +2615,10 @@ class Epub:
         return lang
 
     # The section building is the same as for Word files.
+    def keeps_room(self):
+        """True if empty lines are to stay as they are: those of a word processor's file, which are marked."""
+        return self.office and extras.holds("space")
+
     person = Book.person
     sections = Book.sections
     sections_content = Book.sections_content

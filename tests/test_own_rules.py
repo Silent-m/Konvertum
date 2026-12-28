@@ -231,6 +231,24 @@ def test_an_endless_regular_expression_is_stopped(tmp_path, monkeypatch):
     assert fb2_i18n.message(str(problem.value)).startswith("Замены")
 
 
+@pytest.mark.parametrize("rows, patterns", [
+    ([("e", "e" * 1000)] * 3, False), ([("e", "e" * 1000)] * 3, True), ([("(.+)", r"\1" * 200)] * 3, True), ([("x*", "ab" * 500)], True)])
+def test_replacements_that_make_the_text_far_too_long(tmp_path, monkeypatch, rows, patterns):
+    """Three rows of e -> a thousand e make a billion letters of one."""
+    begun = time.monotonic()
+    with pytest.raises(m.ConversionError, match="far too long") as problem:
+        convert(tmp_path, "The reader reads here. " * 600, replacements=tuple(rows), replace_patterns=patterns)
+    assert time.monotonic() - begun < 20 and not (tmp_path / "out.fb2").exists()
+    monkeypatch.setattr(fb2_i18n, "language", "ru")
+    assert fb2_i18n.message(str(problem.value)).startswith("Файл не конвертирован: после замен")
+
+
+@pytest.mark.parametrize("patterns", [False, True])
+def test_long_new_texts_that_a_book_can_hold(tmp_path, patterns):
+    page, notes = convert(tmp_path, "The end. " * 500, replacements=(("end", "x" * 1000), ("x", "yz")), replace_patterns=patterns)
+    assert page.count("yz") == 500_000 and notes == ["Replacements made: 500500."]
+
+
 @pytest.mark.parametrize("wrong", [{"paragraphs": "x"}, {"language": "French!"}, {"replacements": ((" ", "x"),)},
                                    {"chapter_lines": ("",)}, {"replacements": (("a", "b" * 1001),)}])
 def test_unusable_rules_are_refused(wrong):

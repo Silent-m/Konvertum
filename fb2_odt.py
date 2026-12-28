@@ -15,7 +15,7 @@ import book_extras as extras
 import fb2_cancel
 import office_math
 from docx_extras import GAP
-from fb2_rtf import EMU_PER_TWIP, R, W, A, WP, RtfWriter, on, only_page_break, png_size
+from fb2_rtf import EMU_PER_TWIP, R, W, A, WP, RtfWriter, attribute, on, only_page_break, png_size
 
 M = "{http://schemas.openxmlformats.org/officeDocument/2006/math}"
 TWIPS_PER_CM = 567
@@ -80,6 +80,12 @@ def attrs(props):
     return "".join(f" {k}={quoteattr(v)}" for k, v in sorted(props.items()))
 
 
+TAB_KINDS = {"left": "", "center": ' style:type="center"', "right": ' style:type="right"',
+             "decimal": ' style:type="char" style:char="."'}
+TAB_LEADERS = {name: f' style:leader-style="{kind}" style:leader-text="{sign}"' for name, kind, sign in (
+    ("dot", "dotted", "."), ("hyphen", "dash", "-"), ("underscore", "solid", "_"))}
+
+
 class OdtWriter(RtfWriter):
     """Reads the Word document as the RTF writer does (styles, theme fonts, footnotes) and writes ODF."""
 
@@ -97,7 +103,7 @@ class OdtWriter(RtfWriter):
         self.next_page = None  # the page style that begins with the next paragraph or table
         self.next_number = None  # the number of that page, if it does not go on from the page before
         self.note_count = 0
-        self.table_count = 0
+        self.table_count = self.column_parts = 0
         self.field = []  # stack of fields: True while their instruction is read, False in their result
         self.in_note = False
         self.rtl_pages = doc.element.body.find(f"{W}sectPr/{W}bidi") is not None  # as in Hebrew and Arabic books
@@ -154,6 +160,12 @@ class OdtWriter(RtfWriter):
             out["fo:break-before"] = "page"
         if "widowControl" in props and on(props["widowControl"]):
             out["fo:widows"] = out["fo:orphans"] = "2"
+        tabs = [tab for tab in props.get("tabs", ()) if tab.get(W + "val") in TAB_KINDS and tab.get(W + "pos")]
+        if tabs:  # XML of its own, see props_xml; ODF counts from the left margin of the paragraph, Word from that of the page
+            left = int((ind.get(W + "left") or ind.get(W + "start") or 0) if ind is not None else 0)
+            out["tabs"] = "<style:tab-stops>" + "".join(
+                f'<style:tab-stop style:position="{twips(int(tab.get(W + "pos")) - left)}"{TAB_KINDS[tab.get(W + "val")]}'
+                f'{TAB_LEADERS.get(tab.get(W + "leader"), "")}/>' for tab in tabs) + "</style:tab-stops>"
         bdr = props.get("pBdr")
         if bdr is not None:
             for side in ("top", "left", "bottom", "right"):
@@ -209,6 +221,9 @@ class OdtWriter(RtfWriter):
             out["style:text-underline-color"] = "font-color"
             if u.get(W + "val") == "double":
                 out["style:text-underline-type"] = "double"
+            else:
+                out["style:text-underline-style"] = {"dotted": "dotted", "dash": "dash", "wave": "wave"}.get(
+                    u.get(W + "val"), "solid")
         va = props.get("vertAlign")
         if va is not None and va.get(W + "val") in ("superscript", "subscript"):
             out["style:text-position"] = "super 58%" if va.get(W + "val") == "superscript" else "sub 58%"
@@ -266,7 +281,7 @@ class OdtWriter(RtfWriter):
             self.next_page = self.next_number = None
         key = (family, parent, tuple(sorted(props.items())), extra, page)
         if key not in self.auto:
-            prefix = {"paragraph": "P", "text": "T", "table": "Tb", "table-column": "Tc",
+            prefix = {"paragraph": "P", "text": "T", "table": "Tb", "table-column": "Tc", "table-row": "Tr",
                       "table-cell": "Td", "graphic": "fr"}[family]
             self.auto_count[family] = self.auto_count.get(family, 0) + 1
             name = f"{self.prefix}{prefix}{self.auto_count[family]}"
@@ -285,7 +300,11 @@ class OdtWriter(RtfWriter):
 
     def props_xml(self, para, text):
         out = ""
-        if para:
+        para = dict(para)
+        tabs = para.pop("tabs", None)
+        if tabs:
+            out += f"<style:paragraph-properties{attrs(para)}>{tabs}</style:paragraph-properties>"
+        elif para:
             out += f"<style:paragraph-properties{attrs(para)}/>"
         if text:
             out += f"<style:text-properties{attrs(text)}/>"
@@ -445,7 +464,7 @@ class OdtWriter(RtfWriter):
             layout, heads = self.master_page(sect)
             numbers = sect.find(W + "pgNumType")
             form = NUM_FORMATS.get(numbers.get(W + "fmt")) if numbers is not None else None
-            layout = self.page_layout(layout, "pm%d", form)
+            layout = self.page_layout(layout, "pm%d", form, sect)
             if layout not in layouts:
                 layouts.append(layout)
             pages.append(f'<style:master-page style:name="{self.page_name(n)}" '
@@ -678,16 +697,24 @@ class OdtWriter(RtfWriter):
         alt = clean(self.description(drawing))
         alt = f"<svg:desc>{escape(alt)}</svg:desc>" if alt else ""
         side = self.side_of(drawing)
-        place, anchor = 'style:vertical-pos="top" style:vertical-rel="baseline"', "as-char"
+        place, anchor, shift = 'style:vertical-pos="top" style:vertical-rel="baseline"', "as-char", ""
+        lower = self.reach(drawing) / 2
+        if lower and not side:
+            place = 'style:vertical-pos="from-top" style:vertical-rel="baseline"'
+            shift = f'svg:y="{cm((lower * 12700 - int(extent.get("cy", "0"))) / EMU_PER_CM)}" '
         if side:
             gap = cm(GAP / EMU_PER_CM)
             place = (f'style:wrap="parallel" style:number-wrapped-paragraphs="no-limit" style:vertical-pos="top" '
                      f'style:vertical-rel="paragraph" style:horizontal-pos="{side}" style:horizontal-rel="paragraph" '
                      f'fo:margin-left="{gap if side == "right" else "0cm"}" fo:margin-right="{gap if side == "left" else "0cm"}"')
             anchor = "paragraph"
+            top = self.top_of(drawing)
+            if top:
+                place = place.replace('vertical-pos="top"', 'vertical-pos="from-top"')
+                shift = f'svg:y="{cm(top / EMU_PER_CM)}" '
         frame = self.auto_style("graphic", "Graphics", {}, f'<style:graphic-properties {place} fo:border="none" fo:padding="0cm"/>')
         return (f'<draw:frame draw:style-name="{frame}" draw:name="Picture{len(self.files)}_{self.note_count}" '
-                f'text:anchor-type="{anchor}" svg:width="{width}" svg:height="{height}" draw:z-index="0">'
+                f'text:anchor-type="{anchor}" {shift}svg:width="{width}" svg:height="{height}" draw:z-index="0">'
                 f'<draw:image xlink:href="{name}" xlink:type="simple" xlink:show="embed" '
                 f'xlink:actuate="onLoad"/>{alt}</draw:frame>')
 
@@ -741,8 +768,13 @@ class OdtWriter(RtfWriter):
         self.table_count += 1
         table_props = {"style:width": twips(sum(grid)), "table:align": "left",
                        "fo:margin-left": twips(-margin) if margin else "0cm"}
+        place = attribute(tpr.find(W + "jc") if tpr is not None else None, "val")
+        if place in ("center", "right"):
+            table_props = {"style:width": twips(sum(grid)), "table:align": place}
         if tpr is not None and tpr.find(W + "bidiVisual") is not None:
             table_props["style:writing-mode"] = "rl-tb"
+        if tbl.find(f"{W}tr/{W}tc/{W}tcPr/{W}tcBorders") is not None:  # each cell says its lines, and neighbours share them
+            table_props["table:border-model"] = "collapsing"
         if new_page and not self.next_page:
             table_props["fo:break-before"] = "page"
         tstyle = self.auto_style("table", None, table_props, f"<style:table-properties{attrs(table_props)}/>")
@@ -752,7 +784,13 @@ class OdtWriter(RtfWriter):
                                      f'<style:table-column-properties style:column-width="{twips(width)}"/>')
             xml.append(f'<table:table-column table:style-name="{cstyle}"/>')
         for n, cells in enumerate(layout):
-            xml.append("<table:table-row>")
+            height = attribute(rows[n].find(f"{W}trPr/{W}trHeight"), "val")
+            if height:
+                rstyle = self.auto_style("table-row", None, {"h": height},
+                                         f'<style:table-row-properties style:min-row-height="{twips(height)}"/>')
+                xml.append(f'<table:table-row table:style-name="{rstyle}">')
+            else:
+                xml.append("<table:table-row>")
             col = 0
             for start, span, tc, vmerge in cells:
                 while col < start:
@@ -779,12 +817,20 @@ class OdtWriter(RtfWriter):
                     b = borders.get(side if outer else inner)
                     if b is None and outer and side in ("left", "right"):
                         b = borders.get("start" if side == "left" else "end")
-                    if side in ("top", "left") and not outer:
+                    own = tc.find(f"{W}tcPr/{W}tcBorders/{W}{side}")
+                    b = own if own is not None else b
+                    if side in ("top", "left") and not outer and own is None:
                         b = None  # drawn once, as the bottom or right edge of the cell before
                     if b is not None and b.get(W + "val") not in (None, "nil", "none"):
                         cell_props[f"fo:border-{side}"] = self.border_odf(b)
+                        if b.get(W + "val") == "double":
+                            third = pt(max(0.25, int(b.get(W + "sz", "4")) / 24))
+                            cell_props[f"style:border-line-width-{side}"] = f"{third} {third} {third}"
                     else:
                         cell_props[f"fo:border-{side}"] = "none"
+                place = attribute(tc.find(f"{W}tcPr/{W}vAlign"), "val")
+                if place in ("center", "bottom"):
+                    cell_props["style:vertical-align"] = "middle" if place == "center" else "bottom"
                 fill = self.cell_color(tc.find(W + "tcPr"))
                 if fill:
                     cell_props["fo:background-color"] = "#" + fill.lower()
@@ -820,6 +866,7 @@ class OdtWriter(RtfWriter):
         toc = None  # the paragraphs of the table of contents while they are written
         last_style = None
         part = 0  # of the document, counted from 0
+        begun = 0  # where it begins in out
         self.begin_pages(part)
         for el in self.doc.element.body:
             fb2_cancel.check()
@@ -845,8 +892,11 @@ class OdtWriter(RtfWriter):
                     toc = None
                 ppr = el.find(W + "pPr")
                 if ppr is not None and ppr.find(W + "sectPr") is not None:
+                    self.in_columns(out, begun, part)
                     part += 1
-                    self.begin_pages(part)
+                    begun = len(out)
+                    if not self.goes_on(part):
+                        self.begin_pages(part)
                 style = ppr.find(W + "pStyle") if ppr is not None else None
                 last_style = style.get(W + "val") if style is not None else None
             elif el.tag == W + "tbl":
@@ -855,7 +905,30 @@ class OdtWriter(RtfWriter):
                 last_style = None
         if toc is not None:  # a field that never ends: its paragraphs as they are
             out.extend(toc)
+        self.in_columns(out, begun, part)
         return out
+
+    def goes_on(self, n):
+        """True if the part of the document with this number, counted from 0, begins in the middle of a page and differs from
+        the one before only in its columns."""
+        sect = self.sections()[n]
+        return attribute(sect.find(W + "type"), "val") == "continuous" and all(
+            sect.find(W + name) is None for name in ("headerReference", "footerReference", "pgNumType", "titlePg"))
+
+    def in_columns(self, out, begun, n):
+        """Set what stands in out from the place begun on in columns, if that part of the document has them."""
+        columns = self.sections()[n].find(W + "cols")
+        count = attribute(columns, "num", "1")
+        if not count.isdigit() or int(count) < 2 or len(out) == begun:
+            return
+        self.column_parts += 1
+        balanced = "false" if n + 1 < len(self.sections()) and self.goes_on(n + 1) else "true"
+        self.auto_xml.append(
+            f'<style:style style:name="Se{self.column_parts}" style:family="section"><style:section-properties '
+            f'text:dont-balance-text-columns="{balanced}"><style:columns fo:column-count="{int(count)}" '
+            f'fo:column-gap="{twips(attribute(columns, "space", "708"))}"/></style:section-properties></style:style>')
+        out[begun:] = [f'<text:section text:style-name="Se{self.column_parts}" text:name="Columns{self.column_parts}">'
+                       f"{self.joined(out[begun:])}</text:section>"]
 
     def toc_levels(self):
         """The heading levels the table of contents lists, from its field's instruction."""
@@ -863,8 +936,8 @@ class OdtWriter(RtfWriter):
         return found.group(1) if found else "3"
 
     # ---------- the whole file ----------
-    def page_layout(self, heads="", name="pm1", form=None):
-        sect = self.doc.element.body.find(W + "sectPr")
+    def page_layout(self, heads="", name="pm1", form=None, sect=None):
+        sect = self.doc.element.body.find(W + "sectPr") if sect is None else sect
         props = {"style:num-format": form} if form else {}
         if form in ("a", "A"):
             props["style:num-letter-sync"] = "true"
@@ -992,7 +1065,7 @@ class OdtWriter(RtfWriter):
 FIELDS = {"page": '<text:page-number%s text:select-page="current">1</text:page-number>',
           "pages": "<text:page-count%s>1</text:page-count>"}
 NUM_FORMATS = {"lowerRoman": "i", "upperRoman": "I", "lowerLetter": "a", "upperLetter": "A"}
-PARA_KEYS = {"fo:text-align", "fo:margin-top", "fo:margin-bottom", "fo:line-height", "style:line-height-at-least",
+PARA_KEYS = {"tabs", "fo:text-align", "fo:margin-top", "fo:margin-bottom", "fo:line-height", "style:line-height-at-least",
              "fo:margin-left", "fo:margin-right", "fo:text-indent", "style:contextual-spacing",
              "fo:keep-with-next", "fo:keep-together", "fo:break-before", "fo:widows", "fo:orphans",
              "fo:border-top", "fo:border-left", "fo:border-bottom", "fo:border-right", "fo:padding-top",

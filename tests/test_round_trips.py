@@ -90,6 +90,17 @@ def summary(path):
     }
 
 
+def words_with_drawings(path):
+    """The words of the FB2 book at path in their order, with what it says of its drawings, as a text file shows them."""
+    root = etree.parse(str(path)).getroot()
+    for image in root.iter(f"{FB}image"):
+        if image.get("alt") and image.get(HREF, "").startswith("#drawing"):
+            image.text = f" {image.get('alt')} "
+            if not any(a.tag in TEXT_HOLDERS for a in image.iterancestors()):
+                image.tag = f"{FB}p"
+    return " ".join(text(s) for s in root.find(f"{FB}body") if s.tag == f"{FB}section").split()
+
+
 @pytest.fixture(scope="module")
 def work(tmp_path_factory):
     return tmp_path_factory.mktemp("round-trips")
@@ -171,7 +182,7 @@ def test_round_trip(work, book, fmt):
         if key not in LOST[fmt]:
             assert after[key] == before[key], (book, fmt, key)
     if fmt == "txt":  # the text is all there, without its table frames
-        assert [w for w in after["text"].split() if w != "|"] == before["text"].split()
+        assert [w for w in after["text"].split() if w != "|"] == words_with_drawings(as_fb2(book, work))
     else:  # lines of verse come back as paragraphs with the same words
         assert after["text"] == before["text"]
 

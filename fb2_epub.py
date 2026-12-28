@@ -270,7 +270,11 @@ class EpubWriter:
         found = extras.looks(look)
         # Lengths are counted in the size of the text, so that they grow with it.
         lines = [f"{name}:{extras.length(found, name) / self.options.font_size:.3g}em" if name in (
-            "margin-left", "text-indent") else f"{name}:{value}" for name, value in found.items() if name != "border"]
+            "margin-left", "margin-right", "text-indent", "margin-top", "margin-bottom") else f"{name}:{value}"
+            for name, value in found.items() if name not in ("border", "tab-stops", "line-height")]
+        height = extras.line_height(found, self.options.font_size)
+        if height:
+            lines.append(f"line-height:{height / self.options.font_size:.3g}")
         if mirrored:
             lines = [line.replace("margin-left", "margin-right") for line in lines]
         if "text-align" in found and "text-indent" not in found:
@@ -293,7 +297,7 @@ class EpubWriter:
                 value = f"'{value}'"
             lines.append(f"{name}:{value}")
         self.size = around
-        if set(found) == {"text-decoration"}:
+        if found == {"text-decoration": "underline"}:
             return f"<u>{text}</u>"
         return f'<span style="{";".join(lines)}">{text}</span>' if lines else text
 
@@ -316,7 +320,9 @@ class EpubWriter:
         """The attribute with the size of the picture el, if the book says it. The height follows from the width, and
         the page's own style keeps the picture inside the page."""
         width, _ = extras.picture_size(el)
-        return f' style="width:{extras.pt(width)};height:auto;object-fit:contain"' if width else ""
+        down = extras.reach(el)
+        down = f";vertical-align:{extras.pt(-down)}" if down else ""
+        return f' style="width:{extras.pt(width)};height:auto;object-fit:contain{down}"' if width else ""
 
     def parts(self, parts):
         """Paragraphs and tables one after another (as extras.cell_parts gives them), with their lists."""
@@ -431,12 +437,45 @@ class EpubWriter:
             room = f"margin-left:{extras.length(found, 'margin-left') / self.options.font_size:.3g}em;" \
                 if "margin-left" in found else ""
             look = extras.css({name: value for name, value in found.items() if name not in ("border", "margin-left")})
-        text = f"<{tag}{id_attr}{cls_attr}{lang_attr}{side}{self.styled(look, mirrored)}>{self.inline(el)}</{tag}>"
+        words, shape = self.tabbed(el, look) if extras.has_tabs(el) and not mirrored else (self.inline(el), "")
+        style = self.styled(look, mirrored)
+        if shape:
+            style = f'{style[:-1]};{shape}"' if style else f' style="{shape}"'
+        text = f"<{tag}{id_attr}{cls_attr}{lang_attr}{side}{style}>{words}</{tag}>"
         if not sides:
             return text
         text = Framed(text)
         text.frame = sides, room.replace("left", "right") if mirrored else room
         return text
+
+    def tabbed(self, el, look):
+        """(the text of the paragraph el, which has tabs, what its style needs for them). Each piece takes at least the room up
+        to the place where the next one begins; if the last one ends at a tab stop, the leader fills the room before it."""
+        em = self.options.font_size
+        found = extras.looks(look)
+        pieces = extras.tab_pieces(el)
+        words = ["".join(piece.itertext()).strip() for piece in pieces]
+        widths = [len(text) * em * 0.5 for text in words]
+        places = extras.tab_places(widths, found, 5000)
+        out = []
+        ends_right = places[-1][2] == "r" and found.get("text-align") not in ("center", "right")
+        for n, (piece, width, (begins, _, _)) in enumerate(zip(pieces, widths, places)):
+            text = self.inline(piece)
+            after = places[n + 1] if n + 1 < len(places) else None
+            if after is None or n + 2 == len(places) and ends_right:
+                out.append(f"<span>{text} </span>" if ends_right else text)
+            elif width < after[0] - begins:
+                out.append(f'<span style="display:inline-block;text-indent:0;min-width:{(after[0] - begins) / em:.3g}em">'
+                           f"{text} </span>")
+            else:
+                out.append(text + " ")
+        if not ends_right:
+            return "".join(out), "" if "text-indent" in found or found.get("text-align") else "text-indent:0"
+        place = next(place for place, kind, _ in reversed(extras.tab_stops(found)) if kind == "r")
+        line = {".": "dotted", "-": "dashed", "_": "solid"}.get(places[-1][1])
+        out.insert(-1, '<span style="flex:1;margin:0 0.3em 0.3em' + (f";border-bottom:1px {line}" if line else "") + '"></span>')
+        return "".join(out), f"display:flex;max-width:{(place - extras.length(found, 'margin-left')) / em:.4g}em" + (
+            "" if "text-indent" in found else ";text-indent:0")
 
     def anchor(self, el):
         if el.get("id") in self.ids and self.id_owners.get(el.get("id")) is el:
@@ -453,9 +492,12 @@ class EpubWriter:
             self.toc.append((level, text, self.current, hid))
         lines = "<br/>".join(self.inline(p) for p in title_el if local(p.tag) == "p")
         side = self.direction(title_el)
-        sides = next((extras.frame(p.get(extras.STYLE)) for p in title_el if local(p.tag) == "p"), ())
-        if sides:
-            side += f' style="{border(sides)}"'
+        look = next((p.get(extras.STYLE) for p in title_el if local(p.tag) == "p"), None)
+        style = [border(extras.frame(look))] if extras.frame(look) else []
+        if "text-align" in extras.looks(look):
+            style.append("text-align:" + extras.looks(look)["text-align"])
+        if style:
+            side += f' style="{";".join(style)}"'
         if level == 0:
             return f'<h1 class="book-title" id="{hid}"{side}>{lines}</h1>'
         return f'<h{min(level, 6)} id="{hid}"{side}>{lines}</h{min(level, 6)}>'
@@ -504,7 +546,10 @@ class EpubWriter:
             elif tag in ("text-author", "date"):
                 out.append(self.para(child, tag))
             elif tag == "empty-line":
-                out.append("<hr/>" if child.get(extras.RULE) else '<p class="empty-line"> </p>')
+                out.append("<hr/>" if child.get(extras.RULE) else f'<p class="empty-line"{self.styled(child.get(extras.STYLE))}> </p>')
+            elif child.tag == extras.PART:
+                if extras.part_of(child)[1]:
+                    out.append('<div style="page-break-before:always;break-before:page"></div>')
             elif tag == "image":
                 name = self.picture(child)
                 if name:
@@ -546,16 +591,42 @@ class EpubWriter:
         for row in el:
             if local(row.tag) != "tr":
                 continue
+            height = extras.row_height(row)
             cells = []
             for cell in row:
                 tag = "th" if local(cell.tag) == "th" else "td"
                 spans = span_attr(cell, "colspan") + span_attr(cell, "rowspan") + self.direction(cell)
                 fill = cell.get(extras.FILL) or ""
-                if extras.COLOR.match(fill):
-                    spans += f' style="background-color:{fill}"'
+                style = [f"background-color:{fill}"] if extras.COLOR.match(fill) else []
+                style += self.cell_lines(cell)
+                if style:
+                    spans += f' style="{";".join(style)}"'
                 cells.append(f"<{tag}{spans}>{self.cell(cell)}</{tag}>")
-            rows.append("<tr>" + "".join(cells) + "</tr>")
-        return f"<table{self.anchor(el)}>" + "".join(rows) + "</table>" if rows else ""
+            rows.append((f'<tr style="height:{height / self.options.font_size:.3g}em">' if height else "<tr>") + "".join(cells) + "</tr>")
+        widths = extras.columns_of(el, len((el.get(extras.COLUMNS) or "").split()), 2000)
+        if not rows or not widths:
+            return f"<table{self.anchor(el)}>" + "".join(rows) + "</table>" if rows else ""
+        whole = sum(widths)
+        side = {"center": "", "right": ";margin-right:0"}.get(extras.table_place(el), ";margin-left:0")
+        return (f'<table{self.anchor(el)} style="width:{whole / self.options.font_size:.4g}em;max-width:100%{side}"><colgroup>'
+                + "".join(f'<col style="width:{100 * width / whole:.3g}%"/>' for width in widths) + "</colgroup>"
+                + "".join(rows) + "</table>")
+
+    @staticmethod
+    def cell_lines(cell):
+        """The lines of a table cell and the place of its text in it, as entries of a style."""
+        style = []
+        sides = extras.edges(cell)
+        if sides:
+            lines = {side: "none" if kind == "none" else f"{max(size, 1.5 if kind == 'double' else 0.75):.3g}pt "
+                     f"{'solid' if kind == 'single' else kind} {colour}" for side, (kind, size, colour) in sides.items()}
+            if len(set(lines.values())) == 1:
+                style.append("border:" + lines["top"])
+            else:
+                style += [f"border-{side}:{line}" for side, line in lines.items()]
+        if cell.get(extras.VALIGN) in ("center", "bottom"):
+            style.append("vertical-align:" + {"center": "middle"}.get(cell.get(extras.VALIGN), "bottom"))
+        return style
 
     def note(self, section):
         _, nid = self.ids[section.get("id")]
@@ -618,11 +689,12 @@ class EpubWriter:
         planned = self.plan()
         bodies = [b for b in self.root if local(b.tag) == "body"]
         if bodies and find(bodies[0], "title") is None and self.options.title_page:
-            authors = ", ".join(n for n in map(full_name, self.details["authors"]) if n)
-            html = f'<h1 class="book-title">{escape(self.details["title"])}</h1>'
+            authors = ", ".join(n for n in map(full_name, self.details["authors"]) if n not in ("", "Unknown"))
+            html = f'<h1 class="book-title">{escape(self.details["title"])}</h1>' if not extras.nameless(self.root) else ""
             if authors:
                 html += f'<p class="authors">{escape(authors)}</p>'
-            self.pages.append(("title.xhtml", self.details["title"], html))
+            if html:
+                self.pages.append(("title.xhtml", self.details["title"], html))
         notes_pages = []
         for name, kind, elements, depth in planned:
             self.current = name

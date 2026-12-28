@@ -12,7 +12,7 @@ The text of text boxes, and pictures that stand beside the text, come after the 
 
 A line across the page between two paragraphs is kept in the formats that can show one; the others get an empty line.
 
-Not kept: formulas and drawings.
+Formulas made with the Equation Editor or MathType are kept (see old_formulas), drawings become pictures (see old_shapes).
 Word 6 and Word 95 files and password-protected files cannot be read.
 
 The page is then built as for a web page and read in the same way (see html_to_fb2).
@@ -22,6 +22,7 @@ import itertools
 import re
 import struct
 import sys
+import zlib
 from array import array
 from bisect import bisect_right
 from pathlib import Path
@@ -31,11 +32,16 @@ from lxml import html as lxml_html
 import book_extras as extras
 import fb2_cancel
 import fb2_changes
+import fb2_math
+import fb2_pictures
+import office_math
+import old_formulas
+import old_shapes
 import symbol_fonts
 from docx_to_fb2 import MACROS_MESSAGE
-from epub_to_fb2 import BESIDE, FIGURE, FRAME, draw_lines
-
-from html_to_fb2 import EPUB_NS, DocumentError, Pictures, looks_like_names, page_book, split_names, tidy
+from drawing import DrawingError
+from epub_to_fb2 import BESIDE, FIGURE, FRAME, add_rule, draw_lines
+from html_to_fb2 import EPUB_NS, MAX_PICTURE_SIZE, DocumentError, Pictures, looks_like_names, page_book, split_names, tidy
 from rtf_to_fb2 import LANGUAGES, Reference, joined_text, paragraph_element, without_page_number
 from zip_limits import MAX_ELEMENTS, ElementBudget, TooManyElements, too_many
 
@@ -44,6 +50,9 @@ FREE, END_OF_CHAIN = 0xFFFFFFFF, 0xFFFFFFFE
 MAX_RUNS = 1_000_000  # pieces of text, and stretches of one format; a long novel has some tens of thousands
 MAX_NOTES = 200_000  # notes, header stories, drawings or lists; a document has a few thousand at most
 PAGE_FORMATS = {1: "upperRoman", 2: "lowerRoman", 3: "upperLetter", 4: "lowerLetter", 57: "numberInDash"}
+TABLE_SPRMS = {0x2416, 0x2417, 0x6649, 0x664A, 0xD606, 0xD608}  # which paragraphs are in a table: not taken from pieces
+PIECE_SPRMS = {5: 0x2403, 0x55: 0x0835, 0x56: 0x0836, 0x57: 0x0837, 0x5A: 0x083A, 0x5B: 0x083B, 0x5C: 0x083C, 0x5E: 0x2A3E,
+               0x68: 0x2A48}  # the properties that a piece can change with one byte
 MAX_FIELDS = 100_000  # fields inside each other
 MAX_INSTRUCTION = 20_000  # characters of a field's instruction (a link's address, say) that are kept
 MAX_DIRECTORY = 100_000  # entries in the folder list of an OLE file; a Word document has a few dozen
@@ -113,6 +122,7 @@ class Compound:
         if not self.entries or self.entries[0][1] != 5:
             raise self.damaged()
         # The streams in the root folder: the tree of entries under the root, not those in sub-folders.
+        self.within = {}  # number of a folder -> {name: number} of what it holds
         self.top, self.folders, todo, seen = {}, set(), [self.entries[0][6]], set()
         while todo:
             n = todo.pop()
@@ -156,7 +166,28 @@ class Compound:
         """The bytes of the stream called name in the root folder, or None."""
         if name not in self.top:
             return None
-        start, size = self.top[name]
+        return self.content(*self.top[name])
+
+    def inside(self, *path):
+        """The bytes of the stream at the end of path, a folder in a folder and so on; None if there is none."""
+        place = 0
+        for name in path:
+            if place not in self.within:
+                self.within[place] = found = {}
+                todo, seen = [self.entries[place][6]], set()
+                while todo:
+                    n = todo.pop()
+                    if n < len(self.entries) and n not in seen:
+                        seen.add(n)
+                        found.setdefault(self.entries[n][0], n)
+                        todo += self.entries[n][4:6]
+            place = self.within[place].get(name)
+            if place is None:
+                return None
+        return self.content(*self.entries[place][2:4]) if self.entries[place][1] == 2 else None
+
+    def content(self, start, size):
+        """The bytes of a stream."""
         if size > MAX_DOC_SIZE:
             raise DocumentError(f"{self.src} is too large to convert")
         if size < self.cutoff:
@@ -210,7 +241,41 @@ def color_of(raw):
 BORDERS = {0x6424: "top", 0x6425: "left", 0x6426: "bottom", 0x6427: "right", 0x6428: "between",
            0xC64E: "top", 0xC64F: "left", 0xC650: "bottom", 0xC651: "right", 0xC652: "between"}
 
-CHAR_SPRMS = {0x083A: "small", 0x0800: "deleted", 0x0835: "b", 0x0836: "i", 0x0837: "s", 0x083C: "hidden", 0x0855: "spec"}
+LINE_KINDS = {0: "none", 3: "double", 10: "double", 6: "dotted", 7: "dashed", 8: "dashed", 9: "dashed", 22: "dashed"}
+UNDERLINES = {3: "double", 4: "dotted", 20: "dotted", 7: "dashed", 9: "dashed", 10: "dashed", 23: "dashed", 25: "dashed",
+              26: "dashed", 39: "dashed", 55: "dashed", 11: "wavy", 27: "wavy", 43: "wavy"}
+
+
+def line_of(raw):
+    """The line that the four or eight bytes of a border describe, as extras.edge gives it; None if they say nothing."""
+    if len(raw) == 4 and raw != b"\0\0\0\0":
+        width, kind, color = raw[0], raw[1], ICO[raw[2]] if raw[2] < len(ICO) else ""
+    elif len(raw) == 8:
+        width, kind, color = raw[4], raw[5], color_of(raw[:4])
+    else:
+        return None
+    return extras.NO_EDGE if kind == 0xFF else extras.edge(LINE_KINDS.get(kind, "single"), width / 8, color)
+
+
+def change_tabs(op, tabs, closed):
+    """tabs, {place in twips: (kind, leader)}, with the changes in the operand of sprmPChgTabs (closed) or
+    sprmPChgTabsPapx."""
+    tabs, count = dict(tabs), op[0]
+    at = 1 + 2 * count * (1 + closed)
+    if at >= len(op):
+        added = 0
+    else:
+        added = min(op[at], (len(op) - at - 1) // 3)
+    for place in struct.unpack_from(f"<{min(count, (len(op) - 1) // 2)}h", op, 1):
+        tabs.pop(place, None)
+    for k, place in enumerate(struct.unpack_from(f"<{added}h", op, at + 1) if added else ()):
+        look = op[at + 1 + 2 * added + k]
+        if look & 7 < 4:  # not a bar
+            tabs[place] = "lcrd"[look & 7], ("", ".", "-", "_", "_", ".", "", "")[look >> 3 & 7]
+    return tabs
+
+
+CHAR_SPRMS = {0x083B: "caps", 0x083A: "small", 0x0800: "deleted", 0x0835: "b", 0x0836: "i", 0x0837: "s", 0x083C: "hidden", 0x0855: "spec"}
 
 
 def char_props(grpprl, base=None):
@@ -227,12 +292,15 @@ def char_props(grpprl, base=None):
             elif value == 0x80:
                 props[key] = (base or {}).get(key, False)
         elif sprm == 0x2A3E and op:
-            props["u"] = op[0] != 0
+            props["u"], props["under"] = op[0] != 0, UNDERLINES.get(op[0], "")
+        elif sprm == 0x8840 and len(op) == 2:
+            props["apart"] = struct.unpack("<h", op)[0] / 20
         elif sprm == 0x2A48 and op:
             props["pos"] = {1: "sup", 2: "sub"}.get(op[0])
         elif sprm == 0x4845 and len(op) == 2:  # raised or lowered by some points, as LibreOffice writes it
             shift = struct.unpack("<h", op)[0]
             props["pos"] = "sup" if shift > 0 else "sub" if shift < 0 else None
+            props["shift"] = shift / 2
         elif sprm == 0x6A03 and len(op) == 4:
             props["pic"] = struct.unpack("<I", op)[0]
         elif sprm == 0x6A09 and len(op) == 4:  # a sign put in with Insert Symbol: its font and its number there
@@ -258,6 +326,10 @@ def char_props(grpprl, base=None):
     return props
 
 
+LENGTHS = {0xA413: "before", 0xA414: "after", 0x840E: "right", 0x845D: "right"}  # of a paragraph, in twips
+LINE_COLORS = {0xD61A: "top", 0xD61B: "left", 0xD61C: "bottom", 0xD61D: "right"}
+
+
 def para_props(grpprl, base=None):
     props = dict(base or {})
     for sprm, op in sprms(grpprl):
@@ -267,6 +339,36 @@ def para_props(grpprl, base=None):
             props["align"] = {1: "center", 2: "right", 3: "justify"}.get(op[0])
         elif sprm in (0x840F, 0x845E, 0x8411, 0x8460) and len(op) == 2:  # how far the text and its first line are set in
             props["left" if sprm in (0x840F, 0x845E) else "first"] = struct.unpack("<h", op)[0]
+        elif sprm in LENGTHS and len(op) == 2:
+            props[LENGTHS[sprm]] = struct.unpack("<h", op)[0]
+        elif sprm in (0x245B, 0x245C) and op:
+            if op[0]:
+                props["before" if sprm == 0x245B else "after"] = 280
+        elif sprm == 0x6412 and len(op) == 4:
+            props["line"] = struct.unpack("<hh", op)
+        elif sprm == 0x2407 and op:
+            props["page"] = bool(op[0])
+        elif sprm == 0x246D and op:
+            props["close"] = bool(op[0])
+        elif sprm == 0x2441 and op:
+            props["rtl"] = bool(op[0])
+        elif sprm in (0xC60D, 0xC615) and op:
+            props["tabs"] = change_tabs(op, props.get("tabs", {}), sprm == 0xC615)
+        elif sprm in (0x5400, 0x548A) and op:
+            props["place"] = {1: "center", 2: "right"}.get(op[0])
+        elif sprm == 0x9407 and len(op) == 2:
+            props["height"] = abs(struct.unpack("<h", op)[0])
+        elif sprm in (0xD605, 0xD613) and len(op) in (24, 48):  # the lines that a table gives its cells
+            size = len(op) // 6
+            props["lines"] = {side: line_of(op[at * size:at * size + size]) for at, side in enumerate(
+                ("top", "left", "bottom", "right", "insideH", "insideV"))}
+        elif sprm in (0xD620, 0xD62F) and len(op) in (7, 11):  # lines of some cells
+            props["cell_lines"] = props.get("cell_lines", ()) + ((op[0], op[1], op[2], line_of(op[3:])),)
+        elif sprm in LINE_COLORS:
+            props["line_colors"] = {**props.get("line_colors", {}), LINE_COLORS[sprm]: [
+                color_of(op[at:at + 4]) for at in range(0, len(op) - 3, 4)]}
+        elif sprm == 0xD62C and len(op) == 3:
+            props["valigns"] = props.get("valigns", ()) + ((op[0], op[1], op[2]),)
         elif sprm in BORDERS and len(op) in (4, 8):
             shown = op[1 if len(op) == 4 else 5] not in (0, 0xFF)
             others = (props.get("borders") or frozenset()) - {BORDERS[sprm]}
@@ -298,7 +400,7 @@ def para_props(grpprl, base=None):
 
 
 def table_row(op):
-    """[(left edge, right edge, joined to the left, joined to the cell above)] of a row's cells, from a
+    """[(left edge, right edge, joined to the left, joined to the cell above, flags, its lines)] of a row's cells, from a
     sprmTDefTable operand: the number of cells, their edges in twips, then 20 bytes of flags for each."""
     count = op[0]
     if count == 0 or len(op) < 1 + 2 * (count + 1):
@@ -310,7 +412,7 @@ def table_row(op):
         flags = struct.unpack_from("<H", op, at)[0] if at + 2 <= len(op) else 0
         merged = bool(flags & 0x02)  # fMerged: joined to the cell on its left
         below = bool(flags & 0x20) and not flags & 0x40  # fVertMerge without fVertRestart
-        cells.append((edges[k], edges[k + 1], merged, below))
+        cells.append((edges[k], edges[k + 1], merged, below, flags, op[at + 4:at + 20]))
     return cells
 
 
@@ -320,8 +422,29 @@ def row_cells(pp):
     cells = pp.get("cells")
     if not cells or not pp.get("vmerge"):
         return cells
-    return [(left, right, merged, below if k not in pp["vmerge"] else pp["vmerge"][k] == 1)
-            for k, (left, right, merged, below) in enumerate(cells)]
+    return [(left, right, merged, below if k not in pp["vmerge"] else pp["vmerge"][k] == 1, *more)
+            for k, (left, right, merged, below, *more) in enumerate(cells)]
+
+
+def cell_lines(pp, k, cell):
+    """({side: line} of the cell number k of a row, where its text stands), from the properties of the row."""
+    raw, sides = cell[5], {}
+    for at, side in enumerate(("top", "left", "bottom", "right")):
+        line = line_of(raw[at * 4:at * 4 + 4]) if len(raw) >= 16 else None
+        colors = pp.get("line_colors", {}).get(side, ())
+        if line and line != extras.NO_EDGE and k < len(colors) and colors[k]:
+            line = line.rsplit(" ", 1)[0] + " " + colors[k]
+        if line:
+            sides[side] = line
+    for first, last, which, line in pp.get("cell_lines", ()):
+        for at, side in enumerate(("top", "left", "bottom", "right")):
+            if first <= k < last and which >> at & 1 and line:
+                sides[side] = line
+    place = cell[4] >> 7 & 3
+    for first, last, asked in pp.get("valigns", ()):
+        if first <= k < last:
+            place = asked
+    return sides, {1: "center", 2: "bottom"}.get(place)
 
 
 # ---------- the document ----------
@@ -365,6 +488,7 @@ class Document:
         self.read_pieces()
         self.read_styles()
         self.read_lists()
+        self.long_changes = 0  # bytes read by whole_changes
         self.chp_runs = self.read_bte(12, chp=True)
         self.pap_runs = self.read_bte(13, chp=False)
         self.chp_starts = [r[0] for r in self.chp_runs]
@@ -382,8 +506,13 @@ class Document:
     def read_pieces(self):
         clx = self.part(33)
         i = 0
-        while i < len(clx) and clx[i] == 1:  # property changes kept for pieces: not needed here
-            i += 3 + struct.unpack_from("<H", clx, i + 1)[0]
+        changes = []  # property changes of whole pieces, which Word writes when it saves only what was changed
+        while i < len(clx) and clx[i] == 1:
+            size = struct.unpack_from("<H", clx, i + 1)[0]
+            changes.append(b"".join(
+                struct.pack("<H", sprm) + (bytes([len(op)]) if sprm >> 13 == 6 else b"") + op
+                for sprm, op in sprms(clx[i + 3:i + 3 + size]) if sprm not in TABLE_SPRMS and len(op) < 255))
+            i += 3 + size
         if i >= len(clx) or clx[i] != 2:
             raise self.ole.damaged()
         lcb = struct.unpack_from("<I", clx, i + 1)[0]
@@ -392,12 +521,17 @@ class Document:
         if n > MAX_RUNS:
             raise TooManyElements(too_many(self.ole.src))
         cps = struct.unpack_from(f"<{n + 1}I", plc)
-        text, fcs, total = [], [], 0
+        text, fcs, total, self.changes = [], [], 0, []
         for k in range(n):
             start, end = cps[k], cps[k + 1]
             if end <= start:
                 continue
-            fc = struct.unpack_from("<I", plc, 4 * (n + 1) + 8 * k + 2)[0]
+            fc, change = struct.unpack_from("<IH", plc, 4 * (n + 1) + 8 * k + 2)
+            if change & 1:  # the number of a list of changes
+                self.changes.append(changes[change >> 1] if change >> 1 < len(changes) else b"")
+            else:  # one change with a value of one byte
+                sprm = PIECE_SPRMS.get(change >> 1 & 127)
+                self.changes.append(struct.pack("<HB", sprm, change >> 8) if sprm else b"")
             compressed = bool(fc & 0x40000000)
             fc &= 0x3FFFFFFF
             count = end - start
@@ -416,6 +550,12 @@ class Document:
         self.text = "".join(text)
         self.pieces = fcs  # (first character, its place in the WordDocument stream, bytes per character)
         self.piece_starts = [p[0] for p in fcs]
+        self.changed = any(self.changes)
+
+    def change(self, cp):
+        """The property changes of the piece with the character cp."""
+        k = bisect_right(self.piece_starts, cp) - 1
+        return self.changes[k] if k >= 0 else b""
 
     def fc(self, cp):
         k = bisect_right(self.piece_starts, cp) - 1
@@ -569,13 +709,28 @@ class Document:
                         cb2 = page[offset + 1] if offset + 1 < 512 else 0
                         body = page[offset + 2:offset + 2 + 2 * cb2]
                     istd = struct.unpack_from("<H", body)[0] if len(body) >= 2 else 0
-                    runs.append((rgfc[k], rgfc[k + 1], body[2:], istd))
+                    runs.append((rgfc[k], rgfc[k + 1], self.whole_changes(body[2:]), istd))
         runs.sort(key=lambda r: r[0])
         return runs
 
+    def whole_changes(self, grpprl):
+        """The property changes of a paragraph. Those too long for their place, as of a row with many cells, stand in the
+        Data stream, and grpprl only says where."""
+        if grpprl[:2] != b"\x46\x66" or len(grpprl) < 6:
+            return grpprl
+        at = struct.unpack_from("<I", grpprl, 2)[0]
+        data = self.data_stream
+        if at + 2 > len(data):
+            return grpprl
+        size = struct.unpack_from("<H", data, at)[0]
+        self.long_changes += size
+        if self.long_changes > max(4 * len(data), 1_000_000):  # paragraphs do not share them
+            raise self.ole.damaged()
+        return data[at + 2:at + 2 + size]
+
     def read_styles(self):
         self.styles = {}
-        self.last_chars = (None, None, None, None)  # of chars_at: (place, style, its properties, result)
+        self.last_chars = (None,) * 5  # of chars_at: (place, style, change of the piece, properties of the style, result)
         self.style_cache = {}
         data = self.part(1)
         if len(data) < 4:
@@ -647,23 +802,24 @@ class Document:
             return pp, 0
         start, end, grpprl, istd = self.pap_runs[k]
         base, _, _ = self.style_props(istd)
-        return para_props(grpprl, base), istd
+        return para_props(grpprl + self.change(cp), base), istd
 
     def chars_at(self, cp, style_chars):
         fc = self.fc(cp)
         k = bisect_right(self.chp_starts, fc) - 1 if fc is not None else -1
         if k < 0 or fc >= self.chp_runs[k][1]:
             return style_chars
-        if self.last_chars[:2] == (k, id(style_chars)):  # most letters look like the one before them
-            return self.last_chars[3]
-        grpprl = self.chp_runs[k][2]
+        change = self.change(cp) if self.changed else b""
+        if self.last_chars[:3] == (k, id(style_chars), change):  # most letters look like the one before them
+            return self.last_chars[4]
+        grpprl = self.chp_runs[k][2] + change
         base = style_chars
         for sprm, op in sprms(grpprl):
             if sprm == 0x4A30 and len(op) == 2:  # a character style under the direct changes
                 _, style_cp, _ = self.style_props(struct.unpack("<H", op)[0])
                 base = dict(style_chars, **style_cp)
         found = char_props(grpprl, base)
-        self.last_chars = k, id(style_chars), style_chars, found
+        self.last_chars = k, id(style_chars), change, style_chars, found
         return found
 
     def note_ranges(self, ref_index, txt_index, first_cp):
@@ -766,9 +922,13 @@ class Builder:
         self.drawings = {}  # place of a drawing -> its shapes (see drawings)
         self.waiting_pictures = []  # pictures beside the text met since the last paragraph
         self.store = None  # the pictures that drawings show (see picture_store)
-        self.stored = {}  # number of a picture there -> its name in the book
+        self.stored = {}  # number of a picture there, what is done to it -> its name in the book, its size if it is turned
+        self.turned = {}  # place of a picture in the line that is turned -> its size
         self.boxes = {}  # place of a drawing -> [(start, end)] of the text in it
         self.waiting_boxes = []  # those met since the last paragraph
+        self.trees, self.box_of = {}, {}  # number of a shape -> its old_shapes.Shape; -> where its text begins and ends
+        self.schemes = {}  # place of a drawing -> the places of all those that make one picture together with it
+        self.file_data = {}  # number of a picture in the store -> its file data
         self.has_contents = False
         self.lang_counts = {}
         self.table = None  # rows of cells of paragraphs
@@ -776,6 +936,10 @@ class Builder:
         self.cell = []
         self.cell_fills = {}  # (row, cell) -> its background
         self.row_cells = []  # for each row of the table: its cells' edges and joins, or None
+        self.row_props = []  # for each row: its other properties
+        self.inner = []  # the tables inside the cell being read, the innermost last: what in_inner() puts aside
+        self.before = None  # (element, properties) of the paragraph read last
+        self.ends = set()  # places in the text where a part of the document ends
         self.counters = {}  # list id -> the numbers reached at each level
         self.all_fonts = None  # read when a character asks for its font
         self.font_names = doc.fonts() if extras.look_wanted() else []
@@ -816,10 +980,11 @@ class Builder:
             data = props.get(sprm, b"")
             return int.from_bytes(data, "little") if len(data) in (1, 2, 4) else usual
         for end, props in sections:
+            self.ends.add(end)
             wide, left, right = number(props, 0xB01F, 12240), number(props, 0xB021, 1800), number(props, 0xB022, 1800)
             columns = min(number(props, 0x500B, 0), 19) + 1
             self.rooms.append((end, ((wide - left - right) / 20 / columns, left / 20)))
-        if not extras.holds("heads"):
+        if not extras.wanted():
             return
         dop = self.doc.part(31)
         both = bool(dop) and bool(dop[0] & 1)  # even pages have their own
@@ -837,7 +1002,9 @@ class Builder:
                                  number(props, 0x3009, 2) not in (0, 1), extras.Pages.of(
                                      PAGE_FORMATS.get(number(props, 0x300E, 0)),
                                      number(props, 0x7044, number(props, 0x501C, 1)) if number(props, 0x3011, 0) else None,
-                                     {3: "even", 4: "odd"}.get(number(props, 0x3009, 2), "")))
+                                     {3: "even", 4: "odd"}.get(number(props, 0x3009, 2), ""),
+                                     number(props, 0xB01F, 12240) > number(props, 0xB020, 15840),
+                                     min(number(props, 0x500B, 0), 19) + 1))
             if mark:
                 self.part_marks[before] = mark
             before = end
@@ -866,7 +1033,9 @@ class Builder:
 
     def run(self):
         self.drawings = drawings(self.doc)
-        self.boxes, last_boxes = text_boxes(self.doc, self.drawings)
+        self.trees, self.box_of = shape_trees(self.doc) if self.drawings else {}, {}
+        self.boxes, last_boxes = text_boxes(self.doc, self.drawings, self.box_of)
+        self.find_schemes()
         self.bookmarks = self.doc.bookmarks()
         self.places = {name for names in self.bookmarks.values() for name in names}
         self.numbered = set(re.findall(r'"([^"]+!\d+\|sequence)"', self.doc.text))
@@ -923,6 +1092,7 @@ class Builder:
             _, style_chars, names = doc.style_props(istd)
             self.style_names = names
             in_table = main and pp.get("table") and stop < end and (text[stop] == "\x07" or pp.get("itap", 1) >= 1)
+            pp = dict(pp, istd=istd)
             if main and not in_table:
                 self.end_table()  # before this paragraph is read, so that its text boxes stay with it
             if main or apart:
@@ -956,17 +1126,27 @@ class Builder:
                 pp = dict(pp, item=item, label=label)
             elif label and segments:
                 segments.insert(0, ("text", label, frozenset(), None))
-            if in_table and text[stop] == "\x07":
+            inner = in_table and extras.wanted() and pp.get("itap", 1) > 1
+            if in_table and extras.wanted():
+                self.at_depth(min(pp.get("itap", 1), extras.MAX_NESTED) if text[stop] != "\x07" or inner else 1)
+            if inner and pp.get("inner_ttp"):
+                self.end_row(row_cells(pp), pp.get("fills"), pp)
+            elif in_table and (text[stop] == "\x07" or inner and pp.get("inner_cell")):
                 if pp.get("ttp") or pp.get("inner_ttp") and pp.get("itap", 1) > 1:
-                    self.end_row(row_cells(pp) if not pp.get("inner_ttp") else None, pp.get("fills"))
+                    self.end_row(row_cells(pp) if not pp.get("inner_ttp") else None, pp.get("fills"), pp)
                 else:
                     self.add_paragraph(segments, pp, names, self.cell, in_cell=True, raw=text[cp:stop])
                     self.end_cell()
             elif in_table:
                 self.add_paragraph(segments, pp, names, self.cell, in_cell=True, raw=text[cp:stop])
             else:
+                paged = main and extras.wanted() and text[stop:stop + 1] == "\x0c" and stop + 1 not in self.ends
+                if main and extras.wanted() and pp.get("page") and (segments or text[stop:stop + 1] == "\r"):
+                    target.append(("mark", extras.NEW_PAGE))
                 before = len(target)
-                self.add_paragraph(segments, pp, names, target, in_cell=not main, raw=text[cp:stop])
+                whole = main and text[stop:stop + 1] == "\r" and not (
+                    cp and text[cp - 1] == "\x0c" and cp not in self.ends)  # not what is left of a line with a new page in it
+                self.add_paragraph(segments, pp, names, target, in_cell=not main, raw=text[cp:stop], whole=whole)
                 pictures, self.waiting_pictures = self.waiting_pictures, []
                 beside = main and len(target) > before and target[-1][0] == "p"
                 for picture, side in pictures:
@@ -975,6 +1155,8 @@ class Builder:
                         next(target[-1][1].iter("img")).set(BESIDE, side)
                         target.insert(before, target.pop())
                         before += 1
+                if paged:
+                    target.append(("mark", extras.NEW_PAGE))
             if main and self.waiting_boxes and not in_table:
                 self.read_boxes()
             cp = stop + 1
@@ -989,6 +1171,21 @@ class Builder:
         while cp < end - 1 and self.doc.text[cp] not in "\r\x07\x0c":
             cp += 1
         return cp
+
+    def formula(self, props):
+        """The formula of the Equation Editor or MathType whose field has its middle sign here, as a part of the
+        paragraph; None if it cannot be read. Its number names the folder that holds it."""
+        try:
+            el = old_formulas.formula(self.doc.ole.inside("ObjectPool", f"_{props.get('pic')}", old_formulas.STREAM))
+        except (DocumentError, struct.error):  # the object is damaged, the document need not be
+            return None
+        pieces = fb2_math.formula(el) if el is not None else []
+        if not fb2_math.plain(pieces).strip():
+            return None
+        source = office_math.word_to_mathml(el) if extras.holds("math") else ""
+        if not source:
+            self.pictures.formulas += fb2_math.is_built(el)
+        return "math", pieces, source, None
 
     def segments(self, start, stop, style_chars):
         """The parts of a paragraph, as the RTF reader builds them: ("text", text, formats, link),
@@ -1036,6 +1233,12 @@ class Builder:
                     field[2] = found.group(2)
                 elif field[2] is None and extras.reference(instr) in self.places:
                     field[2] = Reference("#" + extras.reference(instr))
+                if re.match(r"(?i)embed\b", instr) and not field[3] and not props.get("hidden") and \
+                        (fb2_changes.kept() or not props.get("deleted")):
+                    made = self.formula(props)
+                    if made:  # the result of the field is a picture of it
+                        field[3] = True
+                        out.append(made)
                 name = extras.numbered(instr) if self.numbered else None
                 if name:  # the number of a figure or table, which lists made by LibreOffice lead to
                     self.counted[name] = self.counted.get(name, -1) + 1
@@ -1059,6 +1262,10 @@ class Builder:
                 plain = frozenset(k for k in ("b", "i", "u", "s") if props.get(k)) | \
                     (frozenset("s") if props.get("deleted") else frozenset()) | \
                     (frozenset({props["pos"]}) if props.get("pos") else frozenset())
+                own = extras.text_look(props.get("u") and props.get("under") or False, caps=props.get("caps"),
+                                       apart=props.get("apart", 0)) if extras.wanted() else None
+                if own:
+                    plain |= {("own", own[1])}
             fmt = plain
             if self.font_names and ch >= " ":
                 fmt |= {("look", self.look(props))}
@@ -1076,10 +1283,13 @@ class Builder:
             if ch == "\x01" and props.get("spec"):
                 name = self.picture(props.get("pic"))
                 if name:
-                    out.append(("img", name, self.picture_size(props.get("pic")), ""))
+                    size = self.picture_size(props.get("pic"))
+                    out.append(("img", name, size + (f"; vertical-align: {props['shift']:g}pt" if size and props.get("shift") else ""), ""))
                 continue
             if ch == "\x08" and props.get("spec"):
-                if cp in self.boxes:
+                if self.drawn(cp, out):
+                    self.boxes.pop(cp, None)
+                elif cp in self.boxes:
                     self.waiting_boxes += self.boxes.pop(cp)
                     self.floating_pictures(cp, out)
                 elif not self.floating_pictures(cp, out):
@@ -1087,7 +1297,7 @@ class Builder:
                     self.floating += says_something(group)
                     self.lines.drawn += len(group) == 1 and is_rule(group[0])
                 continue
-            if ch == "(" and props.get("spec") and props.get("sign"):
+            if ch == "(" and props.get("sign") and props.get("spec", True):
                 font, code = props["sign"]
                 ch = symbol_fonts.sign(self.font(font), code) or (chr(code) if 32 <= code < 0xD800 else "\ufffd")
             elif "\uf020" <= ch <= "\uf0ff":
@@ -1103,6 +1313,11 @@ class Builder:
                 ch = "\u00ad"
             elif ch == "\t" and self.fields and self.fields[-1][4]:
                 self.figure_line = True
+            elif ch == "\t" and extras.wanted():
+                out.append(("tab", fmt, link))
+                if len(out) > MAX_ELEMENTS:
+                    raise TooManyElements(too_many(doc.ole.src))
+                continue
             elif ch == "\t":
                 ch = " "
             elif ch < " ":
@@ -1125,6 +1340,97 @@ class Builder:
         self.fields = fields
         return number
 
+    def find_schemes(self):
+        """Find the loose shapes of one paragraph that make a scheme: boxes with lines between them."""
+        ends = [m.start() for m in re.finditer("[\r\x07\x0c]", self.doc.text)] if len(self.drawings) > 2 else []
+        beside = {}
+        for cp, group in self.drawings.items():
+            tree = self.trees.get(group[0].get("id"))
+            if ends and tree is not None and (cp not in self.boxes or tree.name in self.box_of) and "at" in group[0] and not tree.hidden and not tree.said and not any(
+                    shape.props.get(old_shapes.PICTURE) for shape in tree.all()):
+                beside.setdefault((bisect_right(ends, cp), group[0]["at"][2:]), []).append(cp)
+        for places in beside.values():
+            kinds = [old_shapes.KINDS.get(shape.kind, "") for cp in places for shape in self.trees[self.drawings[cp][0]["id"]].all()]
+            if len(places) > 2 and not any(self.has_twin(cp) for cp in places) and old_shapes.is_scheme(kinds):
+                self.schemes.update(dict.fromkeys(places, sorted(places)))
+
+    def has_twin(self, cp):
+        """True if the text of the shape at cp is in a text box of the same width right after it, as LibreOffice stores it."""
+        shape, box = (self.drawings.get(place, [{}])[0] for place in (cp, cp + 1))
+        return box.get("kind") == TEXT_BOX and cp + 1 in self.boxes and cp not in self.boxes and "at" in shape and "at" in box and \
+            shape.get("kind") != TEXT_BOX and min(shape["size"]) > 0 and \
+            -2 < box["at"][0] - shape["at"][0] < shape["size"][0] and -2 < shape["size"][0] - box["size"][0] < shape["size"][0] * 0.55
+
+    def drawn(self, cp, out):
+        """Draw the shapes at cp as a picture, if they are no mere text boxes or pictures. True if that is done."""
+        group = self.drawings.get(cp)
+        tree = self.trees.get(group[0].get("id")) if group else None
+        if tree is None or cp in self.boxes and not any(shape.name in self.box_of for shape in tree.all()):
+            return False  # nothing says which of the shapes the text belongs to
+        if self.has_twin(cp):
+            return True
+        together = self.schemes.pop(cp, None)
+        if together == "done":
+            return True
+        if together:
+            trees = []
+            for place in together:
+                self.schemes.pop(place, None)
+                first = self.drawings[place][0]
+                part = self.trees[first["id"]]
+                left, top = first["at"][:2]
+                part.place = left, top, left + first["size"][0], top + first["size"][1]
+                trees.append(part)
+            room = [pick(part.place[k] for part in trees) for k, pick in enumerate((min, min, max, max))]
+            size = room[2] - room[0], room[3] - room[1]
+            name = self.draw(old_shapes.Shape(inside=trees, room=room), size) if max(size) < 1500 else None
+            if name:
+                self.schemes.update(dict.fromkeys(together, "done"))
+        else:
+            size = group[0]["size"]
+            name = self.draw(tree, size)
+        if not name:
+            if tree.said and tree.inside is None and not tree.hidden:  # old WordArt
+                self.waiting_pictures.append((("text", tree.said, frozenset("b"), None), None))
+                return True
+            return False
+        drawn = self.pictures.drawn[name]
+        picture = "img", name, f"width: {drawn.width:g}pt; height: {drawn.height:g}pt" if extras.wanted() else "", drawn.text
+        if group[0].get(PSEUDO_INLINE, 0) & 0x10001 == 0x10001:
+            out.append(picture)
+        else:
+            self.waiting_pictures.append((picture, None if together else self.side(group[0], cp)))
+        return True
+
+    def draw(self, tree, size):
+        """The name of the picture of the shapes in the book, or None."""
+        kept = self.fields, self.waiting_boxes, self.waiting_pictures, len(self.rules), self.figure_line
+        numbers = {key: list(counts) for key, counts in self.counters.items()}
+        for shape in tree.all():
+            if shape.name in self.box_of:
+                self.fields, self.waiting_boxes, self.waiting_pictures = [], [], []
+                found = []
+                self.read_range(*self.box_of[shape.name], found)
+                shape.text = [part for part in found if isinstance(getattr(part, "tag", None), str)]
+        self.fields, self.waiting_boxes, self.waiting_pictures, _, self.figure_line = kept
+        del self.rules[kept[3]:]
+        try:
+            done = old_shapes.draw(tree, size, self.data_of)
+        except DrawingError:
+            done = None
+        name = done and self.pictures.add(done.data, "drawing", drawn=done)
+        if not name:
+            self.counters = numbers  # the text is read once more, as text: its lists are numbered as if for the first time
+        return name
+
+    def data_of(self, number):
+        """The file data of the picture with this number that the drawings show, or None."""
+        if self.store is None:
+            self.store = picture_store(self.doc)
+        if number not in self.file_data:
+            self.file_data[number] = self.stored_picture(*self.store[number - 1]) if 0 < number <= len(self.store) else None
+        return self.file_data[number]
+
     def floating_pictures(self, cp, out):
         """Take the pictures of the drawing at cp: one that stands in the line goes to out, the others wait for the end
         of the paragraph. True if the drawing has any."""
@@ -1138,15 +1444,21 @@ class Builder:
             if not 0 < number <= len(self.store):
                 continue
             found = True
-            if number not in self.stored:
+            changes = shape_changes(shape)
+            key = number, changes
+            if key not in self.stored:
                 data = self.stored_picture(*self.store[number - 1])
                 if data is None:
                     self.other_pictures += 1
-                self.stored[number] = data and self.pictures.add(data, "picture")
-            if self.stored[number]:
-                size = "width: {:g}pt; height: {:g}pt".format(*shape["size"]) if \
-                    extras.wanted() and min(shape["size"]) > 0 else ""
-                picture = "img", self.stored[number], size, ""
+                turned = 45 <= changes[1] % 360 < 135 or 225 <= changes[1] % 360 < 315
+                size = shape["size"][::-1] if turned else shape["size"]  # that of the frame is the one of the turned picture
+                name, size = data and self.pictures.placed(data, "picture", size, *changes) or (None, None)
+                self.stored[key] = name, changes[1] and size
+            name, size = self.stored[key]
+            if name:
+                size = size or shape["size"]
+                size = "width: {:g}pt; height: {:g}pt".format(*size) if extras.wanted() and min(size) > 0 else ""
+                picture = "img", name, size, ""
                 if shape.get(PSEUDO_INLINE, 0) & 0x10001 == 0x10001:
                     out.append(picture)
                 else:
@@ -1181,8 +1493,12 @@ class Builder:
         """How large the document shows the picture at offset, as a style sheet says it."""
         if not extras.wanted():
             return ""
+        return "width: {:g}pt; height: {:g}pt".format(*self.turned.get(offset) or self.shown_size(offset))
+
+    def shown_size(self, offset):
+        """(width, height) of the picture at offset in points, before it is turned."""
         width, height, across, down = struct.unpack_from("<4H", self.doc.data_stream, offset + 28)
-        return f"width: {width * (across or 1000) / 20000:g}pt; height: {height * (down or 1000) / 20000:g}pt"
+        return width * (across or 1000) / 20000, height * (down or 1000) / 20000
 
     def picture(self, offset):
         """The picture at offset in the Data stream (an inline picture), as a name in the book."""
@@ -1204,24 +1520,58 @@ class Builder:
                     return None  # it stands for a drawing in the text, counted there
             self.other_pictures += 1
             return None
-        return self.pictures.add(found, "picture")  # None for a format it cannot take, which it counts
+        if lcb < 36:
+            return self.pictures.add(found, "picture")
+        changes = shape_changes(next(shapes(data, offset + cb_header, offset + lcb), {}))
+        name, size = self.pictures.placed(found, "picture", self.shown_size(offset), *changes)
+        if changes[1]:
+            self.turned[offset] = size
+        return name  # None for a format it cannot take, which it counts
 
-    def add_paragraph(self, segments, pp, names, target, in_cell=False, raw=None):
+    def layout(self, el, pp):
+        """The look of the paragraph el, as extras.par_look gives it. The places of the item of a list are those of the list."""
+        align = pp.get("align") or "left"
+        if pp.get("rtl") and align not in ("center", "justify"):
+            align = ""
+        high, times = pp.get("line", (240, 1))
+        line = 1 if not high or not times and 0 < high < 280 else abs(high) / 240 if times else (abs(high) / 20,)
+        places = {} if pp.get("item") else {
+            "left": pp.get("left", 0) / 20, "first": pp.get("first", 0) / 20,
+            "tabs": [(place / 20, *look) for place, look in pp.get("tabs", {}).items()]}
+        look = extras.par_look(align, right=pp.get("right", 0) / 20, before=pp.get("before", 0) / 20,
+                               after=pp.get("after", 0) / 20, line=line, **places)
+        last, above = self.before or (None, {})
+        if "istd" in pp and above.get("istd") == pp["istd"] and extras.holds("space"):  # no room between neighbours of one style
+            if pp.get("close"):
+                look = extras.joined(look, "margin-top:0pt")
+            if above.get("close") and last.get(extras.STYLE):
+                last.set(extras.STYLE, extras.joined(last.get(extras.STYLE), "margin-bottom:0pt"))
+        self.before = el, pp
+        return look
+
+    def add_paragraph(self, segments, pp, names, target, in_cell=False, raw=None, whole=False):
+        """whole: also if it is empty."""
         p = paragraph_element(joined_text(segments), pp.get("label", ""), pp.get("item"), self.budget)
         sides = set(pp.get("borders") or ()) - {"between"} if extras.wanted() else set()
         if p is None:
-            if target is self.cell and sides:
-                p = lxml_html.Element("p")
-                p.set(FRAME, " ".join(sides))
+            p = lxml_html.Element("p")
+            if target is self.cell and (sides or extras.holds("space")):
+                if sides:
+                    p.set(FRAME, " ".join(sides))
+                p.set(extras.STYLE, self.layout(p, pp))
                 target.append(p)
+            elif whole and extras.holds("space") and not self.is_contents(names, raw):
+                target.append(("mark", (extras.without(self.layout(p, pp), "tab-stops"),)))
             return
+        if extras.wanted() and pp and not self.is_contents(names, raw):
+            p.set(extras.STYLE, self.layout(p, pp))
         for a in p.iter("a") if pp.get("figures") else ():
             a.set(FIGURE, "1")
+        if self.is_contents(names, raw):
+            return  # a table of contents left behind without its field; else the style is used for headings
         kind = "p"
         level = None
         for name in names:
-            if TOC_STYLE.match(name) and (self.has_contents or raw is None or extras.contents_line(raw)):
-                return  # a table of contents left behind without its field; else the style is used for headings
             if TITLE_STYLE.match(name):
                 kind = "title"
                 break
@@ -1262,13 +1612,35 @@ class Builder:
                 p.set("style", look)
         target.append((kind, p))
 
+    def is_contents(self, names, raw):
+        """True for a line of a table of contents."""
+        for name in names:
+            if TOC_STYLE.match(name):
+                return self.has_contents or raw is None or extras.contents_line(raw)
+            if TITLE_STYLE.match(name) or SUBTITLE_STYLE.match(name) or HEADING_STYLE.match(name) or QUOTE_STYLE.search(name):
+                return False
+        return False
+
+    def at_depth(self, depth):
+        """Close the inner tables deeper than depth (1: the table of the text itself) and begin those missing."""
+        while len(self.inner) > depth - 1:
+            if self.row or self.cell:
+                self.end_row()
+            table = self.build_table()
+            (self.table, self.row, self.cell, self.row_cells, self.row_props, self.cell_fills) = self.inner.pop()
+            if len(table):
+                self.cell.append(table)
+        while len(self.inner) < depth - 1:
+            self.inner.append((self.table, self.row, self.cell, self.row_cells, self.row_props, self.cell_fills))
+            self.table, self.row, self.cell, self.row_cells, self.row_props, self.cell_fills = None, [], [], [], [], {}
+
     def end_cell(self):
         if self.budget is not None:
             self.budget.spend()
         self.row.append(self.cell)
         self.cell = []
 
-    def end_row(self, cells=None, fills=None):
+    def end_row(self, cells=None, fills=None, props=None):
         if fills and extras.look_wanted():
             for n, fill in enumerate(fills[:len(self.row)]):
                 if fill:
@@ -1280,6 +1652,7 @@ class Builder:
             self.cell = []
         self.table.append(self.row)
         self.row_cells.append(cells if cells and len(cells) == len(self.row) else None)
+        self.row_props.append(props or {})
         self.row = []
 
     def list_label(self, pp):
@@ -1308,17 +1681,30 @@ class Builder:
         return label + ("" if follow == 2 else " ")
 
     def end_table(self):
+        self.at_depth(1)
         if self.table is None and not self.row and not self.cell:
             return
         if self.row or self.cell:
             self.end_row()
+        table = self.build_table()
+        self.table, self.row, self.cell, self.row_cells, self.row_props, self.cell_fills = None, [], [], [], [], {}
+        if len(table):
+            self.blocks.append(("table", table))
+        self.read_boxes()  # the text boxes of its cells come after the table
+
+    def build_table(self):
+        """The HTML table made of the rows read."""
         table = lxml_html.Element("table")
         rows = self.table or []
+        found = {}  # cell -> [first row, last row, left edge, right edge, its lines, the properties of the row]
         defs = self.row_cells + [None] * (len(rows) - len(self.row_cells))
         grid = sorted({edge for cells in defs if cells for c in cells for edge in c[:2]})
         above = {}  # left edge -> the cell (td) that started there in an earlier row, while it goes on down
         for n, (cells, layout) in enumerate(zip(rows, defs)):
             tr = lxml_html.Element("tr")
+            props = self.row_props[n] if n < len(self.row_props) else {}
+            if extras.wanted():
+                extras.set_height(tr, props.get("height", 0) / 20)
             here = {}
             last = None
             for k, paragraphs in enumerate(cells):
@@ -1330,11 +1716,19 @@ class Builder:
                     span = int(last.get("colspan", "1")) + 1
                     last.set("colspan", str(span))
                     last.right = place[1]
+                    if last in found:
+                        found[last][3] = place[1]
+                        line = cell_lines(props, k, place)[0].get("right")
+                        found[last][4].update({"right": line} if line else {})
                     continue
                 if place and place[3] and place[0] in above:  # joined to the cell above
                     td = above[place[0]]
                     td.set("rowspan", str(int(td.get("rowspan", "1")) + 1))
                     here[place[0]] = td
+                    if td in found:
+                        found[td][1] = n
+                        line = cell_lines(props, k, place)[0].get("bottom")
+                        found[td][4].update({"bottom": line} if line else {})
                     for p in paragraphs:
                         if (p.text or "").strip() or len(p):
                             td.append(p)
@@ -1349,6 +1743,11 @@ class Builder:
                 if place:
                     td.left, td.right = place[0], place[1]
                     here[place[0]] = td
+                    if extras.wanted():
+                        lines, stands = cell_lines(props, k, place)
+                        found[td] = [n, n, place[0], place[1], lines, props.get("lines", {})]
+                        if stands:
+                            td.set(extras.VALIGN, stands)
                 last = td
             if layout and grid:
                 for td in tr:
@@ -1362,10 +1761,29 @@ class Builder:
             above = here
             if len(tr):
                 table.append(tr)
-        self.table, self.row, self.cell, self.row_cells, self.cell_fills = None, [], [], [], {}
-        if len(table):
-            self.blocks.append(("table", table))
-        self.read_boxes()  # the text boxes of its cells come after the table
+        if found:
+            self.set_lines(table, found, grid, len(rows))
+        return table
+
+    def set_lines(self, table, found, grid, rows):
+        """Give the table its place and the widths of its columns, and its cells their lines. found: see build_table."""
+        extras.set_columns(table, [(b - a) / 20 for a, b in zip(grid, grid[1:])])
+        place = next((props["place"] for props in self.row_props if props.get("place")), None)
+        if place:
+            table.set(extras.PLACE, place)
+        cells = {}
+        for td, (first, last, left, right, own, usual) in found.items():
+            sides = {}
+            for side, edge, inside in (("top", first == 0, "insideH"), ("bottom", last == rows - 1, "insideH"),
+                                       ("left", left == grid[0], "insideV"), ("right", right == grid[-1], "insideV")):
+                line = own.get(side) or usual.get(side if edge else inside)
+                if line:
+                    sides[side] = line
+            col = bisect_right(grid, left) - 1
+            cells[td] = (first, last, col, max(1, bisect_right(grid, right) - 1 - col)), sides
+        extras.share_edges(cells)
+        for td, (_, sides) in cells.items():
+            extras.set_edges(td, sides)
 
     def body(self):
         body = lxml_html.Element("body")
@@ -1380,12 +1798,11 @@ class Builder:
                 quote.append(el)
                 continue
             quote = None
-            if kind == "part":
+            if kind in ("part", "mark"):
                 self.parts.append((body[-1] if len(body) else None, el))
                 continue
             if kind == "rule":
-                if len(body):
-                    self.rules.append(body[-1])
+                add_rule(self.parts, body[-1] if len(body) else None)
                 continue
             body.append(el)
         for number, paragraphs in self.notes:
@@ -1431,11 +1848,13 @@ def list_number(number, nfc):
     return str(number)
 
 
-BLIP_TYPES = {0xF01D: "jpeg", 0xF02A: "jpeg", 0xF01E: "png"}
+# Kinds of pictures, with the value that their record has when one check sum of 16 bytes stands before the picture, not two.
+BLIP_TYPES = {0xF01A: 0x3D4, 0xF01B: 0x216, 0xF01D: 0x46A, 0xF02A: 0x46A, 0xF01E: 0x6E0, 0xF01F: 0x7A8, 0xF029: 0x6E4}
+EMF_BLIP, WMF_BLIP, BITMAP_BLIP = 0xF01A, 0xF01B, 0xF01F
 
 
 def find_blip(data, start, end, depth=0):
-    """The bytes of the first PNG or JPEG picture in the OfficeArt records from start to end."""
+    """The bytes of the first picture in the OfficeArt records from start to end."""
     i = start
     while i + 8 <= end and depth < 10:
         ver_inst, rtype, length = struct.unpack_from("<HHI", data, i)
@@ -1451,19 +1870,47 @@ def find_blip(data, start, end, depth=0):
             if found is not None:
                 return found
         elif rtype in BLIP_TYPES:
-            inst = ver_inst >> 4
-            skip = 17 + (16 if inst in (0x46B, 0x6E1, 0x6E3, 0x6E5) else 0)
-            return data[body + skip:i]
+            at = body + 16 + (16 if ver_inst >> 4 & 1 else 0)
+            if rtype in (EMF_BLIP, WMF_BLIP):
+                return metafile(data[at:i])
+            found = data[at + 1:i]
+            return fb2_pictures.bitmap(found) if rtype == BITMAP_BLIP else found
     return None
+
+
+def metafile(data):
+    """The bytes of the EMF or WMF file in a record: 34 bytes about it, then the file, usually packed."""
+    if len(data) < 34:
+        return None
+    stored, packed = struct.unpack_from("<IB", data, 28)
+    found = data[34:34 + stored]
+    if packed == 0:
+        try:
+            found = zlib.decompressobj().decompress(found, MAX_PICTURE_SIZE)
+        except zlib.error:
+            return None
+    return found
 
 
 # Properties of a drawn shape: its text, its picture, whether it stands in the line, and flags such as "dividing line".
 SHAPE_TEXT, SHAPE_PICTURE, PSEUDO_INLINE, GROUP_FLAGS = 0x80, 0x104, 0x53F, 0x3BF
 ACROSS = 0x38F  # where a drawing stands across the page: 1 at the left, 2 in the middle, 3 at the right
 FILL_KIND, FILL_PICTURE, PICTURE_FILL = 0x180, 0x186, 3  # a shape painted with a picture
+TURNED = 0x04
 HIDDEN = 0x20002  # in GROUP_FLAGS
 TEXT_BOX = 202  # the kind of a shape that is only a frame around text
 MAX_LINE = 90  # a shape without text or picture and no higher or wider than this is a line (twentieths of a point)
+
+
+def shape_changes(shape):
+    """What is done to the picture of the shape, as Pictures.placed takes it: the parts that are cut off, how far it is
+    turned, how it is mirrored."""
+    crop = tuple(signed(shape.get(name, 0)) / 65536 for name in (0x102, 0x100, 0x103, 0x101))
+    return crop, signed(shape.get(TURNED, 0)) / 65536, shape.get("flip", (False, False))
+
+
+def signed(value):
+    return value - (1 << 32) if value >= 1 << 31 else value
 
 
 def shapes(data, start, end, depth=0):
@@ -1486,6 +1933,8 @@ def shapes(data, start, end, depth=0):
                     break
                 if kind == 0xF00A and size >= 4:
                     found["id"], found["kind"] = struct.unpack_from("<I", data, at)[0], inst >> 4
+                    if size >= 8 and data[at + 4] & 0xC0:
+                        found["flip"] = data[at + 4] & 0x40 > 0, data[at + 4] & 0x80 > 0
                 elif kind in (0xF009, 0xF00F) and size >= 16:
                     found["room" if kind == 0xF009 else "place"] = struct.unpack_from("<4i", data, at)
                 elif kind in (0xF00B, 0xF121, 0xF122):
@@ -1523,6 +1972,7 @@ def drawings(doc):
                                       for n in (0, 1))
         if len(group) == 1:  # where it stands: its left edge, what that is measured from, how the text goes round it
             group[0]["wrap"] = left / 20, flags >> 1 & 3, flags >> 5 & 15, flags >> 9 & 15
+        group[0]["at"] = left / 20, top / 20, flags >> 1 & 3, flags >> 3 & 3
         found[struct.unpack_from("<I", places, k * 4)[0]] = group
     return found
 
@@ -1541,6 +1991,20 @@ def drawn_shapes(art):
                 if inner in (0xF003, 0xF004) and group:
                     yield group
         at = end
+
+
+def shape_trees(doc):
+    """{number of a shape: the old_shapes.Shape} for each drawing of the document, with the shapes inside it."""
+    art, found = doc.part(50), {}
+    at = 8 + struct.unpack_from("<I", art, 4)[0] if len(art) >= 8 else len(art)
+    while at + 9 <= len(art):
+        end = at + 9 + struct.unpack_from("<I", art, at + 5)[0]
+        for kind, start, last in records(art, at + 9, min(end, len(art))):
+            for ground in old_shapes.tree(art, start - 8, last):
+                for shape in ground.inside or ():
+                    found.setdefault(shape.name, shape)
+        at = end
+    return found
 
 
 def records(data, start, end):
@@ -1585,9 +2049,9 @@ def says_something(group):
                    or is_line(shape) for shape in group)
 
 
-def text_boxes(doc, drawn):
+def text_boxes(doc, drawn, names=None):
     """({place of a drawing in the text: [(start, end)] of the text of the boxes in it}, [the same of boxes whose
-    place is not known]). drawn: what drawings() gives."""
+    place is not known]). drawn: what drawings() gives. names gets the place of the text for the number of each shape."""
     texts = doc.part(56)
     first = sum(doc.ccp[key] for key in ("text", "ftn", "hdd", "mcr", "atn", "edn"))
     count = (len(texts) - 4) // 26
@@ -1608,6 +2072,8 @@ def text_boxes(doc, drawn):
             continue
         if shape in anchors:
             found.setdefault(anchors[shape], []).append(box)
+            if names is not None:
+                names[shape] = box
         else:
             others.append((k, box))
     # A box that is not named with any shape: drawings that could hold it and boxes go in the same order.
@@ -1679,5 +2145,6 @@ def doc_book(src, version="", labels=None, data=None):
         warnings.append(MACROS_MESSAGE)
     if builder.floating:
         warnings.append(f"{builder.floating} drawing(s) made in Word cannot be converted, so they were left out.")
+    pictures.office = "sum"
     root, more = page_book(src, body, info, pictures, version, labels, "Word document")
     return root, warnings + more

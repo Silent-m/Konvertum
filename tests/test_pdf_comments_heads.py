@@ -220,10 +220,10 @@ def test_cover_has_no_header(tmp_path):
 
 
 @pytest.mark.parametrize("heads, shown", [
-    (["One", "Two"], ["One", "Two"]), (["One", None], ["One"]), (["One", "One"], ["One"]),
+    (["One", "Two"], ["One", "Two"]), (["One", None], ["One", "One"]), (["One", "One"], ["One", "One"]),
     (["", "Two"], ["", "Two"]), (["One", ""], ["One", ""]), ([None, "Two", "Three"], ["", "Two", "Three"])])
 def test_parts_of_a_document_with_different_headers(tmp_path, heads, shown):
-    """The pages of each part have its own headers. Parts with the same ones follow each other on a page."""
+    """The pages of each part have its own headers, and a new part begins on a new page if the document says so."""
     doc = Document()
     for n, text in enumerate(heads):
         section = doc.add_section() if n else doc.sections[0]
