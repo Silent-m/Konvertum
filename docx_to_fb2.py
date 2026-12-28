@@ -627,6 +627,7 @@ class Book:
             self.style_els[sid] = style
         self.binaries = {}  # picture part name -> (binary id, content type, bytes)
         self.drawings = {}  # name of an SVG, EMF or WMF picture -> its drawing.Drawn
+        self.larger = {}  # the same name -> those of the pictures made of it for places where it is larger
         self.drawn = None  # the reader of the drawings
         self.notes = []  # (note number, [paragraph elements])
         self.note_numbers = {}  # ("footnote" or "endnote", Word id) -> number
@@ -1174,7 +1175,7 @@ class Book:
         part = rel.target_part
         key = str(part.partname)
         if key in self.binaries:
-            return self.binaries[key][0]
+            return self.sharp(key, part.blob, size) if key in self.drawings else self.binaries[key][0]
         ctype, data = part.content_type, part.blob
         shown = Path(key).name
         from fb2_to_docx import too_many_pixels
@@ -1211,6 +1212,23 @@ class Book:
         bid = f"{'drawing' if key in self.drawings else 'img'}{len(self.binaries) + 1}.{KEPT_PICTURES[ctype]}"
         self.binaries[key] = (bid, ctype, data)
         return bid
+
+    def sharp(self, key, data, size):
+        """The binary id of the picture of a drawing that has pixels enough for this size. If there is none, one is made."""
+        names = key, *self.larger.get(key, ())
+        name = next((name for name in names if self.drawings[name].is_sharp(size)), None)
+        if name is None:
+            name = names[-1]
+            try:
+                done = drawing.draw(data, size)
+            except drawing.DrawingError:  # what there is must do
+                return self.binaries[name][0]
+            name = f"{key} {len(names) + 1}"
+            ctype = fb2_pictures.kind_of(done.data)
+            self.drawings[name] = done
+            self.binaries[name] = f"drawing{len(self.binaries) + 1}.{KEPT_PICTURES[ctype]}", ctype, done.data
+            self.larger.setdefault(key, []).append(name)
+        return self.binaries[name][0]
 
     def drawing_pictures(self, el):
         """The pictures (extras.Picture) for a <w:drawing>, <w:pict> or <w:object>."""

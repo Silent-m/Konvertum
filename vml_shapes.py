@@ -7,7 +7,7 @@ import fb2_cancel
 import shape_outlines
 from book_extras import points
 from drawing import DrawingError, Page, Path, Pen
-from office_shapes import MAX_LEVELS, MAX_SHAPES, NAMED, Letters, Par, R, Run, Theme, Words, child, name_of, picture_of, rgb
+from office_shapes import MAX_LEVELS, MAX_SHAPES, NAMED, Letters, Par, R, Run, Theme, Words, child, name_of, rgb, sharp_picture
 
 V = "urn:schemas-microsoft-com:vml"
 SHAPES = {"shape", "rect", "roundrect", "oval", "line", "polyline", "arc", "curve", "image"}
@@ -205,7 +205,7 @@ class Old:
     def __init__(self, page, kinds, theme=None, picture=None, words=None):
         self.page, self.kinds, self.picture = page, kinds, picture or (lambda rid: None)
         self.words = words or Words(theme or Theme())
-        self.said, self.count, self.kept = [], 0, []
+        self.said, self.count, self.kept = [], 0, {}  # as in office_shapes.Shapes
 
     def draw(self, el, box, scale=1, level=0):
         """Draw the shape or group el into the box. scale: how many points a unit of its lines has."""
@@ -389,9 +389,8 @@ class Old:
     def photo(self, image, w, h):
         rid = image.get("{%s}id" % R) or image.get("{urn:schemas-microsoft-com:office:office}relid")
         crop = tuple(fraction(image.get("crop" + side)) for side in ("left", "top", "right", "bottom"))
-        found = picture_of(self.picture(rid), crop) if rid else None
+        found = sharp_picture(self.kept.setdefault((rid, crop), []), self.page, lambda: self.picture(rid), crop, (0, 0, w, h)) if rid else None
         if found is not None and w and h:
-            self.kept.append(found)
             self.page.picture(found, (w, 0, 0, h, 0, 0))
 
 

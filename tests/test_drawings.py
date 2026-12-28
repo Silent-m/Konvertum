@@ -16,6 +16,7 @@ from docx.oxml import parse_xml  # noqa: E402
 from lxml import etree  # noqa: E402
 from PIL import Image  # noqa: E402
 
+import book_extras as extras  # noqa: E402
 import drawing  # noqa: E402
 import fb2_i18n  # noqa: E402
 import fb2_to_docx as m  # noqa: E402
@@ -430,3 +431,143 @@ def test_words_of_a_drawing_stand_apart_in_a_text_file(tmp_path):
     m.convert_file(src, tmp_path / "out.txt")
     text = (tmp_path / "out.txt").read_text(encoding="utf-8")
     assert "before In the box after" in text and "In the box one more" in text
+
+
+# ---------- one drawing at several sizes ----------
+
+ROAD = svg('<circle cx="50" cy="50" r="40" fill="none" stroke="black"/><text x="20" y="55" font-size="14">Road</text>')
+W_EXTENT = "{http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing}extent"
+A_BLIP = "{http://schemas.openxmlformats.org/drawingml/2006/main}blip"
+R_EMBED = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}embed"
+DRAW_NS, SVG_NS = (f"{{urn:oasis:names:tc:opendocument:xmlns:{name}:1.0}}" for name in ("drawing", "svg-compatible"))
+
+
+def word_with(tmp_path, data, kind, *widths):
+    """A Word file that shows one drawing in these widths, in points."""
+    from docx.opc.packuri import PackURI
+    from docx.shared import Pt
+    doc = Document()
+    for width in widths:
+        doc.add_paragraph("Some words.")
+        doc.add_picture(io.BytesIO(png((50, 50))), width=Pt(width))
+    part = next(p for p in doc.part.package.iter_parts() if str(p.partname).endswith(".png"))
+    part.partname, part._blob, part._content_type = PackURI(f"/word/media/image1.{kind}"), data, f"image/{kind}"
+    doc.save(tmp_path / "x.docx")
+    return tmp_path / "x.docx"
+
+
+def odt_with(tmp_path, data, kind, *widths):
+    frames = "".join(f'<text:p>Some words.</text:p><text:p><draw:frame text:anchor-type="as-char" svg:width="{w}pt" svg:height="{w}pt">'
+                     f'<draw:image xlink:href="Pictures/a.{kind}"/></draw:frame></text:p>' for w in widths)
+    spaces = "".join(f' xmlns:{short}="urn:oasis:names:tc:opendocument:xmlns:{name}:1.0"' for short, name in (
+        ("office", "office"), ("text", "text"), ("draw", "drawing"), ("svg", "svg-compatible")))
+    with zipfile.ZipFile(tmp_path / "x.odt", "w") as z:
+        z.writestr("mimetype", "application/vnd.oasis.opendocument.text")
+        z.writestr("content.xml", f'<office:document-content{spaces} xmlns:xlink="http://www.w3.org/1999/xlink"><office:body><office:text>'
+                                  f'{frames}</office:text></office:body></office:document-content>')
+        z.writestr(f"Pictures/a.{kind}", data)
+    return tmp_path / "x.odt"
+
+
+def page_with(tmp_path, data, kind, *widths):
+    (tmp_path / f"a.{kind}").write_bytes(data)
+    return page(tmp_path, "".join(f'<p>Some words.</p><p><img src="a.{kind}" style="width: {w}pt"></p>' for w in widths))
+
+
+def epub_with(tmp_path, data, kind, *widths):
+    body = "".join(f'<p>Some words.</p><p><img src="a.{kind}" alt="" style="width: {w}pt"/></p>' for w in widths)
+    with zipfile.ZipFile(tmp_path / "x.epub", "w") as z:
+        z.writestr("mimetype", "application/epub+zip")
+        z.writestr("META-INF/container.xml", '<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles>'
+                                             '<rootfile full-path="c.opf"/></rootfiles></container>')
+        z.writestr("c.opf", f'<package xmlns="http://www.idpf.org/2007/opf"><metadata/><manifest><item id="p" href="p.xhtml" media-type='
+                            f'"application/xhtml+xml"/><item id="a" href="a.{kind}" media-type="image/{kind}"/></manifest>'
+                            f'<spine><itemref idref="p"/></spine></package>')
+        z.writestr("p.xhtml", f'<html xmlns="http://www.w3.org/1999/xhtml"><head><title>T</title></head><body>{body}</body></html>')
+        z.writestr(f"a.{kind}", data)
+    return tmp_path / "x.epub"
+
+
+def sharpness(src, tmp_path):
+    """[(width on the page in points, pixels for each inch)] of the pictures in the result, a Word or an ODT file."""
+    found, word = [], src.suffix != ".docx"
+    out = tmp_path / ("out.docx" if word else "out.odt")
+    m.convert_file(src, out, report=[])
+    with zipfile.ZipFile(out) as z:
+        if word:
+            names = {rel.get("Id"): "word/" + rel.get("Target") for rel in etree.fromstring(z.read("word/_rels/document.xml.rels"))}
+            for el in etree.fromstring(z.read("word/document.xml")).iter(W_EXTENT):
+                found.append((int(el.get("cx")) / 12700, names[next(el.getparent().iter(A_BLIP)).get(R_EMBED)]))
+        else:
+            for el in etree.fromstring(z.read("content.xml")).iter(DRAW_NS + "frame"):
+                href = next(el.iter(DRAW_NS + "image")).get("{http://www.w3.org/1999/xlink}href")
+                found.append((extras.points(el.get(SVG_NS + "width")), href))
+        return [(round(width), Image.open(io.BytesIO(z.read(name))).width / width * 72) for width, name in found]
+
+
+@pytest.mark.parametrize("make", [word_with, odt_with, page_with, epub_with])
+@pytest.mark.parametrize("kind, data", [("svg", ROAD), ("emf", emf(RED_BRUSH, TAKE, BOX))])
+@pytest.mark.parametrize("widths", [(30, 400), (400, 30), (30, 400, 30, 90)])
+def test_one_drawing_at_several_sizes_is_always_sharp(tmp_path, make, kind, data, widths):
+    found = sharpness(make(tmp_path, data, kind, *widths), tmp_path)
+    assert [width for width, _ in found] == list(widths)
+    assert all(dpi > 230 for _, dpi in found), found
+
+
+def test_a_drawing_shown_larger_than_it_is(tmp_path):
+    (_, dpi), = sharpness(page_with(tmp_path, ROAD, "svg", 400), tmp_path)
+    assert dpi > 290
+
+
+def test_a_drawing_in_a_growing_row_of_sizes_is_not_drawn_every_time(tmp_path, monkeypatch):
+    calls, draw = [], drawing.draw
+    monkeypatch.setattr(drawing, "draw", lambda *args: calls.append(1) or draw(*args))
+    for make in (word_with, odt_with, page_with, epub_with):
+        calls.clear()
+        assert len(sharpness(make(tmp_path, ROAD, "svg", *range(20, 220, 4)), tmp_path)) == 50
+        assert len(calls) <= 12
+
+
+def test_picture_in_a_group_is_as_sharp_as_the_group_is_large():
+    import office_shapes
+    page, found = drawing.Page(500, 500), []
+    small = office_shapes.sharp_picture(found, page, lambda: ROAD, (0, 0, 0, 0), (0, 0, 50, 50))
+    assert small.width < 400 and office_shapes.sharp_picture(found, page, lambda: ROAD, (0, 0, 0, 0), (0, 0, 60, 60)) is small
+    page.transform((10, 0, 0, 10, 0, 0))
+    assert office_shapes.sharp_picture(found, page, lambda: ROAD, (0, 0, 0, 0), (0, 0, 40, 40)).width > 1600
+
+
+# ---------- quickly ----------
+
+def test_the_same_drawing_again_and_again_is_drawn_once(tmp_path, monkeypatch):
+    calls, draw = [], drawing.draw
+    monkeypatch.setattr(drawing, "draw", lambda *args: calls.append(1) or draw(*args))
+    data = emf(RED_BRUSH, TAKE, BOX).hex()
+    src = tmp_path / "x.rtf"
+    src.write_text(r"{\rtf1 " + (r"Some words\par{\pict\emfblip\picwgoal2000\pichgoal2000 " + data + r"}\par ") * 20 + "}", encoding="ascii")
+    assert len(sharpness(src, tmp_path)) == 20 and len(calls) == 1
+
+
+def test_svg_with_very_many_empty_texts_is_read_quickly():
+    start = time.perf_counter()
+    assert drawing.draw(svg('<rect width="50" height="50"/><text>The</text>' + "<text/>" * 60_000 + "<text>end</text>")).text == "The end"
+    assert time.perf_counter() - start < 10  # it was about 30
+
+
+def test_a_very_long_word_in_a_shape_is_set_quickly():
+    import office_shapes
+    font = office_shapes.Words(office_shapes.Theme()).font("Arial")
+    start = time.perf_counter()
+    lines = office_shapes.Letters([office_shapes.Par([office_shapes.Run("road" * 40_000, font, 10)])], 200).lines
+    assert time.perf_counter() - start < 5  # it was about 30
+    assert "".join(text for line in lines for _, text in line[0]) == "road" * 40_000
+    assert all(190 < line[1] <= 200 for line in lines[:-1])
+
+
+def test_svg_rules_that_cannot_fit_are_not_compared():
+    import svg_drawing
+    rules = "".join(f".c{n}, #i{n} {{fill: red}}" for n in range(1000)) + "rect.a[width]{fill:blue} *{stroke:none} .a.b.b{fill:lime} #i5{fill:red}"
+    reader = svg_drawing.Reader(svg_drawing.parse(svg(f'<style>{rules}</style><rect class="b a" width="9"/><rect class="a" width="9"/>'
+                                                      f'<g class="a" id="i5"/><rect/>')), None)
+    looks = [reader.rules.looks(el)[0].get("fill") for el in reader.root][1:]
+    assert looks == ["lime", "blue", "red", None] and reader.rules.compared < 40

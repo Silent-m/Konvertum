@@ -43,6 +43,7 @@ MAX_STYLES = 1024 * 1024  # characters of style sheets inside a web page
 MAX_LOOK = 50_000  # characters of one style or class attribute: each is searched again for every tag inside
 MAX_PICTURE_SIZE = 64 * 1024 * 1024  # one picture next to a web page or inside it
 MAX_PICTURES_TOTAL = 512 * 1024 * 1024
+MAX_SOURCES = 64 * 1024 * 1024  # bytes of the drawings that are kept to be drawn anew where they are shown larger
 NAME = re.compile(r"^[a-z][a-z0-9]*$")
 KEPT_ATTRIBUTES = {"id", "href", "src", "alt", "title", "class", "style", "colspan", "rowspan", "align", "role",
                    "lang", "start", "type", "value", "data-konvertum-label",
@@ -285,15 +286,19 @@ class Pictures:
         self.other = 0
         self.damaged = 0  # drawings that cannot be drawn
         self.drawn = {}  # name in the book -> the drawing.Drawn of an SVG, EMF or WMF picture
+        self.sources = {}  # name in the book -> (its Drawn, a function that draws it anew in another size)
+        self.room = MAX_SOURCES
+        self.memory = None
 
-    def draw(self, data, size=None, load=None):
+    def draw(self, data, size=None, load=None, folder=""):
         """The drawing.Drawn of an SVG, EMF or WMF picture; None for anything else, or if it cannot be drawn. size: how
-        large the document shows it, in points."""
+        large the document shows it, in points. load, folder: see drawing.Memory."""
         import drawing
         if len(data) > MAX_PICTURE_SIZE or drawing.kind_of(data) is None:
             return None
         try:
-            return drawing.draw(data, size, load)
+            self.memory = self.memory or drawing.Memory()
+            return self.memory.draw(data, size, load, folder)
         except drawing.DrawingError:
             self.damaged += 1
             return None
@@ -319,14 +324,21 @@ class Pictures:
             return self.add(data, label, size), size
         return self.add(changed, label, drawn=drawn), size
 
-    def add(self, data, label="", size=None, load=None, drawn=None):
-        """The name of the picture data in the book, or None if it is no picture the reader knows. size, load: see draw;
+    def is_sharp(self, name, size, crop=(0, 0, 0, 0)):
+        """False for a drawing with too few pixels for this size of what is left of it when it is cut."""
+        drawn = self.drawn.get(name)
+        return drawn is None or drawn.is_sharp([side / max(0.01, 1 - crop[k] - crop[k + 2]) if side else 0 for k, side in enumerate(size)])
+
+    def add(self, data, label="", size=None, load=None, drawn=None, folder=""):
+        """The name of the picture data in the book, or None if it is no picture the reader knows. size, load, folder: see draw;
         drawn: the drawing that data is made from."""
         mtype, ext = media_type(data)
+        source = None
         if mtype is None:
             before = self.damaged
-            drawn = self.draw(data, size, load)
+            drawn = self.draw(data, size, load, folder)
             if drawn is not None:
+                source = data
                 data = drawn.data
                 mtype, ext = media_type(data)
             elif self.damaged > before:
@@ -345,6 +357,9 @@ class Pictures:
         self.total += len(data)
         if drawn:
             self.drawn[name] = drawn
+        if source is not None and wanted() and len(source) <= self.room:
+            self.room -= len(source)
+            self.sources[name] = drawn, lambda size: self.memory.draw(source, size, load, folder)
         return name
 
     def beside(self, folder):
@@ -389,7 +404,8 @@ class Pictures:
                 try:
                     if path.stat().st_size > MAX_PICTURE_SIZE:
                         raise OSError("too large")
-                    name = self.add(path.read_bytes(), path.name, load=self.beside(posixpath.dirname(unquote(urlsplit(src).path))))
+                    folder = posixpath.dirname(unquote(urlsplit(src).path))
+                    name = self.add(path.read_bytes(), path.name, load=self.beside(folder), folder=folder)
                 except OSError:
                     self.missing.append(path.name)
         self.by_source[src] = name
@@ -515,7 +531,7 @@ def page_book(src, body, info, pictures, version="", labels=None, kind="file"):
         details["title"] = Path(src).stem
     try:
         root, warnings = epub_book(src, version, labels, data=package.epub(details, info.get("cover")),
-                                   document=True)
+                                   document=True, sources=pictures.sources)
     except EpubError as exc:
         raise DocumentError(str(exc).replace("valid EPUB book", f"valid {kind}").replace("EPUB book", kind)) from exc
     if pictures.office and wanted():

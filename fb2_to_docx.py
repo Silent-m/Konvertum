@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Convert FB2 (FictionBook 2) books to DOCX, RTF, PDF, EPUB, TXT, HTML or Markdown, and the other way
-round: Word files, EPUB books, Kindle books (.mobi, .prc, .azw, .azw3), web pages (.html), Markdown
-(.md), plain text (.txt), RTF, comic book (.cbz) and PDF files to FB2, or through FB2 to any of the other
-formats.
+"""Convert FB2 (FictionBook 2) books to EPUB, Kobo, Kindle, DOCX, ODT, RTF, PDF, TXT, HTML or Markdown,
+and the other way round: EPUB books, Kindle books (.mobi, .prc, .azw, .azw3), comic books (.cbz), Word,
+ODT, RTF, PDF, plain text (.txt), web page (.html) and Markdown (.md) files to FB2, or through FB2 to any
+of the other formats.
 
-RTF, PDF and EPUB files are made by this program itself; LibreOffice can be chosen to make them instead.
+EPUB, RTF and PDF files are made by this program itself; LibreOffice can be chosen to make them instead.
 
 Usage:
     python fb2_to_docx.py book.fb2 [output.docx|output.rtf|output.pdf|output.epub|output.txt|output.html|output.md]
@@ -72,7 +72,7 @@ import fb2_rules
 from fb2_lang import LONG_CODES, XML_LANG, passages
 from zip_limits import RepeatedPictures, TooManyElements, check_elements, check_tree, open_zip
 
-__version__ = "0.38.0"
+__version__ = "0.38.1"
 __date__ = "2026-12-28"  # the release date of this version, shown in the About window and by --version
 MONTHS = ("January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
           "November", "December")
@@ -82,13 +82,16 @@ def release_date(months=MONTHS):
     """The release date in words, such as "19 December 2026"."""
     year, month, day = (int(part) for part in __date__.split("-"))
     return f"{day} {months[month - 1]} {year}"
-FORMATS = ("docx", "odt", "rtf", "pdf", "epub", "kepub", "azw3", "txt", "html", "md")
+# In the order in which they are shown everywhere: e-books, documents, simple text.
+FORMATS = ("epub", "kepub", "azw3", "docx", "odt", "rtf", "pdf", "txt", "html", "md")
 WORD_SUFFIXES = (".docx", ".docm")  # .docm: a Word file with macros, which are left out
 # What an EPUB book can become: an FB2 book (the first choice) or the formats an FB2 book can become.
-EPUB_FORMATS = ("fb2", "docx", "odt", "rtf", "pdf", "kepub", "azw3", "txt", "html", "md")
-KINDLE_FORMATS = ("fb2", "docx", "odt", "rtf", "pdf", "epub", "kepub", "txt", "html", "md")  # what a Kindle book can become
+EPUB_FORMATS = ("fb2", "kepub", "azw3", "docx", "odt", "rtf", "pdf", "txt", "html", "md")
+KINDLE_FORMATS = ("fb2", "epub", "kepub", "docx", "odt", "rtf", "pdf", "txt", "html", "md")  # what a Kindle book can become
 KINDLE_SUFFIXES = (".mobi", ".prc", ".azw", ".azw3")
 ALL_FORMATS = ("fb2",) + FORMATS  # every format the program writes
+# The format chosen when the one wanted cannot be had: the first of these that can.
+USUAL_FORMATS = ("docx", "odt", "rtf", "pdf", "epub", "kepub", "azw3", "txt", "html", "md")
 KOBO_ENDING = ".kepub.epub"  # of the name of a Kobo book: with .epub alone a Kobo takes it for an ordinary EPUB book
 # Other files that are read into an FB2 book: web pages, Markdown, plain text and RTF.
 DOCUMENT_KINDS = {".html": "html", ".htm": "html", ".xhtml": "html", ".md": "md", ".markdown": "md",
@@ -2577,7 +2580,7 @@ def is_other(src):
 
 
 def formats_for(src):
-    """The formats src can become; the first is the usual one. A file that is read into an FB2 book can
+    """The formats src can become. A file that is read into an FB2 book can
     become that book or any other format except its own."""
     kind = kind_of(src)
     if kind is None:
@@ -2597,7 +2600,7 @@ def output_format(src, fmt):
     """The format of the result for src: fmt if src can become it, otherwise src's usual format
     (FB2 for any file that is read into an FB2 book, DOCX for an FB2 book)."""
     allowed = formats_for(src)
-    return fmt if fmt in allowed else allowed[0]
+    return fmt if fmt in allowed else "fb2" if "fb2" in allowed else "docx"
 
 
 def default_output(src, fmt=None):
@@ -3296,8 +3299,8 @@ def write_result(src, out, options, report, root, final=None):
             write_fb2(root, out)
             return out
     if fmt not in FORMATS:
-        raise ConversionError(f"Unsupported output format {out.suffix!r}; use .docx, .odt, .rtf, .pdf, .epub, "
-                              ".kepub.epub, .azw3, .txt, .html or .md")
+        raise ConversionError(f"Unsupported output format {out.suffix!r}; use .epub, .kepub.epub, .azw3, "
+                              ".docx, .odt, .rtf, .pdf, .txt, .html or .md")
     if root is None:
         root = load_book(src, report)
     tidy_pictures(root)
@@ -3413,9 +3416,9 @@ MAX_NAME_PART = 100
 
 # Every kind of file the program reads, and the names of its files; folders are searched for the kinds chosen.
 FILE_KINDS = {
-    "fb2": (".fb2", ".zip"), "epub": (".epub",), "word": WORD_SUFFIXES + (".doc",), "odt": (".odt",), "rtf": (".rtf",),
-    "kindle": KINDLE_SUFFIXES, "html": (".html", ".htm", ".xhtml"), "md": (".md", ".markdown"), "txt": (".txt",),
-    "cbz": (".cbz",), "pdf": (".pdf",),
+    "fb2": (".fb2", ".zip"), "epub": (".epub",), "kindle": KINDLE_SUFFIXES, "cbz": (".cbz",),
+    "word": WORD_SUFFIXES + (".doc",), "odt": (".odt",), "rtf": (".rtf",), "pdf": (".pdf",),
+    "txt": (".txt",), "html": (".html", ".htm", ".xhtml"), "md": (".md", ".markdown"),
 }
 TEMPORARY_NAME = re.compile(r"^~\$|^~[0-9a-f]{8}\.part\.")  # Word's lock files, unfinished results of 0.18.0
 
@@ -3706,19 +3709,20 @@ def picture_pixels(text):
 
 def main():
     ap = argparse.ArgumentParser(
-        description="Convert FB2 books to DOCX, ODT, RTF, PDF, EPUB, Kobo (.kepub.epub), Kindle (.azw3), TXT, HTML or "
-                    "Markdown, and Word (.docx) files, EPUB and Kindle (.mobi, .prc, .azw, .azw3) books, ODT files, web pages (.html), "
-                    "Markdown (.md), plain text (.txt) and RTF files to FB2 or, through FB2, to the other formats",
+        description="Convert FB2 books to EPUB, Kobo (.kepub.epub), Kindle (.azw3), DOCX, ODT, RTF, PDF, TXT, HTML or "
+                    "Markdown, and EPUB and Kindle (.mobi, .prc, .azw, .azw3) books, comic books (.cbz), Word (.docx, .doc), "
+                    "ODT, RTF, PDF, plain text (.txt), web page (.html) and Markdown (.md) files to FB2 or, through "
+                    "FB2, to the other formats",
         epilog="One book: fb2_to_docx.py book.fb2 [output.docx]. Many books: give several files "
                "or folders, and optionally -o FOLDER and --names PATTERN.")
     ap.add_argument("--version", action="version", version=f"Konvertum {__version__} ({release_date()})")
     ap.add_argument("input", nargs="+",
-                    help="input .fb2 or .fb2.zip file(s) or folder(s), Word (.docx, .docm) file(s), .epub book(s), "
-                         "Kindle book(s) (.mobi, .prc, .azw, .azw3), ODT (.odt) files, web pages (.html, .htm), "
-                         "Markdown (.md), plain text (.txt), RTF (.rtf), comic book (.cbz) or PDF (.pdf) files; "
-                         "for one book, an output file may follow, whose extension (.docx, .odt, .rtf, .pdf, .epub, "
-                         ".kepub.epub, .azw3, .txt, .html, .md or .fb2) sets the format")
-    ap.add_argument("-f", "--format", choices=FORMATS + ("fb2",), default=None,
+                    help="input .fb2 or .fb2.zip file(s) or folder(s), .epub book(s), Kindle book(s) (.mobi, .prc, "
+                         ".azw, .azw3), comic book (.cbz), Word (.docx, .docm, .doc), ODT (.odt), RTF (.rtf), "
+                         "PDF (.pdf), plain text (.txt), web page (.html, .htm) or Markdown (.md) files; "
+                         "for one book, an output file may follow, whose extension (.fb2, .epub, .kepub.epub, "
+                         ".azw3, .docx, .odt, .rtf, .pdf, .txt, .html or .md) sets the format")
+    ap.add_argument("-f", "--format", choices=ALL_FORMATS, default=None,
                     help="output format when no output file is given (default: docx for FB2 books, fb2 for all "
                          "other files; fb2 is not for FB2 books)")
     ap.add_argument("-o", "--out-dir", help="folder for the results when converting many books "

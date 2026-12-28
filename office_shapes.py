@@ -191,6 +191,23 @@ class Letters:
     def wide(run, text):
         return sum(map(run.font.width, text)) * run.size
 
+    def cut(self, run, word, room, more):
+        """The word in parts that fit into the room of this line and that of the lines after it, more. Every part has a letter
+        at least."""
+        wide, start = [run.font.width(char) * run.size for char in word], 0
+        while start < len(word):
+            end, long = start + 1, wide[start]
+            while end < len(word) and long + wide[end] <= room:
+                long += wide[end]
+                end += 1
+            # What is added up letter by letter may be off by a hair.
+            while end > start + 1 and self.wide(run, word[start:end]) > room:
+                end -= 1
+            while end < len(word) and self.wide(run, word[start:end + 1]) <= room:
+                end += 1
+            yield word[start:end]
+            start, room = end, more
+
     def set(self, par, width):
         lines, now, long = [], [], 0.0
         left = par.left + par.first
@@ -213,15 +230,13 @@ class Letters:
                     end()
                 if piece.isspace() and not now and lines:
                     continue
-                while size > width - left and len(piece) > 1 and not piece.isspace():  # a word that is wider than the place
-                    n = 1
-                    while n < len(piece) and self.wide(run, piece[:n + 1]) <= width - left:
-                        n += 1
-                    now.append((run, piece[:n]))
-                    long += self.wide(run, piece[:n])
-                    piece = piece[n:]
+                if size > width - left and len(piece) > 1 and not piece.isspace():  # a word that is wider than the place
+                    *parts, piece = self.cut(run, piece, width - left, width - par.left)
+                    for part in parts:
+                        now.append((run, part))
+                        long += self.wide(run, part)
+                        end()
                     size = self.wide(run, piece)
-                    end()
                 now.append((run, piece))
                 long += size
         end()
@@ -429,7 +444,7 @@ class Shapes:
         self.words = words or Words(self.theme)
         self.said = []  # the words in the drawing
         self.count = 0
-        self.kept = {}  # number of a picture -> Pillow picture
+        self.kept = {}  # number of a picture -> [(Pillow picture, its Drawn if it is a drawing)], the largest one last
 
     # ---------- places ----------
     def group(self, el, box=None, level=0, fill=None):
@@ -561,7 +576,7 @@ class Shapes:
                 much = min(1, int(m[0]) / 100) if m else 0.3
                 return tuple(a * much + b * (1 - much) for a, b in zip(fore[0], back[0])), 1
             if kind == "blipFill" and box:
-                image = self.image(part)
+                image = self.image(part, box)
                 return (self.tiles(part, image, box), 1) if image is not None else None
             if kind == "grpFill":
                 return group
@@ -694,17 +709,15 @@ class Shapes:
         self.page.restore()
 
     # ---------- pictures ----------
-    def image(self, fill):
-        """The Pillow picture that <blipFill> shows, cut as it says, or None."""
+    def image(self, fill, box):
+        """The Pillow picture that <blipFill> shows in the box, cut as it says, or None."""
         blip = child(fill, "blip")
         rid = blip.get("{%s}embed" % R) if blip is not None else None
         if not rid:
             return None
         cut = child(fill, "srcRect")
         crop = tuple(share(cut.get(side)) if cut is not None else 0 for side in "ltrb")
-        if (rid, crop) not in self.kept:
-            self.kept[rid, crop] = picture_of(self.picture(rid), crop)
-        return self.kept[rid, crop]
+        return sharp_picture(self.kept.setdefault((rid, crop), []), self.page, lambda: self.picture(rid), crop, box)
 
     def tiles(self, fill, image, box):
         w, h = max(box[2], 0.01), max(box[3], 0.01)
@@ -718,7 +731,7 @@ class Shapes:
         props = child(el, "spPr")
         at = child(props, "xfrm") if props is not None else None
         box = box or self.box(at)
-        image = self.image(child(el, "blipFill")) if child(el, "blipFill") is not None else None
+        image = self.image(child(el, "blipFill"), box) if child(el, "blipFill") is not None else None
         if box is None or image is None or not box[2] or not box[3]:
             return
         self.page.save()
@@ -742,22 +755,41 @@ class Shapes:
         self.page.restore()
 
 
-def picture_of(data, crop=(0, 0, 0, 0)):
-    """The file data of a picture of any kind as a Pillow picture, cut; None if it cannot be read."""
+def sharp_picture(found, page, data, crop, box):
+    """The Pillow picture of the file data(), cut, with pixels enough for the box on the page; None if it cannot be read. found:
+    [(picture, its Drawn)] of those made of it before, to which a new one is added."""
+    if not found:
+        found.append(picture_of(data(), crop))
+    image, drawn = found[-1]
+    if drawn is not None and box and page is not None:
+        scale = drawing.scale_of(page.matrix)
+        size = [abs(side) * scale / max(0.01, 1 - sum(max(0, min(0.99, part)) for part in crop[k::2])) for k, side in enumerate(box[2:4])]
+        if not drawn.is_sharp(size):
+            image, drawn = picture_of(data(), crop, size)
+            if image is not None:
+                found.append((image, drawn))
+    return found[-1][0]
+
+
+def picture_of(data, crop=(0, 0, 0, 0), size=None):
+    """(the file data of a picture of any kind as a Pillow picture, cut, or None if it cannot be read; its Drawn if it is a
+    drawing). size: see drawing.draw."""
     if not data:
-        return None
+        return None, None
+    drawn = None
     if drawing.kind_of(data):
         try:
-            data = drawing.draw(data).data
+            drawn = drawing.draw(data, size)
         except DrawingError:
-            return None
+            return None, None
+        data = drawn.data
     image = drawing.opened(data)
     if image is not None and any(0 < part < 1 for part in crop):
         left, top, right, bottom = (max(0, min(0.99, part)) for part in crop)
         box = round(left * image.width), round(top * image.height), round((1 - right) * image.width), round((1 - bottom) * image.height)
         if box[2] > box[0] and box[3] > box[1]:
             image = image.crop(box)
-    return image
+    return image, drawn
 
 
 def draw_shapes(el, size, theme=None, picture=None, words=None):

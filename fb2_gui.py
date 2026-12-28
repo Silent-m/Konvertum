@@ -39,7 +39,7 @@ import fb2_dialogs as messagebox  # own windows: the system's boxes ignore the c
 from fb2_dialogs import Tick, Words, group, keys_in_every_layout, let_copy
 from fb2_to_docx import (
     ALL_LEVELS, DEFAULT_FONT_SIZE, ALL_FORMATS, FEWEST_PIXELS, FILE_KINDS, FORMATS, IN_PROGRESS, LIBREOFFICE_URL, Cancelled, Options,
-    MONTHS, MOST_PIXELS, __version__, convert_file, release_date, batch_notes, books_for, convert_many, lost_and_other, default_output, ending, find_books, find_soffice,
+    MONTHS, MOST_PIXELS, USUAL_FORMATS, __version__, convert_file, release_date, batch_notes, books_for, convert_many, lost_and_other, default_output, ending, find_books, find_soffice,
     format_of, formats_for, holds_books, is_kobo, is_other, kind_of, name_from_pattern, output_format, plan_batch,
     remove_part, TooManyFiles, with_format)
 from fb2_update import PROJECT_URL, RELEASES_URL, UpdateError, is_newer, latest_version
@@ -168,14 +168,14 @@ SPACING_CHOICES = {  # line spacing of EPUB files made by this program itself
     "Let the e-book reader decide": "reader",
 }
 KIND_NAMES = {  # the kinds of files that can be looked for; all but UNTICKED are ticked at the start
-    "fb2": "FB2", "epub": "EPUB", "word": "Word", "odt": "ODT", "rtf": "RTF", "kindle": "Kindle",
-    "html": "Web pages", "md": "Markdown", "txt": "Text", "cbz": "Comics (CBZ)",
-    "pdf": "PDF",
+    "fb2": "FB2", "epub": "EPUB", "kindle": "Kindle", "cbz": "Comics (CBZ)",
+    "word": "Word", "odt": "ODT", "rtf": "RTF", "pdf": "PDF",
+    "txt": "Text", "html": "Web pages", "md": "Markdown",
 }
 INPUT_TYPES = {  # the same kinds in the window of "Files…", in the order of its list
-    "fb2": "FictionBook files", "word": "Word files", "odt": "ODT files", "epub": "EPUB books",
-    "kindle": "Kindle books", "html": "Web pages", "md": "Markdown files", "txt": "Text files", "rtf": "RTF files",
-    "cbz": "Comic books", "pdf": "PDF files",
+    "fb2": "FictionBook files", "epub": "EPUB books", "kindle": "Kindle books", "cbz": "Comic books",
+    "word": "Word files", "odt": "ODT files", "rtf": "RTF files", "pdf": "PDF files",
+    "txt": "Text files", "html": "Web pages", "md": "Markdown files",
 }
 UNTICKED = {"pdf"}  # a folder often holds PDF files that were made from its books
 ASK_FROM = 20  # files found in a folder: from this number on, the program asks before it converts them
@@ -207,7 +207,7 @@ KEPT_IF_TICKED = {"input_encoding": INPUT_ENCODING_CHOICES, "paragraphs": PARAGR
 TYPED_KEPT_IF_TICKED = ("part_lines", "chapter_lines")
 
 
-SHOWN_FORMATS = FORMATS + ("fb2",)  # in the order of the buttons of the main window
+SHOWN_FORMATS = ALL_FORMATS  # in the order of the buttons of the main window
 MIN_SHOWN = 2  # so that every file has a format it can become: a book cannot become its own format
 
 
@@ -529,7 +529,7 @@ class App:
         formats = ttk.Frame(frame)
         formats.grid(row=1, column=1, sticky="w", padx=5)
         self.format_buttons = []
-        for fmt in FORMATS + ("fb2",):  # FB2 can be chosen for every file that is not an FB2 book
+        for fmt in SHOWN_FORMATS:  # FB2 can be chosen for every file that is not an FB2 book
             button = ttk.Radiobutton(formats, text=fmt.upper(), value=fmt, variable=self.fmt,
                                      command=self.format_changed)
             self.format_buttons.append((fmt, button))  # shown by update_mode
@@ -726,7 +726,7 @@ class App:
         Words(reading, text=tr("Choose it when the file states a wrong language: hyphenation, spell checking and "
                                    "dashes depend on it."),
                   foreground="gray", wraplength=px(520)).grid(row=1, column=0, columnspan=2, sticky="w")
-        Tick(reading, text=tr("Keep text deleted with Track Changes, struck out (Word, RTF and ODT files)"),
+        Tick(reading, text=tr("Keep text deleted with Track Changes, struck out (Word, ODT and RTF files)"),
                         variable=self.deleted_text).grid(row=2, column=0, columnspan=2, sticky="w", pady=(8, 0))
         Tick(reading, text=tr("Keep the colours, fonts and text sizes of the input file"),
                         variable=self.text_look).grid(row=3, column=0, columnspan=2, sticky="w")
@@ -760,7 +760,7 @@ class App:
         self.encoding_box(choosing).pack(side="left")
         win.preview_button = ttk.Button(choosing, text=tr("Preview…"), command=self.show_preview, takefocus=False)
         win.preview_button.pack(side="left", padx=(5, 0))
-        Words(letters, text=tr("For TXT, Markdown, HTML and FB2 files whose letters come out wrong. A file that "
+        Words(letters, text=tr("For FB2, TXT, HTML and Markdown files whose letters come out wrong. A file that "
                                    "starts with a byte order mark (BOM) is always read by that mark."),
                   foreground="gray", wraplength=px(520)).grid(row=1, column=0, columnspan=2, sticky="w")
 
@@ -787,7 +787,7 @@ class App:
         ticks.grid(row=0, column=1, sticky="w", padx=5, pady=3)
         for place, (kind, var) in enumerate(self.kinds.items()):
             Tick(ticks, text=tr(KIND_NAMES[kind]), variable=var, takefocus=False).grid(
-                row=place // 5, column=place % 5, sticky="w", padx=(0, 6))
+                row=place // 4, column=place % 4, sticky="w", padx=(0, 6))
         Tick(folder, text=tr("Include subfolders"), variable=self.subfolders).grid(
             row=1, column=0, columnspan=2, sticky="w")
         structure = win.structure = Tick(folder, text=tr("Keep the folder structure in the output folder"),
@@ -816,9 +816,9 @@ class App:
         files = group(advanced, tr("Output files"), (10, 5))
         files.grid(row=2, column=0, sticky="ew", pady=(10, 0))
         for row, (label, var, keys) in enumerate((
+                ("Make EPUB files with:", self.epub_maker, list(EPUB_CHOICES)),
                 ("Make RTF files with:", self.rtf_maker, list(EPUB_CHOICES)),
                 ("Make PDF files with:", self.pdf_maker, list(EPUB_CHOICES)),
-                ("Make EPUB files with:", self.epub_maker, list(EPUB_CHOICES)),
                 ("TXT file encoding:", self.encoding, list(ENCODING_CHOICES)))):
             Words(files, text=tr(label)).grid(row=row, column=0, sticky="w")
             choice_box(files, var, keys, 40).grid(row=row, column=1, sticky="w", padx=5, pady=3)
@@ -843,10 +843,9 @@ class App:
         Words(window, text=tr("Output formats shown:")).grid(row=1, column=0, sticky="nw", pady=3)
         ticks = ttk.Frame(window)
         ticks.grid(row=1, column=1, sticky="w", padx=5, pady=3)
-        per_row = (len(self.shown) + 1) // 2  # in two rows, so that the window need not be wide
         for place, (fmt, var) in enumerate(self.shown.items()):
-            Tick(ticks, text=fmt.upper(), variable=var, takefocus=False).grid(
-                row=place // per_row, column=place % per_row, sticky="w", padx=(0, 6))
+            Tick(ticks, text=fmt.upper(), variable=var, takefocus=False).grid(  # e-books, documents, simple text
+                row=place // 4, column=place % 4, sticky="w", padx=(0, 6))
         Words(window, text=tr("Untick the formats you never use to hide them in the main window. At least two "
                                   "must stay ticked."), foreground="gray", wraplength=px(520)).grid(
             row=2, column=0, columnspan=2, sticky="w")
@@ -1002,7 +1001,7 @@ class App:
 
         def show(*_):
             box.current(list(INPUT_ENCODING_CHOICES).index(self.input_encoding.get()))  # it may be changed in Settings
-            shown, words = "", tr("Choose a TXT, Markdown, HTML or FB2 file.")
+            shown, words = "", tr("Choose a FB2, TXT, HTML or Markdown file.")
             if win.file is not None:
                 try:
                     if getattr(win, "book", None) is None:
@@ -1154,7 +1153,7 @@ class App:
         if not self.others_only():
             sources = self.chosen()
             if self.other_kinds() and len(sources) == 1 and sources[0].is_dir():
-                return FORMATS + ("fb2",)  # the folder's other files become FB2; its FB2 books stay as they are
+                return ALL_FORMATS  # the folder's other files become FB2; its FB2 books stay as they are
             return FORMATS
         allowed = ALL_FORMATS
         for src in self.chosen():
@@ -1171,7 +1170,8 @@ class App:
             visible = [fmt for fmt, _ in self.format_buttons]
         usable = [fmt for fmt in allowed if fmt in visible]
         if self.fmt.get() not in usable:
-            self.fmt.set(self.book_fmt if self.book_fmt in usable else usable[0])
+            usual = next(fmt for fmt in ("fb2",) + USUAL_FORMATS if fmt in usable)
+            self.fmt.set(self.book_fmt if self.book_fmt in usable else usual)
         for fmt, button in self.format_buttons:
             button.pack_forget()
             if fmt in visible:

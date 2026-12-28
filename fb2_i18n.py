@@ -44,8 +44,8 @@ RU = {
         "Добавить страницу о книге: аннотация, серия, переводчик, издательство",
     "Show the cover as the file thumbnail in Windows Explorer (DOCX only)":
         "Показывать обложку в виде миниатюры файла в Проводнике Windows (только DOCX)",
-    "Keep text deleted with Track Changes, struck out (Word, RTF and ODT files)":
-        "Сохранять зачёркнутым текст, удалённый в режиме исправлений (файлы Word, RTF и ODT)",
+    "Keep text deleted with Track Changes, struck out (Word, ODT and RTF files)":
+        "Сохранять зачёркнутым текст, удалённый в режиме исправлений (файлы Word, ODT и RTF)",
     "Keep the colours, fonts and text sizes of the input file":
         "Сохранять цвета, шрифты и размеры букв входного файла",
     "Spaces before punctuation marks:": "Пробелы перед знаками препинания:",
@@ -72,9 +72,9 @@ RU = {
     "Input files": "Входные файлы",
     "Output files": "Выходные файлы",
     "Encoding of text files:": "Кодировка текстовых файлов:",
-    "For TXT, Markdown, HTML and FB2 files whose letters come out wrong. A file that starts with a byte order "
+    "For FB2, TXT, HTML and Markdown files whose letters come out wrong. A file that starts with a byte order "
     "mark (BOM) is always read by that mark.":
-        "Для файлов TXT, Markdown, HTML и FB2, в которых буквы отображаются неправильно. Для файла, начинающегося с "
+        "Для файлов FB2, TXT, HTML и Markdown, в которых буквы отображаются неправильно. Для файла, начинающегося с "
         "метки порядка байтов (BOM), кодировка всегда определяется по этой метке.",
     "Encoding": "Кодировка",
     "Preview…": "Просмотр…",
@@ -82,7 +82,7 @@ RU = {
     "File:": "Файл:",
     "Encoding:": "Кодировка:",
     "Other file…": "Другой файл…",
-    "Choose a TXT, Markdown, HTML or FB2 file.": "Выберите файл TXT, Markdown, HTML или FB2.",
+    "Choose a FB2, TXT, HTML or Markdown file.": "Выберите файл FB2, TXT, HTML или Markdown.",
     "The file starts with a byte order mark, so it is always read as {encoding}.":
         "Файл начинается с метки порядка байтов, поэтому его кодировка всегда {encoding}.",
     "Encoding found automatically: {encoding}.": "Кодировка определена автоматически: {encoding}.",
@@ -677,8 +677,8 @@ ERRORS = [
      r"\1: файл слишком большой, компьютеру не хватило памяти для конвертирования."),
     (r"(.+) is too large to convert", r"\1: слишком большой файл, конвертировать нельзя"),
     (r"(.+) could not be converted \((.*)\)\.", r"\1 не удалось конвертировать (\2)."),
-    (r"Unsupported output format (.+); use \.docx, \.odt, \.rtf, \.pdf, \.epub, \.kepub\.epub, \.azw3, \.txt, \.html or \.md",
-     r"Неподдерживаемый формат результата \1; используйте .docx, .odt, .rtf, .pdf, .epub, .kepub.epub, .azw3, .txt, .html или .md"),
+    (r"Unsupported output format (.+); use \.epub, \.kepub\.epub, \.azw3, \.docx, \.odt, \.rtf, \.pdf, \.txt, \.html or \.md",
+     r"Неподдерживаемый формат результата \1; используйте .epub, .kepub.epub, .azw3, .docx, .odt, .rtf, .pdf, .txt, .html или .md"),
     (r"Some characters cannot be written in (\S+) \((\d+) different ones\) and became \"\?\"\. "
      r"Choose UTF-8 to keep every character\.",
      r"Некоторые символы нельзя записать в кодировке \1 (разных: \2), они заменены на «?». "

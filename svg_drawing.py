@@ -291,6 +291,7 @@ class Rules:
 
     def __init__(self):
         self.rules = []  # (weight, number, [(how it follows, [test])], {property: value})
+        self.by_test = {}  # a test that an element must pass, of its id, class or name if there is one -> the rules
         self.compared = 0
 
     def add(self, text):
@@ -323,7 +324,11 @@ class Rules:
                 selector = selector.strip()
                 found = self.read(selector) if len(selector) <= MAX_SELECTOR else None
                 if found and len(self.rules) < MAX_RULES:
-                    self.rules.append((found[0], len(self.rules), found[1], looks))
+                    rule = found[0], len(self.rules), found[1], looks
+                    self.rules.append(rule)
+                    tests = found[1][-1][1]
+                    first = next((test for kind in ("id", "class", "tag") for test in tests if test[0] == kind and test[1] != "*"), None)
+                    self.by_test.setdefault(first, []).append(rule)
 
     def read(self, selector):
         """(weight, steps) of a selector, or None for one that is not known."""
@@ -352,7 +357,8 @@ class Rules:
 
     def looks(self, el):
         """The properties that the style sheets give the element; those marked as important come in a second dictionary."""
-        found = [rule for rule in self.rules if self.fits(el, rule[2])]
+        tests = [None, ("tag", el.tag.rpartition("}")[2]), ("id", el.get("id")), *(("class", name) for name in set((el.get("class") or "").split()))]
+        found = [rule for test in tests for rule in self.by_test.get(test, ()) if self.fits(el, rule[2])]
         usual, strong = {}, {}
         for _, _, _, looks in sorted(found, key=lambda rule: rule[:2]):
             for name, (value, important) in looks.items():
@@ -553,13 +559,15 @@ class Reader:
             for el in self.root:
                 if tag(el) == name and "".join(el.itertext()).strip():
                     return " ".join("".join(el.itertext()).split())[:2000]
-        found = []
+        found, count = [], 0
         for el in self.root.iter():
-            if tag(el) == "text":
-                found.append(" ".join("".join(part for part in el.itertext()).split()))
-            if sum(map(len, found)) > 2000:
-                break
-        return " ".join(filter(None, found))[:2000]
+            text = " ".join("".join(el.itertext()).split()) if tag(el) == "text" else ""
+            if text:
+                found.append(text)
+                count += len(text)
+                if count > 2000:
+                    break
+        return " ".join(found)[:2000]
 
     def page(self):
         width, height = natural_size(self.root)

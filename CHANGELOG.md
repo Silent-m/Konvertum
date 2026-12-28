@@ -4,6 +4,12 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses [Semantic Versioning](https://semver.org/).
 
+## [0.38.1] - 2026-12-28
+
+### Fixed
+- Drawings (SVG, EMF and WMF) that a document shows at several sizes are sharp at each of them. In web pages and Markdown files, drawings shown larger than their own size are sharp too.
+- Files that show the same drawing many times, and web pages with many drawings and long style sheets, are converted faster.
+
 ## [0.38.0] - 2026-12-28
 
 ### New

@@ -471,6 +471,9 @@ class Epub:
         self.refused = set()  # pictures that cannot be shown
         self.inside = {}  # name -> the SVG file data of a drawing that stands inside a page
         self.drawings = {}  # name of an SVG, EMF or WMF picture -> its drawing.Drawn
+        self.larger = {}  # the same name -> [(Drawn, binary id)] of those made of it for places where it is larger
+        self.memory = drawing.Memory()
+        self.sources = {}  # name of a picture that another reader made of a drawing -> (Drawn, function that draws it in a size)
         self.pixels = {}  # name of any other picture -> (width, height) in pixels, which is how large a page shows it
         self.ids = {}  # (file, id) -> FB2 id
         self.notes = []  # (number, element)
@@ -852,13 +855,34 @@ class Epub:
         """The binary id for the picture file name in the book, or None, with one warning however often it is shown.
         size: how large the page shows it, in points, if it says so."""
         if name in self.binaries:
-            return self.binaries[name][0]
+            return self.sharp(name, size) if name in self.drawings or name in self.sources else self.binaries[name][0]
         if name in self.refused:
             return None
         found = self.load_picture(name, size)
         if found is None:
             self.refused.add(name)
         return found
+
+    def sharp(self, name, size):
+        """The binary id of the picture of a drawing that has pixels enough for this size. If there is none, one is made."""
+        first = self.drawings.get(name) or self.sources[name][0]
+        made = [(first, self.binaries[name][0]), *self.larger.get(name, ())]
+        found = next((bid for done, bid in made if done.is_sharp(size)), None)
+        if found is None:
+            done = self.drawn_again(name, size)
+            if done is None:  # what there is must do
+                return made[-1][1]
+            ctype = fb2_pictures.kind_of(done.data)
+            found = f"drawing{len(self.binaries) + 1}.{KEPT_PICTURES[ctype]}"
+            self.binaries[f"{name} {len(made) + 1}"] = found, ctype, done.data
+            self.larger.setdefault(name, []).append((done, found))
+        return found
+
+    def drawn_again(self, name, size):
+        try:
+            return self.sources[name][1](size) if name in self.sources else self.drawn(name, self.picture_data(name), size)
+        except (drawing.DrawingError, ZipTooLarge):
+            return None
 
     def picture_data(self, name):
         """The file data of the picture name: a file in the book, a drawing inside a page, or an address that holds it."""
@@ -879,7 +903,7 @@ class Epub:
         def load(other):
             other = self.resolve(base, other)[0] if base else other
             return self.read(other) if other in self.names else None
-        return drawing.draw(data, size, load)
+        return self.memory.draw(data, size, load, posixpath.dirname(base))
 
     def load_picture(self, name, size=None):
         from fb2_to_docx import too_many_pixels
@@ -926,6 +950,11 @@ class Epub:
                     return None
                 self.warnings.append(f'Picture "{shown}" is damaged or in an unknown format, so it was left out.')
                 return None
+        if name in self.sources and not self.sources[name][0].is_sharp(size):
+            done = self.drawn_again(name, size)
+            if done is not None:
+                self.sources[name] = done, self.sources[name][1]
+                data, ctype = done.data, fb2_pictures.kind_of(done.data)
         if name not in self.drawings and extras.wanted():
             try:
                 self.pixels[name] = fb2_pictures.size_of(data)
@@ -2647,12 +2676,14 @@ def strip_start(el, count):
         el.text = el.text.lstrip()
 
 
-def epub_book(src, version="", labels=None, data=None, document=False):
+def epub_book(src, version="", labels=None, data=None, document=False, sources=None):
     """(FB2 root, warnings) for the EPUB file src; raises EpubError if it cannot be read.
     data, if given, is a file object with the book (for a book inside a zip archive). document says that the book
-    was made from a document or a web page, whose first lines are set in on purpose, not as in every novel."""
+    was made from a document or a web page, whose first lines are set in on purpose, not as in every novel.
+    sources: see Epub.sources."""
     book = Epub(src, version, labels, data)
     book.document = document
+    book.sources = sources or {}
     try:
         root = book.build()
     except RecursionError as exc:

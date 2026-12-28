@@ -6,6 +6,7 @@ in memory, and PDFium, which the program has anyway for reading PDF files, turns
 file itself: only numbers that the Page has checked, the fonts of this computer and pictures that Pillow has unpacked.
 """
 import gzip
+import hashlib
 import io
 import math
 import re
@@ -24,6 +25,8 @@ MAX_PARTS = 400_000  # lines, areas and letters in one drawing
 MAX_REPEATED = 1_000_000  # the same, in all the tiles of its patterns together: every tile is drawn anew and takes memory
 MAX_WRITTEN = 128 * 1024 ** 2  # bytes of the description that PDFium gets
 MAX_PIXELS = 160_000_000  # of all the pictures in one drawing together
+MAX_KEPT = 64 * 1024 ** 2  # bytes of the pictures that are kept in case the same drawing comes again
+CLEARLY = 1.25  # a picture is made anew for a place that needs so many times its pixels
 BIG = 1e6  # no coordinate may be larger
 CURVE = 0.5522847498  # how far the handles of a curve stand out that makes a quarter of a circle
 DRAWN = "is a drawing that is damaged or empty, so it was left out."
@@ -748,14 +751,34 @@ def kind_of(data):
 
 class Drawn:
     """A drawing as a picture: data, a PNG or JPEG file; width and height, its size on the page in points; text, what
-    it says of itself or the words in it; stretches: whether it fills a place of any shape."""
+    it says of itself or the words in it; stretches: whether it fills a place of any shape; pixels: of the longer side; own: the size it has where a page says none."""
 
-    def __init__(self, data, width, height, text="", stretches=False):
-        self.data, self.width, self.height, self.text, self.stretches = data, width, height, text, stretches
+    def __init__(self, data, width, height, text="", stretches=False, pixels=MAX_SIDE, own=None):
+        self.own = own or (width, height)
+        self.data, self.width, self.height, self.text, self.stretches, self.pixels = data, width, height, text, stretches, pixels
 
     def size(self, width, height):
         """(width, height) on a page that gives it this place, 0 for what the page does not say."""
-        return shown_size(self.width, self.height, width, height, self.stretches)
+        return shown_size(*self.own, width, height, self.stretches)
+
+    def is_sharp(self, size):
+        """Whether it has pixels enough for a page that shows it in this size (see draw)."""
+        return pixels_for(self.size(*lengths(size))) <= CLEARLY * self.pixels
+
+
+def lengths(size):
+    """(width, height) with 0 for what is not known."""
+    return tuple(side if side and side > 0 else 0 for side in size or (0, 0))
+
+
+def pixels_for(shown):
+    """How many pixels the longer side of a drawing gets that is as large as shown, in points, on the page."""
+    import book_extras
+    longer = max(shown)
+    wanted = longer / 72 * (SCREEN_DPI if not book_extras.wanted() and longer < LARGE else DPI)
+    if longer >= LARGE:
+        wanted = max(wanted, LEAST_SIDE)
+    return max(1, min(wanted, MAX_SIDE))
 
 
 def shown_size(own_width, own_height, width, height, stretches):
@@ -796,19 +819,33 @@ def draw(data, size=None, load=None):
         raise DrawingError(DRAWN) from None
 
 
+class Memory:
+    """Draws the drawings of one document. One that is in it several times, as in files that hold a picture anew wherever they
+    show it, is drawn once for each size."""
+
+    def __init__(self):
+        self.made, self.space = {}, MAX_KEPT
+
+    def draw(self, data, size=None, load=None, folder=""):
+        """See draw. folder: where load looks for the files that the drawing shows."""
+        key = hashlib.sha256(data).digest(), lengths(size), folder
+        done = self.made.get(key)
+        if done is None:
+            done = draw(data, size, load)
+            if len(done.data) <= self.space:
+                self.space -= len(done.data)
+                self.made[key] = done
+        return done
+
+
 def finish(page, text="", size=None):
     """The Page as a Drawn."""
-    import book_extras
     import fb2_pictures
     width, height = page.width, page.height
     if not (0 < width < BIG and 0 < height < BIG):
         raise DrawingError(DRAWN)
-    shown = shown_size(width, height, *(side if side and side > 0 else 0 for side in size or (0, 0)), page.stretches)
-    longer = max(shown)
-    wanted = longer / 72 * (SCREEN_DPI if not book_extras.wanted() and longer < LARGE else DPI)
-    if longer >= LARGE:
-        wanted = max(wanted, LEAST_SIDE)
-    wanted = max(1, min(wanted, MAX_SIDE))
+    shown = shown_size(width, height, *lengths(size), page.stretches)
+    wanted = pixels_for(shown)
     scale = wanted / max(width, height)
     image = page.pixels(scale)
     if all(low == 255 for low, _ in image.getextrema()):
@@ -819,4 +856,4 @@ def finish(page, text="", size=None):
         image = grey
     image.format = "PNG"
     dpi = tuple(max(1, pixels / points * 72) for pixels, points in zip(image.size, shown))
-    return Drawn(fb2_pictures.pack(image, b"", dpi), *shown, text, page.stretches)
+    return Drawn(fb2_pictures.pack(image, b"", dpi), *shown, text, page.stretches, wanted, (width, height))

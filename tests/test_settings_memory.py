@@ -15,7 +15,7 @@ import fb2_gui  # noqa: E402
 import fb2_i18n  # noqa: E402
 import fb2_names  # noqa: E402
 import pdf_process  # noqa: E402
-from fb2_to_docx import FILE_KINDS, Options  # noqa: E402
+from fb2_to_docx import ALL_FORMATS, FILE_KINDS, Options  # noqa: E402
 
 USUAL_KINDS = tuple(kind for kind in FILE_KINDS if kind != "pdf")  # ticked at the start
 
@@ -325,7 +325,7 @@ def test_settings_have_three_tabs(start):
     _, texts, letters = ([w.text for w in every_widget(app.settings_window.nametowidget(tab)) if isinstance(w, fb2_dialogs.Words)]
                          for tab in tabs.tabs())
     assert "Encoding of text files:" in letters and "Make PDF files with:" in texts
-    assert "Keep text deleted with Track Changes, struck out (Word, RTF and ODT files)" in texts
+    assert "Keep text deleted with Track Changes, struck out (Word, ODT and RTF files)" in texts
     tabs.select(1)
     app.usual_settings()  # the window is made again, on the same tab
     assert app.settings_window.tabs.index("current") == 1
@@ -484,25 +484,25 @@ def shown_buttons(app):
 
 def test_every_format_is_shown_at_first(start):
     app = start()
-    assert shown_buttons(app) == ["docx", "odt", "rtf", "pdf", "epub", "kepub", "azw3", "txt", "html", "md", "fb2"]
+    assert shown_buttons(app) == ["fb2", "epub", "kepub", "azw3", "docx", "odt", "rtf", "pdf", "txt", "html", "md"]
 
 
 def test_formats_never_used_can_be_hidden_and_this_is_remembered(start, tmp_path):
     app = start()
     for fmt in ("odt", "rtf", "kepub", "azw3", "txt", "html", "md"):
         app.shown[fmt].set(False)
-    assert shown_buttons(app) == ["docx", "pdf", "epub", "fb2"]
+    assert shown_buttons(app) == ["fb2", "epub", "docx", "pdf"]
     saved = json.loads((tmp_path / "Konvertum" / "settings.json").read_text(encoding="utf-8"))["settings"]
-    assert saved["formats"] == ["docx", "pdf", "epub", "fb2"]
+    assert saved["formats"] == ["fb2", "epub", "docx", "pdf"]
     again = start()
-    assert shown_buttons(again) == ["docx", "pdf", "epub", "fb2"]
+    assert shown_buttons(again) == ["fb2", "epub", "docx", "pdf"]
     assert again.options() == Options()  # hiding buttons changes nothing in the books themselves
 
 
 def test_a_format_that_is_new_in_the_program_is_shown(start):
     fb2_i18n.save_settings(settings={"formats": ["docx", "pdf"]})  # saved before Kobo and Kindle books could be made
     app = start()
-    assert shown_buttons(app) == ["docx", "pdf", "kepub", "azw3"]
+    assert shown_buttons(app) == ["kepub", "azw3", "docx", "pdf"]
     for fmt in ("kepub", "azw3"):
         app.shown[fmt].set(False)
     assert shown_buttons(start()) == ["docx", "pdf"]
@@ -546,6 +546,27 @@ def test_at_least_two_formats_stay_shown(start):
     for fmt in list(app.shown):
         app.shown[fmt].set(False)
     assert len(shown_buttons(app)) == 2
+
+
+@pytest.mark.parametrize("name, hidden, wanted", [
+    ("a.fb2", (), "docx"), ("a.fb2", ("docx", "odt"), "rtf"), ("a.fb2", ("docx", "odt", "rtf", "pdf"), "epub"),
+    ("a.docx", (), "fb2"), ("a.epub", ("fb2",), "docx"), ("a.docx", ("fb2", "odt"), "rtf")])
+def test_the_format_chosen_at_first_does_not_follow_the_order_of_the_buttons(start, tmp_path, name, hidden, wanted):
+    shown = [fmt for fmt in ALL_FORMATS if fmt not in hidden]
+    fb2_i18n.save_settings(settings={"formats": shown, "formats_known": list(ALL_FORMATS)})
+    app = start()
+    (tmp_path / name).write_bytes(b"")
+    app.set_sources([tmp_path / name])
+    assert app.fmt.get() == wanted
+
+
+def test_kinds_and_formats_saved_in_another_order_stay_chosen(start):
+    fb2_i18n.save_settings(settings={"formats": ["docx", "txt", "epub", "fb2"], "file_kinds": ["word", "pdf", "epub"],
+                                     "formats_known": ["docx", "odt", "rtf", "pdf", "epub", "kepub", "azw3", "txt",
+                                                       "html", "md", "fb2"]})
+    app = start()
+    assert shown_buttons(app) == ["fb2", "epub", "docx", "txt"]
+    assert app.folder_kinds() == ("epub", "word", "pdf")
 
 
 def test_a_file_can_always_become_a_shown_format(start, tmp_path):

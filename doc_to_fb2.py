@@ -1446,14 +1446,15 @@ class Builder:
             found = True
             changes = shape_changes(shape)
             key = number, changes
-            if key not in self.stored:
+            turned = 45 <= changes[1] % 360 < 135 or 225 <= changes[1] % 360 < 315
+            size = shape["size"][::-1] if turned else shape["size"]  # that of the frame is the one of the turned picture
+            if key not in self.stored or not self.pictures.is_sharp(self.stored[key][0], size, changes[0]):
                 data = self.stored_picture(*self.store[number - 1])
                 if data is None:
                     self.other_pictures += 1
-                turned = 45 <= changes[1] % 360 < 135 or 225 <= changes[1] % 360 < 315
-                size = shape["size"][::-1] if turned else shape["size"]  # that of the frame is the one of the turned picture
                 name, size = data and self.pictures.placed(data, "picture", size, *changes) or (None, None)
-                self.stored[key] = name, changes[1] and size
+                if name or key not in self.stored:
+                    self.stored[key] = name, changes[1] and size
             name, size = self.stored[key]
             if name:
                 size = size or shape["size"]

@@ -1005,8 +1005,9 @@ class Reader:
         key = (href, crop, turn, flip, size) if any(crop) or turn or any(flip) else href
         if key in self.picture_names:
             name, self.turned = self.picture_names[key]
-            return name
-        name = None
+            if key != href or self.pictures.is_sharp(name, size):
+                return name
+        name, before = None, self.picture_names.get(key)
         try:
             info = self.zf.getinfo(href)
         except KeyError:
@@ -1016,6 +1017,8 @@ class Reader:
         elif info is not None:
             data = self.zf.read(info)
             name, self.turned = self.pictures.placed(data, Path(href).name, size, cut_parts(data, crop), turn, flip)
+        if name is None and before:
+            name, self.turned = before
         self.picture_names[key] = name, self.turned
         return name
 
