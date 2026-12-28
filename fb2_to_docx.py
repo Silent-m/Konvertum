@@ -66,10 +66,12 @@ import fb2_encoding
 from fb2_cancel import Cancelled  # noqa: F401 (the window takes it from here)
 import fb2_lang
 import fb2_pictures
+import fb2_replace
+import fb2_rules
 from fb2_lang import LONG_CODES, XML_LANG, passages
 from zip_limits import RepeatedPictures, TooManyElements, check_elements, check_tree, open_zip
 
-__version__ = "0.36.0"
+__version__ = "0.37.0"
 __date__ = "2026-12-28"  # the release date of this version, shown in the About window and by --version
 MONTHS = ("January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
           "November", "December")
@@ -505,6 +507,14 @@ class Options:
     dashes: bool = False  # hyphens used as dashes ("word - word", "-- " at the start of dialogue) become dashes
     picture_limit: int = 0  # larger pictures are reduced to this many pixels: FEWEST_PIXELS to MOST_PIXELS; 0: never
     comic_pages: bool = False  # comic books as PDF: only the pictures, each on a page of its own size
+    paragraphs: str = "auto"  # what begins a paragraph in a text file: a name in fb2_rules.PARAGRAPHS
+    part_lines: tuple = ()  # beginnings of the lines that begin a part or a chapter in a text file, such as "Day 1", in
+    chapter_lines: tuple = ()  # which a number stands for any number; without them they are found automatically
+    language: str = ""  # the language of the book, such as "fr"; "" takes what the file says
+    replacements: tuple = ()  # (find, replace with), made in the text in this order
+    replace_ignore_case: bool = False
+    replace_whole_words: bool = False
+    replace_patterns: bool = False  # the texts to find are regular expressions
 
     def __post_init__(self):
         self.font = (self.font or "").strip()
@@ -527,6 +537,20 @@ class Options:
             raise ValueError("rtf_maker must be one of " + ", ".join(RTF_MAKERS))
         if self.picture_limit and not FEWEST_PIXELS <= self.picture_limit <= MOST_PIXELS:
             raise ValueError(f"picture_limit must be 0 or a number from {FEWEST_PIXELS} to {MOST_PIXELS}")
+        if self.paragraphs not in fb2_rules.PARAGRAPHS:
+            raise ValueError("paragraphs must be one of " + ", ".join(fb2_rules.PARAGRAPHS))
+        if len(self.part_lines) + len(self.chapter_lines) > fb2_rules.MAX_MARKS or \
+                any(not mark.strip() or len(mark) > 100 for mark in (*self.part_lines, *self.chapter_lines)):
+            raise ValueError(f"part_lines and chapter_lines may hold {fb2_rules.MAX_MARKS} beginnings of up to 100 letters")
+        if self.language and not fb2_rules.LANGUAGE.fullmatch(self.language):
+            raise ValueError('language must be a code such as "fr" or "pt-BR"')
+        if len(self.replacements) > fb2_replace.MAX_ROWS or any(
+                not find.strip() or max(len(find), len(new)) > fb2_replace.MAX_LENGTH for find, new in self.replacements):
+            raise ValueError(f"replacements may hold {fb2_replace.MAX_ROWS} pairs of texts of up to "
+                             f"{fb2_replace.MAX_LENGTH} letters, and the text to find must not be empty")
+        wrong = fb2_replace.wrong_row(self.rules())
+        if wrong:
+            raise ValueError(f"there is a mistake in the regular expression of replacement {wrong}")
         if self.paper not in PAPER_SIZES:
             raise ValueError("paper must be one of " + ", ".join(PAPER_SIZES))
         if not 0.5 <= self.margins <= min(PAPER_SIZES[self.paper]) / 4:
@@ -535,6 +559,12 @@ class Options:
             raise ValueError(f"toc_levels must be 1 to {ALL_LEVELS}")
         if not 0 <= self.page_breaks <= ALL_LEVELS:
             raise ValueError(f"page_breaks must be 0 to {ALL_LEVELS}")
+
+    def rules(self):
+        """The rules set by hand for reading the files."""
+        return fb2_rules.Rules(self.paragraphs, tuple(self.part_lines), tuple(self.chapter_lines), self.language,
+                               tuple(map(tuple, self.replacements)), self.replace_ignore_case, self.replace_whole_words,
+                               self.replace_patterns)
 
 
 def people(info, tag):
@@ -2030,35 +2060,12 @@ def rewrite(pieces, changes):
             if getattr(element, side):
                 run.append((element, side))
             continue
-        texts = [getattr(e, s) for e, s in run]
-        whole = "".join(texts)
+        whole = "".join(getattr(e, s) for e, s in run)
         borders = [border for found in ADDRESS.finditer(whole) for border in found.span()]  # start, end, start, end ...
         found = [(start, end, new) for start, end, new in (changes(whole, first) if whole else ())
                  if not (bisect.bisect_right(borders, start) % 2 or bisect.bisect_left(borders, end) % 2)]
-        changed = [[] for _ in texts]  # the parts of each new text
-        ends = list(itertools.accumulate(map(len, texts)))
-        place = at = 0  # the text and the place in whole up to which all is done
-
-        def keep(until):
-            nonlocal place, at
-            while at < until:
-                stop = min(until, ends[place])
-                begin = ends[place] - len(texts[place])
-                changed[place].append(texts[place][at - begin:stop - begin])
-                at = stop
-                if at == ends[place]:
-                    place += 1
-
-        for start, end, new in sorted(found):
-            keep(start)
-            changed[min(place, len(texts) - 1)].append(new)  # the new text goes where the change starts
-            at = end
-            while place < len(texts) and ends[place] <= at:  # the change may go on into the next parts
-                place += 1
-        keep(len(whole))
-        texts = ["".join(parts) for parts in changed]
-        for (e, s), text in zip(run, texts):
-            setattr(e, s, text)
+        if found:
+            fb2_replace.change_run(run, found)
         run, first = [], False
 
 
@@ -2687,7 +2694,9 @@ def load_book(src, report=None):
         for message in tidy_blocks(root):
             if report is not None:
                 report.append(message)
-        tidy_spaces(root)
+        notes = by_rules(root)
+        if report is not None:
+            report += notes
         return root
     except TooManyElements as exc:
         raise ConversionError(str(exc)) from exc
@@ -2831,8 +2840,23 @@ def fb2_source(src):
         raise ConversionError(str(exc)) from exc
     if not is_epub(src) and not is_kindle(src):  # e-books name their authors themselves
         details_from_file_name(root, src)
+    return root, warnings + by_rules(root)
+
+
+def by_rules(root):
+    """Put the spaces of a book in order (see tidy_spaces) and apply the language and the replacements that the user has
+    chosen. Returns notes."""
+    fb2_rules.set_language(root)
     tidy_spaces(root)
-    return root, warnings
+    try:
+        made = fb2_replace.replace_in(root, run_stoppable)
+    except fb2_replace.ReplaceError as exc:
+        raise ConversionError(str(exc)) from exc
+    if made is None:
+        return []
+    if made:
+        tidy_spaces(root, "keep", False)  # the spaces that stood around a text taken out
+    return [f"Replacements made: {made}."]
 
 
 FILE_NAME_PARTS = re.compile(r"^(.+?)\s+[-–—]\s+(.+)$")
@@ -2918,6 +2942,9 @@ def lost_and_other(notes):
 
 def print_notes(notes):
     """Write the notes about a converted file to the terminal, those about lost text first."""
+    made, notes = fb2_replace.taken_from(notes)
+    if made is not None:
+        print(f"Replacements made: {made}.", file=sys.stderr)
     lost, other = lost_and_other(notes)
     if lost:
         print("Some text is missing:", file=sys.stderr)
@@ -2967,6 +2994,7 @@ def convert_file(src, out, footnotes=True, toc=True, report=None, options=None, 
     kept = False  # the folder holds the only copy of the earlier result
     try:
         with (fb2_encoding.using(options.input_encoding), fb2_changes.using(options.deleted_text),
+              fb2_rules.using(options.rules()),
               tidying(options.punctuation_spaces, options.dashes)):
             write_result(src, part, options, report, root, final=out)
         if not part.is_file():
@@ -3507,14 +3535,14 @@ def needs_details(pattern):
 
 
 def plan_batch(books, out_dir, fmt, pattern="{file}", input_encoding="", deleted_text=False, tidy=False,
-               root=None):
+               root=None, rules=None):
     """[(src, out, error)] for each book; names that clash get " (2)", " (3)"...
     Without out_dir, each result goes next to its book. Books are read here only if the pattern uses
     their details, and read again when converted, so a big folder does not fill the memory.
     input_encoding is the encoding chosen for text files ("" finds it); deleted_text is as in Options,
     tidy as in name_from_pattern. With root, the folder that was searched, the results are put in the same
-    subfolders of out_dir as their books have in root."""
-    with fb2_encoding.using(input_encoding), fb2_changes.using(deleted_text):
+    subfolders of out_dir as their books have in root. rules are those of Options.rules()."""
+    with fb2_encoding.using(input_encoding), fb2_changes.using(deleted_text), fb2_rules.using(rules):
         return plan_of(books, out_dir, fmt, pattern, tidy, root)
 
 
@@ -3683,6 +3711,27 @@ def main():
     ap.add_argument("--input-encoding", choices=[c for c in fb2_encoding.INPUT_ENCODINGS if c], default="",
                     help="character encoding of the text, Markdown, web page and FB2 files read, if the "
                          "program cannot find it itself (default: found automatically)")
+    ap.add_argument("--paragraphs", choices=fb2_rules.PARAGRAPHS, default="auto",
+                    help="what begins a paragraph in text files: each line, an empty line or an indent "
+                         "(default: found automatically)")
+    ap.add_argument("--chapter-lines", default="", metavar="TEXT",
+                    help="how the lines that begin a chapter in text files look, e.g. 'Day 1; Epilogue'; a number stands "
+                         "for any number. Then only these lines and those of --part-lines count "
+                         "(default: found automatically)")
+    ap.add_argument("--part-lines", default="", metavar="TEXT",
+                    help="the same for lines that begin a part, which holds chapters, e.g. 'Part 1'")
+    ap.add_argument("--language", default="", metavar="CODE",
+                    help="language of the book, e.g. en, ru or pt-BR, when the file states a wrong one; hyphenation and "
+                         "the checking of spelling go by it (default: what the file states)")
+    ap.add_argument("--replace", nargs=2, action="append", default=[], metavar=("FIND", "NEW"),
+                    help="write NEW for FIND everywhere in the text; '' as NEW takes the text out, and a paragraph that is "
+                         "empty then goes too. Can be given several times; the replacements are made in this order")
+    ap.add_argument("--replace-ignore-case", action="store_true",
+                    help="--replace finds small and capital letters alike")
+    ap.add_argument("--replace-whole-words", action="store_true", help="--replace finds whole words only")
+    ap.add_argument("--replace-patterns", action="store_true",
+                    help=r"the FIND texts of --replace are regular expressions, as in Python; \1 in NEW stands for the "
+                         "first group")
     ap.add_argument("--deleted-text", action="store_true",
                     help="keep text that was deleted with Track Changes in Word, RTF and ODT files, struck out "
                          "(default: left out)")
@@ -3732,7 +3781,11 @@ def main():
             text_encoding=args.encoding, epub_maker=args.epub_maker, pdf_maker=args.pdf_maker,
             epub_spacing=args.epub_spacing, rtf_maker=args.rtf_maker, input_encoding=args.input_encoding,
             deleted_text=args.deleted_text, text_look=args.text_look, punctuation_spaces=args.punctuation_spaces,
-            dashes=args.dashes, picture_limit=args.reduce_pictures, comic_pages=args.comic_pages)
+            dashes=args.dashes, picture_limit=args.reduce_pictures, comic_pages=args.comic_pages,
+            paragraphs=args.paragraphs, part_lines=fb2_rules.marks_in(args.part_lines),
+            chapter_lines=fb2_rules.marks_in(args.chapter_lines), language=args.language,
+            replacements=tuple(map(tuple, args.replace)), replace_ignore_case=args.replace_ignore_case,
+            replace_whole_words=args.replace_whole_words, replace_patterns=args.replace_patterns)
     except ValueError as exc:
         ap.error(str(exc))
     inputs = args.input
@@ -3765,7 +3818,7 @@ def main():
         sys.exit("Error: no files that this program reads were found." if args.all_kinds
                  else "Error: no .fb2 or .zip files found.")
     plan = plan_batch(books, args.out_dir, args.format, args.names, args.input_encoding,
-                      args.deleted_text)
+                      args.deleted_text, rules=options.rules())
     notes = []
     shown = 0
 

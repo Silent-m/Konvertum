@@ -73,11 +73,93 @@ RU = {
     "Output files": "Выходные файлы",
     "Encoding of text files:": "Кодировка текстовых файлов:",
     "For TXT, Markdown, HTML and FB2 files whose letters come out wrong. A file that starts with a byte order "
-    "mark (BOM) is always read by that mark. This choice is not remembered: at the next start it is Automatic "
-    "again.":
+    "mark (BOM) is always read by that mark.":
         "Для файлов TXT, Markdown, HTML и FB2, в которых буквы отображаются неправильно. Для файла, начинающегося с "
-        "метки порядка байтов (BOM), кодировка всегда определяется по этой метке. Этот выбор не сохраняется: при "
-        "следующем запуске снова будет выбрано «Автоматически».",
+        "метки порядка байтов (BOM), кодировка всегда определяется по этой метке.",
+    "Encoding": "Кодировка",
+    "Preview…": "Просмотр…",
+    "Preview of a text file": "Просмотр текстового файла",
+    "File:": "Файл:",
+    "Encoding:": "Кодировка:",
+    "Other file…": "Другой файл…",
+    "Choose a TXT, Markdown, HTML or FB2 file.": "Выберите файл TXT, Markdown, HTML или FB2.",
+    "The file starts with a byte order mark, so it is always read as {encoding}.":
+        "Файл начинается с метки порядка байтов, поэтому его кодировка всегда {encoding}.",
+    "Encoding found automatically: {encoding}.": "Кодировка определена автоматически: {encoding}.",
+    "Encoding found automatically: {encoding}, but this is not certain.":
+        "Кодировка определена автоматически: {encoding}, но, возможно, неверно.",
+    "Characters that cannot be read in this encoding: {count}. They are shown as \ufffd.":
+        "Символов, которые не удалось прочитать в этой кодировке: {count}. Вместо них показан знак \ufffd.",
+    "Paragraphs and chapters in TXT files": "Абзацы и главы в файлах TXT",
+    "A new paragraph begins with:": "Новый абзац начинается:",
+    "Each line": "С каждой строки",
+    "An empty line": "После пустой строки",
+    "An indent": "С отступа",
+    "Lines that begin a part:": "Строки, с которых начинается часть:",
+    "Lines that begin a chapter:": "Строки, с которых начинается глава:",
+    "Type how such lines begin, for example: Day 1; Epilogue. A number stands for any number, and a semicolon separates "
+    "several beginnings. If you fill in either box, only these lines become headings. If both are empty, the headings "
+    "are found automatically.":
+        "Введите начало таких строк, например: День 1; Эпилог. Число в образце означает любое число, а несколько "
+        "образцов разделяются точкой с запятой. Если заполнено хотя бы одно поле, заголовками станут только такие "
+        "строки. Если оба поля пусты, заголовки определяются автоматически.",
+    "Language of the book:": "Язык книги:",
+    "Choose it when the file states a wrong language: hyphenation, spell checking and dashes depend on it.":
+        "Выберите язык, если в файле он указан неверно: от языка зависят переносы, проверка правописания и вид тире.",
+    "English": "Английский",
+    "Russian": "Русский",
+    "Arabic": "Арабский",
+    "Belarusian": "Белорусский",
+    "Bulgarian": "Болгарский",
+    "Chinese": "Китайский",
+    "Czech": "Чешский",
+    "Danish": "Датский",
+    "Dutch": "Нидерландский",
+    "Estonian": "Эстонский",
+    "Finnish": "Финский",
+    "French": "Французский",
+    "German": "Немецкий",
+    "Greek": "Греческий",
+    "Hebrew": "Иврит",
+    "Hungarian": "Венгерский",
+    "Italian": "Итальянский",
+    "Japanese": "Японский",
+    "Kazakh": "Казахский",
+    "Korean": "Корейский",
+    "Latin": "Латинский",
+    "Latvian": "Латышский",
+    "Lithuanian": "Литовский",
+    "Norwegian": "Норвежский",
+    "Persian": "Персидский",
+    "Polish": "Польский",
+    "Portuguese": "Португальский",
+    "Romanian": "Румынский",
+    "Serbian": "Сербский",
+    "Slovak": "Словацкий",
+    "Spanish": "Испанский",
+    "Swedish": "Шведский",
+    "Turkish": "Турецкий",
+    "Ukrainian": "Украинский",
+    "Urdu": "Урду",
+    "Make my own replacements in the text": "Выполнять мои замены в тексте",
+    "My own replacements": "Мои замены",
+    "The text on the left is replaced with the text on the right, from the first line to the last. Leave the right box "
+    "empty to delete the text; a paragraph with nothing left in it is deleted too.":
+        "Текст слева заменяется текстом справа, по порядку от первой строки к последней. Чтобы удалить текст, оставьте "
+        "правое поле пустым; если в абзаце ничего не останется, он тоже будет удалён.",
+    "Find": "Найти",
+    "Replace with": "Заменить на",
+    "Add a line": "Добавить строку",
+    "Ignore the difference between capital and small letters": "Не различать прописные и строчные буквы",
+    "Find whole words only": "Искать только слова целиком",
+    "The texts on the left are regular expressions (for experts)":
+        "Слева введены регулярные выражения (для опытных пользователей)",
+    "There is a mistake in the regular expression in line {line}.": "Ошибка в регулярном выражении в строке {line}.",
+    "There is a mistake in the regular expression in line {line} of your own replacements.\n\nCorrect it in Settings, on "
+    "the Advanced tab, or turn the replacements off there.":
+        "Ошибка в регулярном выражении в строке {line} списка ваших замен.\n\nИсправьте её в настройках, на вкладке "
+        "«Дополнительные», или отключите там замены.",
+    "Replacements made: {count}": "Выполнено замен: {count}",
     "Automatic (recommended)": "Автоматически (рекомендуется)",
     "UTF-16 LE": "UTF-16 LE",
     "UTF-16 BE": "UTF-16 BE",
@@ -185,20 +267,17 @@ RU = {
         "Снимите галочки с форматов, которыми вы не пользуетесь, чтобы скрыть их в главном окне. Должно остаться не "
         "меньше двух.",
     "Interface": "Интерфейс",
-    "These settings apply to the next conversion and are remembered, except the encoding of text files.":
-        "Настройки применяются при следующем конвертировании и сохраняются, кроме кодировки текстовых файлов.",
+    "These settings apply to the next conversion and are remembered, except the language of the book and the choices on "
+    "the Text files tab.":
+        "Настройки применяются при следующем конвертировании и сохраняются, кроме языка книги и настроек на вкладке "
+        "«Текстовые файлы».",
     "Close": "Закрыть",
     "Restore default settings": "Восстановить настройки по умолчанию",
     "Version {version}, {date}": "Версия {version} от {date} г.",
-    "A free converter for e-books and documents. It works with FB2, EPUB, Kobo, Kindle, DOCX, ODT, RTF, PDF, TXT, HTML "
-    "and Markdown, and keeps chapters, footnotes, pictures, tables and the table of contents. Its advanced settings "
-    "give demanding users precise control: choose the text encoding by hand, tidy up dashes and spaces, keep text deleted "
-    "with Track Changes, reduce large pictures and compose your own file names. It needs neither the internet nor any other program.":
-        "Бесплатный конвертер электронных книг и документов. Работает с форматами FB2, EPUB, Kobo, Kindle, DOCX, ODT, RTF, "
-        "PDF, TXT, HTML и Markdown и сохраняет главы, сноски, рисунки, таблицы и оглавление. Расширенные "
-        "настройки рассчитаны на требовательных пользователей: можно вручную выбрать кодировку текста, исправить тире и "
-        "пробелы, сохранить текст, удалённый в режиме исправлений, уменьшить большие рисунки и составить собственный "
-        "шаблон для названий файлов. Не требует ни интернета, ни других программ.",
+    "A free converter for e-books and documents. It works with many formats, from FB2, EPUB and Kindle to Word and PDF, "
+    "and has many settings. It needs neither the internet nor any other program.":
+        "Бесплатный конвертер электронных книг и документов. Работает со многими форматами, от FB2, EPUB и Kindle до Word "
+        "и PDF, и имеет множество настроек. Не требует ни интернета, ни других программ.",
     "Check for updates…": "Проверить обновления…",
     "All the rights belong to their owners": "Все права принадлежат их владельцам",
     "Checking for updates…": "Проверка обновлений…",
@@ -518,9 +597,15 @@ ERRORS = [
     (r"(\d+) character\(s\) could not be read and were replaced with the sign \ufffd\.",
      "Символов, которые не удалось прочитать: \\1; они заменены знаком \ufffd."),
     (r"The file was read as (.+?), but this is not certain\. If the letters look wrong, choose the file's encoding "
-     r"in Settings, on the Advanced tab\.",
+     r"in Settings, on the Text files tab\.",
      r"Файл прочитан в кодировке \1, но кодировка могла быть определена неверно. Если буквы отображаются "
-     r"неправильно, выберите кодировку файла в настройках (вкладка «Дополнительные»)."),
+     r"неправильно, выберите кодировку файла в настройках (вкладка «Текстовые файлы»)."),
+    (r"The regular expressions for the replacements take too long in this book\. Make them simpler, or turn them off in "
+     r"Settings\.",
+     "Замены с регулярными выражениями выполняются в этой книге слишком долго. Упростите выражения или отключите их в "
+     "настройках."),
+    (r"The replacements could not be made: the regular expressions failed or need too much memory\.",
+     "Не удалось выполнить замены: регулярные выражения вызвали ошибку или требуют слишком много памяти."),
     (r"The book was read as (.+?), as chosen in Settings, although the file says (.+?)\.",
      r"Книга прочитана в кодировке \1, как выбрано в настройках, хотя в файле указана \2."),
     (r'An unfinished conversion \(for example during a power cut\) left the folder "(.+)" in (.+)\. It may hold an '

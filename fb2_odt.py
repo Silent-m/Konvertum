@@ -95,6 +95,7 @@ class OdtWriter(RtfWriter):
         self.formulas = 0
         self.has_ruby = False  # words with reading marks
         self.next_page = None  # the page style that begins with the next paragraph or table
+        self.next_number = None  # the number of that page, if it does not go on from the page before
         self.note_count = 0
         self.table_count = 0
         self.field = []  # stack of fields: True while their instruction is read, False in their result
@@ -161,6 +162,9 @@ class OdtWriter(RtfWriter):
                     out[f"fo:border-{side}"] = self.border_odf(b)
                     if b.get(W + "space"):
                         out[f"fo:padding-{side}"] = pt(int(b.get(W + "space")))
+                    indent = (ind.get(W + side) or "") if ind is not None and side in ("left", "right") else ""
+                    if indent.isdigit() and 0 < int(indent) <= int(b.get(W + "space") or 0) * 20 + 20:
+                        out[f"fo:margin-{side}"] = "0cm"  # here the line itself stands at the margin, in Word the text
         return out
 
     def border_odf(self, b):
@@ -253,7 +257,13 @@ class OdtWriter(RtfWriter):
         part of the document says that pages of its kind begin there."""
         page = ""
         if self.next_page and family in ("paragraph", "table"):
-            page, self.next_page = f' style:master-page-name="{self.next_page}"', None
+            page = f' style:master-page-name="{self.next_page}"'
+            if self.next_number is not None:
+                if f"<style:{family}-properties" not in extra:
+                    extra = f"<style:{family}-properties/>" + extra
+                extra = extra.replace(f"<style:{family}-properties",
+                                      f'<style:{family}-properties style:page-number="{self.next_number}"', 1)
+            self.next_page = self.next_number = None
         key = (family, parent, tuple(sorted(props.items())), extra, page)
         if key not in self.auto:
             prefix = {"paragraph": "P", "text": "T", "table": "Tb", "table-column": "Tc",
@@ -433,7 +443,9 @@ class OdtWriter(RtfWriter):
         layouts, pages = [], []
         for n, sect in enumerate(self.sections()):
             layout, heads = self.master_page(sect)
-            layout = self.page_layout(layout, "pm%d")
+            numbers = sect.find(W + "pgNumType")
+            form = NUM_FORMATS.get(numbers.get(W + "fmt")) if numbers is not None else None
+            layout = self.page_layout(layout, "pm%d", form)
             if layout not in layouts:
                 layouts.append(layout)
             pages.append(f'<style:master-page style:name="{self.page_name(n)}" '
@@ -442,6 +454,13 @@ class OdtWriter(RtfWriter):
         styles = "".join(self.auto_xml)
         self.auto, self.auto_count, self.auto_xml, self.prefix = saved
         return styles, "".join(layout % n for n, layout in enumerate(layouts, 1)), "".join(pages)
+
+    def begin_pages(self, n):
+        """The part of the document with this number, counted from 0, begins with the next paragraph or table."""
+        numbers = self.sections()[n].find(W + "pgNumType")
+        self.next_number = numbers.get(W + "start") if numbers is not None else None
+        if n or self.next_number is not None:
+            self.next_page = self.page_name(n)
 
     @staticmethod
     def page_name(n):
@@ -518,8 +537,9 @@ class OdtWriter(RtfWriter):
                     out.append(f'<office:annotation-end office:name="c{child.get(W + "id")}"/>')
             elif tag in (M + "oMath", M + "oMathPara"):
                 out.append(self.formula(child))
-            elif tag == W + "fldSimple" and child.get(W + "instr", "").strip() in FIELDS:
-                out.append(FIELDS[child.get(W + "instr").strip()])
+            elif tag == W + "fldSimple" and extras.page_field(child.get(W + "instr", "")):
+                kind, *form = extras.page_field(child.get(W + "instr"))
+                out.append(FIELDS[kind] % (f' style:num-format="{NUM_FORMATS.get(form[0], "1")}"' if form else ""))
             elif tag in (W + "smartTag", W + "ins", W + "fldSimple", W + "customXml"):
                 self.inline(child, out, base, base_odf)
 
@@ -800,6 +820,7 @@ class OdtWriter(RtfWriter):
         toc = None  # the paragraphs of the table of contents while they are written
         last_style = None
         part = 0  # of the document, counted from 0
+        self.begin_pages(part)
         for el in self.doc.element.body:
             fb2_cancel.check()
             if el.tag == W + "p":
@@ -825,7 +846,7 @@ class OdtWriter(RtfWriter):
                 ppr = el.find(W + "pPr")
                 if ppr is not None and ppr.find(W + "sectPr") is not None:
                     part += 1
-                    self.next_page = self.page_name(part)
+                    self.begin_pages(part)
                 style = ppr.find(W + "pStyle") if ppr is not None else None
                 last_style = style.get(W + "val") if style is not None else None
             elif el.tag == W + "tbl":
@@ -842,9 +863,11 @@ class OdtWriter(RtfWriter):
         return found.group(1) if found else "3"
 
     # ---------- the whole file ----------
-    def page_layout(self, heads="", name="pm1"):
+    def page_layout(self, heads="", name="pm1", form=None):
         sect = self.doc.element.body.find(W + "sectPr")
-        props = {}
+        props = {"style:num-format": form} if form else {}
+        if form in ("a", "A"):
+            props["style:num-letter-sync"] = "true"
         if sect is not None:
             size = sect.find(W + "pgSz")
             if size is not None:
@@ -966,8 +989,9 @@ class OdtWriter(RtfWriter):
             z.writestr("META-INF/manifest.xml", self.manifest_xml())
 
 
-FIELDS = {"PAGE": '<text:page-number text:select-page="current">1</text:page-number>',
-          "NUMPAGES": "<text:page-count>1</text:page-count>"}
+FIELDS = {"page": '<text:page-number%s text:select-page="current">1</text:page-number>',
+          "pages": "<text:page-count%s>1</text:page-count>"}
+NUM_FORMATS = {"lowerRoman": "i", "upperRoman": "I", "lowerLetter": "a", "upperLetter": "A"}
 PARA_KEYS = {"fo:text-align", "fo:margin-top", "fo:margin-bottom", "fo:line-height", "style:line-height-at-least",
              "fo:margin-left", "fo:margin-right", "fo:text-indent", "style:contextual-spacing",
              "fo:keep-with-next", "fo:keep-together", "fo:break-before", "fo:widows", "fo:orphans",

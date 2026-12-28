@@ -9,6 +9,7 @@ empty lines, as this program's own text files write headings. The title and auth
 from the first lines, and notes written as [1] with a "Notes" list at the end become real notes.
 """
 import bisect
+import itertools
 import re
 from collections import Counter
 from pathlib import Path
@@ -17,6 +18,7 @@ from lxml import html as lxml_html
 
 import fb2_cancel
 import fb2_encoding
+import fb2_rules
 from html_to_fb2 import (
     EPUB_NS, NOTE_TITLES, TOC_TITLES, DocumentError, Pictures, decode_text, looks_like_names, page_book, read_document,
     split_names)
@@ -52,6 +54,7 @@ ROMAN_OR_NUMBER = re.compile(r"^(?:[IVXLCDM]{1,8}|\d{1,3})\.?$")
 SEPARATOR = re.compile(r"^(?:[*⁂~#=•·-]\s*){3,}$|^⁂$")
 NOTE_LINE = re.compile(r"^\[(\d{1,4})\]\s*(.*)$")
 NOTE_MARK = re.compile(r"\[(\d{1,4})\]")
+SPEECH = re.compile(r"^[—–-]\s|[.!?…][\"'»”’)]*$")  # a short sentence or line of speech after "* * *" is no title
 MAX_HEADING = 100
 NUMBERED = re.compile(r"^(\d{1,2}(?:\.\d{1,3}){0,4})\.?\s+([^\W\d_a-zа-яё].*)$")  # "2.1. Scope", as in reports
 LEADERS = re.compile(r"\.{4}|(?:\. ){3}|\s\d+$")  # a line of a table of contents
@@ -449,6 +452,15 @@ class TextBook:
         self.stem = stem
         self.info = {}
         self.notes = {}  # number -> list of paragraphs
+        self.rules = fb2_rules.now()  # what the user has set by hand
+        self.marks = fb2_rules.ChapterLines(self.rules)
+
+    def kind(self, line):
+        """heading_kind of a line. If the user has typed how parts and chapters begin, only such lines are headings."""
+        if not self.marks:
+            return heading_kind(line, 0)
+        level = self.marks.level(line.text) if len(line.text) <= MAX_HEADING else None
+        return level or (0 if SEPARATOR.match(line.text) else None)
 
     def details(self):
         """The title, author and language that lines such as "Title: ..." at the start name. These lines are taken out
@@ -509,7 +521,7 @@ class TextBook:
         """How many lines a title with "by" and its author takes at the start, None if the text does not begin so. If
         more stands between the two, nothing of it is taken out of the text."""
         for n, line in enumerate(self.lines[:8]):
-            if len(line.text) > 80 or n > 1 and heading_kind(line, 0) or line.text.endswith((",", ";", ":")):
+            if len(line.text) > 80 or n > 1 and self.kind(line) or line.text.endswith((",", ";", ":")):
                 return None
             by = BY.match(line.text.rstrip("."))
             if by and n and line.blank_after and looks_like_names(by.group(1)):
@@ -541,7 +553,7 @@ class TextBook:
             return count
         head = []
         for line in self.lines[:4]:
-            if len(line.text) > 80 or heading_kind(line, 0) and (head or not line.marked):
+            if len(line.text) > 80 or self.kind(line) and (head or not line.marked):
                 break
             head.append(line)
             if line.blank_after:
@@ -554,7 +566,7 @@ class TextBook:
         if len(texts) == 1:
             following = self.lines[1] if len(self.lines) > 1 else None
             if head[0].blank_after < 2 and not head[0].marked and not texts[0].lower() == self.stem.lower() and not (
-                    following is not None and heading_kind(following, 0)):
+                    following is not None and self.kind(following)):
                 return 0
             self.info["title"] = texts[0]
         elif looks_like_names(texts[0]) and (
@@ -666,23 +678,78 @@ class TextBook:
             return {}
         return {i: min(len(number), 5) for i, number in found.items()}
 
+    def paragraph_start(self, style, start):
+        """A function that tells whether a line begins a paragraph, when the user has chosen what begins one."""
+        lines = self.lines[start:]
+        if style == "line":
+            return lambda line: True
+        if style == "blank":
+            return lambda line: line.blank_before > 0
+        gaps = Counter(line.blank_before for line in lines[1:])
+        gap, many = gaps.most_common(1)[0] if gaps else (0, 0)
+        gap = gap if many > 0.6 * len(lines) else 0  # empty lines between all lines, not between paragraphs
+        indents = Counter(line.indent for line in lines)
+        edge = min((indent for indent, count in indents.items() if count >= 0.1 * len(lines)), default=0)
+        set_in = sum(count for indent, count in indents.items() if indent >= edge + 2)
+        least = edge + (2 if set_in >= 0.02 * len(lines) else 1)
+        return lambda line: line.indent >= least or line.blank_before > gap
+
+    def stands_alone(self, i, start, reach):
+        """False for a line that begins like a chapter but goes on with the sentence of the line before it."""
+        line = self.lines[i]
+        if line.blank_before or i == start:
+            return True
+        before = self.lines[i - 1]
+        return before.indent + len(before.text) < 0.7 * reach or bool(re.search(r"[.!?:…][»”\"')]*$", before.text))
+
+    def leave_out_contents(self, kinds):
+        """Take the lines of a table of contents out of kinds: four or more lines that begin like chapters, with no text
+        between them, of which the first comes again as the first chapter."""
+        def name(i):  # without the page number after a row of dots
+            return "".join(char for char in re.sub(r"[.\s]{3,}\d+$", "", self.lines[i].text).lower() if char.isalnum())
+        for is_heading, group in itertools.groupby(range(len(kinds)), key=lambda i: bool(kinds[i])):
+            group = list(group) if is_heading else []
+            if len(group) < 4 or group[0] > 400:
+                continue
+            again = next((i for i in range(group[1], len(kinds)) if kinds[i] and name(i) == name(group[0])), None)
+            for i in group:
+                if again is not None and i < again:
+                    kinds[i] = None
+
+    def marked_heading(self, i):
+        """(number of the next line, the lines of the heading) for the line i, which begins a chapter as the user has
+        typed. A title may stand on the next line: "Day 1", then "The storm". Signs such as "* * *" are not shown in the
+        heading if such a title follows them."""
+        line = self.lines[i]
+        signs = not any(char.isalnum() for char in line.text)
+        after = self.lines[i + 1] if i + 1 < len(self.lines) else None
+        if after is not None and (signs or not line.blank_after) and after.blank_after and len(after.text) <= 60 and \
+                self.kind(after) is None and not after.text.endswith((".", ",", ";", ":")) and \
+                not (signs and SPEECH.search(after.text)):
+            return i + 2, [after.text] if signs else [line.text, after.text]
+        return i + 1, [line.text]
+
     def paragraphs(self, start):
         """Items: ("h", level, [lines]), ("p", text), ("quote", text), ("sep",)."""
-        style = layout(self.lines[start:])
+        by_hand = {"line": "line", "empty-line": "blank", "indent": "indent"}.get(self.rules.paragraphs)
+        style = by_hand or layout(self.lines[start:])
+        begins = self.paragraph_start(by_hand, start) if by_hand else None
         lengths = sorted(len(line.text) for line in self.lines[start:]) or [70]
         width = lengths[int(len(lengths) * 0.9)]
-        verse = style == "line" and is_verse(self.lines[start:])
+        verse = style == "line" and not by_hand and is_verse(self.lines[start:])
         reach = reach_of(self.lines[start:])
-        own = self.own_headings()
-        kinds = [heading_kind(line, len(self.lines)) for line in self.lines]
+        own = set() if self.marks else self.own_headings()
+        kinds = [self.kind(line) for line in self.lines]
+        if self.marks:
+            self.leave_out_contents(kinds)
         for i, line in enumerate(self.lines[:-1]):  # a list of acts or parts, one in each line, is no heading
-            if kinds[i] and not line.blank_after and all(
+            if kinds[i] and not self.marks and not line.blank_after and all(
                     any(title.match(self.lines[n].text) for title in OTHER.values()) for n in (i, i + 1)):
                 kinds[i] = None
-        numbered = self.numbered_headings(start) or self.listed_headings(start)
+        numbered = {} if self.marks else self.numbered_headings(start) or self.listed_headings(start)
         stanzas = [i for i, line in enumerate(self.lines)
                    if kinds[i] == 2 and line.text.strip(".").isdigit() and not line.blank_after]
-        if verse and len(stanzas) > 100:  # a poem that numbers its stanzas, not its parts
+        if verse and len(stanzas) > 100 and not self.marks:  # a poem that numbers its stanzas, not its parts
             for i in stanzas:
                 kinds[i] = None
         has_parts = any(k == 1 for k in kinds[start:])
@@ -702,13 +769,20 @@ class TextBook:
 
         items = []  # the text of "p" and "quote" as a list of pieces until the end
         current = None
-        quote_indent = 4 if style == "line" else 99
+        quote_indent = 4 if style == "line" and not by_hand else 99
         first_indent = 0  # of the line of verse being written
         i = start
         while i < len(self.lines):
             fb2_cancel.check()
             line = self.lines[i]
             kind = kinds[i]
+            if self.marks and kind and self.stands_alone(i, start, reach):
+                i, block = self.marked_heading(i)
+                items.append(("h", kind, block))
+                current = None
+                continue
+            if self.marks and kind:
+                kind = None
             if i in numbered and not (kind and i not in own):
                 items.append(("h", numbered[i], [line.text.strip("*+= ") or line.text]))
                 current = None
@@ -756,7 +830,9 @@ class TextBook:
                 continue
             starts = (style == "line" or line.blank_before > 0 or current is None
                       or style == "indent" and line.indent >= 2)
-            if style == "indent" and not starts and current is not None and current[0] != "quote":
+            if by_hand and current is not None:
+                starts = begins(line)
+            if style == "indent" and not by_hand and not starts and current is not None and current[0] != "quote":
                 if len(self.lines[i - 1].text) < 0.6 * width:  # a short line ends its paragraph
                     starts = True
             if style == "set in" and not starts and ends_early(self.lines[i - 1], line.text, reach):

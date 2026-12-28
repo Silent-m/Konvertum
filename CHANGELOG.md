@@ -4,6 +4,22 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses [Semantic Versioning](https://semver.org/).
 
+## [0.37.0] - 2026-12-28
+
+### New
+- Settings, new **Text files** tab: a preview shows how a text file reads in the chosen encoding before it is converted.
+- **Text files** tab: you can set by hand what begins a paragraph in a TXT file (each line, an empty line or an indent) and which lines begin a part or a chapter, such as "Day 1" or "* * *".
+- Settings, **Advanced** tab: your own replacements in the text of any input file, for example to delete a website's advertising line from every chapter. Regular expressions can be used too.
+- Settings, **Advanced** tab: you can choose the language of the book when the file states a wrong one.
+- The encoding of text files is now chosen on the **Text files** tab.
+- Word, old Word, RTF and ODT files: each part of a document keeps its own page numbers in DOCX, ODT, RTF and PDF files, for example Roman numbers in the preface and 1, 2, 3 from the first chapter. The table of contents of a PDF file shows the same numbers.
+- Word, old Word and RTF files: a part that has to begin on an odd or even page does so in DOCX, RTF and PDF files.
+
+### Fixed
+- Markdown files: code stays exactly as written, including a backslash at the end of a line.
+- Word, old Word, RTF and ODT files: whether a picture stands beside the text is decided by the page size and margins of its own part of the document.
+- Frames and lines in table cells look the same in PDF and Word files.
+
 ## [0.36.0] - 2026-12-28
 
 ### New

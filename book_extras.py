@@ -8,6 +8,7 @@ plain form. The readers make additions only while a conversion says that its res
 book that becomes FB2, TXT or Markdown is read exactly as FB2 allows."""
 import contextvars
 import re
+from collections import namedtuple
 
 K = "urn:konvertum:extras"
 LOOK = "{%s}look" % K  # text with a look FB2 has no mark for; style="text-decoration:underline"
@@ -24,6 +25,7 @@ RULE = "{%s}rule" % K  # attribute of an empty line: a line across the page stan
 WIDTH, HEIGHT = "{%s}width" % K, "{%s}height" % K  # attributes of a picture, in points
 SIDE = "{%s}side" % K  # attribute of a picture that the text flows round: "left" or "right", the side it stands on
 PART = "{%s}part" % K  # stands between blocks: a part of the document with headers and footers of its own begins
+PAGES = "{%s}pages" % K  # in the root: how a part of the document numbers its pages
 PIXELS = "{%s}pixels" % K  # attribute of a reduced picture's data: "width height" in pixels before that
 COMMENTS, NOTE = "{%s}comments" % K, "{%s}note" % K  # the texts of the comments, in the root of the book
 HEAD, LINE, FIELD = "{%s}head" % K, "{%s}line" % K, "{%s}field" % K  # headers and footers, in the root
@@ -478,7 +480,9 @@ class Extras:
     def __init__(self):
         self.comments = {}  # number -> (author, date, [lines])
         self.heads = []  # ("header" or "footer", "default", "first" or "even", [(alignment, [pieces])], part)
-        self.parts = 1  # how many parts of the document have headers and footers of their own
+        self.parts = 1  # how many parts of the document have headers and footers, or page numbers, of their own
+        self.pages = {}  # number of a part -> its Pages, unless it goes on counting as usual
+        self.renumbered = set()  # the parts that differ from the one before only in their page numbers
 
     def comment(self, author, date, lines):
         """The number of a new comment."""
@@ -492,7 +496,7 @@ class Extras:
 
     def head(self, kind, page, lines):
         """A header or footer. The pieces of a line are texts, and ("page",) or ("pages",) for the number of the page
-        and of all pages."""
+        and of all pages, with a second member if it is shown in one of the NUMBERS of its own."""
         if any(piece if isinstance(piece, str) and piece.strip() or isinstance(piece, tuple) else ""
                for _, pieces in lines for piece in pieces):
             self.heads.append((kind, page, lines, self.parts))
@@ -508,7 +512,14 @@ class Extras:
                 for line in lines:
                     etree.SubElement(note, LINE).text = line
         shown = {part for *_, lines, part in self.heads if lines}
-        leave_out_parts(root, bool(shown))
+        numbered = any(isinstance(piece, tuple) and piece[0] == "page" for *_, lines, _ in self.heads for _, pieces in lines
+                       for piece in pieces)
+        if not numbered:  # then only the page on which a part begins counts
+            self.pages = {part: Pages(side=pages.side) for part, pages in self.pages.items() if pages.side}
+        leave_out_parts(root, bool(shown or self.pages), () if numbered else self.renumbered - set(self.pages))
+        for part, pages in self.pages.items():
+            etree.SubElement(root, PAGES, {name: str(value) for name, value in zip(Pages._fields, pages) if value not in ("", None)},
+                             part=str(part))
         for kind, page, lines, part in self.heads if shown else ():
             head = etree.SubElement(root, HEAD, kind=kind, page=page)
             if part > 1:
@@ -518,45 +529,108 @@ class Extras:
                 if align in ("center", "right", "end"):
                     line.set("align", "center" if align == "center" else "right")
                 for piece in pieces:
-                    etree.SubElement(line, FIELD, kind=piece[0]) if isinstance(piece, tuple) else add_text(line, clean(piece))
+                    etree.SubElement(line, FIELD, dict(zip(("kind", "format"), piece))) if isinstance(piece, tuple) \
+                        else add_text(line, clean(piece))
+
+
+# How page numbers are written: Word's names -> those of the field PAGE
+NUMBERS = {"decimal": "Arabic", "lowerRoman": "roman", "upperRoman": "ROMAN", "lowerLetter": "alphabetic",
+           "upperLetter": "ALPHABETIC", "numberInDash": "ArabicDash"}
+PAGE_FIELD = re.compile(r"\s*(PAGE|NUMPAGES)\b", re.I)
+FIELD_FORMAT = re.compile(r"\\\*\s*(roman|alphabetic|arabicdash|arabic)\b", re.I)
+MAX_PAGE = 1_000_000  # the largest number that a part may begin with
+
+
+class Pages(namedtuple("Pages", "format start side", defaults=("", None, ""))):
+    """How a part of the document numbers its pages: one of NUMBERS ("" is the usual 1, 2, 3), the number of its first page
+    (None goes on from the part before), and "odd" or "even" if it begins on such a page."""
+
+    @classmethod
+    def of(cls, form, start, side=""):
+        """The same from what a file says, which may be anything."""
+        return cls(form if form in NUMBERS and form != "decimal" else "",
+                   start if start is not None and 0 <= start <= MAX_PAGE else None, side)
+
+
+def page_field(instruction):
+    """The piece of a header (see Extras.head) that a field with this instruction shows, or None."""
+    m = PAGE_FIELD.match(instruction)
+    if not m:
+        return None
+    kind = "pages" if len(m[1]) > 4 else "page"
+    form = FIELD_FORMAT.search(instruction)
+    if not form:
+        return (kind,)
+    word = form[1].lower()  # the case of the first letter is that of the number
+    word = word.upper() if form[1][0].isupper() and word in ("roman", "alphabetic") else word
+    return kind, next(name for name, said in NUMBERS.items() if word in (said, said.lower()))
+
+
+def field_of(piece):
+    """The instruction of the field for a piece of a header."""
+    return ("NUMPAGES" if piece[0] == "pages" else "PAGE") + (rf" \* {NUMBERS[piece[1]]}" if len(piece) > 1 else "")
+
+
+def page_number(number, form=""):
+    """The number of a page as text, in one of NUMBERS. As in Word, letters go on with aa, bb and so on."""
+    if form == "numberInDash":
+        return f"- {number} -"
+    if form in ("lowerLetter", "upperLetter") and 0 < number <= 780:
+        text = chr(97 + (number - 1) % 26) * ((number - 1) // 26 + 1)
+    elif form in ("lowerRoman", "upperRoman") and 0 < number < 10_000:
+        text = ""
+        for value, letters in ((1000, "m"), (900, "cm"), (500, "d"), (400, "cd"), (100, "c"), (90, "xc"), (50, "l"),
+                               (40, "xl"), (10, "x"), (9, "ix"), (5, "v"), (4, "iv"), (1, "i")):
+            text += letters * (number // value)
+            number %= value
+    else:
+        return str(number)
+    return text.upper() if form.startswith("upper") else text
 
 
 class Heads:
-    """Finds where the headers and footers of a document change. A reader gives those of each section in turn."""
+    """Finds where the headers, footers and page numbers of a document change. A reader gives those of each section in turn."""
 
     def __init__(self, found):
         """found: the Extras that take them."""
         self.extras = found
         self.last = None  # {(kind, page): lines} of the section before
+        self.form = ""  # how its pages are numbered
         self.letters = 0
         self.full = False  # there were too many
 
-    def section(self, heads, new_page=True):
+    def section(self, heads, new_page=True, pages=Pages()):
         """Take the headers and footers that a section shows, {(kind, page): lines}. Returns what stands for the
-        beginning of this section in the text if they are others than before: "2 page", "3 on" and so on; else None."""
+        beginning of this section in the text if they, or its page numbers, are others than before: "2 page", "3 on" and so
+        on; else None. pages: how it numbers its pages."""
         heads = {key: lines for key, lines in heads.items() if key[1] != "default" or words_of(lines)}
         if self.last is None:
-            self.last = heads
-            self.put(heads)
+            self.last, self.form = heads, pages.format
+            self.put(heads, pages)
             return None
         words = {key: words_of(lines) for key, lines in heads.items()}
         before = {key: words_of(lines) for key, lines in self.last.items()}
         if not any(key[1] == "first" for key in words):  # the first page of the part before is behind us
             before = {key: value for key, value in before.items() if key[1] != "first"}
         same = words == before and not any(key[1] == "first" for key in words) or not any((*words.values(), *before.values()))
-        if same or self.full:
+        renumbered = pages.start is not None or pages.format != self.form or pages.side
+        if same and not renumbered or self.full:
             return None
         size = sum(len(line) for lines in words.values() for line in lines)
         if self.extras.parts >= MAX_PARTS or self.letters + size > MAX_HEAD_LETTERS:
             self.full = True
             return None
         self.letters += size
-        self.last = heads
+        self.last, self.form = heads, pages.format
         self.extras.parts += 1
-        self.put(heads)
+        if same:
+            self.extras.renumbered.add(self.extras.parts)
+        self.put(heads, pages)
         return f"{self.extras.parts} {'page' if new_page else 'on'}"
 
-    def put(self, heads):
+    def put(self, heads, pages):
+        if pages != Pages():
+            self.extras.pages[self.extras.parts] = pages
         for (kind, page), lines in heads.items():
             self.extras.head(kind, page, lines)
 
@@ -570,7 +644,7 @@ TOO_MANY_HEADS = ("The document has too many different headers and footers. The 
 
 def words_of(lines):
     """What the lines of a header or footer say, line by line; nothing if that is only empty room."""
-    words = tuple("".join(piece if isinstance(piece, str) else f"\0{piece[0]}" for piece in pieces) + f"\1{align}"
+    words = tuple("".join(piece if isinstance(piece, str) else "\0" + " ".join(piece) for piece in pieces) + f"\1{align}"
                   for align, pieces in lines)
     return words if any(isinstance(piece, tuple) or piece.strip() for _, pieces in lines for piece in pieces) else ()
 
@@ -591,8 +665,11 @@ def part_of(el):
     return int(number) if re.fullmatch(r"\d{1,4}", number) else 1, el.get("page") == "1"
 
 
-def leave_out_parts(root, wanted):
-    """Take out the marks PART after which nothing comes before the next one or the end, or all if none is wanted."""
+def leave_out_parts(root, wanted, needless=()):
+    """Take out the marks PART after which nothing comes before the next one or the end, those of the parts with a number in
+    needless, or all if none is wanted."""
+    for el in [el for el in root.iter(PART) if part_of(el)[0] in needless]:
+        el.getparent().remove(el)
     marks = list(root.iter(PART))
     if not marks:
         return
@@ -717,9 +794,21 @@ def heads_of(root):
         for line in head.iterfind(LINE):
             pieces = [line.text or ""]
             for field in line:
-                pieces += [("pages",) if field.get("kind") == "pages" else ("page",), field.tail or ""]
+                form = (field.get("format"),) if field.get("format") in NUMBERS else ()
+                pieces += [("pages" if field.get("kind") == "pages" else "page", *form), field.tail or ""]
             lines.append((line.get("align", ""), [piece for piece in pieces if piece]))
         found.append((int(part), head.get("kind"), head.get("page"), lines))
+    return found
+
+
+def pages_of(root):
+    """{number of a part of the document: its Pages} of the book root, for the parts that say something about them."""
+    found = {}
+    for el in root.iterfind(PAGES):
+        part, start = el.get("part") or "", el.get("start") or ""
+        if re.fullmatch(r"\d{1,4}", part):
+            found[int(part)] = Pages.of(el.get("format"), int(start) if re.fullmatch(r"\d{1,7}", start) else None,
+                                        el.get("side") if el.get("side") in ("odd", "even") else "")
     return found
 
 

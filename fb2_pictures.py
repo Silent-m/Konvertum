@@ -167,6 +167,7 @@ def reduced(data, limit, dpi=None):
         fb2_cancel.check()
         if image.getexif().get(0x0112, 1) != 1:  # a note "turn me", which would be lost
             return None
+        # MPO: a JPEG photo with others after it, which no book shows, such as the preview that many phones and cameras add.
         if source in ("JPEG", "MPO") and image.mode in ("L", "RGB", "CMYK"):
             packed = reduced_jpeg(image, size, dpi and tuple(value * scale for value in dpi))
         else:

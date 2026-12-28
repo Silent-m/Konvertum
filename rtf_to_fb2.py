@@ -72,6 +72,10 @@ MAX_DESCRIBED = 10 * MAX_ELEMENTS  # cells described in the whole file
 MAX_ENTRIES = 100_000  # fonts, colours or styles in one file
 MAX_PIECES = MAX_ELEMENTS  # pieces of the paragraphs being read, each with another look than the one before it
 MAX_NAME = 1000  # letters in the name of a style, bookmark or author; Word allows 255
+NUMBERING = {"form": None, "start": 1, "again": False, "side": ""}  # of the pages of a part that says nothing about it
+PAGE_FORMATS = {"pgndec": None, "pgnlcrm": "lowerRoman", "pgnucrm": "upperRoman", "pgnlcltr": "lowerLetter",
+                "pgnucltr": "upperLetter"}
+PART_PAGE = {"pgwsxn": "paperw", "marglsxn": "margl", "margrsxn": "margr", "cols": "cols"}
 MAX_INSTRUCTION = 20_000  # letters in the instruction of a field, such as the address of a link
 MAX_HEAD = 100_000  # letters in a line of a header or footer
 MAX_INFO = 1_000_000  # letters in one of the document's properties
@@ -104,7 +108,7 @@ class Field:
         self.link = None
         self.toc = self.figures = False  # a table of contents, or a list of figures or tables
         self.word = False  # it shows a word with a reading mark
-        self.page = None  # "page" or "pages": a field that shows the number of the page, or of all pages
+        self.page = None  # what extras.page_field gives for a field that shows the number of the page, or of all pages
 
 
 class Reference(str):
@@ -416,8 +420,10 @@ class Reader:
         self.filled = set()  # the comments whose text was found
         self.heads = {}  # (kind, page) -> [[alignment, pieces]], of the part of the document being read
         self.own_heads = set()  # those that this part has of its own; the others are of the part before it
-        self.sections = []  # the parts before it: [(their self.heads, a first page of its own, begins on a new page)]
+        self.sections = []  # the parts before it: [(their self.heads, self.first_page, self.new_page, self.numbers)]
         self.new_page = True  # this part begins on a new page
+        self.numbers = NUMBERING  # how its pages are numbered
+        self.part_page = {}  # what it says of its own about self.page and the columns of the text
         self.too_many_heads = False
         self.parts = []  # [(element of the page or None, what stands for the part that begins after it)]
         self.page = {"paperw": 12240, "margl": 1800, "margr": 1800}  # the width of the page and its margins
@@ -670,11 +676,20 @@ class Reader:
         elif word == "sect":
             self.end_section()
         elif word == "sectd":
-            self.first_page, self.new_page = False, True
+            self.first_page, self.new_page, self.numbers, self.part_page = False, True, NUMBERING, {}
         elif word in ("sbknone", "sbkcol"):
             self.new_page = False
         elif word in ("sbkpage", "sbkeven", "sbkodd"):
             self.new_page = True
+            self.numbers = {**self.numbers, "side": word[3:] if word != "sbkpage" else ""}
+        elif word in PAGE_FORMATS:
+            self.numbers = {**self.numbers, "form": PAGE_FORMATS[word]}
+        elif word in ("pgnrestart", "pgncont"):
+            self.numbers = {**self.numbers, "again": word == "pgnrestart"}
+        elif word == "pgnstarts" and arg is not None:
+            self.numbers = {**self.numbers, "start": arg}
+        elif word in PART_PAGE and arg is not None:
+            self.part_page[PART_PAGE[word]] = arg
         elif word in self.page and arg is not None:
             self.page[word] = arg
         elif word == "pard":
@@ -836,7 +851,7 @@ class Reader:
             elif word in ("pict", "shp", "do", "footnote", "bkmkstart"):
                 state["skip"] = True
             elif word == "fldrslt" and state["field"] is not None and state["field"].page:
-                self.add_to_head((state["field"].page,))
+                self.add_to_head(state["field"].page)
                 state["skip"] = True
             else:
                 return word not in ("field", "fldinst", "uc", "f") and word not in SYMBOLS and word not in SKIPPED
@@ -906,7 +921,7 @@ class Reader:
             return
         self.end_table()
         self.spend()
-        self.sections.append((dict(self.heads), self.first_page, self.new_page))
+        self.sections.append((dict(self.heads), self.first_page, self.new_page, self.numbers))
         self.own_heads = set()
         self.blocks.append(("part", len(self.sections)))
 
@@ -914,7 +929,8 @@ class Reader:
         """Take the headers and footers of the parts into the book: {number of a part, counted from 0: what stands for
         its beginning}, for those that have others than the part before them."""
         found, marks = extras.Heads(self.pictures.extras), {}
-        for n, (heads, first, new_page) in enumerate([*self.sections, (self.heads, self.first_page, self.new_page)]):
+        for n, (heads, first, new_page, numbers) in enumerate([
+                *self.sections, (self.heads, self.first_page, self.new_page, self.numbers)]):
             shown = {}
             for page in ["default"] + ["first"] * first + ["even"] * self.even_pages:
                 for kind in ("header", "footer"):
@@ -923,7 +939,8 @@ class Reader:
                     while len(lines) > 1 and not lines[-1][1]:  # the end of the last paragraph is no new line
                         lines.pop()
                     shown[kind, page] = lines
-            mark = found.section(shown, new_page)
+            mark = found.section(shown, new_page, extras.Pages.of(
+                numbers["form"], numbers["start"] if numbers["again"] else None, numbers["side"]))
             if mark:
                 marks[n] = mark
         self.too_many_heads = found.full
@@ -1133,8 +1150,9 @@ class Reader:
         """The side on which the picture of a drawing with these edges stands, if the text flows round it; else None."""
         if edges.get("shpwr") not in (2, 4, 5) or not all(edge in edges for edge in EDGES) or edges.get("pictures") != 1:
             return None
-        margin = self.page["margl"]
-        room = (self.page["paperw"] - margin - self.page["margr"]) / 20
+        page = {**self.page, **self.part_page}
+        margin = page["margl"]
+        room = (page["paperw"] - margin - page["margr"]) / 20 / max(1, min(page.get("cols", 1), 19))
         align = {"1": "left", "2": "center", "3": "right", "4": "inside", "5": "outside"}.get(edges.get("posh"))
         if edges.get("shpwrk") in (1, 2):  # the text stands on this side of it
             align = {1: "right", 2: "left"}[edges["shpwrk"]]
@@ -1235,8 +1253,8 @@ class Reader:
             if self.state["dest"] in ("text", "footnote") and not (self.state["skip"] or self.state["discard"] or self.left_out()):
                 word, reading = extras.reading_field(inst)
                 self.segments.add("ruby", word, reading, self.text_formats()[0], self.state["link"])
-        elif re.match(r"^(PAGE|NUMPAGES)\b", inst, re.I):
-            field.page = "pages" if inst[:3].upper() == "NUM" else "page"
+        elif extras.page_field(inst):
+            field.page = extras.page_field(inst)
 
     def picture(self, pict):
         if pict is None or self.state["skip"] or self.state["discard"]:

@@ -153,10 +153,30 @@ def set_par_look(par, text):
         par.paragraph_format.left_indent = Pt(extras.length(look, "margin-left"))
     if "text-indent" in look:
         par.paragraph_format.first_line_indent = Pt(extras.length(look, "text-indent"))
-    set_borders(par, extras.frame(text))
+    sides = extras.frame(text)
+    set_borders(par, sides)
+    if par._p.getparent().tag == qn("w:tc"):
+        keep_in_cell(par, sides)
     # "right" names the side of the page; in Word, a paragraph written from right to left starts there by itself.
     if "text-align" in look and not (look["text-align"] == "right" and fb2_bidi.is_rtl(par.text)):
         par.alignment = ALIGN[look["text-align"]]
+
+
+FRAME_ROOM = 4  # points between the text and the lines at its left and right
+
+
+def keep_in_cell(par, sides):
+    """Move the text of the paragraph par, which has lines on these sides, away from the edges of its table cell: the lines
+    stand outside the text, and not every program shows them outside the room of the cell."""
+    place = par.paragraph_format
+    room = FRAME_ROOM + 1  # with the thickness of the line
+    if fb2_bidi.is_rtl(par.text) and ("left" in sides or "right" in sides):  # where Word changes the two sides round
+        sides = ("left", "right")
+    if "left" in sides:
+        left, first = ((value.pt if value is not None else 0) for value in (place.left_indent, place.first_line_indent))
+        place.left_indent = Pt(left + max(0, room - left - min(first, 0)))
+    if "right" in sides:
+        place.right_indent = Pt(room)
 
 
 BEFORE_BORDERS = ("shd", "tabs", "suppressAutoHyphens", "kinsoku", "wordWrap", "overflowPunct", "topLinePunct", "autoSpaceDE",
@@ -170,7 +190,7 @@ def set_borders(par, sides, size=4):
     borders = element("pBdr")
     for side in extras.SIDES:
         if side in sides:
-            borders.append(element(side, val="single", sz=size, space=4 if side in ("left", "right") else 1, color="auto"))
+            borders.append(element(side, val="single", sz=size, space=FRAME_ROOM if side in ("left", "right") else 1, color="auto"))
     insert_before(par._p.get_or_add_pPr(), borders, BEFORE_BORDERS + AFTER_BIDI)
 
 
@@ -461,9 +481,19 @@ def add_heads(doc, root, parts=(1,)):
     section of the document holds."""
     used = set()  # those that a section takes over from the one before it, if it says nothing about them
     every = extras.heads_of(root)
+    numbers = extras.pages_of(root)
     two_sided = any(page == "even" for _, _, page, _ in every)
     for section, part in zip(doc.sections, parts):
         heads = [head[1:] for head in every if head[0] == part]
+        pages = numbers.get(part, extras.Pages())
+        if pages.format or pages.start is not None:
+            said = element("pgNumType", **{"fmt": pages.format} if pages.format else {},
+                           **{"start": pages.start} if pages.start is not None else {})
+            insert_before(section._sectPr, said, ("cols", "formProt", "vAlign", "noEndnote", "titlePg", "textDirection",
+                                                  "bidi", "rtlGutter", "docGrid", "printerSettings", "sectPrChange"))
+        kind = section._sectPr.find(qn("w:type"))
+        if pages.side and kind is not None and kind.get(qn("w:val")) == "nextPage":
+            kind.set(qn("w:val"), pages.side + "Page")
         found = {(kind, page) for kind, page, _ in heads}
         if two_sided and not any(page == "even" for _, page in found):  # which Word has in all parts or in none
             heads += [(kind, "even", lines) for kind, page, lines in heads if page == "default"]
@@ -485,7 +515,7 @@ def add_heads(doc, root, parts=(1,)):
                     if isinstance(piece, str):
                         par.add_run(piece)
                         continue
-                    field = element("fldSimple", instr=" NUMPAGES " if piece[0] == "pages" else " PAGE ")
+                    field = element("fldSimple", instr=f" {extras.field_of(piece)} ")
                     run = par.add_run("1")
                     field.append(run._r)
                     par._p.append(field)

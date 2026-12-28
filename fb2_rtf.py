@@ -31,6 +31,8 @@ LCIDS = {
     "lt-LT": 1063, "et-EE": 1061, "he-IL": 1037, "ar-SA": 1025, "fa-IR": 1065, "ur-PK": 1056, "ja-JP": 1041, "zh-CN": 2052,
     "hu-HU": 1038, "da-DK": 1030, "nb-NO": 1044, "nn-NO": 2068, "el-GR": 1032, "ro-RO": 1048, "ko-KR": 1042,
 }
+BREAKS = {"continuous": r"\sbknone", "oddPage": r"\sbkodd", "evenPage": r"\sbkeven"}  # how a part begins
+PAGE_FORMATS = {"lowerRoman": r"\pgnlcrm", "upperRoman": r"\pgnucrm", "lowerLetter": r"\pgnlcltr", "upperLetter": r"\pgnucltr"}
 FONT_FAMILIES = {  # RTF font family of well-known fonts; others are \fnil
     "calibri": "swiss", "arial": "swiss", "verdana": "swiss", "segoe ui": "swiss", "tahoma": "swiss",
     "carlito": "swiss", "liberation sans": "swiss", "dejavu sans": "swiss", "noto sans": "swiss",
@@ -271,6 +273,11 @@ class RtfWriter:
             out.append(r"\facingp")
         if sect.find(W + "titlePg") is not None and on(sect.find(W + "titlePg")):
             out.append(r"\titlepg")
+        numbers = sect.find(W + "pgNumType")
+        if numbers is not None:
+            out.append(PAGE_FORMATS.get(numbers.get(W + "fmt"), ""))
+            if numbers.get(W + "start"):
+                out.append(rf"\pgnrestart\pgnstarts{int(numbers.get(W + 'start'))}")
         for kind, page, root in self.heads(sect):
             letter = {"first": "f", "even": "l"}.get(page, "r" if both else "")
             lines = []
@@ -780,8 +787,8 @@ class RtfWriter:
             if el.tag == W + "p" and el.find(f"{W}pPr/{W}sectPr") is not None:
                 this = sections[sections.index(el.find(f"{W}pPr/{W}sectPr")) + 1]
                 kind = this.find(W + "type")
-                on_page = kind is not None and kind.get(W + "val") == "continuous"
-                self.paragraph(el, out, end=r"\sect\sectd" + (r"\sbknone" if on_page else r"\sbkpage") + self.heads_rtf(this),
+                begins = BREAKS.get(kind.get(W + "val") if kind is not None else None, r"\sbkpage")
+                self.paragraph(el, out, end=r"\sect\sectd" + begins + self.heads_rtf(this),
                                new_page=held is not None)
                 held = None
             elif el.tag == W + "p":
@@ -853,7 +860,9 @@ class RtfWriter:
             head.append(r"\hyphauto1")
         head.append(r"{\*\ftnsep \pard\plain\sa0\sl240\slmult1 {\chftnsep}\par}"
                     r"{\*\ftnsepc \pard\plain\sa0\sl240\slmult1 {\chftnsepc}\par}")  # the short line above footnotes
-        head.append(r"\widowctrl\ftnbj\ftnnar\ftnrstcont\fet0\viewkind1\sectd\sbknone" + self.page() + heads + "\n")
+        own = r"\pgn" in heads  # LibreOffice reads how the first part numbers its pages only without \sbknone
+        head.append(r"\widowctrl\ftnbj\ftnnar\ftnrstcont\fet0\viewkind1\sectd" + ("" if own else r"\sbknone") + self.page()
+                    + heads + "\n")
         # Written piece by piece: joined into one text first, a book with many pictures (whose text form
         # is twice their size) would be held in memory twice more.
         with open(out, "w", encoding="ascii", newline="\r\n") as f:

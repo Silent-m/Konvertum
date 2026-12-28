@@ -41,6 +41,7 @@ from reportlab.platypus import (
     TableStyle)
 from reportlab.platypus.doctemplate import LayoutError
 from reportlab.pdfgen.canvas import Canvas, _digester
+from reportlab.platypus.doctemplate import NullActionFlowable
 from reportlab.platypus.flowables import HRFlowable, PageBreakIfNotEmpty
 from reportlab.platypus.paragraph import FragLine, ParaLines
 from reportlab.platypus.tableofcontents import TableOfContents
@@ -410,6 +411,9 @@ BLANK = re.compile("([ \t\n\r\f\v\u1680\u2000-\u200b\u2028\u2029\u202f\u205f\u30
 TALL = 'valign="0.0"'  # of a picture that makes its line higher; it stands on the line
 
 
+FRAME_ROOM = 4  # points between the text and the lines at its left and right
+
+
 class TextParagraph(Paragraph):
     """A paragraph that keeps its line breaks. ReportLab asks for them again and again: for each try to place a table,
     and for the whole book once more when it has a table of contents."""
@@ -429,7 +433,8 @@ class TextParagraph(Paragraph):
         """The lines on these sides of the paragraph. The left and right ones stand outside the text, as in Word."""
         style, frame = self.style, getattr(self, "_frame", None)
         start = min(style.leftIndent, style.leftIndent + style.firstLineIndent, *[style.bulletIndent] * bool(self.bulletText or self.listed))
-        left, right = start - 4, self.width - style.rightIndent + 4
+        left = start - FRAME_ROOM * ("left" in sides)
+        right = self.width - style.rightIndent + FRAME_ROOM * ("right" in sides)
         top, bottom = self.height + 1, -2
         if self.above is not None:
             top = self.height + (0 if getattr(frame, "_atTop", False) else self.above)
@@ -1104,7 +1109,7 @@ class RtlContents(TableOfContents):
         for level, text, page, key in self._lastEntries or [(0, "0", 0, None)]:
             line = self.writer.rtl_paragraph(f'<a href="#{key}">{text}</a>' if key else text, self.getLevelStyle(level),
                                              kind=RtlContentsLine)
-            line.page, line.key = page, key
+            line.page, line.key = self.writer.page_label(page), key
             rows.append([line])
         self._table = Table(rows, colWidths=(availWidth,), style=self.tableStyle)
         self.width, self.height = self._table.wrapOn(self.canv, availWidth, availHeight)
@@ -1235,8 +1240,24 @@ class Beside(Flowable):
         return self.after
 
 
+class RightSide(NullActionFlowable):
+    """Leaves a page empty if the part of the document that begins on this new page would not begin on an odd or even one, as
+    it asks for."""
+
+    def __init__(self, pages):
+        super().__init__()
+        self.pages = pages
+
+    def apply(self, doc):
+        here = doc.page + doc.shift
+        if doc.page > 1 + doc.writer.has_cover and (here % 2 != (self.pages.side == "odd") if self.pages.start is None
+                                                    else (here - 1) % 2 == self.pages.start % 2):
+            doc.empty_page = True
+            doc.handle_pageBreak()
+
+
 class PartStart(Flowable):
-    """The place where a part of the document with headers and footers of its own begins."""
+    """The place where a part of the document with headers and footers, or page numbers, of its own begins."""
 
     def __init__(self, number, doc):
         super().__init__()
@@ -1250,8 +1271,12 @@ class PartStart(Flowable):
         """The headers of a page are those of the part at its top."""
         doc = self.doc
         doc.part = self.number
+        pages = doc.writer.pages.get(self.number, extras.Pages())
+        if pages.start is not None:  # the number of this page; if the part begins further down, seen from the next page on
+            doc.shift = pages.start - self.canv.getPageNumber()
         if self._frame._atTop:
             doc.page_part, doc.part_begins = self.number, True
+            doc.page_number = self.canv.getPageNumber() + doc.shift
 
 
 def note_marks(para):
@@ -1292,6 +1317,10 @@ class BookDoc(BaseDocTemplate):
         self.part = self.page_part = 1  # of the document: at this place, and at the top of the page
         self.part_begins = False  # with this page
         self.page_count = self.pages_before = 0  # pages made this time, and the time before
+        self.shift = 0  # what the document adds to the number of a page, counted from the first one of the file
+        self.page_number = 1  # as the document counts them
+        self.empty_page = False  # it is left empty so that the next one is odd or even
+        self.labels, self.labels_before = {}, {}  # number of a page in the file -> how the document writes it, likewise
         frame = Frame(self.leftMargin, self.bottomMargin, self.width, self.height, id="text",
                       leftPadding=0, rightPadding=0, topPadding=0, bottomPadding=0)
         self.addPageTemplates([PageTemplate("page", [frame], onPage=self.page_start,
@@ -1301,6 +1330,8 @@ class BookDoc(BaseDocTemplate):
         self.page_notes = []
         self.notes_shift = 0
         self.page_part = self.part
+        self.page_number = canvas.getPageNumber() + self.shift
+        self.empty_page = False
         self.part_begins = self.part == 1 and canvas.getPageNumber() == 1 + self.writer.has_cover
         for frame in doc.pageTemplate.frames:
             frame._geom()  # undo the room the last page's footnotes took
@@ -1322,15 +1353,21 @@ class BookDoc(BaseDocTemplate):
                     f.drawOn(canvas, self.leftMargin, y)
                     y -= f.getSpaceAfter()
         self.page_count = canvas.getPageNumber()
-        if w.heads and not (canvas.getPageNumber() == 1 and w.has_cover):
-            w.draw_heads(canvas, canvas.getPageNumber(), self.pages_before or self.page_count,
+        self.note_label()
+        if w.heads and not (canvas.getPageNumber() == 1 and w.has_cover) and not self.empty_page:
+            w.draw_heads(canvas, self.page_number, self.pages_before or self.page_count,
                          self.page_part, self.part_begins)
-        if w.page_numbers and not (canvas.getPageNumber() == 1 and w.has_cover):
+        if w.page_numbers and not (canvas.getPageNumber() == 1 and w.has_cover) and not self.empty_page:
             canvas.saveState()
             canvas.setFont("FbBody", w.size * 0.82)
             canvas.drawCentredString(self.leftMargin + self.width / 2, w.margin / 2,
                                      str(canvas.getPageNumber()))
             canvas.restoreState()
+
+    def note_label(self):
+        if self.writer.pages:
+            self.labels[self.page] = extras.page_number(self.page_number, self.writer.pages.get(
+                self.page_part, extras.Pages()).format)
 
     def afterFlowable(self, flowable):
         fb2_cancel.check()  # each paragraph, table or picture laid out on a page
@@ -1352,12 +1389,15 @@ class BookDoc(BaseDocTemplate):
     def _allSatisfied(self):
         """Called by multiBuild: False to make all pages once more, here because their number has changed."""
         same = not self.writer.counts_pages or self.page_count == self.pages_before
-        self.pages_before = self.page_count
+        same = same and self.labels == self.labels_before
+        self.pages_before, self.labels_before, self.labels = self.page_count, self.labels, {}
         return super()._allSatisfied() and same
 
     def handle_documentBegin(self):
         self.last_level = -1
         self.part = 1
+        first = self.writer.pages.get(1, extras.Pages()).start
+        self.shift = 0 if first is None else first - 1 - self.writer.has_cover
         super().handle_documentBegin()
 
 
@@ -1427,9 +1467,10 @@ class PdfWriter:
             if any(piece if isinstance(piece, tuple) else piece.strip() for _, pieces in lines for piece in pieces) \
                     or (part, kind, page) not in self.heads:
                 self.heads[part, kind, page] = lines
-        fields = {piece for lines in self.heads.values() for _, pieces in lines for piece in pieces if isinstance(piece, tuple)}
-        self.page_numbers = ("page",) not in fields  # otherwise the document numbers its pages itself
-        self.counts_pages = ("pages",) in fields
+        self.pages = extras.pages_of(root)  # number of a part -> how it numbers its pages
+        fields = {piece[0] for lines in self.heads.values() for _, pieces in lines for piece in pieces if isinstance(piece, tuple)}
+        self.page_numbers = "page" not in fields  # otherwise the document numbers its pages itself
+        self.counts_pages = "pages" in fields
         self.top = self.bottom = self.margin  # of the text; higher where a header or footer needs the room
 
     # ---------- helpers ----------
@@ -1680,8 +1721,12 @@ class PdfWriter:
     # ---------- headers and footers ----------
     def head_rows(self, part, kind, page, number, total):
         """The header or footer of a page as [(height, [paragraphs side by side])], not taller than the page allows."""
-        lines = [(align, [str({"page": number, "pages": total}[piece[0]]) if isinstance(piece, tuple) else piece
-                          for piece in pieces]) for align, pieces in self.heads.get((part, kind, page), ())]
+        usual = self.pages.get(part, extras.Pages()).format
+        shown = {"page": (number, usual), "pages": (total, "")}  # the number and how it is written, if the field says nothing
+
+        def text(piece):
+            return piece if isinstance(piece, str) else extras.page_number(shown[piece[0]][0], *piece[1:] or shown[piece[0]][1:])
+        lines = [(align, [text(piece) for piece in pieces]) for align, pieces in self.heads.get((part, kind, page), ())]
         lines = [(align, "".join(pieces)) for align, pieces in lines]
         while lines and not lines[0][1].strip():
             del lines[0]
@@ -1740,9 +1785,13 @@ class PdfWriter:
                 self.bottom = max(self.bottom, self.foot_line + height + gap)
         self.text_h = self.page_h - self.top - self.bottom
 
+    def page_label(self, page):
+        """How the document writes the number of this page of the file, for the table of contents."""
+        return self.doc.labels_before.get(page, str(page))
+
     def draw_heads(self, canvas, number, total, part, first):
-        """Draw the header and footer of the page, which belongs to this part of the document. first: it is the first page
-        of the part. The page of a cover has none."""
+        """Draw the header and footer of the page with this number, which belongs to this part of the document. first: it is
+        the first page of the part. The page of a cover has none."""
         page = "default"
         if first and any((part, kind, "first") in self.heads for kind in ("header", "footer")):
             page = "first"
@@ -2099,6 +2148,18 @@ class PdfWriter:
                                bulletFontName=style.fontName, bulletFontSize=style.fontSize)
                 if not last:
                     changes["spaceAfter"] = 0
+            sides = changes.get("frame", ())
+            if style.name.startswith("cell") and sides:  # the frame stays in the room of the cell, as in the Word document
+                if "left" in sides:
+                    start = min(changes["leftIndent"], changes["leftIndent"] + changes["firstLineIndent"],
+                                changes.get("bulletIndent", changes["leftIndent"]))
+                    more = max(0, FRAME_ROOM - start)
+                    for name in ("leftIndent", "bulletIndent"):
+                        if name in changes:
+                            changes[name] += more
+                if "right" in sides:
+                    changes["rightIndent"] = FRAME_ROOM
+                changes.update({name: 2 for name, side in (("spaceBefore", "top"), ("spaceAfter", "bottom")) if side in sides})
             self.look_styles[key] = ParagraphStyle(style.name + "-look", parent=style, **changes)
         return self.look_styles[key]
 
@@ -2215,7 +2276,10 @@ class PdfWriter:
                     img.side = extras.beside(child, self.text_w)
             elif tag == "part" and child.tag == extras.PART and not note:
                 number, new_page = extras.part_of(child)
-                out += [PageBreakIfNotEmpty()] * new_page + [PartStart(number, self.doc)]
+                out += [PageBreakIfNotEmpty()] * new_page
+                if new_page and number in self.pages and self.pages[number].side:
+                    out.append(RightSide(self.pages[number]))
+                out.append(PartStart(number, self.doc))
             elif tag in ("epigraph", "cite"):
                 out.extend(self.blocks(child, depth, self.quote_style(note), note))
             elif tag in ("poem", "annotation"):
@@ -2346,6 +2410,7 @@ class PdfWriter:
         if self.options.toc:
             label = TOC_LABELS.get(self.short_lang, "Contents")
             toc = (RtlContents if self.rtl_book else TableOfContents)(dotsMinLevel=0)
+            toc.formatter = self.page_label
             toc.writer = self
             levels = []
             for level in range(9):

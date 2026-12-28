@@ -114,6 +114,14 @@ def test_moving_and_damaged_pictures_stay(large):
     assert [el.text for el in root if m.local(el.tag) == "binary"] == before
 
 
+def test_photos_of_cameras_that_add_other_pictures(large):
+    """Many phones and cameras put a preview or a second view after the photo; no book shows more than the photo."""
+    data = io.BytesIO()
+    large.save(data, "MPO", save_all=True, append_images=[large.rotate(180)])
+    found = opened(reduced(data.getvalue()))
+    assert found.format == "JPEG" and found.size == (1200, 800) and difference(found, large.resize((1200, 800))) < 8
+
+
 def pictures_in(path):
     if path.suffix in (".pdf", ".html", ".fb2", ".rtf"):
         return []

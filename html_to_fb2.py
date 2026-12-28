@@ -235,7 +235,7 @@ def decode_text(raw, chosen="", marks=False):
         codec, sure = guess(raw)
         if not sure:
             notes.append(f"The file was read as {fb2_encoding.name(codec)}, but this is not certain. If the letters "
-                         f"look wrong, choose the file's encoding in Settings, on the Advanced tab.")
+                         f"look wrong, choose the file's encoding in Settings, on the Text files tab.")
     text, lost = fb2_encoding.decode(raw, codec)
     notes += fb2_encoding.replaced_note(lost, codec)
     if "\x00" not in text:  # a file with these is no text, and is refused as such
@@ -470,6 +470,15 @@ def decode_html(raw, chosen="", notes=None):
         text, _, more = decode_text(raw, chosen)
         notes += more
         return text
+    text, _ = by_own_encoding(raw)
+    if text is None:
+        text, _, more = decode_text(raw)
+        notes += more
+    return text
+
+
+def by_own_encoding(raw):
+    """(text, encoding) of an HTML file by its <meta charset>; (None, None) if it names none or a wrong one."""
     m = re.search(rb"""<meta[^>]+charset\s*=\s*["']?\s*([\w-]+)""", raw[:8192], re.I)
     if m:
         codec = m.group(1).decode("ascii").lower()
@@ -477,12 +486,10 @@ def decode_html(raw, chosen="", notes=None):
             codec = "cp1252"  # what browsers do
         try:
             if fb2_encoding.is_for_books(codec):
-                return raw.decode(codec)
+                return raw.decode(codec), codec
         except (LookupError, UnicodeDecodeError):
             pass
-    text, _, more = decode_text(raw)
-    notes += more
-    return text
+    return None, None
 
 
 # Pages may open a tag on every line and never close it, so that thousands stand one inside the other. The parser
@@ -1504,31 +1511,34 @@ PARAGRAPH_MARKS = 60_000  # in one paragraph: some 30,000 words in italics, abou
 # Lines that go on one paragraph: not blank, and not the start of a list item, heading, quote, table row
 # or indented code, each of which the library reads on its own.
 PARAGRAPH_RUN = re.compile(r"(?m)^(?![ \t]*(?:[-+*]\s|\d+[.)]\s|#|>|\|)|[ \t]*$|    |\t).*(?:\n(?![ \t]*(?:[-+*]\s|\d+[.)]\s|#|>|\|)|[ \t]*$|    |\t).*)*")
-UNCLOSED_LINKS = 50  # more links than this left open with "](" are written as plain text before reading
+UNCLOSED_LINKS = 50  # more links than this left open with "](" in a paragraph are plain text
 
 
-def close_open_links(text):
-    """Text with the "(" of each "](" that is never closed written as "\\(", which the Markdown library shows
-    as the same "(" but no longer tries as the start of a link: it would search the rest of the paragraph
-    for the end of each one in turn. Only done when a text has very many of them, so ordinary files are
-    read exactly as they are."""
-    unclosed = []
-    for chunk in re.finditer(r"(?:[^\n]|\n(?![ \t]*\n))+", text):  # paragraphs end at a blank line
-        opened = []
-        for match in re.finditer(r"\]\(|[()]", chunk.group()):
-            if match.group() == ")":
-                if opened:
-                    opened.pop()
-            else:
-                opened.append(chunk.start() + match.end() - 1 if match.group() == "](" else -1)
-        unclosed.extend(position for position in opened if position >= 0)
-    if len(unclosed) <= UNCLOSED_LINKS:
-        return text
-    parts, last = [], 0
-    for position in unclosed:
-        parts += [text[last:position], "\\("]
-        last = position + 1
-    return "".join(parts) + text[last:]
+def pass_open_links(processor):
+    """Make processor (one of the Markdown library's link readers) pass over a "](" that is never closed, if a paragraph has
+    very many of them: it would search the rest of the paragraph for the end of each one in turn. The library has put code
+    aside before it looks for links, so code stays as it is."""
+    full_search = processor.getLink
+    seen, unclosed = "", frozenset()  # the end of a paragraph, and how far from its end those in it are
+
+    def get_link(data, index):
+        nonlocal seen, unclosed
+        if data.startswith("(", index) and data.count("](", index) >= UNCLOSED_LINKS:
+            # Only what follows a "(" says if it is closed, and a link that was read changes only what stands before.
+            if not seen.endswith(data[index:]):
+                seen, opened = data[index:], []
+                for match in re.finditer(r"\]\(|[()]", data[index - 1:]):
+                    if match.group() != ")":
+                        opened.append(len(seen) + 1 - match.end() + 1 if match.group() == "](" else -1)
+                    elif opened:
+                        opened.pop()
+                unclosed = frozenset(place for place in opened if place >= 0)
+                if len(unclosed) <= UNCLOSED_LINKS:
+                    unclosed = frozenset()
+            if len(data) - index in unclosed:
+                return "", None, index, False
+        return full_search(data, index)
+    processor.getLink = get_link
 
 
 def quick_link_text(processor):
@@ -1573,13 +1583,15 @@ def join_places(body):
 def markdown_html(text):
     """The HTML of a Markdown text: CommonMark-style, with footnotes ([^1]), tables, fenced code and
     ~~struck-out~~ text."""
+    from xml.etree import ElementTree
     import markdown
     from markdown.extensions.fenced_code import FencedCodeExtension
     from markdown.extensions.footnotes import FootnoteExtension
     from markdown.extensions.tables import TableExtension
     from markdown.extensions.toc import TocExtension
     from markdown.extensions.smarty import SmartyExtension
-    from markdown.inlinepatterns import LinkInlineProcessor, SimpleTagInlineProcessor
+    from markdown.inlinepatterns import InlineProcessor, LinkInlineProcessor, SimpleTagInlineProcessor
+    from markdown.preprocessors import Preprocessor
     from markdown.treeprocessors import Treeprocessor
 
     class HeadingNames(Treeprocessor):
@@ -1591,14 +1603,20 @@ def markdown_html(text):
                     el.text = el.text[:name.start()].rstrip()
                     el.set("id", name.group(1))
 
+    class PandocDivs(Preprocessor):
+        """The marks around Pandoc's fenced divs are left out; their content stays."""
+        def run(self, lines):
+            return ["" if line.startswith(":::") else line for line in lines]
+
+    class LineEnd(InlineProcessor):
+        """A backslash at the end of a line is a line break in CommonMark (and in this program's own files); the library
+        knows only two spaces there."""
+        def handleMatch(self, m, data):
+            return ElementTree.Element("br"), m.start(1), m.end(1)
+
     dashes = SmartyExtension(smart_dashes=True, smart_quotes=False, smart_angled_quotes=False,
                              smart_ellipses=False)  # --- and -- as dashes; quotes stay as written
 
-    # A backslash at the end of a line is a line break in CommonMark (and in this program's own files);
-    # Python-Markdown knows only two spaces there.
-    text = re.sub(r"(?<!\\)((?:\\\\)*)\\(\r?\n)(?=[^\r\n])", r"\1  \2", text)
-    text = re.sub(r"(?m)^:::+.*$", "", text)  # Pandoc's fenced divs: their content stays
-    text = close_open_links(text)
     md = markdown.Markdown(extensions=[FootnoteExtension(BACKLINK_TEXT=""), TableExtension(), dashes,
                                        FencedCodeExtension(), TocExtension(slugify=heading_anchor, separator="-")],
                             output_format="html")
@@ -1607,6 +1625,10 @@ def markdown_html(text):
     for processor in md.inlinePatterns:
         if isinstance(processor, LinkInlineProcessor):
             quick_link_text(processor)
+            pass_open_links(processor)
+    # Both of these after code was put aside, which stays as it is.
+    md.preprocessors.register(PandocDivs(md), "pandoc_divs", 15)
+    md.inlinePatterns.register(LineEnd(r"(?<!\\)(?:\\\\)*(\\\n)", md), "line_end", 185)
     md.inlinePatterns.register(SimpleTagInlineProcessor(r"()~~(.+?)~~", "del"), "strike", 40)
     # Pandoc's H~2~O and x^2^
     md.inlinePatterns.register(SimpleTagInlineProcessor(r"()(?<![~\\])~(?!~)([^\s~]+)~", "sub"), "sub", 39)

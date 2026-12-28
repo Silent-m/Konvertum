@@ -247,10 +247,37 @@ def test_markdown_links_never_closed_are_quick_and_shown_as_written(tmp_path):
     assert "[a](" * 20000 + "end" in (tmp_path / "open.txt").read_text(encoding="utf-8")
 
 
-def test_a_few_open_links_are_left_to_the_markdown_library():
+def markdown_text(tmp_path, text):
+    (tmp_path / "x.md").write_text(text, encoding="utf-8")
+    return m.convert_file(tmp_path / "x.md", tmp_path / "x.txt").read_text(encoding="utf-8")
+
+
+def test_a_few_open_links_are_left_to_the_markdown_library(tmp_path):
+    assert "Text [a](b and c and (e)." in markdown_text(tmp_path, "Text [a](b and [c](d) and (e).")
+
+
+def test_links_among_many_open_ones_are_still_links():
     import html_to_fb2
-    text = "Text [a](b and [c](d) and (e)."
-    assert html_to_fb2.close_open_links(text) is text
+    html = html_to_fb2.markdown_html("[x](y " * 60 + "[good](there) " + "[x](y " * 60 + "\n\n" + "[x](y " * 60 + "[one](two)")
+    assert html.count("<a ") == 2 and html.count("[x](y") == 180 and "\\" not in html
+
+
+@pytest.mark.parametrize("before, after", [("```\n", "```\n"), ("~~~\n", "~~~\n"), ("<pre>\n", "</pre>\n"), ("    ", "")])
+def test_code_in_markdown_stays_as_it_is(tmp_path, before, after):
+    lines = ["x = a[i](b"] * 60 + ["gcc a.c \\", "-o b", "::: x", "end"]
+    code = "".join(f"    {line}\n" for line in lines) if not after else before + "\n".join(lines) + "\n" + after
+    found = [line.strip() for line in markdown_text(tmp_path, f"Text.\n\n{code}\nMore.").splitlines()]
+    assert [line for line in found if line in lines] == lines
+
+
+def test_code_inside_a_markdown_paragraph_stays_as_it_is(tmp_path):
+    assert markdown_text(tmp_path, "See `a[i](b` " * 60).count("a[i](b") == 60
+
+
+def test_a_backslash_at_the_end_of_a_markdown_line_begins_a_new_line():
+    import html_to_fb2
+    html = html_to_fb2.markdown_html("One\\\ntwo\\\\\nthree\n\n::: note\nFour.\n:::\n")
+    assert re.sub(r"\s+", " ", html).strip() == "<p>One<br> two\\ three</p> <p>Four.</p>"
 
 
 def test_markdown_nested_far_too_deep_is_refused_at_once(tmp_path):

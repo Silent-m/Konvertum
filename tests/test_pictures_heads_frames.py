@@ -404,3 +404,199 @@ def test_a_picture_among_words_covers_none_of_them_in_a_pdf(tmp_path):
         left, bottom, right, top = text.get_charbox(n)
         if right > left and text.get_text_range(n, 1).strip():
             assert right <= box[0] + 1 or left >= box[2] - 1 or bottom >= box[3] - 1 or top <= box[1] + 1
+
+
+@pytest.mark.parametrize("to", ["docx", "odt", "rtf"])
+def test_a_frame_in_a_cell_stays_in_its_room(tmp_path, to):
+    """Lines outside the room of the cell are not shown by every program. A second conversion moves nothing further."""
+    out = convert(framed(), tmp_path, to, "odt" if to == "docx" else "docx")[0]
+    if to == "rtf":
+        assert r"\li100\ri100" in out.read_text(encoding="latin-1")
+        return
+    for turn in range(2):
+        if to == "docx":
+            places = {p.text: p.paragraph_format for p in Document(out).tables[0].cell(0, 0).paragraphs}
+            box, line = places["Cell box."], places["In a cell."]
+            assert (box.left_indent.pt, box.right_indent.pt) == (5, 5) and line.left_indent is line.right_indent is None
+            src = m.convert_file(out, tmp_path / f"t{turn}.odt", options=m.Options(**PLAIN))
+            out = m.convert_file(src, tmp_path / f"u{turn}.docx", options=m.Options(**PLAIN))
+        else:
+            with zipfile.ZipFile(out) as z:
+                text = z.read("content.xml").decode()
+            [style] = re.findall(r'<text:p text:style-name="([^"]+)"[^>]*>(?:<[^>]*>)*Cell box\.', text)
+            style = re.search(rf'<style:style style:name="{style}".*?</style:style>', text, re.S)[0]
+            assert 'fo:margin-left="0cm"' in style and 'fo:margin-right="0cm"' in style and 'fo:padding-left="4pt"' in style
+            src = m.convert_file(out, tmp_path / f"t{turn}.docx", options=m.Options(**PLAIN))
+            out = m.convert_file(src, tmp_path / f"u{turn}.odt", options=m.Options(**PLAIN))
+
+
+@pytest.mark.parametrize("by", WAYS)
+def test_a_frame_in_a_cell_begins_where_the_other_text_of_the_cell_does_in_a_pdf(tmp_path, by):
+    doc = Document()
+    cell = doc.add_table(1, 1).cell(0, 0)
+    cell.text = "First."
+    lined(cell.add_paragraph("Cell box."), *BOX)
+    cell.add_paragraph("Last.")
+    page = pdfium.PdfDocument(convert(doc, tmp_path, "pdf", by)[0])[0]
+    first = next(line for line in lines(page) if line[3].startswith("First"))
+    upright = sorted(left for kind, left, bottom, right, top in drawn(page) if kind == "line" and top - bottom > right - left)
+    assert len(upright) == 4 and abs(upright[1] - first[0]) <= 2 and abs((upright[3] - upright[2]) - (upright[1] - upright[0])) <= 2
+
+
+# ---------- room for pictures, page numbers ----------
+@pytest.mark.parametrize("by", WAYS)
+@pytest.mark.parametrize("widths, side", [((8, 21), True), ((21, 8), False)])
+def test_the_room_beside_a_picture_is_that_of_its_own_part(tmp_path, by, widths, side):
+    """The picture is as wide as most of the lines of a narrow page."""
+    made = tmp_path / f"room.{by}"
+    lengths = [round(width * 567) for width in widths]
+    if by == "docx":
+        doc = Document()
+        for n, width in enumerate(widths):
+            section = doc.add_section() if n else doc.sections[0]
+            section.page_width, section.left_margin, section.right_margin = Cm(width), Cm(1), Cm(1)
+            p = doc.add_paragraph("Text ")
+        beside(p, width=5.5)
+        doc.save(made)
+    elif by == "rtf":
+        data = io.BytesIO()
+        Image.new("RGB", (50, 40), "red").save(data, "PNG")
+        shape = (r"{\shp{\*\shpinst\shpleft0\shptop0\shpright3118\shpbottom2000\shpbxcolumn\shpwr2\shpwrk0{\sp{\sn shapeType}{\sv 75}}"
+                 r"{\sp{\sn pib}{\sv {\pict\pngblip\picwgoal3118\pichgoal2000 " + data.getvalue().hex() + "}}}}}")
+        parts = [rf"\sectd\pgwsxn{length}\marglsxn567\margrsxn567\pard " for length in lengths]
+        made.write_text(r"{\rtf1\ansi" + parts[0] + r"Text\par\sect" + parts[1] + shape + r"Text\par}", encoding="ascii")
+    else:
+        doc = Document()
+        doc.add_paragraph("Text")
+        beside(doc.add_paragraph("Text "), width=5.5)
+        doc.save(tmp_path / "x.docx")
+        source = m.convert_file(tmp_path / "x.docx", tmp_path / "x.odt", options=m.Options(**PLAIN))
+        with zipfile.ZipFile(source) as old, zipfile.ZipFile(made, "w") as new:
+            for name in old.namelist():
+                data = old.read(name).decode() if name in ("content.xml", "styles.xml") else old.read(name)
+                if name == "styles.xml":
+                    layout = re.search(r"<style:page-layout .*?</style:page-layout>", data, re.S)[0]
+                    layouts = [re.sub(r'fo:margin-(left|right)="[^"]*"', r'fo:margin-\1="1cm"', re.sub(
+                        r'fo:page-width="[^"]*"', f'fo:page-width="{width}cm"', layout)).replace('"pm1"', f'"pm{n}"')
+                        for n, width in enumerate(widths, 1)]
+                    data = data.replace(layout, "".join(layouts)).replace("</office:master-styles>", (
+                        '<style:master-page style:name="Other" style:page-layout-name="pm2"/></office:master-styles>'))
+                elif name == "content.xml":
+                    style = re.findall(r'<text:p text:style-name="([^"]*)"', data)[-1]
+                    data = data.replace("</office:automatic-styles>", f'<style:style style:name="Last" style:family="paragraph" '
+                                        f'style:parent-style-name="{style}" style:master-page-name="Other"/></office:automatic-styles>')
+                    at = data.rindex("<text:p ")
+                    data = data[:at] + data[at:].replace(f'"{style}"', '"Last"', 1)
+                new.writestr(name, data)
+    page = m.convert_file(made, tmp_path / "x.html", options=m.Options(**PLAIN)).read_text(encoding="utf-8")
+    assert ("float:" in page.split("</style>")[1]) == side and "<img" in page
+
+
+def numbered(*sections, field="PAGE"):
+    """A document with a footer "p 1" and a part for each (number format, number of the first page, how it begins, lines)."""
+    doc = Document()
+    for n, (form, start, kind, count) in enumerate(sections):
+        section = doc.add_section(kind) if n else doc.sections[0]
+        for old in section._sectPr.findall("{*}pgNumType"):
+            section._sectPr.remove(old)
+        if form or start is not None:
+            said = f' w:fmt="{form}"' * bool(form) + f' w:start="{start}"' * (start is not None)
+            section._sectPr.find("{*}cols").addprevious(parse_xml(f"<w:pgNumType {W}{said}/>"))
+        if n == 0:
+            p = section.footer.paragraphs[0]
+            p.add_run("p ")
+            p._p.append(parse_xml(f'<w:fldSimple {W} w:instr=" {field} "><w:r><w:t>1</w:t></w:r></w:fldSimple>'))
+        doc.add_heading(f"Chapter {n}", 1)
+        for line in range(count):
+            doc.add_paragraph(f"Text {n} {line}.")
+    return doc
+
+
+def page_numbers(path):
+    """What the footer of each page says after "p ", or "" for an empty page."""
+    pages = [page.get_textpage().get_text_range() for page in pdfium.PdfDocument(path)]
+    return [(re.findall(r"(?m)^p (.*?)\s*$", text) or [""])[0] for text in pages]
+
+
+PREFACE = ("lowerRoman", None, None, 50), (None, 1, WD_SECTION.NEW_PAGE, 50)
+
+
+@pytest.mark.parametrize("by", WAYS)
+def test_each_part_numbers_its_pages(tmp_path, by):
+    out, report = convert(numbered(*PREFACE, ("upperLetter", 27, WD_SECTION.NEW_PAGE, 2)), tmp_path, "pdf", by)
+    assert page_numbers(out) == ["i", "ii", "1", "2", "AA"] and not report
+
+
+def test_page_numbers_of_an_old_word_file(tmp_path, monkeypatch):
+    import doc_to_fb2
+    source = Path(__file__).parent / "word97.doc"
+    read = doc_to_fb2.Document.sections
+    more = {0x300E: b"\2", 0x3011: b"\1", 0x501C: b"\7\0"}
+    monkeypatch.setattr(doc_to_fb2.Document, "sections", lambda self: [(end, {**props, **more}) for end, props in read(self)])
+    seen = []
+    section = book_extras.Heads.section
+    monkeypatch.setattr(book_extras.Heads, "section", lambda self, *a: seen.append(a[2]) or section(self, *a))
+    m.convert_file(source, tmp_path / "x.pdf")
+    assert seen and set(seen) == {book_extras.Pages("lowerRoman", 7, "")}
+
+
+def test_the_contents_of_a_pdf_have_the_numbers_of_the_pages(tmp_path):
+    out, _ = convert(numbered(*PREFACE), tmp_path, "pdf", toc=True)
+    first = pdfium.PdfDocument(out)[0].get_textpage().get_text_range()
+    assert re.search(r"Chapter 0[ .]*i\b", first) and re.search(r"Chapter 1[ .]*1\b", first)
+
+
+def test_a_part_that_begins_on_an_odd_page(tmp_path):
+    odd = ("lowerRoman", None, None, 2), (None, 1, WD_SECTION.ODD_PAGE, 2), (None, None, WD_SECTION.ODD_PAGE, 2), \
+        (None, None, WD_SECTION.EVEN_PAGE, 2)
+    assert page_numbers(convert(numbered(*odd), tmp_path, "pdf")[0]) == ["i", "", "1", "", "3", "4"]
+    assert page_numbers(convert(numbered(*odd), tmp_path, "pdf", "rtf")[0]) == ["i", "", "1", "", "3", "4"]
+
+
+def test_numbers_that_begin_again_in_the_middle_of_a_page(tmp_path):
+    out, _ = convert(numbered((None, 5, None, 20), (None, 1, WD_SECTION.CONTINUOUS, 60)), tmp_path, "pdf")
+    assert page_numbers(out) == ["5", "2", "3"]
+
+
+@pytest.mark.parametrize("by", WAYS)
+def test_a_field_has_a_number_format_of_its_own(tmp_path, by):
+    assert page_numbers(convert(numbered((None, 4, None, 2), field=r"PAGE \* ROMAN"), tmp_path, "pdf", by)[0]) == ["IV"]
+
+
+def test_parts_without_page_numbers_are_not_divided(tmp_path):
+    """Nobody sees in such a document that the numbers begin again."""
+    out, _ = convert(numbered((None, None, None, 2), (None, 1, WD_SECTION.NEW_PAGE, 2), field="NUMPAGES"), tmp_path, "pdf")
+    assert page_numbers(out) == ["1"]
+
+
+def test_an_odd_page_without_page_numbers(tmp_path):
+    odd = (None, None, None, 2), (None, 1, WD_SECTION.ODD_PAGE, 2)
+    assert page_numbers(convert(numbered(*odd, field="NUMPAGES"), tmp_path, "pdf")[0]) == ["3", "", "3"]
+    plain = numbered(*odd)
+    plain.sections[0].footer.paragraphs[0].clear()  # no headers or footers at all
+    for by in ("docx", "rtf"):
+        out = convert(plain, tmp_path, "pdf", by)[0]
+        pages = [page.get_textpage().get_text_range() for page in pdfium.PdfDocument(out)]
+        assert len(pages) == 3 and not pages[1].strip() and "Chapter 1" in pages[2]
+
+
+def test_page_numbers_in_a_word_file(tmp_path):
+    source = m.convert_file(convert(numbered(*PREFACE), tmp_path, "odt")[0], tmp_path / "x2.docx", options=m.Options(**PLAIN))
+    found = [section._sectPr.find("{*}pgNumType") for section in Document(source).sections]
+    assert [sorted(el.attrib.values()) for el in found] == [["lowerRoman"], ["1"]]
+
+
+@pytest.mark.parametrize("instruction, piece", [
+    (" PAGE ", ("page",)), (r"PAGE  \* MERGEFORMAT", ("page",)), (r"page \* roman \* MERGEFORMAT", ("page", "lowerRoman")),
+    (r"PAGE \* Roman", ("page", "upperRoman")), (r"PAGE \* ALPHABETIC", ("page", "upperLetter")),
+    (r"NUMPAGES \* Arabic", ("pages", "decimal")), (r"PAGE \* ArabicDash", ("page", "numberInDash")), ("PAGEREF x", None)])
+def test_page_fields(instruction, piece):
+    assert book_extras.page_field(instruction) == piece
+    assert piece is None or book_extras.page_field(book_extras.field_of(piece)) == piece
+
+
+@pytest.mark.parametrize("number, form, text", [
+    (1994, "upperRoman", "MCMXCIV"), (0, "lowerRoman", "0"), (26, "lowerLetter", "z"), (28, "lowerLetter", "bb"),
+    (99999, "upperLetter", "99999"), (3, "numberInDash", "- 3 -"), (12, "", "12")])
+def test_how_page_numbers_are_written(number, form, text):
+    assert book_extras.page_number(number, form) == text

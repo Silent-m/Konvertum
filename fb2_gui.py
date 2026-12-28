@@ -14,6 +14,12 @@ if __name__ == "__main__" and pdf_process.asked(sys.argv[1:]):  # started by the
     pdf_process.work(sys.argv[2])
     sys.exit()
 
+import fb2_replace
+
+if __name__ == "__main__" and fb2_replace.asked(sys.argv[1:]):  # the same, to find regular expressions in a book
+    fb2_replace.work(sys.argv[2])
+    sys.exit()
+
 import threading
 import tkinter as tk
 import webbrowser
@@ -24,8 +30,11 @@ from tkinter import filedialog, scrolledtext, ttk
 import fb2_cancel
 import fb2_i18n
 import fb2_names
+import fb2_preview
+import fb2_rules
 import fb2_watch
 from fb2_i18n import LANGUAGES, message, tr
+from fb2_replace_box import ReplaceBox, wrong_line
 import fb2_dialogs as messagebox  # own windows: the system's boxes ignore the chosen language
 from fb2_dialogs import Tick, Words, group, keys_in_every_layout, let_copy
 from fb2_to_docx import (
@@ -36,11 +45,8 @@ from fb2_to_docx import (
 from fb2_update import PROJECT_URL, RELEASES_URL, UpdateError, is_newer, latest_version
 
 TITLE = "Konvertum"
-DESCRIPTION = ("A free converter for e-books and documents. It works with FB2, EPUB, Kobo, Kindle, DOCX, ODT, RTF, "
-               "PDF, TXT, HTML and Markdown, and keeps chapters, footnotes, pictures, tables and the table of contents. "
-               "Its advanced settings give demanding users precise control: choose the text encoding by hand, tidy up "
-               "dashes and spaces, keep text deleted with Track Changes, reduce large pictures and compose your own file "
-               "names. It needs neither the internet nor any other program.")
+DESCRIPTION = ("A free converter for e-books and documents. It works with many formats, from FB2, EPUB and Kindle to Word "
+               "and PDF, and has many settings. It needs neither the internet nor any other program.")
 READY = {  # the line under the buttons once a file of each kind is chosen
     "word": "Ready. A Word file can become an FB2, EPUB, Kobo or Kindle book or an ODT, RTF, PDF, TXT, HTML or Markdown file.",
     "epub": "Ready. An EPUB book can become an FB2, Kobo or Kindle book or a DOCX, ODT, RTF, PDF, TXT, HTML or Markdown file.",
@@ -136,6 +142,21 @@ INPUT_ENCODING_CHOICES = {  # encoding of the text files read; the first one (au
     "Big5 (Traditional Chinese)": "big5",
     "EUC-KR (Korean)": "euc-kr",
 }
+PARAGRAPH_CHOICES = {  # what begins a paragraph in a text file; not remembered either
+    "Automatic (recommended)": "auto",
+    "Each line": "line",
+    "An empty line": "empty-line",
+    "An indent": "indent",
+}
+LANGUAGE_CHOICES = {  # the language of the book; not remembered. The list shows all but the first three by the alphabet
+    "Automatic (recommended)": "", "English": "en", "Russian": "ru",
+    "Arabic": "ar", "Belarusian": "be", "Bulgarian": "bg", "Chinese": "zh", "Czech": "cs", "Danish": "da", "Dutch": "nl",
+    "Estonian": "et", "Finnish": "fi", "French": "fr", "German": "de", "Greek": "el", "Hebrew": "he", "Hungarian": "hu",
+    "Italian": "it", "Japanese": "ja", "Kazakh": "kk", "Korean": "ko", "Latin": "la", "Latvian": "lv",
+    "Lithuanian": "lt", "Norwegian": "no", "Persian": "fa", "Polish": "pl", "Portuguese": "pt", "Romanian": "ro",
+    "Serbian": "sr", "Slovak": "sk", "Spanish": "es", "Swedish": "sv", "Turkish": "tr", "Ukrainian": "uk", "Urdu": "ur",
+}
+MARKS_LENGTH = 300  # letters in a box for the beginnings of chapter lines
 EPUB_CHOICES = {
     "Konvertum": "builtin",  # the first one is chosen at the start
     "LibreOffice": "libreoffice",
@@ -178,7 +199,7 @@ REMEMBERED = {
     "font_size": SIZE_CHOICES, "margins": MARGIN_CHOICES, "paper": PAPER_CHOICES, "encoding": ENCODING_CHOICES,
     "epub_maker": EPUB_CHOICES, "epub_spacing": SPACING_CHOICES, "pdf_maker": EPUB_CHOICES,
     "rtf_maker": EPUB_CHOICES, "names": NAME_CHOICES, "subfolders": None, "keep_structure": None,
-    "picture_limit": PICTURE_CHOICES, "comic_pages": None,
+    "picture_limit": PICTURE_CHOICES, "comic_pages": None, "replace": None,
 }
 
 
@@ -315,7 +336,15 @@ class App:
         self.pdf_maker = tk.StringVar(value=next(iter(EPUB_CHOICES)))
         self.rtf_maker = tk.StringVar(value=next(iter(EPUB_CHOICES)))
         # Not remembered: an encoding chosen for one odd file must not apply to the files of next month.
+        # The same goes for the language and for what begins a paragraph, a part or a chapter.
         self.input_encoding = tk.StringVar(value=next(iter(INPUT_ENCODING_CHOICES)))
+        self.paragraphs = tk.StringVar(value=next(iter(PARAGRAPH_CHOICES)))
+        self.part_lines = tk.StringVar()
+        self.chapter_lines = tk.StringVar()
+        self.book_language = tk.StringVar(value=next(iter(LANGUAGE_CHOICES)))
+        self.replace = tk.BooleanVar(value=False)  # make the user's own replacements
+        self.replacements = []  # [find, replace with]
+        self.replace_how = {name: tk.BooleanVar(value=False) for name in ("ignore_case", "whole_words", "patterns")}
         # The format buttons shown in the main window: all of them unless some are unticked in Settings.
         self.shown = {fmt: tk.BooleanVar(value=True) for fmt in SHOWN_FORMATS}
         # The kinds of files that are looked for in a folder.
@@ -359,6 +388,16 @@ class App:
         if fb2_names.usable(saved.get("own_name")):
             self.own_name.set(saved["own_name"])
         self.own_name.trace_add("write", lambda *_: self.save_choices())
+        own = saved.get("replacements")
+        if isinstance(own, dict):
+            rows = own.get("rows")
+            self.replacements = [list(row) for row in rows if isinstance(row, list) and len(row) == 2 and all(
+                isinstance(text, str) and len(text) <= fb2_replace.MAX_LENGTH for text in row)][:fb2_replace.MAX_ROWS] \
+                if isinstance(rows, list) else []
+            for name, var in self.replace_how.items():
+                var.set(own.get(name) is True)
+        for var in self.replace_how.values():
+            var.trace_add("write", lambda *_: self.save_choices())
         limit = saved.get("file_limit")
         self.last_limit = limit if type(limit) is int and 1 <= limit <= MOST_FILES else FILE_LIMIT
         self.file_limit.set(str(self.last_limit))
@@ -380,7 +419,8 @@ class App:
             var.trace_add("write", lambda *_, kind=kind: self.kinds_changed(kind))
 
     def usual_settings(self):
-        """Put every Settings choice back to how the program starts the first time."""
+        """Put every Settings choice back to how the program starts the first time. The list of replacements stays,
+        because it was typed by hand, but it is turned off."""
         for name, value in self.usual.items():
             getattr(self, name).set(value)
         self.own_name.set(fb2_names.FIRST_NAME)
@@ -390,6 +430,10 @@ class App:
             var.set(kind not in UNTICKED)
         self.file_limit.set(str(FILE_LIMIT))
         self.input_encoding.set(next(iter(INPUT_ENCODING_CHOICES)))
+        self.paragraphs.set(next(iter(PARAGRAPH_CHOICES)))
+        self.part_lines.set("")
+        self.chapter_lines.set("")
+        self.book_language.set(next(iter(LANGUAGE_CHOICES)))
         self.settings_tab = self.settings_window.tabs.index("current")
         self.settings_window.destroy()
         self.show_settings()
@@ -402,6 +446,8 @@ class App:
             values[name] = (bool(value) if choices is None else picture_pixels(value) if name == "picture_limit"
                             else choices[value])
         values["own_name"] = self.own_name.get()
+        values["replacements"] = {"rows": self.replacements,
+                                  **{name: bool(var.get()) for name, var in self.replace_how.items()}}
         values["formats"] = [fmt for fmt, var in self.shown.items() if var.get()]
         values["formats_known"] = list(SHOWN_FORMATS)
         values["file_limit"] = self.last_limit = self.limit()
@@ -609,9 +655,11 @@ class App:
         tabs.grid(row=0, column=0, sticky="ew")
         main = ttk.Frame(tabs, padding=10)
         advanced = ttk.Frame(tabs, padding=10)
+        texts = ttk.Frame(tabs, padding=10)
         tabs.add(main, text=tr("Main"))
         tabs.add(advanced, text=tr("Advanced"))
-        for tab in (main, advanced):
+        tabs.add(texts, text=tr("Text files"))
+        for tab in (main, advanced, texts):
             tab.columnconfigure(0, weight=1)  # the groups take the whole width of the larger tab
         win.tabs = tabs
         tabs.select(self.settings_tab)
@@ -662,13 +710,12 @@ class App:
 
         reading = group(advanced, tr("Input files"), (10, 5))
         reading.grid(row=0, column=0, sticky="ew")
-        Words(reading, text=tr("Encoding of text files:")).grid(row=0, column=0, sticky="w")
-        encodings = list(INPUT_ENCODING_CHOICES)
-        choice_box(reading, self.input_encoding, encodings, 42, rows=len(encodings)).grid(
-            row=0, column=1, sticky="w", padx=5, pady=3)
-        Words(reading, text=tr("For TXT, Markdown, HTML and FB2 files whose letters come out wrong. A file that "
-                                   "starts with a byte order mark (BOM) is always read by that mark. This choice is "
-                                   "not remembered: at the next start it is Automatic again."),
+        Words(reading, text=tr("Language of the book:")).grid(row=0, column=0, sticky="w")
+        first, *others = list(LANGUAGE_CHOICES)
+        languages = [first, *others[:2], *sorted(others[2:], key=tr)]
+        choice_box(reading, self.book_language, languages, 30, rows=20).grid(row=0, column=1, sticky="w", padx=5, pady=3)
+        Words(reading, text=tr("Choose it when the file states a wrong language: hyphenation, spell checking and "
+                                   "dashes depend on it."),
                   foreground="gray", wraplength=px(520)).grid(row=1, column=0, columnspan=2, sticky="w")
         Tick(reading, text=tr("Keep text deleted with Track Changes, struck out (Word, RTF and ODT files)"),
                         variable=self.deleted_text).grid(row=2, column=0, columnspan=2, sticky="w", pady=(8, 0))
@@ -679,7 +726,51 @@ class App:
             row=4, column=1, sticky="w", padx=5, pady=(8, 3))
         Tick(reading, text=tr("Replace hyphens used as dashes with dashes"),
                         variable=self.dashes).grid(row=5, column=0, columnspan=2, sticky="w")
+        own = ttk.Frame(reading)
+        own.grid(row=6, column=0, columnspan=2, sticky="w")
+        Tick(own, text=tr("Make my own replacements in the text"), variable=self.replace).pack(side="left")
+        edit = win.change_replacements = ttk.Button(own, text=tr("Change…"), command=self.show_replacements, takefocus=False)
 
+        def show_edit(*_):
+            edit.pack_forget()
+            if self.replace.get():
+                edit.pack(side="left", padx=(8, 0))
+
+        def ticked(*_):
+            show_edit()
+            if self.replace.get() and not self.replacements:
+                win.after_idle(self.show_replacements)  # there is nothing to replace yet
+        show_edit()
+        self.while_open(win, ticked, self.replace)
+
+        letters = group(texts, tr("Encoding"), (10, 5))
+        letters.grid(row=0, column=0, sticky="ew")
+        Words(letters, text=tr("Encoding of text files:")).grid(row=0, column=0, sticky="w")
+        choosing = ttk.Frame(letters)
+        choosing.grid(row=0, column=1, sticky="w", padx=5, pady=3)
+        self.encoding_box(choosing).pack(side="left")
+        win.preview_button = ttk.Button(choosing, text=tr("Preview…"), command=self.show_preview, takefocus=False)
+        win.preview_button.pack(side="left", padx=(5, 0))
+        Words(letters, text=tr("For TXT, Markdown, HTML and FB2 files whose letters come out wrong. A file that "
+                                   "starts with a byte order mark (BOM) is always read by that mark."),
+                  foreground="gray", wraplength=px(520)).grid(row=1, column=0, columnspan=2, sticky="w")
+
+        lines = group(texts, tr("Paragraphs and chapters in TXT files"), (10, 5))
+        lines.grid(row=1, column=0, sticky="ew", pady=(10, 0))
+        Words(lines, text=tr("A new paragraph begins with:")).grid(row=0, column=0, sticky="w")
+        choice_box(lines, self.paragraphs, list(PARAGRAPH_CHOICES), 30).grid(row=0, column=1, sticky="w", padx=5, pady=3)
+        short = (win.register(lambda text: len(text) <= MARKS_LENGTH), "%P")
+        win.mark_boxes = []
+        for row, (label, var) in enumerate((("Lines that begin a part:", self.part_lines),
+                                            ("Lines that begin a chapter:", self.chapter_lines)), 1):
+            Words(lines, text=tr(label)).grid(row=row, column=0, sticky="w")
+            box = ttk.Entry(lines, textvariable=var, width=42, validate="key", validatecommand=short, takefocus=False)
+            box.grid(row=row, column=1, sticky="w", padx=5, pady=3)
+            win.mark_boxes.append(box)
+        Words(lines, text=tr("Type how such lines begin, for example: Day 1; Epilogue. A number stands for any number, and "
+                                 "a semicolon separates several beginnings. If you fill in either box, only these lines "
+                                 "become headings. If both are empty, the headings are found automatically."),
+                  foreground="gray", wraplength=px(520)).grid(row=3, column=0, columnspan=2, sticky="w")
         folder = group(advanced, tr("Folders and many files"), (10, 5))
         folder.grid(row=1, column=0, sticky="ew", pady=(10, 0))
         Words(folder, text=tr("Files to look for:")).grid(row=0, column=0, sticky="nw", pady=3)
@@ -751,8 +842,8 @@ class App:
                                   "must stay ticked."), foreground="gray", wraplength=px(520)).grid(
             row=2, column=0, columnspan=2, sticky="w")
 
-        Words(frame, text=tr("These settings apply to the next conversion and are remembered, except the "
-                                 "encoding of text files."),
+        Words(frame, text=tr("These settings apply to the next conversion and are remembered, except the language of the "
+                                 "book and the choices on the Text files tab."),
                   foreground="gray", wraplength=px(520)).grid(row=5, column=0, sticky="w", pady=(10, 0))
         buttons = ttk.Frame(frame)
         buttons.grid(row=6, column=0, sticky="ew", pady=(10, 0))
@@ -863,6 +954,124 @@ class App:
         center(win, settings)
         win.box.box.focus_set()
 
+    def encoding_box(self, parent):
+        """The list of encodings for the text files read."""
+        encodings = list(INPUT_ENCODING_CHOICES)
+        return choice_box(parent, self.input_encoding, encodings, 42, rows=len(encodings))
+
+    def show_preview(self):
+        """The window that shows how the first text file chosen reads in the chosen encoding. The encoding can be
+        changed there, and counts at once."""
+        settings = self.settings_window
+        if getattr(settings, "preview", None) is not None and settings.preview.winfo_exists():
+            settings.preview.lift()
+            return
+        win = settings.preview = tk.Toplevel(settings)
+        win.withdraw()
+        win.title(tr("Preview of a text file"))
+        win.transient(settings)
+        frame = ttk.Frame(win, padding=15)
+        frame.pack(fill="both", expand=True)
+        frame.columnconfigure(1, weight=1)
+        frame.rowconfigure(2, weight=1)
+        win.file = next((path for path in self.chosen() if fb2_preview.can_show(path)), None)
+        Words(frame, text=tr("File:")).grid(row=0, column=0, sticky="w")
+        name = win.name = Words(frame)
+        name.grid(row=0, column=1, sticky="w", padx=5)
+        Words(frame, text=tr("Encoding:")).grid(row=1, column=0, sticky="w")
+        box = self.encoding_box(frame)
+        box.grid(row=1, column=1, sticky="w", padx=5, pady=(3, 8))
+        text = win.text = scrolledtext.ScrolledText(frame, width=80, height=20, wrap="none", font="TkFixedFont",
+                                                    background="#ffffff", foreground="#000000", cursor="xterm")
+        text.grid(row=2, column=0, columnspan=3, sticky="nsew")
+        let_copy(text)
+        across = ttk.Scrollbar(frame, orient="horizontal", command=text.xview)
+        across.grid(row=3, column=0, columnspan=3, sticky="ew")
+        text.configure(xscrollcommand=across.set)
+        note = win.note = Words(frame, wraplength=px(560))
+        note.grid(row=4, column=0, columnspan=3, sticky="w", pady=(8, 0))
+        ttk.Button(frame, text=tr("OK"), command=win.destroy).grid(row=5, column=2, sticky="e", pady=(10, 0))
+
+        def show(*_):
+            box.current(list(INPUT_ENCODING_CHOICES).index(self.input_encoding.get()))  # it may be changed in Settings
+            shown, words = "", tr("Choose a TXT, Markdown, HTML or FB2 file.")
+            if win.file is not None:
+                try:
+                    if getattr(win, "book", None) is None:
+                        win.book = fb2_preview.TextFile(win.file)
+                    shown, notes = win.book.look(INPUT_ENCODING_CHOICES[self.input_encoding.get()])
+                    words = " ".join(tr(note, **values) for note, values in notes)
+                except Exception as exc:  # a damaged file or one that has gone
+                    words = message(str(exc))
+            name.set(Path(win.file).name[:80] if win.file is not None else "")
+            text.configure(state="normal")
+            text.delete("1.0", "end")
+            text.insert("1.0", shown)
+            text.configure(state="disabled")
+            note.set(words)
+
+        def pick():
+            path = filedialog.askopenfilename(parent=win, initialdir=self.start_dir(self.input_dir), filetypes=[
+                (tr("Text files"), "*.txt *.md *.markdown *.html *.htm *.xhtml *.fb2 *.zip"), (tr("All files"), "*.*")])
+            if path:
+                win.file, win.book = Path(path), None
+                show()
+        win.pick = ttk.Button(frame, text=tr("Other file…"), command=pick, takefocus=False)
+        win.pick.grid(row=0, column=2, rowspan=2, sticky="ne")
+        win.bind("<Escape>", lambda event: win.destroy())
+        show()
+        self.while_open(win, show, self.input_encoding)
+        center(win, settings)
+
+    def show_replacements(self):
+        """The window with the list of the user's own replacements. Every change counts at once."""
+        settings = self.settings_window
+        if settings is None or not settings.winfo_exists():
+            return
+        if getattr(settings, "replacements", None) is not None and settings.replacements.winfo_exists():
+            settings.replacements.lift()
+            return
+        win = settings.replacements = tk.Toplevel(settings)
+        win.withdraw()
+        win.title(tr("My own replacements"))
+        win.resizable(False, False)
+        win.transient(settings)
+        frame = ttk.Frame(win, padding=15)
+        frame.pack(fill="both", expand=True)
+        Words(frame, text=tr("The text on the left is replaced with the text on the right, from the first line to the last. "
+                                 "Leave the right box empty to delete the text; a paragraph with nothing left in it is deleted too."),
+                  wraplength=px(560)).pack(anchor="w", pady=(0, 8))
+
+        def changed(rows):
+            self.replacements = rows
+            self.save_choices()
+            check()
+        win.box = ReplaceBox(frame, self.replacements, changed, px)
+        win.box.pack(fill="x")
+        for name, label in (("ignore_case", "Ignore the difference between capital and small letters"),
+                            ("whole_words", "Find whole words only"),
+                            ("patterns", "The texts on the left are regular expressions (for experts)")):
+            Tick(frame, text=tr(label), variable=self.replace_how[name]).pack(anchor="w", pady=(8 if name == "ignore_case" else 0, 0))
+        problem = win.problem = Words(frame, foreground="#a00000", wraplength=px(560))
+        problem.pack(anchor="w", pady=(6, 0))
+        ttk.Button(frame, text=tr("OK"), command=win.destroy).pack(anchor="e", pady=(6, 0))
+        win.bind("<Escape>", lambda event: win.destroy())
+
+        def check(*_):
+            line = self.wrong_replacement()
+            problem.set(tr("There is a mistake in the regular expression in line {line}.", line=line) if line else "")
+        check()
+        self.while_open(win, check, *self.replace_how.values())
+        center(win, settings)
+        win.box.focus_first()
+
+    def replace_ways(self):
+        return {name: bool(var.get()) for name, var in self.replace_how.items()}
+
+    def wrong_replacement(self):
+        """The number of the line whose regular expression has a mistake, or None."""
+        return wrong_line(self.replacements, fb2_rules.Rules(**self.replace_ways()))
+
     def set_language(self, code):
         """Switch the interface language at once, and remember it for the next start."""
         if code == fb2_i18n.language:
@@ -900,7 +1109,18 @@ class App:
             dashes=self.dashes.get(),
             picture_limit=picture_pixels(self.picture_limit.get()),
             comic_pages=self.comic_pages.get(),
+            paragraphs=PARAGRAPH_CHOICES[self.paragraphs.get()],
+            part_lines=fb2_rules.marks_in(self.part_lines.get()),
+            chapter_lines=fb2_rules.marks_in(self.chapter_lines.get()),
+            language=LANGUAGE_CHOICES[self.book_language.get()],
+            **self.replace_options(),
         )
+
+    def replace_options(self):
+        rows = tuple((find, new) for find, new in self.replacements if find.strip())
+        if not self.replace.get() or not rows:
+            return {}
+        return {"replacements": rows, **{f"replace_{name}": on for name, on in self.replace_ways().items()}}
 
     def chosen(self):
         """The files and folders to convert, from the buttons or typed in the input box."""
@@ -1085,6 +1305,12 @@ class App:
         if not sources:
             messagebox.showwarning(TITLE, tr("Choose an input file or folder first."), parent=self.root)
             return
+        wrong = self.wrong_replacement() if self.replace.get() else None
+        if wrong:
+            messagebox.showwarning(TITLE, tr(
+                "There is a mistake in the regular expression in line {line} of your own replacements.\n\nCorrect it in "
+                "Settings, on the Advanced tab, or turn the replacements off there.", line=wrong), parent=self.root)
+            return
         options = self.options()
         self.single = not self.is_batch()
         if not self.single:
@@ -1202,7 +1428,7 @@ class App:
         try:
             self.result = ("plan", self.watch.run(lambda: plan_batch(
                 books, choices["out_dir"], choices["fmt"], choices["pattern"], options.input_encoding,
-                options.deleted_text, choices["tidy"], choices["root"])), options)
+                options.deleted_text, choices["tidy"], choices["root"], options.rules())), options)
         except Cancelled:
             self.result = ("cancelled", None, None)
         except Exception as exc:
@@ -1298,10 +1524,14 @@ class App:
         if kind in ("ok", "many"):
             self.remember(value if kind == "ok" else (value[0][0][1] if value[0] else None))
         if kind == "ok":
+            made, extra = fb2_replace.taken_from(extra)
             if lost_and_other(extra)[0]:
-                self.status.set(tr("Saved {path} (some text is missing)", path=value))
+                text = tr("Saved {path} (some text is missing)", path=value)
             else:
-                self.status.set(tr("Saved {path} (see the notes)" if extra else "Saved {path}", path=value))
+                text = tr("Saved {path} (see the notes)" if extra else "Saved {path}", path=value)
+            if made is not None:
+                text += "\n" + tr("Replacements made: {count}", count=made)
+            self.status.set(text)
             if extra:
                 self.show_report(extra)
         elif kind == "found":
@@ -1400,6 +1630,10 @@ class App:
             lines.append(tr("You stopped 1 file that took too long:") if len(stopped) == 1
                          else tr("You stopped {count} files that took too long:", count=len(stopped)))
             lines += bullets([Path(src).name for src in stopped], MAX_REPORT_LINES)
+        counts = [fb2_replace.taken_from(report) for _, report in self.notes]
+        self.notes = [(src, rest) for (src, _), (_, rest) in zip(self.notes, counts) if rest]
+        if any(made is not None for made, _ in counts):
+            lines.append(tr("Replacements made: {count}", count=sum(made or 0 for made, _ in counts)))
         lost, other = batch_report(self.notes)
         lines = lost + lines + other + [message(note) for note in batch_notes(done)]
         if self.unread:

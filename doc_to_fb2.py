@@ -43,6 +43,7 @@ MAX_DOC_SIZE = 256 * 1024 * 1024
 FREE, END_OF_CHAIN = 0xFFFFFFFF, 0xFFFFFFFE
 MAX_RUNS = 1_000_000  # pieces of text, and stretches of one format; a long novel has some tens of thousands
 MAX_NOTES = 200_000  # notes, header stories, drawings or lists; a document has a few thousand at most
+PAGE_FORMATS = {1: "upperRoman", 2: "lowerRoman", 3: "upperLetter", 4: "lowerLetter", 57: "numberInDash"}
 MAX_FIELDS = 100_000  # fields inside each other
 MAX_INSTRUCTION = 20_000  # characters of a field's instruction (a link's address, say) that are kept
 MAX_DIRECTORY = 100_000  # entries in the folder list of an OLE file; a Word document has a few dozen
@@ -748,7 +749,7 @@ class Builder:
         self.part_marks = {}  # place in the text -> what stands for the part of the document that begins there
         self.parts = []  # [(element of the page or None, the same)]
         self.too_many_heads = False
-        self.room = extras.USUAL_ROOM, 72  # the width of the text on the page, and the margin at its left
+        self.rooms = []  # [(end of a part of the document, (the width of the text on its pages, the margin at its left))]
         self.notes = []  # (number, [elements])
         self.note_at = {}  # reference cp -> (start, end)
         # [kind, instruction characters, link, in a table of contents, in a list of figures], all but the first two with
@@ -792,9 +793,9 @@ class Builder:
                 if ch == "\x13":
                     instr, state = "", "instr"
                 elif ch == "\x14" or ch == "\x15":
-                    m = re.match(r"\s*(PAGE|NUMPAGES)\b", instr, re.I) if state == "instr" else None
+                    m = extras.page_field(instr) if state == "instr" else None
                     if m:
-                        pieces.append(("pages",) if len(m[1]) > 4 else ("page",))
+                        pieces.append(m)
                     state = "number" if m and ch == "\x14" else None
                 elif state == "instr":
                     instr += ch
@@ -810,10 +811,14 @@ class Builder:
     def read_beyond(self):
         """Read the headers and footers of the parts of the document, if the result can hold them, and where others begin."""
         sections = self.doc.sections()
-        if sections:
-            wide, left, right = (struct.unpack("<H", props[sprm])[0] if len(props.get(sprm, b"")) == 2 else usual
-                                 for props in [sections[0][1]] for sprm, usual in ((0xB01F, 12240), (0xB021, 1800), (0xB022, 1800)))
-            self.room = (wide - left - right) / 20, left / 20
+
+        def number(props, sprm, usual):
+            data = props.get(sprm, b"")
+            return int.from_bytes(data, "little") if len(data) in (1, 2, 4) else usual
+        for end, props in sections:
+            wide, left, right = number(props, 0xB01F, 12240), number(props, 0xB021, 1800), number(props, 0xB022, 1800)
+            columns = min(number(props, 0x500B, 0), 19) + 1
+            self.rooms.append((end, ((wide - left - right) / 20 / columns, left / 20)))
         if not extras.holds("heads"):
             return
         dop = self.doc.part(31)
@@ -829,7 +834,10 @@ class Builder:
                 own[key] = lines
             pages = ["default"] + ["first"] * any(props.get(0x300A, b"")) + ["even"] * both
             mark = found.section({(kind, page): own.get((kind, page), []) for page in pages for kind in ("header", "footer")},
-                                 props.get(0x3009, b"\2")[:1] not in (b"\0", b"\1"))
+                                 number(props, 0x3009, 2) not in (0, 1), extras.Pages.of(
+                                     PAGE_FORMATS.get(number(props, 0x300E, 0)),
+                                     number(props, 0x7044, number(props, 0x501C, 1)) if number(props, 0x3011, 0) else None,
+                                     {3: "even", 4: "odd"}.get(number(props, 0x3009, 2), "")))
             if mark:
                 self.part_marks[before] = mark
             before = end
@@ -1142,19 +1150,19 @@ class Builder:
                 if shape.get(PSEUDO_INLINE, 0) & 0x10001 == 0x10001:
                     out.append(picture)
                 else:
-                    self.waiting_pictures.append((picture, self.side(shape)))
+                    self.waiting_pictures.append((picture, self.side(shape, cp)))
                 if len(self.waiting_pictures) > MAX_ELEMENTS:
                     raise TooManyElements(too_many(self.doc.ole.src))
         return found
 
-    def side(self, shape):
-        """The side on which the picture of a shape stands, if the text flows round it; else None."""
+    def side(self, shape, cp):
+        """The side on which the picture of the shape at cp stands, if the text flows round it; else None."""
         if "wrap" not in shape or not extras.wanted():
             return None
         start, base, wrap, text_at = shape["wrap"]
         if wrap not in (0, 2, 4, 5):
             return None
-        room, margin = self.room
+        room, margin = next((room for end, room in self.rooms if cp < end), (extras.USUAL_ROOM, 72))
         align = {1: "left", 2: "center", 3: "right", 4: "inside", 5: "outside"}.get(shape.get(ACROSS))
         if text_at in (1, 2):  # the text stands on this side of it
             align = {1: "right", 2: "left"}[text_at]

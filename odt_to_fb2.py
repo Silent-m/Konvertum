@@ -58,6 +58,7 @@ SKIPPED = {"table-of-content", "sequence-decls", "variable-decls", "user-field-d
 MATHML = "http://www.w3.org/1998/Math/MathML"
 NUMBER_KINDS = {"a": "lower-alpha", "A": "upper-alpha", "i": "lower-roman", "I": "upper-roman"}
 MAX_DEPTH = 200
+PAGE_FORMATS = {"1": "decimal", "i": "lowerRoman", "I": "upperRoman", "a": "lowerLetter", "A": "upperLetter"}
 MAX_STYLE_CHAIN = 50  # styles based on each other that are followed for one paragraph
 MAX_SPACES = 100_000  # spaces written as a number (text:c) in one file, all together
 
@@ -148,6 +149,8 @@ class Reader:
         self.parts = []  # [(element of the page or None, what stands for the part of the document that begins after it)]
         self.heads = extras.Heads(pictures.extras)
         self.room = extras.USUAL_ROOM, 72  # the width of the text on the page, and the margin at its left
+        self.rooms = {}  # name of a page style -> the same for its pages
+        self.layouts = {}  # name of a page style -> (how its pages are numbered, "odd" or "even" if all are such pages)
         self.beside = None  # pictures beside the text of the paragraph being read; None where they stay in the text
 
     # ---------- styles ----------
@@ -166,6 +169,9 @@ class Reader:
                     style.parent = el.get(q(STYLE, "parent-style-name"))
                     if el.get(q(STYLE, "master-page-name")) is not None:
                         style.props["page"] = el.get(q(STYLE, "master-page-name"))
+                        for props in el:
+                            if props.get(q(STYLE, "page-number")):
+                                style.props["page-number"] = props.get(q(STYLE, "page-number"))
                     shown = el.find(q(STYLE, "graphic-properties"))
                     for key in ("wrap", "horizontal-pos", "horizontal-rel") if shown is not None else ():
                         if shown.get(q(STYLE, key)):
@@ -316,13 +322,21 @@ class Reader:
                     lines.append((self.prop("paragraph", p.get(q(TEXT, "style-name")), "align") or "", pieces))
                 heads[m.group(1), {"-left": "even", "-first": "first"}.get(m.group(2), "default")] = lines
             self.pages[page.get(q(STYLE, "name"))] = page.get(q(STYLE, "next-style-name")), heads
-        layout = next((el for el in root.iter(q(STYLE, "page-layout")) if pages and el.get(
-            q(STYLE, "name")) == pages[0].get(q(STYLE, "page-layout-name"))), None)
-        shown = layout.find(q(STYLE, "page-layout-properties")) if layout is not None else None
-        if shown is not None:
+        layouts = {el.get(q(STYLE, "name")): el for el in root.iter(q(STYLE, "page-layout"))}
+        for page in pages:
+            name, layout = page.get(q(STYLE, "name")), layouts.get(page.get(q(STYLE, "page-layout-name")))
+            shown = layout.find(q(STYLE, "page-layout-properties")) if layout is not None else None
+            if shown is None:
+                continue
+            self.layouts[name] = (PAGE_FORMATS.get(shown.get(q(STYLE, "num-format"))),
+                                  {"left": "even", "right": "odd"}.get(layout.get(q(STYLE, "page-usage")), ""))
             wide, left, right = (extras.points(shown.get(q(FO, name))) for name in ("page-width", "margin-left", "margin-right"))
             if None not in (wide, left, right):
-                self.room = wide - left - right, left
+                columns = shown.find(q(STYLE, "columns"))
+                count = columns.get(q(FO, "column-count")) if columns is not None else None
+                self.rooms[name] = (wide - left - right) / (int(count) if is_number(count) and 0 < int(count) < 20 else 1), left
+        if pages:
+            self.room = self.rooms.get(pages[0].get(q(STYLE, "name")), self.room)
 
     def heads_from(self, name):
         """The headers and footers, as Heads.section takes them, of the pages from one with the page style name on."""
@@ -334,21 +348,34 @@ class Reader:
             return {**heads, **{(kind, "even"): others.get((kind, "default"), []) for kind in ("header", "footer")}}
         return {**others, **{(kind, "first"): heads.get((kind, "default"), []) for kind in ("header", "footer")}}
 
+    def numbers_from(self, name, number):
+        """How the pages from one with the page style name on are numbered. number: that of the first, as the file says it."""
+        form, side = self.layouts.get(name, (None, ""))
+        after = self.pages.get(name, (None, {}))[0]
+        if after in self.pages:  # nearly all pages have that style
+            form = self.layouts.get(after, (None, ""))[0]
+        return extras.Pages.of(form, int(number) if is_number(number) else None, side)
+
     def begin_part(self, el, before):
         """Note it if a page with other headers or footers begins with the element el, a paragraph, table or list. before:
         the element of the result that it comes after, or None."""
-        if not self.pages or not extras.holds("heads"):
+        if not self.pages:
             return
         first = el if el.tag in (q(TEXT, "p"), q(TEXT, "h"), q(TABLE, "table")) else \
             next(el.iter(q(TEXT, "p"), q(TEXT, "h"), q(TABLE, "table")), None)
-        page = None
+        page = number = None
         if first is not None:
-            page = self.prop("table", first.get(q(TABLE, "style-name")), "page") if first.tag == q(TABLE, "table") else \
-                self.prop("paragraph", first.get(q(TEXT, "style-name")), "page")
+            page, number = (self.prop("table", first.get(q(TABLE, "style-name")), key) if first.tag == q(TABLE, "table") else
+                            self.prop("paragraph", first.get(q(TEXT, "style-name")), key) for key in ("page", "page-number"))
+        if page:
+            self.room = self.rooms.get(page, self.room)
+        if not extras.holds("heads"):
+            return
         if self.heads.last is None:
-            self.heads.section(self.heads_from(page or next(iter(self.pages))))
+            page = page or next(iter(self.pages))
+            self.heads.section(self.heads_from(page), True, self.numbers_from(page, number))
         elif page:
-            mark = self.heads.section(self.heads_from(page))
+            mark = self.heads.section(self.heads_from(page), True, self.numbers_from(page, number))
             if mark:
                 self.parts.append((before, mark))
 
@@ -361,7 +388,8 @@ class Reader:
         for child in el:
             name = child.tag.rsplit("}", 1)[-1] if isinstance(child.tag, str) else ""
             if name in ("page-number", "page-count"):
-                pieces.append(("page",) if name == "page-number" else ("pages",))
+                form = PAGE_FORMATS.get(child.get(q(STYLE, "num-format")))
+                pieces.append(("page" if name == "page-number" else "pages", *([form] if form else [])))
             elif name in ("tab", "s"):
                 pieces.append("\t" if name == "tab" else " ")
             elif name not in SKIPPED and name != "frame":

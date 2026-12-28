@@ -567,7 +567,7 @@ class Book:
         self.lines = None  # the finder of lines across the page, while the text itself is read
         self.beside = []  # pictures beside the text, placed there, too
         self.sides = True  # the text may flow round them where it is read now
-        self.room = None  # the width of the text on the page, in points, and the margin at its left
+        self.rooms = None  # {drawing: (the width of the text on its page, in points, and the margin at its left)}
         self.part_ends = {}  # <w:sectPr> -> what stands for the part that begins after it (see read_heads)
         self.head_lines = {}  # name of a header or footer in the file -> its lines
         self.built_formulas = 0  # formulas with fractions, roots and the like, written in one line
@@ -708,8 +708,13 @@ class Book:
             own.update(self.heads_of(section))
             pages = ["default"] + ["first"] * on(section.find(w("titlePg"))) + ["even"] * both
             kind = section.find(w("type"))
+            kind = kind.get(w("val")) if kind is not None else None
+            numbers = section.find(w("pgNumType"))
+            form, start = (numbers.get(w(name)) if numbers is not None else None for name in ("fmt", "start"))
             mark = heads.section({(name, page): own.get((name, page), []) for page in pages for name in ("header", "footer")},
-                                 kind is None or kind.get(w("val")) not in ("continuous", "nextColumn"))
+                                 kind not in ("continuous", "nextColumn"),
+                                 extras.Pages.of(form, int(start) if is_number(start) else None,
+                                                 {"oddPage": "odd", "evenPage": "even"}.get(kind, "")))
             if mark:
                 self.part_ends[last] = mark
             last = section
@@ -738,8 +743,7 @@ class Book:
         pieces, instr, state = [], "", None
 
         def number():
-            m = re.match(r"\s*(PAGE|NUMPAGES)\b", instr, re.I)
-            return (("pages",) if m.group(1).upper() == "NUMPAGES" else ("page",)) if m else None
+            return extras.page_field(instr)
         for el in p.iter():
             if el.tag == w("fldSimple"):
                 instr = el.get(w("instr")) or ""
@@ -760,7 +764,7 @@ class Book:
             elif el.tag == w("instrText") and state == "instr" and len(instr) < MAX_INSTRUCTION:
                 instr += el.text or ""
             elif el.tag in (w("t"), w("tab")) and state is None and el.getparent().tag == w("r"):
-                if not any(a.tag == w("fldSimple") and re.match(r"\s*(PAGE|NUMPAGES)\b", a.get(w("instr")) or "", re.I)
+                if not any(a.tag == w("fldSimple") and extras.page_field(a.get(w("instr")) or "")
                            for a in el.iterancestors()):
                     pieces.append("\t" if el.tag == w("tab") else el.text or "")
         return self.layout(p).get("align", ""), pieces
@@ -1084,7 +1088,7 @@ class Book:
         own, boxes = drawing_parts(el)
         blips = [b.get("{%s}embed" % R) or b.get("{%s}link" % R) for b in own if b.tag == "{%s}blip" % A]
         blips += [d.get("{%s}id" % R) for d in own if d.tag == "{%s}imagedata" % V]
-        side = self.side(own) if not boxes and sum(map(bool, blips)) == 1 else None
+        side = self.side(el, own) if not boxes and sum(map(bool, blips)) == 1 else None
         docs = [d for d in own if local(d.tag) == "docPr"]
         names = [d.get("name") or d.get("descr") for d in docs]
         sizes = [d for d in own if local(d.tag) == "extent"]
@@ -1103,13 +1107,14 @@ class Book:
             self.warnings.append("A chart or shape drawn in Word cannot be converted, so it was left out.")
         return ids
 
-    def side(self, own):
-        """(side, width, height) of a picture that the text flows round, from the elements of its drawing; else None."""
+    def side(self, drawing, own):
+        """(side, width, height) of a picture that the text flows round, from its drawing and the elements of this; else
+        None."""
         if not self.sides or not extras.wanted():
             return None
-        if self.room is None:
-            self.room = self.text_room()
-        room, margin = self.room
+        if self.rooms is None:
+            self.read_rooms()
+        room, margin = self.rooms.get(drawing) or self.rooms[None]
         wrap = next((el for el in own if local(el.tag) in ("wrapSquare", "wrapTight", "wrapThrough", "wrap")), None)
         if wrap is None:
             return None
@@ -1143,9 +1148,24 @@ class Book:
         side = extras.side_of(align, start - (margin if base == "page" else 0), width, room)
         return (side, width, height) if side else None
 
-    def text_room(self):
-        """(the width of the text, the margin at its left) on the first pages, in points."""
-        section = next(self.doc.element.body.iter(w("sectPr")), None)
+    def read_rooms(self):
+        """Find the room for the text around each drawing of the text, on the pages of its part of the document. That of the
+        first pages, under None, is for all others."""
+        self.rooms, waiting = {}, []
+        for el in self.doc.element.body.iter(w("drawing"), w("pict"), w("sectPr")):
+            fb2_cancel.check()
+            if el.tag != w("sectPr"):
+                waiting.append(el)
+            elif local(el.getparent().tag) != "sectPrChange":  # it stands at the end of its part
+                room = self.text_room(el)
+                self.rooms.setdefault(None, room)
+                self.rooms.update(dict.fromkeys(waiting, room))
+                waiting = []
+        self.rooms.setdefault(None, self.text_room(None))
+
+    @staticmethod
+    def text_room(section):
+        """(the width of the text, the margin at its left) on the pages of the part, in points."""
         size, edges = (section.find(w(name)) if section is not None else None for name in ("pgSz", "pgMar"))
         found = [el.get(w(name)) if el is not None else None for el, name in ((size, "w"), (edges, "left"), (edges, "right"))]
         if not all(map(is_number, found)):

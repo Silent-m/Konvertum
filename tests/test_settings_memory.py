@@ -14,6 +14,7 @@ import fb2_dialogs  # noqa: E402
 import fb2_gui  # noqa: E402
 import fb2_i18n  # noqa: E402
 import fb2_names  # noqa: E402
+import pdf_process  # noqa: E402
 from fb2_to_docx import FILE_KINDS, Options  # noqa: E402
 
 USUAL_KINDS = tuple(kind for kind in FILE_KINDS if kind != "pdf")  # ticked at the start
@@ -25,6 +26,7 @@ def start(tmp_path, monkeypatch):
     monkeypatch.setenv("APPDATA", str(tmp_path))
     monkeypatch.setattr(fb2_i18n, "_settings_to_read", fb2_i18n.settings_file)
     monkeypatch.setattr(fb2_i18n, "language", "en")  # another test may have left Russian
+    monkeypatch.setattr(pdf_process, "PASSWORDS", pdf_process.PASSWORDS)  # an App puts its own there
     windows = []
 
     def start():
@@ -315,14 +317,14 @@ def test_back_to_the_usual_settings(start):
     assert start().options() == Options()
 
 
-def test_settings_have_a_main_and_an_advanced_tab(start):
+def test_settings_have_three_tabs(start):
     app = start()
     app.show_settings()
     tabs = app.settings_window.tabs
-    assert [tabs.tab(t, "text") for t in tabs.tabs()] == ["Main", "Advanced"]
-    advanced = app.settings_window.nametowidget(tabs.tabs()[1])
-    texts = [w.text for w in every_widget(advanced) if isinstance(w, fb2_dialogs.Words)]
-    assert "Encoding of text files:" in texts and "Make PDF files with:" in texts
+    assert [tabs.tab(t, "text") for t in tabs.tabs()] == ["Main", "Advanced", "Text files"]
+    _, texts, letters = ([w.text for w in every_widget(app.settings_window.nametowidget(tab)) if isinstance(w, fb2_dialogs.Words)]
+                         for tab in tabs.tabs())
+    assert "Encoding of text files:" in letters and "Make PDF files with:" in texts
     assert "Keep text deleted with Track Changes, struck out (Word, RTF and ODT files)" in texts
     tabs.select(1)
     app.usual_settings()  # the window is made again, on the same tab
@@ -340,10 +342,10 @@ def test_the_language_is_chosen_in_one_place_on_the_main_tab(start):
     app.show_settings()
     win = app.settings_window
     tabs = win.tabs
-    main, advanced = (win.nametowidget(t) for t in tabs.tabs())
-    boxes = [w for w in every_widget(win) if isinstance(w, tk.ttk.Combobox) and "English" in w.cget("values")]
+    main, *others = (win.nametowidget(t) for t in tabs.tabs())
+    boxes = [w for w in every_widget(win) if isinstance(w, tk.ttk.Combobox) and "Русский" in w.cget("values")]
     assert len(boxes) == 1
-    assert boxes[0] in list(every_widget(main)) and boxes[0] not in list(every_widget(advanced))
+    assert boxes[0] in list(every_widget(main)) and not any(boxes[0] in list(every_widget(tab)) for tab in others)
     win.destroy()
 
 
