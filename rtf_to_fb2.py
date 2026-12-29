@@ -29,6 +29,8 @@ import office_math
 import old_formulas
 import old_shapes
 import symbol_fonts
+import word_fields
+import word_index
 from drawing import DrawingError
 from epub_to_fb2 import BESIDE, FIGURE, FRAME, ITEM, MARK, add_rule, draw_lines, note_aside
 from zip_limits import MAX_ELEMENTS, ElementBudget, TooManyElements, too_many
@@ -132,12 +134,37 @@ class Field:
         self.link = None
         self.toc = self.figures = False  # a table of contents, or a list of figures or tables
         self.word = False  # it shows a word with a reading mark
+        self.index = False
+        self.around = None  # the field in whose result it stands
+        self.shown = False  # True once its result has a text
+        self.form = None  # [kind, value, usual value, choices] of a field of an older form
         self.page = None  # what extras.page_field gives for a field that shows the number of the page, or of all pages
 
 
 class Reference(str):
     """The address of a link made from a cross-reference: a place in the document, which may be missing. Such a link,
     often only a number, is no mark of a note."""
+
+
+def first_letters(segments):
+    """The segments of a paragraph that holds only a large first letter (a drop cap), in the size of the text."""
+    def ordinary(fmt):
+        kept = {entry if not isinstance(entry, tuple) else (entry[0], "; ".join(
+            part for part in entry[1].split("; ") if not part.startswith(("font-size", "letter-spacing")))) for entry in fmt}
+        return frozenset(entry for entry in kept if entry not in ("sup", "sub") and not (isinstance(entry, tuple) and not entry[1]))
+    return [(*seg[:2], ordinary(seg[2]), *seg[3:]) if seg[0] == "text" else seg for seg in segments]
+
+
+def field_segments(parts, fmt, link, pictures):
+    """The pieces of a paragraph for what word_fields.Shown.parts gives."""
+    for kind, made in parts:
+        if kind == "text":
+            yield "text", made, fmt, link
+        else:
+            source = office_math.word_to_mathml(made) if extras.holds("math") else ""
+            if not source:
+                pictures.formulas += fb2_math.is_built(made)
+            yield "math", fb2_math.formula(made), source, link
 
 
 class Text:
@@ -487,6 +514,12 @@ class Reader:
         self.beside = []  # [(the edges of a drawing, the paragraph with its picture)] of the paragraph being read
         self.apart = extras.LineFinder()  # finds the lines across a note or a text box
         self.formula_texts = {}  # <m:t> elements of the formula being read -> their Text
+        self.first_letter = None  # [target, segments, True if a new page begins before] of a large first letter that waits for its paragraph
+        self.shown_fields = word_fields.Shown()
+        self.noted = {}  # name of a bookmark -> number of the note whose mark stands in it
+        self.index = word_index.Index() if re.search(r"\bINDEX\b", data) else None
+        self.index_place = None  # the name of the place in the paragraph being read that lines of the index lead to
+        self.index_line, self.index_lines = False, []  # True in a line of the index; [(paragraph, name of its style)]
         self.counted = {}  # the name of a kind of figures or tables -> how many are numbered so far
         self.first_page, self.even_pages = False, False
         self.lines = extras.LineFinder()
@@ -504,14 +537,14 @@ class Reader:
         return {"dest": "text", "skip": False, "b": False, "i": False, "u": False, "s": False, "sup": False,
                 "sub": False, "font": None, "uc": 1, "field": None, "discard": False, "link": None,
                 "star": False, "pict": None, "hidden": False, "math": None, "object": None,
-                "deleted": False, "moved": False, "in_head": False, "label": False, "list": False, "shape": None, "tree": None, "box": False, "figures": False,
+                "deleted": False, "moved": False, "in_head": False, "label": False, "list": False, "index": False, "shape": None, "tree": None, "box": False, "figures": False,
                 "number": None, **NO_LOOK, **NO_LETTERS}
 
     @staticmethod
     def new_para():
         return {"style": 0, "align": "", "left": False, "both": False, "rtl": False, "intbl": False, "outline": None,
                 "li": 0, "fi": 0, "itap": 1, "ls": 0, "ilvl": 0, "borders": {}, "ri": 0, "sb": 0, "sa": 0,
-                "sl": 0, "slmult": 0, "tabs": (), "tab": ("l", ""), "page": False, "close": False}
+                "sl": 0, "slmult": 0, "drop": False, "tabs": (), "tab": ("l", ""), "page": False, "close": False}
 
     # ---------- reading ----------
     def run(self):
@@ -566,6 +599,8 @@ class Reader:
         if self.state["in_head"]:  # the file ends too early
             self.end_head()
         self.end_paragraph()
+        if self.first_letter:  # no paragraph follows it
+            self.end_paragraph()
         self.end_table()
 
     def raw_text(self, text):
@@ -618,6 +653,8 @@ class Reader:
             return
         self.state = self.stack.pop()
         dest = closing["dest"]
+        if closing["field"] is not self.state["field"] and closing["field"] is not None and not closing["skip"]:
+            self.end_field(closing["field"])
         if closing["number"] and not self.state["number"] and closing["number"].page:  # a field without a result
             self.segments.add("field", closing["number"].page, self.text_formats()[0])
         if closing["in_head"] and not self.state["in_head"]:
@@ -649,6 +686,10 @@ class Reader:
             self.end_formula(closing["math"])
         elif dest == "objdata" and self.state["dest"] != "objdata":
             self.end_object(closing["object"])
+        elif dest == "xe" and self.state["dest"] != "xe":
+            self.index_mark(word_index.levels_of(str(closing["entry"])) if not closing["see"] else None)
+        elif dest == "formfield" and self.state["dest"] == "fldinst" and closing["field"] is not None:
+            closing["field"].form = closing["form"]
         elif dest == "fldinst" and self.state["dest"] != "fldinst":
             self.field_instruction(closing["field"])
         elif dest == "stylesheet-entry" and self.state["dest"] == "stylesheet":
@@ -673,7 +714,7 @@ class Reader:
                 if 0xD800 <= code < 0xDC00:  # the first half of a character outside the basic range, such as 😀
                     self.high = code
                 elif state["dest"] in ("text", "footnote", "info", "stylesheet-entry", "fldinst", "annotation",
-                                       "atnauthor", "picprop", "fonttbl-entry", "math"):
+                                       "atnauthor", "picprop", "fonttbl-entry", "math", "xe", "choice"):
                     if 0xDC00 <= code < 0xE000 and high is not None:  # its second half
                         code = 0x10000 + ((high - 0xD800) << 10) + (code - 0xDC00)
                     elif high is not None:
@@ -699,6 +740,31 @@ class Reader:
             state["list"] = True
         if word == "annotation":
             self.pictures.comments += 1
+        if word == "xe" and self.index is not None and dest in ("text", "footnote"):
+            state.update(dest="xe", entry=Text(most=MAX_NAME), see=False)
+            return
+        if dest == "xe":
+            if word == "txe":  # "see ...": the entry has no place of its own
+                for around in (*self.stack, state):
+                    if around["dest"] == "xe":
+                        around["see"] = True
+                state["skip"] = True
+            elif word == "rxe":
+                state["skip"] = True
+            return
+        if word == "formfield" and dest == "fldinst":
+            state.update(dest="formfield", form=[None, None, 0, []])
+            return
+        if dest in ("formfield", "choice"):
+            form = state["form"]
+            if word == "ffl" and dest == "formfield" and len(form[3]) < word_fields.MAX_ITEMS:
+                form[3].append(Text(most=MAX_NAME))
+                state["dest"] = "choice"
+            elif word in ("fftype", "ffres", "ffdefres"):
+                form[("fftype", "ffres", "ffdefres").index(word)] = arg
+            elif star:
+                state["skip"] = True
+            return
         if word in SKIPPED or star and word not in ("shppict", "bkmkstart", "fldinst", "footnote", "cs", "ds"):
             state["skip"] = True
             return
@@ -840,6 +906,8 @@ class Reader:
             if len(para["tabs"]) < 40:
                 para["tabs"] += (arg / 20, *para["tab"]),
             para["tab"] = "l", ""
+        elif word == "dropcapli" and arg:
+            para["drop"] = True
         elif word == "contextualspace":
             para["close"] = on
         elif word == "pagebb":
@@ -1190,6 +1258,8 @@ class Reader:
     def end_comment(self, comment):
         ref = str(comment["atnref"]).strip() or f"-{len(self.comment_numbers)}"
         number = self.comment_number(ref)
+        if not number:
+            self.pictures.extras.skipped += 1
         if not number or number in self.filled:
             return
         date, value = "", str(comment["atndate"]).strip()
@@ -1290,6 +1360,8 @@ class Reader:
             return
         if ch in "\\{}":
             self.add_text(ch)
+        elif self.state["dest"] == "xe" and ch == ":":  # between an entry of the index and one below it
+            self.state["entry"].add(":")
         elif ch == "~":
             self.add_text("\u00a0")
         elif ch == "_":
@@ -1458,6 +1530,10 @@ class Reader:
         number = len(self.notes) + 1
         self.notes.append((number, []))
         self.spend()
+        for piece in reversed(self.segments.done if self.segments.run is None else ()):
+            if piece[0] != "anchor":
+                break
+            self.noted[piece[1]] = number
         # A mark typed by hand before the note (such as "*") stands in the place of a number.
         mark = extras.typed_mark(self.segments.drop_mark())
         if mark:
@@ -1479,7 +1555,40 @@ class Reader:
         self.state["pict"] = {"kind": None, "hex": Text(), "bin": None, "alt": ""}
 
     def dest_field(self, arg):
-        self.state["field"] = Field()
+        around, self.state["field"] = self.state["field"], Field()
+        self.state["field"].around = around
+
+    def end_field(self, field):
+        """The field ends here. One of those that Word works out anew each time gets the text that it shows."""
+        instruction = str(field.inst)
+        kind = word_fields.name_of(instruction)
+        if field.shown or field.word or kind not in word_fields.KINDS or self.state["dest"] not in ("text", "footnote") or \
+                self.state["discard"] or self.left_out():
+            return
+        form = None
+        if field.form:
+            kind_of_form, chosen, usual, items = field.form
+            chosen = usual if chosen in (None, 25) else chosen
+            form = word_fields.Form("check", bool(chosen)) if kind_of_form == 1 else \
+                word_fields.Form("list", chosen or 0, [str(item) for item in items])
+        level = HEADING_STYLE.match(self.style_of()[0] or "") if kind.startswith("AUTONUM") else None
+        for piece in field_segments(self.shown_fields.parts(instruction, form, int(level[1]) if level else 0),
+                                    self.text_formats()[0], self.state["link"], self.pictures):
+            self.segments.text(*piece[1:]) if piece[0] == "text" else self.segments.add(*piece)
+        while field is not None:
+            field.shown, field = True, field.around
+
+    def index_mark(self, levels):
+        """The place that an entry of the index stands for."""
+        if levels and self.index is not None and not self.left_out_text():
+            if self.index_place is None:
+                self.index_place = f"_IndexPlace{self.index.count + 1}"
+                self.segments.add("anchor", self.index_place)
+            self.index.add(levels, self.index_place)
+
+    def left_out_text(self):
+        """True in text that is moved or deleted; an entry of the index is always hidden."""
+        return self.state["moved"] or self.state["deleted"] and not fb2_changes.kept()
 
     def dest_fldinst(self, arg):
         self.state["dest"] = "fldinst"
@@ -1490,7 +1599,9 @@ class Reader:
         field = self.state["field"]
         if field is None:
             return
-        if field.figures:
+        if field.index:
+            self.state["index"] = True
+        elif field.figures:
             self.state["figures"] = True
         elif field.toc or field.word:
             self.state["discard"] = True
@@ -1509,6 +1620,8 @@ class Reader:
 
     def field_instruction(self, field):
         inst = " ".join(str(field.inst).split())
+        field.index = self.index is not None and word_index.is_index(inst)
+        again = extras.note_reference(inst)
         m = re.match(r'^HYPERLINK\s+(?:\\l\s+)?"?([^"\s]+)"?(.*)$', inst, re.I)
         if m:
             target = m.group(1)
@@ -1535,6 +1648,12 @@ class Reader:
             if self.state["dest"] in ("text", "footnote") and not (self.state["skip"] or self.state["discard"] or self.left_out()):
                 word, reading = extras.reading_field(inst)
                 self.segments.add("ruby", word, reading, self.text_formats()[0], self.state["link"])
+        elif again and again[0] in self.noted and (again[1] or self.state["sup"]):
+            field.word = True
+            if self.state["dest"] in ("text", "footnote") and not (self.state["skip"] or self.state["discard"] or self.left_out()):
+                self.segments.add("note", self.noted[again[0]])
+        elif self.index is not None and word_index.WORD.match(inst) and self.state["dest"] in ("text", "footnote"):
+            self.index_mark(word_index.entry(inst))
         elif extras.page_field(inst):
             field.page = extras.page_field(inst)
 
@@ -1737,6 +1856,10 @@ class Reader:
                 state["object"] += re.findall("[0-9a-fA-F]{1,100}", text)
         elif dest == "fldinst":
             state["field"].inst.add(text)
+        elif dest == "xe":
+            state["entry"].add(text.replace(":", "\\:"))
+        elif dest == "choice":
+            state["form"][3][-1].add(text)
         elif dest == "pict":
             state["pict"]["hex"].add(text)
         elif dest == "picprop":
@@ -1773,6 +1896,11 @@ class Reader:
         elif dest in ("text", "footnote"):
             if state["discard"] or self.left_out():
                 return
+            field = state["field"]
+            while field is not None and not field.shown and text.strip():
+                field.shown, field = True, field.around
+            if state["index"]:
+                self.index_line = True
             fmt, look = self.text_formats()
             if state["number"]:  # what the field shows gives way to the number of each page
                 if state["number"].page:
@@ -1809,6 +1937,11 @@ class Reader:
 
     def end_paragraph(self, whole=False):
         """The paragraph being read ends here. whole: also if it is empty; otherwise there may have been none."""
+        if self.para["drop"] and not self.para["intbl"] and not self.state["in_head"] and self.first_letter is None and \
+                (self.segments.done or self.segments.run):
+            self.first_letter = [self.target, first_letters(self.segments.take()), self.para["page"]]
+            self.para = {**self.para, "drop": False}
+            return
         if self.loose and self.loose[0][3] == len(self.around):  # not at the end of a paragraph in a box
             self.draw_together()
         boxes, self.boxes = self.boxes, []
@@ -1896,6 +2029,11 @@ class Reader:
 
     def finish_paragraph(self, whole):
         segments, para = self.segments.take(), self.para
+        if self.first_letter and self.first_letter[0] is self.target:
+            segments = self.first_letter[1] + segments
+            para = {**para, "page": para["page"] or self.first_letter[2]}
+            self.first_letter = None
+        is_index, self.index_line, self.index_place = self.index_line, False, None
         if para.get("figures"):
             segments = without_page_number(segments)
         if self.state["discard"]:
@@ -1915,6 +2053,8 @@ class Reader:
         if in_text and self.wanted and (el is not None or whole) and para["page"] or el is None and paged:
             self.end_table()
             self.blocks.append(("mark", extras.NEW_PAGE))
+        if el is not None and is_index:
+            self.index_lines.append((el, name))
         if el is not None and frame:
             el.set(FRAME, extras.frame_text(frame))
         poem = POEM_STYLES.get((name or "").lower()) if self.target is self.blocks and not para["intbl"] else None
@@ -2184,6 +2324,8 @@ def rtf_book(src, version="", labels=None, data=None):
     pictures = Pictures()
     reader = Reader(raw.decode("latin-1"), pictures, ElementBudget(src))
     reader.run()
+    if reader.index is not None:
+        word_index.link_lines(reader.index_lines, reader.index, "#{}".format)
     body = reader.body()
     leave_dead_references(body)
     info = reader.details()

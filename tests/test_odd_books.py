@@ -301,23 +301,6 @@ def test_word_file_whose_picture_is_missing(tmp_path):
     assert any("is not stored in the Word file" in w for w in report)
 
 
-def test_strict_word_file_gets_the_plain_message(tmp_path):
-    from docx import Document
-    Document().save(tmp_path / "plain.docx")
-    src = tmp_path / "a.docx"
-    with zipfile.ZipFile(tmp_path / "plain.docx") as old, zipfile.ZipFile(src, "w") as new:
-        for info in old.infolist():
-            data = old.read(info).replace(b"http://schemas.openxmlformats.org/wordprocessingml/2006/main",
-                                          b"http://purl.oclc.org/ooxml/wordprocessingml/main")
-            if info.filename == "_rels/.rels":
-                data = data.replace(b"http://schemas.openxmlformats.org/package/2006/relationships/metadata/"
-                                    b"core-properties", b"http://purl.oclc.org/ooxml/officeDocument/relationships/"
-                                                        b"metadata/core-properties")
-            new.writestr(info, data)
-    with pytest.raises(m.ConversionError, match="Strict Open XML"):
-        m.convert_file(src, tmp_path / "a.fb2")
-
-
 def test_kindle_book_with_one_damaged_part(tmp_path, monkeypatch):
     text = b"<html><body>" + b"".join(b"<p>Paragraph %d of the book.</p>" % i for i in range(400)) + b"</body></html>"
     src = tmp_path / "a.mobi"

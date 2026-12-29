@@ -1272,7 +1272,7 @@ class WithNotes(Flowable):
         need = self.notes_needed(aw)
         parts = self.para.split(aw, ah - need) if ah - need > 0 else []
         if len(parts) < 2:
-            return []
+            return self.with_fewer_notes(aw, ah) if self.doc.frame._atTop else []
         first, rest = [], []
         numbers = note_marks(parts[0])
         for note in self.notes:
@@ -1280,6 +1280,18 @@ class WithNotes(Flowable):
         out = [WithNotes(parts[0], first, self.doc) if first else parts[0]]
         out.extend(WithNotes(p, rest, self.doc) if rest and i == 0 else p for i, p in enumerate(parts[1:]))
         return out
+
+    def with_fewer_notes(self, aw, ah):
+        """The parts for two pages where not even one line fits on an empty page with all of its notes: the last notes go
+        to the next page."""
+        for count in range(len(self.notes) - 1, 0, -1):
+            room = ah - WithNotes(self.para, self.notes[:count], self.doc).notes_needed(aw)
+            parts = [self.para] if self.para.wrap(aw, ah)[1] <= room else self.para.split(aw, room) if room > 0 else []
+            if parts:
+                following = parts[1:] or [Spacer(0, 0)]
+                return [WithNotes(parts[0], self.notes[:count], self.doc),
+                        WithNotes(following[0], self.notes[count:], self.doc), *following[1:]]
+        return []
 
     def drawOn(self, canvas, x, y, _sW=0):
         self.para._frame = getattr(self, "_frame", None)
@@ -1406,7 +1418,8 @@ def note_marks(para):
     """The footnote numbers whose marks are in a (split) paragraph."""
     found = set()
     for frag in getattr(para, "frags", []) or []:
-        found.update(note_numbers(frag))
+        for part in [look for look, *_ in frag[1:]] if isinstance(frag, list) else [frag]:  # a word after the paragraph was split
+            found.update(note_numbers(part))
     bl = getattr(para, "blPara", None)
     for line in getattr(bl, "lines", []) or []:
         for word in getattr(line, "words", []) or []:
@@ -1419,7 +1432,7 @@ def note_marks(para):
 def note_numbers(frag):
     link = getattr(frag, "link", None) or []
     if isinstance(link, (list, tuple)):
-        targets = [getattr(item, "link", item) for item in link]
+        targets = [item[-1] if isinstance(item, tuple) and item else item for item in link]  # (its number, "#fbfn1")
     else:
         targets = [link]
     found = set()

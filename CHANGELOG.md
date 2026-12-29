@@ -4,6 +4,27 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses [Semantic Versioning](https://semver.org/).
 
+## [0.41.0] - 2026-12-29
+
+### New
+- FB3 books can be converted.
+- LibreOffice files in the flat format (`.fodt`) and Word files saved as "Strict Open XML Document" can be converted.
+- The lines of an index in Word, ODT and RTF files become links to the places they name.
+- EPUB and Kobo files keep the page numbers of the printed book, if the book gives them.
+- Konvertum asks before it is closed during a conversion and before the default settings are restored.
+
+### Fixed
+- Word and RTF files: a large first letter stays with its word.
+- Word, ODT and RTF files: tick boxes and drop-down lists of old forms are kept, and so are automatic numbers, signs and formulas that Word makes with fields.
+- When a note is referred to several times, every mark leads to the note.
+- A message says so when sound or video of a book is left out.
+- PDF files: a footnote stands on the page of its mark, and books with several long footnotes close together can be converted.
+- PDF files: apostrophes, accented letters and other signs in formatted comments are read correctly.
+- A message says so when a document has too many comments to keep them all.
+- File and folder names that are typed or pasted are understood in more forms, and a message says what is wrong with a name that cannot be used.
+- The mouse wheel no longer changes the choices in Settings.
+- A message appears when an action fails unexpectedly.
+
 ## [0.40.0] - 2026-12-29
 
 ### New

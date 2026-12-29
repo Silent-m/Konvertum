@@ -28,6 +28,7 @@ MAX_ADDED = 10_000_000  # letters that all replacements together may add to a bo
 TOO_LONG = ("The replacements would make the text far too long. Check in Settings that they do not write a long text for "
             "something that is found very often.")
 MADE = re.compile(r"Replacements made: (\d+)\.")
+NOT_IN_BOOKS = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff\ud800-\udfff]")  # no book may hold them
 FLAGS = re.compile(r"(?:\(\?[aiLmsux]+\))*")
 
 
@@ -70,7 +71,7 @@ def changes_in(texts, find, new, rules, room):
         here = []
         for m in pattern.finditer(text):
             start, end = m.span()
-            put = m.expand(new) if rules.patterns else new
+            put = NOT_IN_BOOKS.sub("", m.expand(new) if rules.patterns else new)
             if text[start:end] != put:
                 here.append((start, end, put))
                 added += len(put) - (end - start)

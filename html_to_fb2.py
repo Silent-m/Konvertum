@@ -451,7 +451,7 @@ class Pictures:
             out.append(f"{self.other} picture(s) are in a format that cannot be converted, so they were left out.")
         if self.damaged:
             out.append(f"{self.damaged} drawing(s) are damaged, empty or have far too many parts, so they were left out.")
-        return out + comments_note(self.comments) + fb2_math.formula_note(self.formulas)
+        return out + comments_note(self.comments) + self.extras.skipped_note() + fb2_math.formula_note(self.formulas)
 
 
 # ---------- the page and the book ----------

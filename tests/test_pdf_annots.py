@@ -3,9 +3,13 @@ import re
 import zipfile
 
 import pytest
+from docx import Document
 
 pytest.importorskip("pypdfium2")
+import book_extras  # noqa: E402
+import fb2_i18n  # noqa: E402
 import fb2_to_docx as m  # noqa: E402
+import pdf_annots  # noqa: E402
 import pdf_to_fb2  # noqa: E402
 from tests.test_pdf_layouts import lines, tables  # noqa: E402
 from tests.test_pdf_reading import drawn, paragraphs, raw_pdf, text  # noqa: E402
@@ -204,3 +208,70 @@ def test_marks_with_very_many_places_do_not_stop_the_reading(tmp_path):
     start = time.monotonic()
     root, _ = m.fb2_source(annotated(tmp_path / "a.pdf", marks, contents))
     assert time.monotonic() - start < 20 and "word word" in " ".join(paragraphs(root))
+
+
+def test_numbered_letters_in_the_formatted_text_of_a_comment(tmp_path):
+    rich = b"/RC(<body><p>It&#x2019;s caf&#233; &#38; &amp;lt; a &lt; b&#13;</p><p>Second line</p></body>)"
+    src = annotated(tmp_path / "a.pdf", [note(b"Highlight", (72, 696, 145, 712), b"", rich)])
+    m.convert_file(src, tmp_path / "a.docx")
+    (_, inside), = comments_of(tmp_path / "a.docx")
+    assert re.findall(r"<w:t[^>]*>([^<]*)", inside) == ["It\u2019s caf\u00e9 &amp; &amp;lt; a &lt; b", "Second line"]
+
+
+def in_russian(text, monkeypatch):
+    monkeypatch.setattr(fb2_i18n, "language", "ru")
+    return fb2_i18n.message(text)
+
+
+def read_here(path):
+    """(the reader, its messages); in this process, so that a test can change the limits."""
+    reader = pdf_to_fb2.PdfReader(str(path), path.read_bytes())
+    return reader, reader.read()[3]
+
+
+def test_comments_beyond_the_limit_are_told(tmp_path, monkeypatch):
+    def tells(warnings):
+        return [w for w in warnings if "too many comments" in w]
+    notes = [note(b"Text", (72, 696, 90, 712), b"Note %d" % n) for n in range(5)]
+    src = annotated(tmp_path / "a.pdf", notes)
+    reader, warnings = read_here(src)
+    assert len(reader.annots.comments) == 5 and not reader.annots.skipped and not tells(warnings)
+    monkeypatch.setattr(pdf_annots, "MAX_COMMENTS", 3)
+    reader, warnings = read_here(src)
+    assert len(reader.annots.comments) == 3 and reader.annots.skipped == 2 and not tells(warnings)
+    monkeypatch.setattr(pdf_annots, "MAX_COMMENTS", 20)
+    monkeypatch.setattr(pdf_annots, "MAX_ANNOTS", 4)
+    told, = tells(read_here(src)[1])
+    assert told == "Page(s) with too many comments, marks or form fields to keep them all: 1."
+    assert m.lost_and_other([told])[0] and "(сохранены не все): 1." in in_russian(told, monkeypatch)
+    link = b"<</Type/Annot/Subtype/Link/Rect[72 696 145 712]/A<</S/URI/URI(https://example.org/)>>>>"
+    assert not tells(read_here(annotated(tmp_path / "b.pdf", notes[:4] + [link] * 3))[1])  # links are read elsewhere
+
+
+@pytest.mark.parametrize("kind", ["docx", "odt", "rtf"])
+def test_comments_of_other_files_beyond_the_limit_are_told(tmp_path, monkeypatch, kind):
+    doc = Document()
+    for n in range(5):
+        doc.add_comment(doc.add_paragraph().add_run(f"Words {n}"), text=f"Note {n}", author="Ann")
+    doc.save(tmp_path / "a.docx")
+    if kind != "docx":
+        m.convert_file(tmp_path / "a.docx", tmp_path / f"a.{kind}")
+    monkeypatch.setattr(book_extras, "MAX_COMMENTS", 0)
+    told = []
+    m.convert_file(tmp_path / f"a.{kind}", tmp_path / "b.pdf", report=told)
+    message = "The document has too many comments in the margin. Comments left out: 5."
+    assert any(message in line for line in told), told
+    assert in_russian(message, monkeypatch).endswith("Пропущено комментариев: 5.") and m.lost_and_other([message])[0]
+
+
+def test_a_comment_on_two_paragraphs_and_its_answer(tmp_path):
+    quads = b"/QuadPoints[72 712 300 712 72 696 300 696 72 672 200 672 72 656 200 656]"
+    long = b"<</Type/Annot/Subtype/Highlight/Rect[72 656 300 712]" + quads + b"/Contents(Both of these)/T(Ann)>>"
+    src = annotated(tmp_path / "a.pdf", [long, note(b"Text", (400, 100, 418, 118), b"I agree", b"/IRT 6 0 R")])
+    m.convert_file(src, tmp_path / "a.docx")
+    assert [re.sub("<[^>]*>", "", inside) for _, inside in comments_of(tmp_path / "a.docx")] == ["Both of these", "I agree"]
+    with zipfile.ZipFile(tmp_path / "a.docx") as z:
+        body = z.read("word/document.xml").decode()
+    assert body.count("<w:commentReference ") == 2
+    first = re.search(r'<w:commentRangeStart w:id="(\d+)"/>.*?harbour.*?</w:p>.*Ships.*?<w:commentRangeEnd w:id="\1"/>', body, re.S)
+    assert first, body[body.index("<w:body>"):][:3000]

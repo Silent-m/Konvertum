@@ -114,8 +114,9 @@ def pdf_book(src, version="", labels=None, data=None, run=None):
         if holds("comments"):
             for n, (author, date, lines) in enumerate(result["comments"], 1):
                 pictures.extras.set_comment(n, author, date, lines)
+            pictures.extras.skipped = result["skipped"]
         else:
-            pictures.comments = len(result["comments"])
+            pictures.comments = len(result["comments"]) + result["skipped"]
             for el in [el for el in body.iter("span") if (el.get(MARK) or "").startswith("comment ")]:
                 take_out(el)
         root, more = page_book(src, body, result["info"], pictures, version, labels, "PDF file")
@@ -198,7 +199,7 @@ def read(job, folder, password=None):
     (folder / "body.xml").write_bytes(etree.tostring(body, encoding="utf-8"))
     for n, (data, _) in enumerate(pictures.files.values()):
         (folder / f"picture{n}").write_bytes(data)
-    return {"info": info, "comments": reader.annots.comments, "warnings": warnings + pictures.warnings(),
+    return {"info": info, "comments": reader.annots.comments, "skipped": reader.annots.skipped, "warnings": warnings + pictures.warnings(),
             "pictures": [(name, mtype) for name, (_, mtype) in pictures.files.items()]}
 
 

@@ -112,16 +112,18 @@ def test_odt_parser_keeps_its_own_limits(tmp_path):
 
 
 def test_not_an_odt_file_is_not_read_whole(tmp_path, monkeypatch):
+    import odt_to_fb2
     src = tmp_path / "x.odt"
     src.write_bytes(b"not a zip archive" * 1000)
 
-    def refused(self):
+    def refused(*_):
         raise AssertionError("the whole file was read")
-    monkeypatch.setattr(Path, "read_bytes", refused)
-    with pytest.raises(m.ConversionError, match="not a valid ODT file"):
+    monkeypatch.setattr(odt_to_fb2, "from_flat", refused)
+    with pytest.raises(m.ConversionError, match="damaged or not an OpenDocument file"):
         m.convert_file(src, tmp_path / "x.fb2")
+    monkeypatch.undo()
     src.write_bytes(b"<?xml version='1.0'?><office:document/>")
-    with pytest.raises(m.ConversionError, match="flat OpenDocument"):
+    with pytest.raises(m.ConversionError, match="not a valid ODT file"):
         m.convert_file(src, tmp_path / "x.fb2")
 
 

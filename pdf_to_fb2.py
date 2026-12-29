@@ -4531,6 +4531,10 @@ class PdfReader:
         if self.many_links:
             pages = sorted(set(self.many_links))
             out.append(f"Page(s) with too many links to keep them all: {', '.join(map(str, pages[:10]))}{' …' if len(pages) > 10 else ''}.")
+        if self.annots.crowded:
+            pages = sorted(self.annots.crowded)
+            out.append(f"Page(s) with too many comments, marks or form fields to keep them all: "
+                       f"{', '.join(map(str, pages[:10]))}{' …' if len(pages) > 10 else ''}.")
         if self.sideways > 5:
             out.append(f"{self.sideways} letter(s) of text written sideways were left out.")
         if self.notes_messages:

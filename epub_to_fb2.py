@@ -371,12 +371,73 @@ def roles(value):
     return found
 
 
+PRINTED = "printed "  # begins the MARK of the place where a page of the printed book begins; its number follows
+MAX_PAGE_NAME = 20  # letters of such a number
+
+
+def page_name(text):
+    """The number of a printed page, as a book gives it: "xii", "175", "Page 175"."""
+    text = " ".join((text or "").split())
+    text = re.sub(r"^(?:page|pg?\.|seite|стр(?:аница|\.)|с\.)\s*(?=[\divxlc])", "", text, flags=re.I)
+    return text if len(text) <= MAX_PAGE_NAME else ""
+
+
+def mark_printed(root, places):
+    """Mark in the page root where the pages of the printed book begin: places holds (element, number) in the order of
+    the text. A mark between two paragraphs moves to the beginning of the next one. Returns the numbers after which nothing follows."""
+    if not places:
+        return []
+    def block_of(el):
+        while el is not None and tag(el) not in BLOCKS:
+            el = el.getparent()
+        return el
+    order, holders = {}, set()  # holders: the blocks that have words of their own
+    for n, el in enumerate(root.iter()):
+        order[el] = n
+        if tag(el) in BLOCKS:
+            here = el
+        elif not tag(el) or tag(el) in SKIPPED or not (el.text or "").strip():
+            here = None
+        else:
+            here = block_of(el)
+        if here is not None and (here is not el or (el.text or "").strip()):
+            holders.add(here)
+        if (el.tail or "").strip():
+            holders.add(block_of(el.getparent()))
+    holders.discard(None)
+    blocks = sorted(holders, key=order.get)
+    starts = [order[el] for el in blocks]
+    left = []
+    ends = {}  # block -> how many marks stand at its beginning already
+    for el, number in places:
+        new = lxml_html.Element("span", {MARK: PRINTED + number})
+        if block_of(el.getparent()) in holders:
+            new.tail = None
+            el.addprevious(new)
+            continue
+        at = bisect_left(starts, order[el])
+        if at == len(blocks):
+            left.append(number)
+            continue
+        block = blocks[at]
+        count = ends.get(block, 0)
+        ends[block] = count + 1
+        if count:
+            new.tail, block[count - 1].tail = block[count - 1].tail, None
+        else:
+            new.tail, block.text = block.text, None
+        block.insert(count, new)
+    return left
+
+
 def drop_page_numbers(root):
     """Leave out the page numbers of the printed book that a page marks as such (epub:type="pagebreak",
     role="doc-pagebreak"): they would otherwise stand in the text, often in the middle of a sentence.
-    The mark itself stays, empty, so that a link to the page still finds its place."""
+    The mark itself stays, empty, so that a link to the page still finds its place. Returns [(mark, number)]."""
+    found = []
     for el in list(root.iter()):
         if isinstance(el.tag, str) and (words(attr(el, "type")) | words(el.get("role"))) & {"pagebreak", "doc-pagebreak"}:
+            found.append((el, page_name(el.get("title") or el.get("aria-label") or "".join(el.itertext()))))
             el.text = None
             for child in list(el):
                 el.remove(child)
@@ -384,6 +445,7 @@ def drop_page_numbers(root):
                 el.getparent().text if el.getparent() is not None else None
             if el.tail and el.tail[:1].isspace() and (before or "")[-1:].isspace():
                 el.tail = el.tail.lstrip()  # "comply 175 with" becomes "comply with", not "comply  with"
+    return found
 
 
 def style_value(el, prop, lower=True):
@@ -492,6 +554,9 @@ class Epub:
             self.opf = self.xml(self.opf_path)
         except (KeyError, etree.XMLSyntaxError, ValueError) as exc:
             raise EpubError(f"{src} is not a valid EPUB book: {exc}") from exc
+        self.media = set()  # (page, number) of its sounds and videos
+        self.printed = {}  # see read_printed
+        self.printed_before = []  # see mark_pages
         self.read_package()
         self.binaries = {}  # file name in the book -> (binary id, content type, bytes)
         self.refused = set()  # pictures that cannot be shown
@@ -568,8 +633,43 @@ class Epub:
         free_false_readings(root)
         self.page_drawings(root, name)
         self.built_formulas += fb2_math.write_out(root)
-        drop_page_numbers(root)
+        self.count_media(root, name)
+        printed = drop_page_numbers(root)
+        if extras.holds("pages"):
+            self.mark_pages(root, name, printed)
         return root
+
+    def count_media(self, root, name):
+        """Note the sounds and videos of the page name, which no result can hold."""
+        for n, el in enumerate(el for el in root.iter() if tag(el) in ("audio", "video", "object", "embed")):
+            kind = (el.get("type") or "").lower()
+            if tag(el) in ("audio", "video") or kind.startswith(("audio/", "video/")):
+                if not any(tag(up) in ("audio", "video", "object") for up in el.iterancestors()):
+                    self.media.add((name, n))
+
+    def media_note(self):
+        """The messages about them, as a list."""
+        spoken = any(media == "application/smil+xml" for _, media, _ in self.manifest.values())
+        return ([f"Sound and video were left out: {len(self.media)}."] if self.media else []) + (
+            ["The recording of the book being read aloud was left out."] if spoken else [])
+
+    def mark_pages(self, root, name, printed):
+        """Mark where the pages of the printed book begin in the page name: at the marks printed, and at the places that
+        the book's list of printed pages names."""
+        listed = self.printed.get(name, {})
+        if not listed and not printed and not self.printed_before:
+            return
+        known = {el: number or page_name(listed.get(el.get("id"), "")) for el, number in printed}
+        found = {number for number in known.values()}
+        for el in root.iter():
+            if el not in known and tag(el) and (el.get("id") or el.get("name")) in listed:
+                number = page_name(listed[el.get("id") or el.get("name")])
+                if number not in found:
+                    known[el] = number
+            elif tag(el) == "body" and "" in listed and page_name(listed[""]) not in found:
+                known[el] = page_name(listed[""])
+        before = [(root, number) for number in self.printed_before]  # at the end of the page of the file before this one
+        self.printed_before = mark_printed(root, before + [(el, known[el]) for el in root.iter() if known.get(el)])
 
     def page_drawings(self, root, page):
         """Turn the drawings and other special pictures of the page into plain ones."""
@@ -675,6 +775,31 @@ class Epub:
             self.warnings.append(f"{len(absent)} page(s) are not stored in the book, so their text is missing: "
                                  f"{', '.join(absent[:10])}{' …' if len(absent) > 10 else ''}.")
         self.toc = self.read_toc()  # [(file, fragment, title, depth)]
+        if extras.holds("pages"):
+            self.read_printed()
+
+    def read_printed(self):
+        """The book's own list of the pages of the printed book: self.printed is {file: {fragment: number}}."""
+        entries = []  # (base, address, number)
+        try:
+            if self.nav_name in self.names:
+                for nav in self.page(self.nav_name).iter():
+                    if tag(nav) == "nav" and "page-list" in words(attr(nav, "type")) | words(nav.get("role")):
+                        entries += [(self.nav_name, a.get("href"), "".join(a.itertext())) for a in nav.iter()
+                                    if tag(a) == "a" and a.get("href")]
+            if not entries and self.ncx_name in self.names:
+                for point in self.xml(self.ncx_name).iter():
+                    if tag(point) == "pagetarget":
+                        label = next((t for t in point.iter() if tag(t) == "text"), None)
+                        content = next((c for c in point if tag(c) == "content"), None)
+                        if content is not None and content.get("src"):
+                            entries.append((self.ncx_name, content.get("src"), point.get("value") or "" if label is None
+                                            else "".join(label.itertext())))
+        except (KeyError, etree.XMLSyntaxError, ValueError):
+            return
+        for base, href, number in entries:
+            name, fragment = self.resolve(base, href)
+            self.printed.setdefault(name, {}).setdefault(fragment, number)
 
     def read_toc(self):
         entries = []
@@ -1385,6 +1510,9 @@ class Epub:
                 out.close_formula()
                 return
         if el.get(MARK) and extras.wanted():  # what the readers of ODT and RTF files put into their pages
+            if el.get(MARK).startswith(PRINTED):
+                out.printed(el.get(MARK).removeprefix(PRINTED))
+                return
             m = re.match(r"^comment (\d{1,6}) (start|end|here)$", el.get(MARK))
             if m:
                 out.comment(m.group(1), m.group(2).removeprefix("here"))
@@ -2832,7 +2960,7 @@ def epub_book(src, version="", labels=None, data=None, document=False, sources=N
     except (KeyError, zipfile.BadZipFile, etree.XMLSyntaxError) as exc:
         raise EpubError(f"{src} is not a valid EPUB book: {exc}") from exc
     strip_unused_ids(root)
-    return root, book.warnings + fb2_math.formula_note(book.built_formulas)
+    return root, book.warnings + book.media_note() + fb2_math.formula_note(book.built_formulas)
 
 
 def drop_empty_rows(table):

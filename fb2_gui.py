@@ -23,6 +23,7 @@ if __name__ == "__main__" and fb2_replace.asked(sys.argv[1:]):  # the same, to f
 
 import threading
 import tkinter as tk
+import traceback
 import webbrowser
 from datetime import date
 from pathlib import Path
@@ -33,6 +34,7 @@ import fb2_i18n
 import fb2_names
 import fb2_preview
 import fb2_rules
+import fb2_typed
 import fb2_watch
 from fb2_i18n import LANGUAGES, message, tr
 from fb2_replace_box import ReplaceBox, wrong_line
@@ -42,7 +44,7 @@ from fb2_to_docx import (
     ALL_LEVELS, DEFAULT_FONT_SIZE, ALL_FORMATS, FEWEST_PIXELS, FILE_KINDS, FORMATS, IN_PROGRESS, LIBREOFFICE_URL, Cancelled, Options,
     MONTHS, MOST_PIXELS, USUAL_FORMATS, __version__, convert_file, release_date, batch_notes, books_for, convert_many, lost_and_other, default_output, ending, find_books, find_soffice,
     format_of, formats_for, holds_books, is_kobo, is_other, kind_of, name_from_pattern, output_format, plan_batch,
-    remove_part, TooManyFiles, with_format)
+    remove_part, TooManyFiles, with_format, zip_member)
 from fb2_update import PROJECT_URL, RELEASES_URL, UpdateError, is_newer, latest_version
 
 TITLE = "Konvertum"
@@ -50,6 +52,7 @@ DESCRIPTION = ("A free converter for e-books and documents. It works with many f
                "and PDF, and has many settings. It needs neither the internet nor any other program.")
 READY = {  # the line under the buttons once a file of each kind is chosen
     "word": "Ready. A Word file can become an FB2, EPUB, Kobo or Kindle book or an ODT, RTF, PDF, TXT, HTML or Markdown file.",
+    "fb3": "Ready. An FB3 book can become an FB2, EPUB, Kobo or Kindle book or a DOCX, ODT, RTF, PDF, TXT, HTML or Markdown file.",
     "epub": "Ready. An EPUB book can become an FB2, Kobo or Kindle book or a DOCX, ODT, RTF, PDF, TXT, HTML or Markdown file.",
     "kobo": "Ready. A Kobo book can become an FB2, EPUB or Kindle book or a DOCX, ODT, RTF, PDF, TXT, HTML or Markdown file.",
     "kindle": "Ready. A Kindle book can become an FB2, EPUB or Kobo book or a DOCX, ODT, RTF, PDF, TXT, HTML or Markdown "
@@ -169,12 +172,12 @@ SPACING_CHOICES = {  # line spacing of EPUB files made by this program itself
     "Let the e-book reader decide": "reader",
 }
 KIND_NAMES = {  # the kinds of files that can be looked for; all but UNTICKED are ticked at the start
-    "fb2": "FB2", "epub": "EPUB", "kindle": "Kindle", "cbz": "Comics (CBZ)",
+    "fb2": "FB2", "fb3": "FB3", "epub": "EPUB", "kindle": "Kindle", "cbz": "Comics (CBZ)",
     "word": "Word", "odt": "ODT", "rtf": "RTF", "pdf": "PDF",
     "txt": "Text", "html": "Web pages", "md": "Markdown",
 }
 INPUT_TYPES = {  # the same kinds in the window of "Files…", in the order of its list
-    "fb2": "FictionBook files", "epub": "EPUB books", "kindle": "Kindle books", "cbz": "Comic books",
+    "fb2": "FictionBook files", "fb3": "FB3 books", "epub": "EPUB books", "kindle": "Kindle books", "cbz": "Comic books",
     "word": "Word files", "odt": "ODT files", "rtf": "RTF files", "pdf": "PDF files",
     "txt": "Text files", "html": "Web pages", "md": "Markdown files",
 }
@@ -236,8 +239,8 @@ def picture_choice(text):
     for label in PICTURE_CHOICES:
         if text.strip().casefold() == tr(label).casefold():
             return label
-    found = re.findall(r"(?<![-\d.,])(?:[1-9][0-9]?[ \xa0\u202f.,][0-9]{3}|[0-9]+)(?!\d)", text)
-    number = int(re.sub("[^0-9]", "", found[0])[:9]) if len(found) == 1 else None
+    found = re.findall(r"(?<![-\d.,])(?:[1-9][0-9]?[ \xa0\u202f.,][0-9]{3}|[0-9]+)(?![.,]?\d)", text)
+    number = int("0" + re.sub("[^0-9]", "", found[0]).lstrip("0")[:9]) if len(found) == 1 else None
     if number is None or number and not FEWEST_PIXELS <= number <= MOST_PIXELS:
         return None
     return next((label for label, pixels in PICTURE_CHOICES.items() if pixels == number), str(number))
@@ -311,13 +314,29 @@ def never_blue(box):
         box.bind(event, lambda event: box.after_idle(give_back), add="+")
 
 
+def wheel_changes_nothing(root):
+    """Turning the mouse wheel over a closed list or a box with a number would change the choice unnoticed. An open
+    list is still scrolled with it."""
+    for kind in ("TCombobox", "TSpinbox"):
+        for event in root.bind_class(kind):
+            if re.search(r"Wheel|Touchpad|Button-[4-7]>", event):
+                root.unbind_class(kind, event)
+
+
 class App:
     def __init__(self, root):
         self.root = root
+        wheel_changes_nothing(root)
+        root.protocol("WM_DELETE_WINDOW", self.close)
+        self.closing = False  # the question whether to close Konvertum is open
+        self.poll_error = None  # the last unexpected error while the conversion was watched
         root.title(TITLE)
         root.resizable(True, False)
         self.src = tk.StringVar()
         self.out = tk.StringVar()
+        self.out_typed = False  # the output was typed after the input
+        self.src.trace_add("write", lambda *_: setattr(self, "out_typed", False))
+        self.out.trace_add("write", lambda *_: setattr(self, "out_typed", True))
         # The format and folders of the last conversion, remembered between starts.
         saved = fb2_i18n.load_settings()
         self.fmt = tk.StringVar(value=saved.get("format") if saved.get("format") in FORMATS else "docx")
@@ -427,7 +446,8 @@ class App:
         # A format that came with a newer version than the one that saved the choices is shown.
         known = saved.get("formats_known")
         known = known if isinstance(known, list) else [fmt for fmt in SHOWN_FORMATS if fmt not in ("kepub", "azw3")]
-        if isinstance(shown, list) and len({f for f in shown if f in self.shown}) >= MIN_SHOWN:
+        shown = [fmt for fmt in shown if isinstance(fmt, str)] if isinstance(shown, list) else None
+        if shown and len({f for f in shown if f in self.shown}) >= MIN_SHOWN:
             for fmt, var in self.shown.items():
                 var.set(fmt in shown or fmt not in known)
         for var in self.shown.values():
@@ -438,6 +458,12 @@ class App:
                 var.set(kind in kinds)
         for kind, var in self.kinds.items():
             var.trace_add("write", lambda *_, kind=kind: self.kinds_changed(kind))
+
+    def ask_usual_settings(self):
+        if messagebox.askyesno(TITLE, tr(
+                "Restore the default settings?\n\nYour choices in Settings will be lost. The interface language and your list "
+                "of replacements stay."), parent=self.settings_window, careful=True):
+            self.usual_settings()
 
     def usual_settings(self):
         """Put every Settings choice back to how the program starts the first time. The list of replacements stays,
@@ -529,7 +555,10 @@ class App:
         frame.columnconfigure(1, weight=1)
 
         ttk.Label(frame, text=tr("Input files:")).grid(row=0, column=0, sticky="w")
-        ttk.Entry(frame, textvariable=self.src, width=50).grid(row=0, column=1, sticky="ew", padx=5)
+        box = self.src_box = ttk.Entry(frame, textvariable=self.src, width=50)
+        box.grid(row=0, column=1, sticky="ew", padx=5)
+        for event in ("<Return>", "<FocusOut>"):
+            box.bind(event, lambda event: self.take_typed())
         buttons = ttk.Frame(frame)
         buttons.grid(row=0, column=2, sticky="ew")
         ttk.Button(buttons, text=tr("Files…"), command=self.pick_input).pack(side="left", fill="x", expand=True)
@@ -555,6 +584,47 @@ class App:
         self.button.grid(row=4, column=2, sticky="ew", pady=(10, 0))
         self.show_button(self.worker is not None and self.worker.is_alive())
         self.update_mode()
+
+    def close(self):
+        """The main window is being closed: during a conversion, ask first. The conversion goes on meanwhile."""
+        if self.closing:
+            return
+        if self.worker is not None and self.worker.is_alive():
+            self.closing = True
+            try:
+                if not messagebox.askyesno(TITLE, tr(
+                        "A conversion is still running. Close Konvertum anyway?\n\nFiles that are not finished will not be "
+                        "saved."), parent=self.root, careful=True):
+                    return
+            finally:
+                self.closing = False
+            self.stop_for_closing()
+        self.root.destroy()
+
+    def stop_for_closing(self):
+        """Stop the conversion that is still running and clear away its half-written result, so that no work folder is
+        left beside the books. A conversion that does not stop in a few seconds is left alone."""
+        worker = self.worker
+        if worker is not None and worker.is_alive():
+            fb2_cancel.REQUEST.set()
+            worker.join(3)
+            self.clear_away()
+            if not worker.is_alive():
+                fb2_cancel.REQUEST.clear()
+
+    def unexpected(self, kind, error, trace):
+        """Tk calls this when an action of the interface fails in a way that was not foreseen: say so, instead of doing
+        nothing."""
+        try:
+            if self.worker is None or not self.worker.is_alive():
+                self.show_button(False)
+                self.status.set("")
+            place = traceback.extract_tb(trace)[-1:]
+            where = "".join(f" ({Path(at.filename).name}, {at.lineno})" for at in place)
+            messagebox.showerror(TITLE, tr("An unexpected error occurred, and the last action was not completed.\n\n{error}",
+                                           error=f"{kind.__name__}: {str(error)[:500]}{where}"), parent=self.root)
+        except tk.TclError:  # Konvertum has been closed meanwhile
+            pass
 
     def show_button(self, working):
         """The Convert button; while a conversion runs it becomes the Cancel button."""
@@ -874,7 +944,7 @@ class App:
             row=4, column=0, sticky="w", pady=(10, 0))
         buttons = ttk.Frame(frame)
         buttons.grid(row=6, column=0, sticky="ew", pady=(10, 0))
-        ttk.Button(buttons, text=tr("Restore default settings"), command=self.usual_settings).pack(side="left")
+        ttk.Button(buttons, text=tr("Restore default settings"), command=self.ask_usual_settings).pack(side="left")
         def close():
             if self.take_picture_size():  # otherwise the window stays, and says what is wrong
                 win.destroy()
@@ -1086,7 +1156,9 @@ class App:
 
         def check(*_):
             line = self.wrong_replacement()
-            problem.set(tr("There is a mistake in the regular expression in line {line}.", line=line) if line else "")
+            unused = next((n for n, (find, new) in enumerate(self.replacements, 1) if not find.strip() and (find or new)), None)
+            problem.set(tr("There is a mistake in the regular expression in line {line}.", line=line) if line else
+                        tr("Line {line} is not used: its left box holds no text.", line=unused) if unused else "")
         check()
         self.while_open(win, check, *self.replace_how.values())
         center(win, settings)
@@ -1152,10 +1224,28 @@ class App:
 
     def chosen(self):
         """The files and folders to convert, from the buttons or typed in the input box."""
-        text = self.src.get().strip()
-        if self.sources and text == self.sources_text:
+        if self.sources and self.src.get().strip() == self.sources_text:
             return self.sources
-        return [Path(text)] if text else []
+        text = fb2_typed.path_text(self.src.get())
+        return [Path(text)] if text and not fb2_typed.fault(Path(text)) else []
+
+    def take_typed(self):
+        """Take over a file or folder typed in the input box, as if it had been chosen with a button: the output is named
+        after it, unless that was typed too. The format stays if the file can become it."""
+        text, before = self.src.get().strip(), self.sources_text
+        if not text or text == before or self.worker is not None and self.worker.is_alive():
+            return
+        sources = self.chosen()
+        if not sources or not (fb2_typed.is_there(sources[0]) or zip_member(sources[0])):
+            return  # Convert says what is wrong
+        keep = self.out.get().strip() and (self.out_typed or not before)
+        self.sources, self.sources_text = sources, str(sources[0])
+        self.src.set(self.sources_text)
+        self.confirmed = None
+        self.status.set("")
+        self.update_mode()
+        if not keep:
+            self.name_output()
 
     def is_batch(self):
         sources = self.chosen()
@@ -1210,14 +1300,19 @@ class App:
         if self.others_only():
             self.fmt.set("fb2")  # the usual result for every file that is not an FB2 book
         self.update_mode()
+        self.name_output()
         if self.is_batch():
-            first = sources[0]
-            self.out.set(str(first if first.is_dir() else first.parent))
             self.status.set(tr("Ready. The names of the output files can be chosen in Settings."))
         else:
-            self.out.set(str(default_output(sources[0], self.fmt.get())))
             self.status.set(tr(READY.get("kobo" if is_kobo(sources[0]) else kind_of(sources[0]), "Ready.")))
         self.update_mode()
+
+    def name_output(self):
+        """Put the usual output for the chosen files into its box."""
+        first = self.sources[0]
+        self.out.set(str((first if first.is_dir() else first.parent) if self.is_batch()
+                         else default_output(first, self.fmt.get())))
+        self.out_typed = False
 
     def input_types(self):
         """The kinds of files offered in the window of "Files…"; the first one is used when it opens. Once the
@@ -1248,6 +1343,7 @@ class App:
             self.set_sources([Path(path)])
 
     def format_changed(self):
+        self.take_typed()
         fmt = self.fmt.get()
         if fmt in FORMATS:
             self.book_fmt = fmt
@@ -1272,17 +1368,21 @@ class App:
             self.fmt.set("docx")
             fmt = "docx"
         if self.out.get().strip() and not self.is_batch():
-            self.out.set(str(with_format(self.out.get().strip(), fmt)))
+            typed = self.out_typed
+            self.out.set(fb2_typed.other_format(self.out.get().strip(), fmt))
+            self.out_typed = typed
 
     def pick_output(self):
+        self.take_typed()
+        typed = fb2_typed.path_text(self.out.get())
         if self.is_batch():
             path = filedialog.askdirectory(title=tr("Choose the folder for the output files"), parent=self.root,
-                                           initialdir=self.out.get().strip() or self.start_dir(self.output_dir))
+                                           initialdir=self.start_dir(typed) or self.start_dir(self.output_dir))
             if path:
                 self.out.set(path)
             return
         fmt = self.fmt.get()
-        current = Path(self.out.get().strip()) if self.out.get().strip() else None
+        current = Path(typed) if typed else None
         others = [f for f in self.allowed_formats() if f != fmt]
         types = [(tr("FB2 book") if f == "fb2" else tr("Markdown text") if f == "md"
                   else tr("{format} document", format=f.upper()), "*" + ending(f)) for f in [fmt] + others]
@@ -1291,7 +1391,7 @@ class App:
             title=tr("Save as"), parent=self.root,
             defaultextension=ending(fmt),
             filetypes=types, typevariable=kind,
-            initialdir=str(current.parent) if current else self.start_dir(self.output_dir),
+            initialdir=current and self.start_dir(str(current.parent)) or self.start_dir(self.output_dir),
             initialfile=current.name if current else None,
         )
         if path:
@@ -1309,6 +1409,7 @@ class App:
     def busy(self, target, *args):
         self.result = None
         self.cancelling = self.finishing = False
+        self.poll_error = None
         fb2_cancel.REQUEST.clear()
         self.watch = fb2_watch.Watch()
         self.worker = threading.Thread(target=target, args=args, daemon=True)
@@ -1328,11 +1429,33 @@ class App:
         self.status.set(tr("Cancelling…"))
         fb2_cancel.REQUEST.set()
 
+    def warn(self, text):
+        messagebox.showwarning(TITLE, text, parent=self.root)
+
+    def warn_about(self, path):
+        """Say what is wrong with a path that cannot be used, and answer True; False if nothing is."""
+        what, name, sign = fb2_typed.fault(path) or (None, "", "")
+        name = name if len(name) <= 70 else name[:69] + "…"
+        if what == "sign":
+            self.warn(tr("{name}\n\nWindows does not allow this character in names: {sign}", name=name, sign=sign))
+        elif what == "name":
+            self.warn(tr("{name}\n\nWindows does not allow this name. Choose another one.", name=name))
+        elif what == "long":
+            self.warn(tr("{name}\n\nThis name is too long. Choose a shorter one.", name=name))
+        return what is not None
+
     def start(self):
+        self.take_typed()
+        self.status.set("")
         self.update_mode()
         sources = self.chosen()
         if not sources:
-            messagebox.showwarning(TITLE, tr("Choose an input file or folder first."), parent=self.root)
+            text = fb2_typed.path_text(self.src.get())
+            if not (text and self.warn_about(Path(text))):
+                self.warn(tr("Choose an input file or folder first."))
+            return
+        if len(sources) == 1 and not fb2_typed.is_there(sources[0]) and not zip_member(sources[0]):
+            self.warn(tr("{path}\n\nThis file or folder was not found.", path=sources[0]))
             return
         wrong = self.wrong_replacement() if self.replace.get() else None
         if wrong:
@@ -1343,24 +1466,41 @@ class App:
         options = self.options()
         self.single = not self.is_batch()
         if not self.single:
-            out_dir = self.out.get().strip()
-            if not out_dir:
-                first = sources[0]
-                out_dir = str(first if first.is_dir() else first.parent)
-                self.out.set(out_dir)
+            first = sources[0]
+            usual = first if first.is_dir() else first.parent
+            out_dir = str(fb2_typed.beside(Path(fb2_typed.path_text(self.out.get())), usual))
+            if self.warn_about(Path(out_dir)):
+                return
+            if fb2_typed.is_there(out_dir) and not fb2_typed.is_folder(out_dir):
+                self.warn(tr("{path}\n\nThis is a file. Choose a folder for the output files.", path=out_dir))
+                return
+            self.show_output(out_dir)
             self.status.set(tr("Reading input files…"))
             self.busy(self.run_search, sources, self.fmt.get(), self.folder_kinds(), self.subfolders.get(),
                       self.limit(), self.plan_choices(sources, out_dir, options))
             return
-        src, out = str(sources[0]), self.out.get().strip()
-        if not out:
-            out = str(default_output(src, self.fmt.get()))
-            self.out.set(out)
-        if Path(out).exists() and out != self.confirmed and not messagebox.askyesno(
+        src, out = str(sources[0]), str(fb2_typed.output_file(self.out.get(), sources[0], self.fmt.get()))
+        if self.warn_about(Path(out)):
+            return
+        self.show_output(out)
+        if format_of(out) in self.allowed_formats():  # the ending that was typed counts
+            self.fmt.set(format_of(out))
+        if fb2_typed.is_there(out) and Path(out).resolve() == sources[0].resolve():
+            self.warn(message("The output file must not be the input file."))
+            return
+        confirmed, self.confirmed = self.confirmed, None  # it counts for one conversion
+        if Path(out).exists() and out != confirmed and not messagebox.askyesno(
                 TITLE, tr("{path}\n\nThis file already exists. Replace it?", path=out), parent=self.root):
             return
         self.status.set(tr("Converting…"))
         self.busy(self.run, src, out, options)
+
+    def show_output(self, out):
+        """Show the output that is really used, if it was typed in another way."""
+        if self.out.get() != out:
+            typed = self.out_typed
+            self.out.set(out)
+            self.out_typed = typed
 
     def ask_password(self, name, wrong):
         """The password of the protected PDF file name, or None. Called by the conversion, which runs beside the
@@ -1523,6 +1663,21 @@ class App:
                 self.status.set(tr("Stopping…"))
 
     def poll(self):
+        """Look after the running conversion, ten times a second."""
+        if self.closing:  # one question at a time
+            self.root.after(100, self.poll)
+            return
+        try:
+            self.look_after()
+        except Exception as exc:
+            if self.worker.is_alive():  # otherwise nothing would watch it any more
+                self.root.after(100, self.poll)
+                if repr(exc) == self.poll_error:
+                    return  # it has been told already
+                self.poll_error = repr(exc)
+            raise
+
+    def look_after(self):
         self.ask_about_slow()
         if self.worker.is_alive():
             if self.question:
@@ -1579,7 +1734,7 @@ class App:
     @staticmethod
     def start_dir(folder):
         """folder, if it still exists, for a file dialog to open in; otherwise the usual place."""
-        return folder if folder and Path(folder).is_dir() else None
+        return folder if folder and fb2_typed.is_folder(folder) else None
 
     def remember(self, out):
         """Keep the format and folders of a successful conversion for the next start."""
@@ -1846,6 +2001,7 @@ def main():
     keys_in_every_layout(root)
     fb2_i18n.load_language()
     app = App(root)
+    root.report_callback_exception = app.unexpected
     root.mainloop()
     app.watch.close()
 

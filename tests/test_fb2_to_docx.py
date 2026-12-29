@@ -286,7 +286,8 @@ def test_repeated_note_reference_is_not_copied_again(tmp_path):
             "</section>")
     doc, zf = convert(tmp_path, fb2(body, '<section id="n1"><p>Only once.</p></section>'))
     assert zf.read("word/footnotes.xml").decode().count("Only once.") == 1
-    assert ("Normal", "a b[1]") in texts(doc)  # the second reference stays a marker
+    assert ("Normal", "a b1") in texts(doc)  # the second mark is a cross-reference to the first one
+    assert " NOTEREF " in zf.read("word/document.xml").decode()
 
 
 def test_output_must_not_be_the_input(tmp_path):

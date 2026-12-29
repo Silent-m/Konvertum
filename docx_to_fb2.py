@@ -16,15 +16,18 @@ from pathlib import Path
 from lxml import etree
 
 import book_extras as extras
+import docx_prepare
 import drawing
 import fb2_cancel
 import fb2_changes
 import fb2_math
 import fb2_pictures
+import office_strict
 import office_math
 import old_formulas
 import symbol_fonts
 import word_drawing
+import word_fields
 from fb2_lang import book_language
 from zip_limits import (
     MAX_ELEMENTS, OFFICE_MARKS, TooManyElements, ZipTooLarge, check_elements, check_ratio, check_zip, is_number, open_zip,
@@ -502,20 +505,6 @@ def unpacked_size(src):
         return 0
 
 
-def is_strict(src):
-    """True for a .docx file saved in Word's "Strict Open XML" variant."""
-    try:
-        with open_zip(src) as zf:
-            return b"purl.oclc.org/ooxml" in zf.read("_rels/.rels")
-    except (OSError, KeyError, zipfile.BadZipFile):
-        return False
-
-
-def strict_message(src):
-    return (f"{src} is saved as \"Strict Open XML\", which cannot be read. Open it in Word "
-            f"and save it as an ordinary Word document (.docx) first.")
-
-
 def has_macros(src):
     """True if the Word file src holds macros. They are only looked for by name, never read or run."""
     with open_zip(src) as zf:
@@ -614,19 +603,16 @@ class Book:
             if src.stat().st_size > MAX_DOCX_SIZE or unpacked > MAX_DOCX_SIZE:
                 raise DocxError(f"{src} is too large to convert")
             try:
-                self.doc = open_word(str(src))
+                file = office_strict.ordinary(src) if office_strict.is_strict(src) else str(src)
+                self.doc = open_word(file)
             except KeyError:  # a part that the file names is not in it, such as a picture
-                if is_strict(src):
-                    raise
-                data = without_missing_parts(src)
+                data = without_missing_parts(file)
                 if data is None:
                     raise
                 self.doc = open_word(data)
-            self.doc.element.body  # a "Strict Open XML" file can open, but without a body
+            self.doc.element.body  # raises an error if there is none
         except (PackageNotFoundError, zipfile.BadZipFile, KeyError, ValueError, AttributeError,
                 etree.XMLSyntaxError) as exc:
-            if is_strict(src):
-                raise DocxError(strict_message(src)) from exc
             raise DocxError(f"{src} is not a valid Word file: {exc}") from exc
         self.src = src
         self.part = self.doc.part
@@ -682,6 +668,7 @@ class Book:
         self.struck = False  # inside deleted text, which is kept only if the user chose so
         if not fb2_changes.kept():
             leave_out_deleted(body)
+        index = self.prepare(body)
         # Bookmarks that links point to; Word's own table of contents marks (_Toc...) are left out.
         self.targets = {h.get(w("anchor")) for h in body.iter(w("hyperlink")) if h.get(w("anchor"))}
         for text in instructions:
@@ -690,10 +677,23 @@ class Book:
                 self.targets.add(m.group(1))
         places = {mark.get(w("name")) for mark in body.iter(w("bookmarkStart"))}
         self.references = places & set(map(extras.reference, instructions))  # those that cross-references lead to
-        self.targets = {t for t in self.targets if not t.startswith("_Toc")} | figures | self.references
+        self.targets = {t for t in self.targets if not t.startswith("_Toc")} | figures | self.references | index
         self.counted = {}  # the name of a kind of figures or tables -> how many are numbered so far
         self.ids = {}  # bookmark name -> FB2 id
         self.same_place = {}  # FB2 id -> that of the first bookmark in the same paragraph, the only one in the book
+
+    def prepare(self, body):
+        """Change what Word writes in a way of its own (see docx_prepare); the names of the places that the index leads to."""
+        notes = [note for kind in self.word_notes.values() for note in kind.values()]
+        shown = word_fields.Shown()
+
+        def level(p):
+            return self.heading_level(p, *self.style_name(p))
+        for part in (body, *notes):
+            docx_prepare.join_first_letters(part)
+            docx_prepare.show_fields(part, shown, level)
+        docx_prepare.mark_notes_again(body, notes)
+        return docx_prepare.link_index(body, notes, lambda p: self.style_name(p)[1])
 
     def figure_lists(self, body, instructions):
         """Make ordinary paragraphs of the lists of figures, tables and the like in the document; the names of the
@@ -781,7 +781,8 @@ class Book:
             for note in etree.fromstring(rel.target_part.blob, safe_parser()).iterfind(w("comment")):
                 fb2_cancel.check()
                 if len(self.comment_numbers) >= extras.MAX_COMMENTS:
-                    return
+                    self.extras.skipped += 1
+                    continue
                 lines = ["".join(" " if t.tag == w("tab") else t.text or "" for t in p.iter(w("t"), w("tab")))
                          for p in note.iter(w("p"))]
                 self.comment_numbers[note.get(w("id"))] = self.extras.comment(
@@ -1631,6 +1632,10 @@ class Book:
             elif tag in ("footnoteReference", "endnoteReference"):
                 kind = tag[:-len("Reference")]
                 mark = ""
+                again = child.get(docx_prepare.AGAIN)  # the text of a mark that comes a second time
+                if again is not None and (kind, child.get(w("id"))) not in self.note_numbers:
+                    out.text(again, fmt)
+                    continue
                 if child.get(w("customMarkFollows"), "0").lower() not in ("0", "false", "off"):  # the rest of the run is the mark typed by hand
                     rest = children[children.index(child) + 1:]
                     if all(el.tag in (w("t"), w("sym")) for el in rest):
@@ -2654,6 +2659,11 @@ class Inline:
             etree.SubElement(self.container(), extras.COMMENT, number=str(number), at=at)
             self.leaf = None
 
+    def printed(self, number):
+        """Here a page of the printed book begins."""
+        etree.SubElement(self.container(), extras.PRINTED, number=number)
+        self.leaf = None
+
     def label(self, text, item=None):
         """The bullet or number of a list item. It is only marked as such when the paragraph is one of a list."""
         if not extras.wanted() or self.field_skip or self.in_toc_field or item is None and not self.in_list_cell:
@@ -3001,7 +3011,7 @@ def docx_book(src, version="", labels=None):
     strip_unused_ids(root)
     if book.unknown_signs:
         book.warnings.append(f"{book.unknown_signs} sign(s) from a special symbol font are unknown and are shown as \ufffd.")
-    return root, book.warnings + comments_note(book.comments()) + fb2_math.formula_note(book.built_formulas)
+    return root, book.warnings + comments_note(book.comments()) + book.extras.skipped_note() + fb2_math.formula_note(book.built_formulas)
 
 
 # Elements whose content is running text: lines and spaces are never added inside them.

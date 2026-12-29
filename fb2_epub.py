@@ -125,6 +125,7 @@ class EpubWriter:
         self.toc = []  # (level, text, file name, id)
         self.counter = 0
         self.current = None  # the page being written
+        self.printed_pages = {}  # the number of a page of the printed book -> where it begins
         self.formula_pages = set()  # the pages with MathML in them
         self.size = options.font_size  # of the text being written, in points
         self.has_rtl, self.rtl_book = fb2_bidi.directions(root)  # text written from right to left
@@ -400,6 +401,8 @@ class EpubWriter:
                 out.append(self.look(child))
             elif child.tag == extras.RUBY:
                 out.append(self.ruby(child))
+            elif child.tag == extras.PRINTED:
+                out.append(self.printed(child.get("number")))
             elif tag == "a":
                 out.append(self.link(child))
             elif tag in INLINE:
@@ -408,6 +411,14 @@ class EpubWriter:
                 out.append(self.inline(child))
             out.append(self.words(child.tail or ""))
         return "".join(out)
+
+    def printed(self, number):
+        """The mark of the place where a page of the printed book begins."""
+        if number in self.printed_pages:
+            return ""
+        place = f"page-{len(self.printed_pages) + 1}"
+        self.printed_pages[number] = self.current + "#" + place
+        return f'<span epub:type="pagebreak" role="doc-pagebreak" id="{place}" aria-label={attr(number)}></span>'
 
     def link(self, el):
         href = next((v for k, v in el.attrib.items() if local(k) == "href"), "") or ""
@@ -751,6 +762,9 @@ class EpubWriter:
         items = self.toc or [(1, self.details["title"] or "Book", self.pages[0][0] if self.pages else "", "")]
         html = f'<nav epub:type="toc" id="toc"><h1>{escape(label)}</h1>' + nested(
             items, lambda f, i: f + ("#" + i if i else "")) + "</nav>"
+        if self.printed_pages:
+            html += '<nav epub:type="page-list" id="page-list" hidden="hidden"><ol>' + "".join(
+                f"<li><a href={attr(place)}>{escape(number)}</a></li>" for number, place in self.printed_pages.items()) + "</ol></nav>"
         return self.xhtml(label, html)
 
     def ncx(self, identifier):
@@ -767,10 +781,16 @@ class EpubWriter:
             body.append(opening)
             stack.append(level)
         body.extend("</navPoint>" for _ in stack)
+        first = len(points) + 1
+        pages = "".join(f'<pageTarget id="page{n}" type="normal" playOrder="{first + n}"><navLabel><text>{escape(number)}'
+                        f"</text></navLabel><content src={attr(place)}/></pageTarget>"
+                        for n, (number, place) in enumerate(self.printed_pages.items()))
+        if pages:
+            pages = f"<pageList><navLabel><text>Pages</text></navLabel>{pages}</pageList>"
         return ('<?xml version="1.0" encoding="utf-8"?>\n<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" '
                 f'version="2005-1"><head><meta name="dtb:uid" content={attr(identifier)}/></head>'
                 f'<docTitle><text>{escape(self.details["title"] or "Book")}</text></docTitle>'
-                f'<navMap>{"".join(body)}</navMap></ncx>')
+                f'<navMap>{"".join(body)}</navMap>{pages}</ncx>')
 
     def identifier(self):
         doc_id = find(self.root, "description", "document-info", "id")

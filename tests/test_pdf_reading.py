@@ -193,7 +193,7 @@ def test_the_messages_have_russian_versions(monkeypatch):
     reader = object.__new__(PdfReader)
     reader.__dict__.update(damaged=True, dropped=1, locked=True, contents=4, unread=[1, 2], unknown=0, scans=2, hidden=1, table_pictures=3,
                            formula_pictures=5, sideways=9, notes_messages=[7], unknown_signs=4, crowded=[3], many_links=[5, 5],
-                           marked=0, marked_breaks=False, annots=SimpleNamespace(files=2))
+                           marked=0, marked_breaks=False, annots=SimpleNamespace(files=2, crowded=[6]))
     messages = reader.warnings()
     reader.unread, reader.unknown = [], 20
     messages += [w for w in reader.warnings() if "\ufffd" in w]
@@ -202,7 +202,7 @@ def test_the_messages_have_russian_versions(monkeypatch):
     reader.marked = 1
     messages += [w for w in reader.warnings() if "these marks were used" in w]
     messages.append("On this computer, the memory used for reading this PDF file could not be limited.")
-    assert len(messages) == 19
+    assert len(messages) == 20
     monkeypatch.setattr(fb2_i18n, "language", "ru")
     name = "C:\\books\\a.pdf "
     messages += [name + end for end in (

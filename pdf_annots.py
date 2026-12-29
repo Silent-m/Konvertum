@@ -5,6 +5,7 @@ page shows as a part of itself (the entries of a form, text typed onto the page,
 that it is read with the rest of the text. Comments are taken off the page and given to the words they belong to;
 pdf_to_fb2 writes them. So are marks without a comment: words struck out, underlined or highlighted."""
 import ctypes
+import html
 import logging
 import re
 from bisect import bisect_left, bisect_right
@@ -15,6 +16,7 @@ from book_extras import MAX_COMMENTS
 MAX_ANNOTS = 20_000  # on one page
 MAX_TEXT = 200_000  # letters of one comment
 MAX_BOXES = 4000  # places of marked words on one page; a mark beyond them has one place, that of the whole mark
+RETURNS = re.compile(r"&#(?:13|x0*d);", re.I)  # Acrobat ends the paragraphs of a comment with them
 ONE_LINE = re.compile(r"[ \t\xa0]+")
 
 
@@ -51,6 +53,8 @@ class Annots:
         self.links = {}  # number of a page put together anew -> the links it had: [(box, target)]
         self.files = sum(1 for n in range(min(raw.FPDFDoc_GetAttachmentCount(reader.doc), 1000)) if self.is_file(reader.doc, n))
         self.comments = []  # (author, date, [lines]) of the comments of the book, which are numbered from 1
+        self.skipped = 0  # comments beyond MAX_COMMENTS
+        self.crowded = []  # numbers of the pages with annotations beyond MAX_ANNOTS that are not links
         self.form = None
         if reader.doc.get_formtype() != raw.FORMTYPE_NONE:
             log = logging.getLogger("pypdfium2")
@@ -88,8 +92,7 @@ class Annots:
         if not text.strip():
             rich = self.text(annot, b"RC")  # the same with bold letters and the like
             text = re.sub(r"<[^>]*>", "", re.sub(r"</p\s*>|<br\s*/?>", "\n", rich))
-            for name, sign in (("&lt;", "<"), ("&gt;", ">"), ("&quot;", '"'), ("&apos;", "'"), ("&#13;", ""), ("&amp;", "&")):
-                text = text.replace(name, sign)
+            text = html.unescape(RETURNS.sub("", text))
         text = re.sub("[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]", "", text.replace("\r\n", "\n").replace("\r", "\n"))[:MAX_TEXT]
         lines = [ONE_LINE.sub(" ", line).strip() for line in text.strip().split("\n")]
         return lines if any(lines) else []
@@ -136,15 +139,33 @@ class Annots:
         raw.FPDFAnnot_GetFormFieldValue(self.form, annot, buf, size)
         return bool(bytes(buf).decode("utf-16-le", "replace").strip("\0 \r\n\t"))
 
+    def has_words(self, page, start, end):
+        """True if one of the annotations of a page from start to end may be a comment, a mark or a part of its text."""
+        raw = self.raw
+        kinds = {*self.words, *self.notes, raw.FPDF_ANNOT_FREETEXT, raw.FPDF_ANNOT_STAMP, raw.FPDF_ANNOT_WIDGET}
+        for n in range(start, end):
+            if n % 1000 == 0:
+                fb2_cancel.check()
+            annot = raw.FPDFPage_GetAnnot(page, n)
+            if annot:
+                kind = raw.FPDFAnnot_GetSubtype(annot)
+                raw.FPDFPage_CloseAnnot(annot)
+                if kind in kinds:
+                    return True
+        return False
+
     def read(self, page, number):
         """Take the comments of a page off it, and put into it what belongs to its text. Returns the page to read."""
         raw = self.raw
         if number in self.marks:
             return page  # it is read a second time
         self.marks[number] = marks = []
-        count = min(raw.FPDFPage_GetAnnotCount(page), MAX_ANNOTS)
+        every = raw.FPDFPage_GetAnnotCount(page)
+        count = min(every, MAX_ANNOTS)
         if count <= 0:
             return page
+        if self.has_words(page, count, every):
+            self.crowded.append(number + 1)
         textpage, gone, places, stays, others = None, [], {}, False, False
         room = MAX_BOXES
         try:
@@ -181,7 +202,10 @@ class Annots:
                         kind in (raw.FPDF_ANNOT_FREETEXT, raw.FPDF_ANNOT_STAMP) else None
                     if name is None or not boxes or self.text(annot, b"StateModel"):  # "accepted", "done": no words of a reader
                         continue
-                    lines = self.lines(annot) if len(self.comments) < MAX_COMMENTS else []
+                    lines = self.lines(annot)
+                    if lines and len(self.comments) >= MAX_COMMENTS:
+                        self.skipped += 1
+                        lines = []
                     if not lines and (name == "note" or not raw.FPDFAnnot_CountAttachmentPoints(annot)):
                         continue
                     parent = raw.FPDFAnnot_GetLinkedAnnot(annot, b"IRT") if raw.FPDFAnnot_HasKey(annot, b"IRT") else None

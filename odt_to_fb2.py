@@ -7,6 +7,8 @@ kept. The title, authors, language, description and keywords come from the docum
 A table of contents made by the word processor is left out, because the converted book makes its
 own. The page is built as for a web page and read in the same way (see html_to_fb2).
 """
+import base64
+import contextlib
 import copy
 import io
 import posixpath
@@ -22,12 +24,15 @@ import book_extras as extras
 import fb2_bidi
 import fb2_cancel
 import fb2_changes
+import odt_prepare
 import old_shapes
 import symbol_fonts
+import word_index
 from drawing import DrawingError
 from epub_to_fb2 import BESIDE, FIGURE, FRAME, ITEM, MARK, SHOWN, add_rule, draw_lines, note_aside
 
-from html_to_fb2 import EPUB_NS, MAX_PICTURE_SIZE, DocumentError, Pictures, looks_like_names, page_book, split_names, tidy
+from html_to_fb2 import (EPUB_NS, MAX_PICTURE_SIZE, MOST_LEVELS, DocumentError, Pictures, deeper_than, looks_like_names, page_book,
+                         split_names, tidy)
 from zip_limits import OFFICE_MARKS, ElementBudget, ZipTooLarge, check_elements, is_number, open_zip
 
 MAX_PART_SIZE = 256 * 1024 * 1024  # content.xml, styles.xml or one picture, unpacked
@@ -57,7 +62,7 @@ SKIPPED = {"table-of-content", "sequence-decls", "variable-decls", "user-field-d
            "tracked-changes", "soft-page-break", "bookmark-end", "reference-mark-end", "annotation",
            "annotation-end", "change", "change-start", "change-end", "toc-mark", "alphabetical-index-mark",
            "page-number", "page-count", "page-variable-get", "page-continuation", "forms", "dde-connection-decls",
-           "note-citation", "number", "ruby-text", "hidden-text", "script", "execute-macro"}
+           "note-citation", "number", "ruby-text", "hidden-text", "script"}
 UNDERLINES = (("dot", "dotted"), ("dash", "dashed"), ("wav", "wavy"))
 CONFIG = "urn:oasis:names:tc:opendocument:xmlns:config:1.0"
 MATHML = "http://www.w3.org/1998/Math/MathML"
@@ -205,6 +210,8 @@ class Reader:
         self.styles = {}  # (family, name) -> Style
         self.list_styles = {None: {}}  # name -> {level: ListLevel}; OUTLINE: the numbers of headings
         self.notes = []  # (number, [paragraph elements])
+        self.note_ids = {}  # the file's name of a note -> its number
+        self.index_paragraphs, self.index_lines = (), []  # those of the file's index; [(what is made of one, name of its style)]
         self.ends = {}  # number of an endnote -> how it is numbered, one of extras.NUMBERS
         self.own_marks = {}  # number of a note -> the mark typed by hand that it has in the place of a number
         self.section_notes = 0, "", ""  # of the section being read: its number if the endnotes stand at its end, how they
@@ -489,7 +496,10 @@ class Reader:
 
     def comment(self, el, dst):
         """Take the comment el into the book and mark its place in dst."""
-        if not extras.holds("comments") or len(self.comment_numbers) >= extras.MAX_COMMENTS:
+        if not extras.holds("comments"):
+            return
+        if len(self.comment_numbers) >= extras.MAX_COMMENTS:
+            self.pictures.extras.skipped += 1
             return
         lines = ["".join(p.itertext()) for p in el.iter(q(TEXT, "p"))]
         number = self.pictures.extras.comment(el.findtext(q(DC, "creator")) or "", (el.findtext(q(DC, "date")) or "")[:19],
@@ -902,6 +912,7 @@ class Reader:
             dst.append(a)
             paragraphs = []
             self.notes.append((number, paragraphs))
+            self.note_ids[child.get(q(TEXT, "id"))] = number
             if child.get(q(TEXT, "note-class")) == "endnote":
                 self.ends[number] = self.section_notes[1] or self.end_form
             label = child.find(q(TEXT, "note-citation"))
@@ -915,6 +926,11 @@ class Reader:
                 if line and extras.wanted():
                     self.rules += [(p, line) for p in paragraphs[-1:]]
                 self.lines, self.in_cell = around
+        elif tag == q(TEXT, "note-ref") and "sup" in formats and child.get(q(TEXT, "ref-name")) in self.note_ids:
+            a = lxml_html.Element("a", href=f"#odtnote{self.note_ids[child.get(q(TEXT, 'ref-name'))]}")
+            a.set(f"{{{EPUB_NS}}}type", "noteref")
+            a.text = "".join(child.itertext())
+            dst.append(a)
         elif tag == q(DRAW, "frame"):
             self.frame(child, dst, formats)
         elif tag == q(DRAW, "a"):
@@ -985,14 +1001,6 @@ class Reader:
                 name = name or self.picture(other, size, *changes)
             if name is None and self.sheet(frame) or name is not None:
                 self.pictures.other, self.pictures.damaged = before
-            if name is None:
-                binary = image.find(q(OFFICE, "binary-data"))  # a picture inside a flat .fodt file
-                if binary is not None and binary.text:
-                    import base64
-                    try:
-                        name, self.turned = self.pictures.placed(base64.b64decode(binary.text), "picture", size, *changes)
-                    except ValueError:
-                        name = None
             if name is not None:
                 size = [f"{side}: {frame.get(q(SVG, side))}" for side in ("width", "height") if frame.get(q(SVG, side))]
                 if changes[1] and self.turned:
@@ -1217,6 +1225,8 @@ class Reader:
             inner.append(lxml_html.Element("span", letters))
             inner = inner[-1]
         self.inline(el, inner, own)
+        if el in self.index_paragraphs:
+            self.index_lines.append((out, next((n for n in self.names("paragraph", name) if word_index.LEVEL.match(n)), "")))
         align = self.prop("paragraph", name, "align")
         ends = ("start", "left") if align in ("start", "left") and fb2_bidi.is_rtl("".join(el.itertext())) else ()
         if align in ("center", "end", "right", "justify", *ends) and kind[0] in ("p", "quote"):
@@ -1662,6 +1672,8 @@ class Reader:
                     self.deleted[name] = [el for el in found if el.tag != q(OFFICE, "change-info")]
         figure_lists(text)
         cross_references(text)
+        odt_prepare.form_fields(text)
+        index, self.index_paragraphs = odt_prepare.index_entries(text)
         if extras.look_wanted():
             body.set("style", self.base_css())
         if extras.holds("comments"):
@@ -1670,6 +1682,8 @@ class Reader:
         line = self.lines.paragraph()
         if line:
             add_rule(self.parts, next(body.iterchildren(reversed=True), None), line)
+        if index is not None:
+            word_index.link_lines(self.index_lines, index, lambda name: "#" + bookmark_id(name))
         for number, paragraphs in self.notes:
             body.append(note_aside("odtnote", number, paragraphs, self.ends.get(number), self.own_marks.get(number, "")))
         self.place_formulas(body)
@@ -1922,25 +1936,78 @@ def details(meta):
     return info
 
 
-def starts_with(path, prefix):
-    """True if the file path begins with the bytes prefix; only those first bytes are read."""
+def from_flat(data, src):
+    """The bytes data of a flat OpenDocument file (.fodt), in which the whole document is one XML text, as an ordinary
+    .odt file (a file object); None if they are no such file."""
+    if b"office:document" not in data[:100_000]:
+        return None
+    if re.search(rb"<!(?:DOCTYPE|ENTITY)", data[:100_000]):
+        raise DocumentError(f"{src} declares a document type (DTD), which ODT files never have; refused for safety.")
+    check_elements(data, src, per_element=OFFICE_MARKS)
     try:
-        with open(path, "rb") as fp:
-            return fp.read(len(prefix)) == prefix
-    except OSError:
-        return False
+        root = etree.fromstring(data, etree.XMLParser(resolve_entities=False, no_network=True, huge_tree=True, load_dtd=False,
+                                                      remove_comments=True, remove_pis=True, collect_ids=False))
+    except etree.XMLSyntaxError as exc:
+        raise DocumentError(f"{src} is not a valid ODT file: {exc}") from exc
+    if root.tag != q(OFFICE, "document"):
+        return None
+    if deeper_than(root, MOST_LEVELS):
+        raise DocumentError(f"{src} is nested too deeply to convert.")
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w") as zf:
+        zf.writestr("mimetype", root.get(q(OFFICE, "mimetype")) or "")
+        for number, held in enumerate(list(root.iter(q(OFFICE, "binary-data"))), 1):  # pictures and the like
+            around = held.getparent()
+            if around.tag == q(DRAW, "image"):
+                try:
+                    picture = base64.b64decode(held.text or "")
+                except ValueError:
+                    picture = b""
+                zf.writestr(f"Pictures/{number}", picture)
+                around.set(q(XLINK, "href"), f"Pictures/{number}")
+            before = held.getprevious()
+            if held.tail and before is not None:
+                before.tail = (before.tail or "") + held.tail
+            elif held.tail:
+                around.text = (around.text or "") + held.tail
+            around.remove(held)
+        for name, kind, parts in (
+                ("meta.xml", "document-meta", ("meta",)), ("settings.xml", "document-settings", ("settings",)),
+                ("styles.xml", "document-styles", ("font-face-decls", "styles", "automatic-styles", "master-styles")),
+                ("content.xml", "document-content", ("font-face-decls", "automatic-styles", "body"))):
+            part = etree.Element(q(OFFICE, kind), nsmap=root.nsmap)
+            for held in parts:
+                part.extend(copy.deepcopy(root.findall(q(OFFICE, held))))
+            zf.writestr(name, etree.tostring(part, xml_declaration=True, encoding="UTF-8"))
+    out.seek(0)
+    return out
+
+
+def open_odt(src, data):
+    """The zip archive that the ODT file src is, or that is made of it if it is a flat one."""
+    try:
+        return open_zip(data if data is not None else src, src)
+    except zipfile.BadZipFile:
+        with contextlib.nullcontext(data) if data is not None else open(src, "rb") as file:
+            size = file.seek(0, 2)
+            file.seek(0)
+            if size > MAX_PART_SIZE or not file.read(100).lstrip(b"\xef\xbb\xbf \t\r\n").startswith(b"<"):
+                raise  # it is not read whole
+            file.seek(0)
+            flat = from_flat(file.read(), src)
+        if flat is None:
+            raise
+        return zipfile.ZipFile(flat)
 
 
 def odt_book(src, version="", labels=None, data=None):
     """(FB2 root, warnings) for the ODT file src; data, if given, is the file's bytes as a file object
     (for a file inside a zip archive)."""
     try:
-        zf = open_zip(data if data is not None else src, src)
+        zf = open_odt(src, data)
     except ZipTooLarge as exc:
         raise DocumentError(str(exc)) from exc
     except zipfile.BadZipFile as exc:
-        if data is None and starts_with(src, b"<?xml"):
-            raise DocumentError(f"{src} is a flat OpenDocument file (.fodt); save it as .odt to convert it.") from exc
         raise DocumentError(f"{src} is not a valid ODT file: it is damaged or not an OpenDocument file.") from exc
     with zf:
         safe_zip(zf, src)

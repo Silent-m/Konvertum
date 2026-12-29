@@ -38,11 +38,14 @@ import office_math
 import old_formulas
 import old_shapes
 import symbol_fonts
+import word_fields
+import word_index
 from docx_to_fb2 import MACROS_MESSAGE
 from drawing import DrawingError
 from epub_to_fb2 import BESIDE, FIGURE, FRAME, add_rule, draw_lines, note_aside
 from html_to_fb2 import MAX_PICTURE_SIZE, DocumentError, Pictures, looks_like_names, page_book, split_names, tidy
-from rtf_to_fb2 import LANGUAGES, Reference, joined_text, paragraph_element, without_page_number
+from rtf_to_fb2 import (
+    LANGUAGES, Reference, field_segments, first_letters, joined_text, paragraph_element, without_page_number)
 from zip_limits import MAX_ELEMENTS, ElementBudget, TooManyElements, too_many
 
 MAX_DOC_SIZE = 256 * 1024 * 1024
@@ -362,6 +365,8 @@ def para_props(grpprl, base=None):
                 props["before" if sprm == 0x245B else "after"] = 280
         elif sprm == 0x6412 and len(op) == 4:
             props["line"] = struct.unpack("<hh", op)
+        elif sprm == 0x442C and len(op) == 2:  # a large first letter: 1 in the text, 2 beside it
+            props["drop"] = op[0] & 7 in (1, 2)
         elif sprm == 0x2407 and op:
             props["page"] = bool(op[0])
         elif sprm == 0x246D and op:
@@ -861,6 +866,8 @@ class Document:
             return {}
         wanted = set(re.findall(r'(?i)\\l\s+"([^"]+)"', self.text))
         wanted.update(filter(None, map(extras.reference, re.findall("(?i)\x13(\\s*REF\\s[^\x13-\x15]*)", self.text))))
+        wanted.update(found[0] for found in map(extras.note_reference, re.findall(
+            "(?i)\x13(\\s*NOTEREF\\s[^\x13-\x15]*)", self.text)) if found)
         found, at = {}, 6
         for place in struct.unpack_from(f"<{count}I", places):
             if at + 2 > len(names):
@@ -927,9 +934,13 @@ class Builder:
         self.sections = None  # as the document gives them
         self.own_marks = {}  # number of a note -> the mark typed by hand that it has in the place of a number
         self.note_at = {}  # reference cp -> (start, end)
-        # [kind, instruction characters, link, in a table of contents, in a list of figures], all but the first two with
-        # those around it
+        # [kind, instruction characters, link, in a table of contents, in a list of figures, in the index], all but the first
+        # two with those around it; then the word_fields.Form that comes with it and where its result begins
         self.fields = []
+        self.shown_fields = word_fields.Shown()
+        self.noted = {}  # name of a bookmark -> number of the note whose mark stands in it
+        self.index = None  # a word_index.Index, if the document has an index
+        self.index_line, self.index_lines = False, []  # True in a line of the index; [(paragraph, name of its style)]
         self.bookmarks = {}  # place in the text -> names of the places that links lead to
         self.places = set()  # all these names
         self.numbered = set()  # names of numbers of figures or tables that links lead to, such as "Table!0|sequence"
@@ -1115,6 +1126,8 @@ class Builder:
             self.head_boxes = text_boxes(self.doc, in_heads, self.box_of, True)[0]
             self.trees = self.trees or shape_trees(self.doc)
         self.bookmarks = self.doc.bookmarks()
+        if re.search("(?i)\x13\\s*INDEX\\b", self.doc.text):
+            self.index = word_index.Index()
         self.places = {name for names in self.bookmarks.values() for name in names}
         self.numbered = set(re.findall(r'"([^"]+!\d+\|sequence)"', self.doc.text))
         self.has_contents = any(not extras.lists_figures(m[1]) for m in re.finditer(
@@ -1164,6 +1177,8 @@ class Builder:
             else:
                 self.rules.extend((el, line) for el in target[-1:])
         waiting = []  # the text of paragraphs whose end was deleted: it goes to the paragraph after them
+        new_page = False  # the large first letter before the paragraph begins a new page
+        letter = False  # such a letter waits for its paragraph
         while cp < end:
             stop = cp
             while stop < end and text[stop] not in "\r\x07\x0c":
@@ -1185,6 +1200,10 @@ class Builder:
             segments = waiting + self.segments(cp, stop, style_chars)
             if self.figure_line:
                 self.figure_line, segments, pp = False, without_page_number(segments), dict(pp, figures=True)
+            if self.index_line:
+                self.index_line, pp = False, dict(pp, index=True)
+            if new_page:
+                pp, new_page = dict(pp, page=True), False
             waiting = []
             if in_table:  # a cell keeps its pictures
                 segments += [picture for picture, _ in self.waiting_pictures]
@@ -1199,6 +1218,12 @@ class Builder:
                 waiting = segments
                 cp = stop + 1
                 continue
+            if pp.get("drop") and not letter and segments and stop + 1 < end and text[stop] == "\r" and not in_table and not in_head and \
+                    not doc.paragraph_at(self.paragraph_end(stop + 1, end))[0].get("table"):
+                waiting, new_page, letter = first_letters(segments), pp.get("page", False), True
+                cp = stop + 1
+                continue
+            letter = False
             label = self.list_label(pp)
             item = None
             if label and extras.wanted():
@@ -1285,8 +1310,8 @@ class Builder:
             if ch == "\x13":
                 if len(self.fields) >= MAX_FIELDS:
                     raise doc.ole.damaged()
-                around = self.fields[-1] if self.fields else (None, None, None, False, False)
-                self.fields.append(["instr", [], *around[2:]])
+                around = self.fields[-1] if self.fields else (None, None, None, False, False, False)
+                self.fields.append(["instr", [], *around[2:6], None, None])
                 continue
             if ch in "\x14\x15" and self.fields and self.fields[-1][0] == "instr":
                 field = self.fields[-1]
@@ -1308,7 +1333,7 @@ class Builder:
                 if field[0] != "instr":
                     continue
                 instr = "".join(field[1]).strip()
-                field[0] = "result"
+                field[0], field[7] = "result", cp
                 if extras.lists_figures(instr) or any(extras.lists_style(instr, name) for name in self.style_names):
                     field[4] = True
                 else:
@@ -1320,6 +1345,13 @@ class Builder:
                     field[2] = found.group(2)
                 elif field[2] is None and extras.reference(instr) in self.places:
                     field[2] = Reference("#" + extras.reference(instr))
+                field[5] = field[5] or self.index is not None and word_index.is_index(instr)
+                again = extras.note_reference(instr)
+                if again and again[0] in self.noted and not field[3] and not props.get("hidden") and (
+                        again[1] or doc.chars_at(cp + 1, style_chars).get("pos") == "sup"):
+                    field[3] = True
+                    if fb2_changes.kept() or not props.get("deleted"):
+                        out.append(("note", self.noted[again[0]]))
                 if re.match(r"(?i)embed\b", instr) and not field[3] and not props.get("hidden") and \
                         (fb2_changes.kept() or not props.get("deleted")):
                     made = self.formula(props)
@@ -1333,9 +1365,11 @@ class Builder:
                         out.append(("anchor", f"{name}!{self.counted[name]}|sequence"))
                 continue
             if ch == "\x15" and self.fields:
-                self.fields.pop()
+                self.end_field(self.fields.pop(), cp, props, out)
                 continue
             if self.fields and self.fields[-1][0] == "instr":
+                if ch == "\x01" and props.get("data"):
+                    self.fields[-1][6] = self.form(props.get("pic"))
                 if len(self.fields[-1][1]) < MAX_INSTRUCTION:
                     self.fields[-1][1].append(ch)
                 continue
@@ -1359,12 +1393,12 @@ class Builder:
                     self.lang_counts[code] = self.lang_counts.get(code, 0) + 1
             if ch == "\x02" and props.get("spec"):
                 if cp in self.note_at:
-                    out.append(("note", self.note(cp)))
+                    self.put_note(self.note(cp), out)
                 continue
             if cp in self.note_at:
                 mark = self.own_mark(cp)
                 marked = cp + len(mark)
-                out.append(("note", self.note(cp, "" if props.get("sign") else mark)))
+                self.put_note(self.note(cp, "" if props.get("sign") else mark), out)
             if cp < marked:
                 continue
             if ch in "\x01\x08" and props.get("spec") and self.head_page:
@@ -1413,6 +1447,8 @@ class Builder:
                 ch = " "
             elif ch < " ":
                 continue
+            if self.fields and self.fields[-1][5]:
+                self.index_line = True
             if out and out[-1][0] == "text" and out[-1][2] == fmt and out[-1][3] == link:
                 out[-1][1].append(ch)
             else:
@@ -1420,6 +1456,71 @@ class Builder:
             if len(out) > MAX_ELEMENTS:
                 raise TooManyElements(too_many(doc.ole.src))
         return [("text", "".join(part[1]), *part[2:]) if part[0] == "text" else part for part in out]
+
+    def put_note(self, number, out):
+        for piece in reversed(out):
+            if piece[0] != "anchor":
+                break
+            self.noted[piece[1]] = number
+        out.append(("note", number))
+
+    def end_field(self, field, cp, props, out):
+        """A field ends at cp. One of those that Word works out anew each time gets the text that it shows, and one that marks
+        an entry of the index gets a name for its place."""
+        instruction = "".join(field[1])
+        kind = word_fields.name_of(instruction)
+        if field[3] or props.get("deleted") and not fb2_changes.kept():
+            return
+        if self.index is not None and kind == "XE":
+            levels = word_index.entry(instruction)
+            if levels:
+                name = f"_IndexPlace{self.index.count + 1}"
+                self.index.add(levels, name)
+                out.append(("anchor", name))
+            return
+        if kind not in word_fields.KINDS or props.get("hidden") or any(around[0] == "instr" for around in self.fields) or \
+                field[7] is not None and re.search("[\x01\x08!-\U0010ffff]", self.doc.text[field[7]:cp]):
+            return
+        level = next((HEADING_STYLE.match(name) for name in self.style_names if HEADING_STYLE.match(name)), None)
+        for kind, first, *more in field_segments(self.shown_fields.parts(instruction, field[6], int(level[1]) if level else 0),
+                                                 self.formats_of(props), field[2], self.pictures):
+            out.append((kind, [first] if kind == "text" else first, *more))
+
+    def form(self, offset):
+        """The word_fields.Form of a field of an older form, whose data stands at offset in the Data stream; or None."""
+        data = self.doc.data_stream
+        if offset is None or offset + 6 > len(data):
+            return None
+        size, header = struct.unpack_from("<IH", data, offset)
+        data = data[offset + header:offset + min(size, 100_000)]
+        if len(data) < 12 or data[:4] != b"\xff\xff\xff\xff":
+            return None
+        bits = struct.unpack_from("<H", data, 4)[0]
+        kind, chosen, at = bits & 3, bits >> 2 & 31, 10
+
+        def skip_text(at):
+            return at + 4 + 2 * struct.unpack_from("<H", data, at)[0]
+        try:
+            at = skip_text(at)
+            if kind not in (1, 2):
+                return None
+            usual = struct.unpack_from("<H", data, at)[0]
+            chosen = usual if chosen == 25 else chosen
+            if kind == 1:
+                return word_fields.Form("check", chosen != 0)
+            at += 2
+            for _ in range(5):  # the form of the text, two texts of help and two names of macros
+                at = skip_text(at)
+            items = []
+            _, count, more = struct.unpack_from("<HHH", data, at)
+            at += 6
+            for _ in range(min(count, word_fields.MAX_ITEMS)):
+                length = struct.unpack_from("<H", data, at)[0]
+                items.append(data[at + 2:at + 2 + 2 * length].decode("utf-16-le", "replace"))
+                at += 2 + 2 * length + more
+            return word_fields.Form("list", chosen, items)
+        except struct.error:  # damaged
+            return None
 
     def formats_of(self, props, look=True):
         """The formats of a text with these properties, as paragraph_element takes them. look: its font and colours too."""
@@ -1699,6 +1800,8 @@ class Builder:
             return
         if extras.wanted() and pp and not self.is_contents(names, raw):
             p.set(extras.STYLE, self.layout(p, pp))
+        if pp.get("index"):
+            self.index_lines.append((p, next(iter(names), "")))
         for a in p.iter("a") if pp.get("figures") else ():
             a.set(FIGURE, "1")
         if self.head_page:
@@ -2268,6 +2371,8 @@ def doc_book(src, version="", labels=None, data=None):
         pictures = Pictures()
         builder = Builder(doc, pictures, ElementBudget(src))
         builder.run()
+        if builder.index is not None:
+            word_index.link_lines(builder.index_lines, builder.index, "#{}".format)
         body = builder.body()
         meta = doc.metadata()
     except (struct.error, IndexError, ValueError) as exc:
@@ -2299,7 +2404,11 @@ def doc_book(src, version="", labels=None, data=None):
     if not body.text_content().strip() and not pictures.files and not pictures.extras.has_words():
         raise DocumentError(f"{src} has no text to convert.")
     pictures.other += builder.other_pictures
-    pictures.comments = 0 if extras.holds("comments") else max(0, (len(doc.part(4)) - 4) // 34)  # comments: a place and 30 bytes for each
+    comments = max(0, (len(doc.part(4)) - 4) // 34)  # a place and 30 bytes for each
+    if extras.holds("comments"):
+        pictures.extras.skipped = max(0, comments - extras.MAX_COMMENTS)
+    else:
+        pictures.comments = comments
     warnings = [extras.TOO_MANY_HEADS] * builder.too_many_heads
     if "Macros" in doc.ole.folders:  # where Word keeps them; they are never read or run
         warnings.append(MACROS_MESSAGE)

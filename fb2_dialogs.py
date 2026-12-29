@@ -196,12 +196,13 @@ def group(parent, text, padding):
     return frame
 
 
-def show(parent, title, text, icon, buttons, typed=None, answered=None):
+def show(parent, title, text, icon, buttons, typed=None, answered=None, careful=False):
     """Show a window with text and buttons [(label, answer)], wait, and return the answer.
     Enter presses the button that has the focus (at first the first one); Esc or closing
     the window gives the last button's answer. typed: a variable for a field, whose letters are shown as dots.
     answered: do not wait, but return (window, its Words) at once; answered(answer) is called when a button is
-    pressed, and Esc or closing the window then gives the first button's answer. The main window stays usable."""
+    pressed, and Esc or closing the window then gives the first button's answer. The main window stays usable.
+    careful: the last button has the focus at first, so that Enter pressed in haste changes nothing."""
     win = tk.Toplevel(parent)
     win.withdraw()  # shown only when it is laid out and in its place
     win.title(title)
@@ -233,7 +234,7 @@ def show(parent, title, text, icon, buttons, typed=None, answered=None):
         button = ttk.Button(row, text=tr(label), command=lambda v=value: press(v))
         button.pack(side="left", padx=(6, 0))
         button.bind("<Return>", lambda event, v=value: press(v))
-        if first is None:
+        if first is None or careful:
             first = button
     win.bind("<Escape>", lambda event: win.destroy())
     if answered is not None:
@@ -268,9 +269,9 @@ def showerror(title, message, parent=None):
     show(parent, title, message, "error", [("OK", None)])
 
 
-def askyesno(title, message, parent=None):
-    """True for Yes; False for No or a closed window."""
-    return show(parent, title, message, "question", [("Yes", True), ("No", False)])
+def askyesno(title, message, parent=None, careful=False):
+    """True for Yes; False for No or a closed window. careful: as in show."""
+    return show(parent, title, message, "question", [("Yes", True), ("No", False)], careful=careful)
 
 
 def askyesnocancel(title, message, parent=None):

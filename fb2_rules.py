@@ -9,6 +9,7 @@ from fb2_lang import XML_LANG
 
 PARAGRAPHS = ("auto", "line", "empty-line", "indent")  # what begins a paragraph in a text file
 MAX_MARKS = 300  # beginnings of chapter lines
+MARK_LENGTH = 300  # letters of one of them
 LANGUAGE = re.compile(r"[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*")
 BEFORE_LANG = ("genre", "author", "book-title", "annotation", "keywords", "date", "coverpage")
 

@@ -108,6 +108,8 @@ class OdtWriter(RtfWriter):
         self.own_ends = any(el.find(W + "endnotePr") is not None for el in self.sections())
         self.table_count = self.own_sections = 0
         self.field = []  # stack of fields: True while their instruction is read, False in their result
+        self.note_names, self.around_note = {}, None  # name of the bookmark round the mark of a note -> (name of the note, its kind)
+        self.note_again = None  # these two of a note whose mark comes again now
         self.in_note = False
         self.note_mark = ""  # the mark typed by hand of the note being written, until its text has begun
         self.note_tables = 0
@@ -557,6 +559,12 @@ class OdtWriter(RtfWriter):
             elif tag == W + "bookmarkStart":
                 name = child.get(W + "name", "")
                 self.bookmarks[child.get(W + "id")] = name
+                following = child.getnext()
+                if following is not None and following.find(W + "footnoteReference") is not None or \
+                        following is not None and following.find(W + "endnoteReference") is not None:
+                    self.around_note = name  # ODF leads to the note by its own name
+                    self.bookmarks.pop(child.get(W + "id"))
+                    continue
                 if name and not name.startswith("_GoBack"):
                     out.append(f"<text:bookmark-start text:name={quoteattr(name)}/>")
             elif tag == W + "bookmarkEnd":
@@ -628,8 +636,15 @@ class OdtWriter(RtfWriter):
             if self.in_instruction():
                 if tag == W + "instrText" and (child.text or "").strip().upper().startswith("TOC"):
                     self.toc_instruction = child.text
+                elif tag == W + "instrText" and extras.note_reference(child.text or ""):
+                    self.note_again = self.note_names.get(extras.note_reference(child.text)[0])
                 continue
-            if tag == W + "t":
+            if tag == W + "t" and self.note_again:
+                name, kind = self.note_again
+                self.note_again = None
+                parts.append(f'<text:note-ref text:note-class="{kind}" text:reference-format="text" text:ref-name="{name}">'
+                             f'{odf_text(child.text or "")}</text:note-ref>')
+            elif tag == W + "t":
                 if self.note_mark and (child.text or "").strip():
                     known, self.note_mark = self.note_mark, ""
                     if (child.text or "").strip() == known:
@@ -681,6 +696,9 @@ class OdtWriter(RtfWriter):
     def note(self, kind, number, mark=""):
         note, part = self.notes.get((kind, number), (None, None))
         self.note_ids += 1
+        if self.around_note:
+            self.note_names[self.around_note] = f"ftn{self.note_ids}", kind
+            self.around_note = None
         if not mark:
             self.note_count[kind] += 1
         shown, label = self.note_count[kind], bool(mark)

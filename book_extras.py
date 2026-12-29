@@ -20,6 +20,7 @@ PAR = "{%s}par" % K  # in a table cell: a new paragraph starts here (holds a spa
 TAB = "{%s}tab" % K  # a jump to the next tab stop (holds a space)
 TABLE, ROW, CELL = "{%s}table" % K, "{%s}tr" % K, "{%s}td" % K  # a table inside a table cell
 RUBY = "{%s}ruby" % K  # a word with a reading mark over it, which the attribute reading holds
+PRINTED = "{%s}printed" % K  # here a page of the printed book begins; its number is in the attribute number
 COMMENT = "{%s}comment" % K  # the place of a comment; at="start", "end" or "" and the comment's number
 STYLE = "{%s}style" % K  # attribute: the look of a paragraph, a cell's first paragraph
 FILL = "{%s}fill" % K  # attribute: the background of a table cell
@@ -47,9 +48,10 @@ FONT, SIZE = "{%s}font" % K, "{%s}size" % K  # attributes of the root: the font 
 
 HOLDS = {  # what each kind of result can hold beyond underlining, alignment, lists and the like
     "docx": {"math", "comments", "heads", "space"}, "odt": {"math", "comments", "heads", "space"},
-    "rtf": {"math", "comments", "heads", "space"}, "epub": {"math"}, "kepub": {"math"}, "html": {"math", "space", "columns"},
+    "rtf": {"math", "comments", "heads", "space"}, "epub": {"math", "pages"}, "kepub": {"math", "pages"}, "html": {"math", "space", "columns"},
     "pdf": {"math", "comments", "heads", "space"}, "libreoffice": {"heads", "space"},
-}  # "space": the room between lines and paragraphs, and text that is not justified; an e-reader has its own
+}  # "space": the room between lines and paragraphs, and text that is not justified; an e-reader has its own.
+# "pages": where the pages of the printed book begin
 WITH_READINGS = {"docx", "odt", "epub", "kepub", "azw3", "html", "pdf"}  # results that show reading marks over the words
 MAX_LEVEL = 8  # list levels are counted from 0, as in Word
 MAX_NESTED = 8  # tables inside each other; deeper ones become text
@@ -89,7 +91,7 @@ def description(text):
 
 
 def holds(what):
-    """True if the result can hold "math", "comments", "heads" (headers and footers) or "space" (see HOLDS)."""
+    """True if the result can hold "math", "comments", "heads" (headers and footers), "space" or "pages" (see HOLDS)."""
     return what in HOLDS.get(NOW.get()[0], ())
 
 
@@ -1256,6 +1258,7 @@ class Extras:
 
     def __init__(self):
         self.comments = {}  # number -> (author, date, [lines])
+        self.skipped = 0  # comments beyond MAX_COMMENTS
         self.heads = []  # ("header" or "footer", "default", "first" or "even", [(alignment, [pieces])], part)
         self.parts = 1  # how many parts of the document have headers and footers, or page numbers, of their own
         self.pages = {}  # number of a part -> its Pages, unless it goes on counting as usual
@@ -1270,6 +1273,10 @@ class Extras:
     def set_comment(self, number, author, date, lines):
         self.comments[number] = (clean(author)[:200], date if re.match(r"^\d{4}-\d\d-\d\dT\d\d:\d\d", date or "") else "",
                                  [clean(line) for line in lines] or [""])
+
+    def skipped_note(self):
+        """The message about the comments beyond MAX_COMMENTS, as a list."""
+        return [f"The document has too many comments in the margin. Comments left out: {self.skipped}."] if self.skipped else []
 
     def head(self, kind, page, lines):
         """A header or footer. The pieces of a line are texts (plain ones or Words), ("page",) or ("pages",) for the number of
@@ -1681,6 +1688,13 @@ def reference(instruction):
     link; or None."""
     m = re.match(r'\s*REF\s+(?:"([^"]+)"|([^\s"\\]+))', instruction, re.I)
     return (m[1] or m[2]) if m and re.search(r"\\h\b", instruction[m.end():], re.I) else None
+
+
+def note_reference(instruction):
+    """(name of a bookmark round the mark of a note, True if it is to look like a mark) for the instruction of a field NOTEREF,
+    or None."""
+    m = re.match(r'\s*NOTEREF\s+(?:"([^"]+)"|([^\s"\\]+))', instruction, re.I)
+    return (m[1] or m[2], re.search(r"\\f\b", instruction[m.end():], re.I) is not None) if m else None
 
 
 def numbered(instruction):

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Convert FB2 (FictionBook 2) books to EPUB, Kobo, Kindle, DOCX, ODT, RTF, PDF, TXT, HTML or Markdown,
-and the other way round: EPUB books, Kindle books (.mobi, .prc, .azw, .azw3), comic books (.cbz), Word,
-ODT, RTF, PDF, plain text (.txt), web page (.html) and Markdown (.md) files to FB2, or through FB2 to any
+and the other way round: FB3 books, EPUB books, Kindle books (.mobi, .prc, .azw, .azw3), comic books (.cbz),
+Word, ODT, RTF, PDF, plain text (.txt), web page (.html) and Markdown (.md) files to FB2, or through FB2 to any
 of the other formats.
 
 EPUB, RTF and PDF files are made by this program itself; LibreOffice can be chosen to make them instead.
@@ -75,7 +75,7 @@ import fb2_rules
 from fb2_lang import LONG_CODES, XML_LANG, passages
 from zip_limits import RepeatedPictures, TooManyElements, check_elements, check_tree, open_zip
 
-__version__ = "0.40.0"
+__version__ = "0.41.0"
 __date__ = "2026-12-29"  # the release date of this version, shown in the About window and by --version
 MONTHS = ("January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
           "November", "December")
@@ -98,9 +98,9 @@ USUAL_FORMATS = ("docx", "odt", "rtf", "pdf", "epub", "kepub", "azw3", "txt", "h
 KOBO_ENDING = ".kepub.epub"  # of the name of a Kobo book: with .epub alone a Kobo takes it for an ordinary EPUB book
 # Other files that are read into an FB2 book: web pages, Markdown, plain text and RTF.
 DOCUMENT_KINDS = {".html": "html", ".htm": "html", ".xhtml": "html", ".md": "md", ".markdown": "md",
-                  ".txt": "txt", ".rtf": "rtf", ".cbz": "cbz", ".odt": "odt", ".pdf": "pdf",
-                  ".doc": "doc"}
-DOCUMENT_NAMES = {"cbz": "comic book", "html": "web page", "md": "Markdown file", "txt": "text file",
+                  ".txt": "txt", ".rtf": "rtf", ".cbz": "cbz", ".odt": "odt", ".fodt": "odt", ".pdf": "pdf",
+                  ".doc": "doc", ".fb3": "fb3"}
+DOCUMENT_NAMES = {"fb3": "FB3 book", "cbz": "comic book", "html": "web page", "md": "Markdown file", "txt": "text file",
                   "rtf": "RTF file", "odt": "ODT file", "doc": "old Word document", "pdf": "PDF file", "word": "Word file", "epub": "EPUB book", "kindle": "Kindle book"}
 TEXT_ENCODINGS = ("utf-8", "utf-8-bom", "windows-1251", "koi8-r", "utf-16")  # for .txt output
 EPUB_MAKERS = ("libreoffice", "builtin")
@@ -302,6 +302,9 @@ class NotesPart(StoryPart):
     def next_id(self):
         self.last_id += 1
         return self.last_id
+
+
+NOTE_BOOKMARKS = 900_000_000  # the numbers of the bookmarks round the marks of notes begin after this one
 
 
 MAX_IMAGE_PIXELS = 40_000_000  # Pillow refuses pictures over twice this (decompression bombs)
@@ -562,8 +565,9 @@ class Options:
         if self.paragraphs not in fb2_rules.PARAGRAPHS:
             raise ValueError("paragraphs must be one of " + ", ".join(fb2_rules.PARAGRAPHS))
         if len(self.part_lines) + len(self.chapter_lines) > fb2_rules.MAX_MARKS or \
-                any(not mark.strip() or len(mark) > 100 for mark in (*self.part_lines, *self.chapter_lines)):
-            raise ValueError(f"part_lines and chapter_lines may hold {fb2_rules.MAX_MARKS} beginnings of up to 100 letters")
+                any(not mark.strip() or len(mark) > fb2_rules.MARK_LENGTH for mark in (*self.part_lines, *self.chapter_lines)):
+            raise ValueError(f"part_lines and chapter_lines may hold {fb2_rules.MAX_MARKS} beginnings of up to "
+                             f"{fb2_rules.MARK_LENGTH} letters")
         if self.language and not fb2_rules.LANGUAGE.fullmatch(self.language):
             raise ValueError('language must be a code such as "fr" or "pt-BR"')
         if len(self.replacements) > fb2_replace.MAX_ROWS or any(
@@ -677,6 +681,8 @@ class Converter:
                     if local(sec.tag) == "section" and sec.get("id"):
                         self.notes.setdefault(sec.get("id"), sec)
         self.used_notes = set()
+        self.note_marks = {}  # section of a note -> [the run with its mark, what this shows, the name of the bookmark round it or None]
+        self.note_counts, self.notes_marked = {}, 0  # (kind of notes, part) -> how many have a number; how many have such a bookmark
         self.notes_at_end = not footnotes  # then note links lead to the notes, kept at the end of the book
         self.end_notes = set() if footnotes else {sec.get("id") for body in self.bodies[1:] for sec in body.iter()
                                                   if local(sec.tag) == "section" and sec.get("id")}
@@ -1056,9 +1062,14 @@ class Converter:
         """Turn a note link into a Word footnote or endnote; return False if it cannot be one. fmt: the look of words
         that lead to the note, None in a heading."""
         sec = self.notes.get(get_href(link))
+        if sec in self.used_notes and sec in self.note_marks:
+            # a note that already has its footnote: only its mark comes again
+            # (copying it for every reference would let a small book grow without limit)
+            self.note_words(par, link, fmt, extras.own_mark(sec))
+            self.mark_again(par, sec)
+            return True
         if sec is None or self.target is not None or sec in self.used_notes:
-            # unknown target, a note inside a note, or a note that already has its footnote
-            # (copying it again for every reference would let a small book grow without limit)
+            # unknown target, or a note inside a note
             return False
         form = extras.endnote(sec)
         kind = "endnote" if form else "footnote"
@@ -1095,13 +1106,48 @@ class Converter:
         ref = footnote_mark_run(f"{kind}Reference", own)
         ref[1].set(qn("w:id"), fn.get(qn("w:id")))
         self.used_notes.add(sec)
+        self.note_words(par, link, fmt, own)
+        par._p.append(ref)
+        shown = own
+        if not own:
+            again = "again" in self.pages.get(self.parts[-1], extras.Pages()).notes.split()
+            part_number = len(self.parts) if form and again else 0
+            self.note_counts[kind, part_number] = self.note_counts.get((kind, part_number), 0) + 1
+            shown = extras.page_number(self.note_counts[kind, part_number], form or "")
+        self.note_marks[sec] = [ref, shown, None]
+        return True
+
+    def note_words(self, par, link, fmt, own):
+        """The words that lead to a note, if there are more than its mark."""
         if not own and not is_mark(link):
             if fmt is None:
                 self.add_title_runs(par, link)
             else:
                 self.add_runs(par, link, fmt)
-        par._p.append(ref)
-        return True
+
+    def mark_again(self, par, sec):
+        """Another mark of the same note: a cross-reference to the first one, which Word keeps up to date."""
+        ref, shown, name = self.note_marks[sec]
+        if name is None:
+            self.notes_marked += 1
+            self.note_marks[sec][2] = name = f"_Ref{NOTE_BOOKMARKS + self.notes_marked}"
+            for kind in ("bookmarkEnd", "bookmarkStart"):
+                mark = OxmlElement(f"w:{kind}")
+                mark.set(qn("w:id"), str(NOTE_BOOKMARKS + self.notes_marked))
+                if kind == "bookmarkStart":
+                    mark.set(qn("w:name"), name)
+                    ref.addprevious(mark)
+                else:
+                    ref.addnext(mark)
+        self.field_run(par, "begin")
+        self.field_run(par, instr=f" NOTEREF {name} \\f \\h ")
+        self.field_run(par, "separate")
+        run = footnote_mark_run("endnoteRef" if ref[1].tag == qn("w:endnoteReference") else "footnoteRef")
+        run[-1].getparent().remove(run[-1])
+        run.append(OxmlElement("w:t"))
+        run[-1].text = shown
+        par._p.append(run)
+        self.field_run(par, "end")
 
     def fully_used(self, el):
         """True if el holds notes and every one of them became a footnote."""
@@ -2683,10 +2729,10 @@ def output_format(src, fmt):
 
 
 def default_output(src, fmt=None):
-    """Output path next to src, without the .fb2/.zip (or .docx, .epub, .mobi...) extensions."""
+    """Output path next to src, without the .fb2/.zip (or .fb3, .docx, .epub, .mobi...) extensions."""
     src = Path(src)
     fmt = output_format(src, fmt)
-    return src.with_name(re.sub(r"(\.fb2|(?:\.kepub)?\.epub|\.mobi|\.prc|\.azw3?|\.html?|\.xhtml|\.md|\.markdown|\.txt|\.rtf|\.cbz|\.odt|\.pdf)?"
+    return src.with_name(re.sub(r"(\.fb[23]|(?:\.kepub)?\.epub|\.mobi|\.prc|\.azw3?|\.html?|\.xhtml|\.md|\.markdown|\.txt|\.rtf|\.cbz|\.f?odt|\.pdf)?"
                                 r"(\.zip)?$|\.doc[xm]?$", "", src.name,
                                 count=1, flags=re.I)
                          + ending(fmt))
@@ -2928,6 +2974,8 @@ def document_book(src):
         from odt_to_fb2 import odt_book as read
     elif kind == "doc":
         from doc_to_fb2 import doc_book as read
+    elif kind == "fb3":
+        from fb3_to_fb2 import fb3_book as read
     elif kind == "pdf":
         from pdf_process import pdf_book
         read = functools.partial(pdf_book, run=run_stoppable)
@@ -2967,7 +3015,7 @@ def fb2_source(src):
         check_tree(root, src)  # a plain text or RTF file, for example, has no markup to count first
     except TooManyElements as exc:
         raise ConversionError(str(exc)) from exc
-    if not is_epub(src) and not is_kindle(src):  # e-books name their authors themselves
+    if kind_of(src) not in ("epub", "kindle", "fb3"):  # e-books name their authors themselves
         details_from_file_name(root, src)
     return root, warnings + by_rules(root)
 
@@ -3060,6 +3108,8 @@ LOST_TEXT = re.compile("|".join((
     r"\d+ part\(s\) of the book's text are damaged, so some text is missing\.",
     r"The PDF file is damaged: some of its text or pictures may be missing\.",
     r"Damaged page\(s\) could not be read: .*",
+    r"The document has too many comments in the margin\. Comments left out: .*",
+    r"Page\(s\) with too many comments, marks or form fields to keep them all: .*",
     r"\d+ letter\(s\) of text written sideways were left out\.")), re.S)
 
 
@@ -3498,8 +3548,8 @@ MAX_NAME_PART = 100
 
 # Every kind of file the program reads, and the names of its files; folders are searched for the kinds chosen.
 FILE_KINDS = {
-    "fb2": (".fb2", ".zip"), "epub": (".epub",), "kindle": KINDLE_SUFFIXES, "cbz": (".cbz",),
-    "word": WORD_SUFFIXES + (".doc",), "odt": (".odt",), "rtf": (".rtf",), "pdf": (".pdf",),
+    "fb2": (".fb2", ".zip"), "fb3": (".fb3",), "epub": (".epub",), "kindle": KINDLE_SUFFIXES, "cbz": (".cbz",),
+    "word": WORD_SUFFIXES + (".doc",), "odt": (".odt", ".fodt"), "rtf": (".rtf",), "pdf": (".pdf",),
     "txt": (".txt",), "html": (".html", ".htm", ".xhtml"), "md": (".md", ".markdown"),
 }
 TEMPORARY_NAME = re.compile(r"^~\$|^~[0-9a-f]{8}\.part\.")  # Word's lock files, unfinished results of 0.18.0
@@ -3784,7 +3834,7 @@ def ask_password(given, name, wrong):
 
 def picture_pixels(text):
     """The number of pixels given with --reduce-pictures."""
-    if text.isascii() and text.isdigit() and FEWEST_PIXELS <= int(text[:9]) <= MOST_PIXELS:
+    if text.isascii() and text.isdigit() and FEWEST_PIXELS <= int("0" + text.lstrip("0")[:9]) <= MOST_PIXELS:
         return int(text)
     raise argparse.ArgumentTypeError(f"{text!r} is not a number from {FEWEST_PIXELS} to {MOST_PIXELS}")
 
@@ -3792,15 +3842,15 @@ def picture_pixels(text):
 def main():
     ap = argparse.ArgumentParser(
         description="Convert FB2 books to EPUB, Kobo (.kepub.epub), Kindle (.azw3), DOCX, ODT, RTF, PDF, TXT, HTML or "
-                    "Markdown, and EPUB and Kindle (.mobi, .prc, .azw, .azw3) books, comic books (.cbz), Word (.docx, .doc), "
+                    "Markdown, and FB3, EPUB and Kindle (.mobi, .prc, .azw, .azw3) books, comic books (.cbz), Word (.docx, .doc), "
                     "ODT, RTF, PDF, plain text (.txt), web page (.html) and Markdown (.md) files to FB2 or, through "
                     "FB2, to the other formats",
         epilog="One book: fb2_to_docx.py book.fb2 [output.docx]. Many books: give several files "
                "or folders, and optionally -o FOLDER and --names PATTERN.")
     ap.add_argument("--version", action="version", version=f"Konvertum {__version__} ({release_date()})")
     ap.add_argument("input", nargs="+",
-                    help="input .fb2 or .fb2.zip file(s) or folder(s), .epub book(s), Kindle book(s) (.mobi, .prc, "
-                         ".azw, .azw3), comic book (.cbz), Word (.docx, .docm, .doc), ODT (.odt), RTF (.rtf), "
+                    help="input .fb2 or .fb2.zip file(s) or folder(s), .fb3 and .epub book(s), Kindle book(s) (.mobi, .prc, "
+                         ".azw, .azw3), comic book (.cbz), Word (.docx, .docm, .doc), ODT (.odt, .fodt), RTF (.rtf), "
                          "PDF (.pdf), plain text (.txt), web page (.html, .htm) or Markdown (.md) files; "
                          "for one book, an output file may follow, whose extension (.fb2, .epub, .kepub.epub, "
                          ".azw3, .docx, .odt, .rtf, .pdf, .txt, .html or .md) sets the format")

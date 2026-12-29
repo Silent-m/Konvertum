@@ -267,6 +267,14 @@ RU = {
     "Interface": "Интерфейс",
     "Keep the settings": "Сохранять настройки",
     "Close": "Закрыть",
+    "Restore the default settings?\n\nYour choices in Settings will be lost. The interface language and your list "
+    "of replacements stay.":
+        "Восстановить настройки по умолчанию?\n\nСделанный вами выбор в настройках будет потерян. Язык интерфейса и список "
+        "ваших замен сохранятся.",
+    "A conversion is still running. Close Konvertum anyway?\n\nFiles that are not finished will not be saved.":
+        "Конвертация ещё не закончена. Всё равно закрыть Konvertum?\n\nНезаконченные файлы не будут сохранены.",
+    "An unexpected error occurred, and the last action was not completed.\n\n{error}":
+        "Произошла непредвиденная ошибка, и последнее действие не было завершено.\n\n{error}",
     "Restore default settings": "Восстановить настройки по умолчанию",
     "Version {version}, {date}": "Версия {version} от {date} г.",
     "A free converter for e-books and documents. It works with many formats, from FB2, EPUB and Kindle to Word and PDF, "
@@ -310,6 +318,10 @@ RU = {
         "или Markdown.",
     "Ready. A comic book can become an FB2, EPUB, Kobo or Kindle book or a DOCX, ODT, RTF, PDF, TXT, HTML or Markdown file.":
         "Готово к работе. Комикс можно конвертировать в книгу FB2, EPUB, Kobo или Kindle либо в файл DOCX, ODT, RTF, PDF, TXT, "
+        "HTML или Markdown.",
+    "FB3 books": "Книги FB3",
+    "Ready. An FB3 book can become an FB2, EPUB, Kobo or Kindle book or a DOCX, ODT, RTF, PDF, TXT, HTML or Markdown file.":
+        "Готово к работе. Книгу FB3 можно конвертировать в книгу FB2, EPUB, Kobo или Kindle либо в файл DOCX, ODT, RTF, PDF, TXT, "
         "HTML или Markdown.",
     "EPUB books": "Книги EPUB",
     "Kindle books": "Книги Kindle",
@@ -405,6 +417,16 @@ RU = {
         "Для формата {format} нужна бесплатная программа LibreOffice, а на этом компьютере "
         "она не установлена.\n\nОткрыть страницу загрузки LibreOffice?",
     "Choose an input file or folder first.": "Сначала выберите входной файл или папку.",
+    "{path}\n\nThis file or folder was not found.": "{path}\n\nТакой файл или папка не найдены.",
+    "{path}\n\nThis is a file. Choose a folder for the output files.":
+        "{path}\n\nЭто файл. Выберите папку для выходных файлов.",
+    "{name}\n\nWindows does not allow this character in names: {sign}":
+        "{name}\n\nWindows не допускает в именах такой знак: {sign}",
+    "{name}\n\nWindows does not allow this name. Choose another one.":
+        "{name}\n\nWindows не допускает такого имени. Выберите другое.",
+    "{name}\n\nThis name is too long. Choose a shorter one.": "{name}\n\nЭто имя слишком длинное. Выберите имя короче.",
+    "Line {line} is not used: its left box holds no text.":
+        "Строка {line} не используется: в её левом поле нет текста.",
     "{path}\n\nThis file already exists. Replace it?": "{path}\n\nТакой файл уже есть. Заменить его?",
     "No .fb2 or .zip files were found there.": "Файлы .fb2 и .zip не найдены.",
     "No files of the kinds ticked in Settings were found there.":
@@ -544,6 +566,8 @@ ERRORS = [
      r"Страницы, на которых слишком много графических элементов (часть рисунков или чертежей могла пропасть): \1."),
     (r"Page\(s\) with too many links to keep them all: (.+)\.",
      r"Страницы, на которых слишком много ссылок (сохранены не все): \1."),
+    (r"Page\(s\) with too many comments, marks or form fields to keep them all: (.+)\.",
+     r"Страницы, на которых слишком много комментариев, пометок или полей формы (сохранены не все): \1."),
     (r"On this computer, the memory used for reading this PDF file could not be limited\.",
      "На этом компьютере не удалось ограничить память, которую может занять чтение этого файла PDF."),
     (r"(\d+) letter\(s\) of text written sideways were left out\.",
@@ -575,6 +599,8 @@ ERRORS = [
      r"Для формата \1 нужна программа LibreOffice, а она не найдена. Её можно скачать бесплатно: \2"),
     (r"The document has (\d+) comment\(s\) in the margin\. They were left out\.",
      r"В документе есть комментарии на полях (\1). Они пропущены."),
+    (r"The document has too many comments in the margin\. Comments left out: (\d+)\.",
+     r"В документе слишком много комментариев на полях. Пропущено комментариев: \1."),
     (r"The document has too many different headers and footers\. The result has those of its first parts, and the rest of "
      r"the pages have the last of these\.",
      "В документе слишком много разных колонтитулов. В готовом файле сохранены колонтитулы первых разделов, а на "
@@ -584,6 +610,8 @@ ERRORS = [
     (r"(\d+) formula\(s\) were written in one line of text, for example a/b for a fraction\. "
      r"Compare them with the original\.",
      r"Формулы записаны одной строкой текста, например дробь как a/b (таких формул: \1). Сравните их с оригиналом."),
+    (r"Sound and video were left out: (\d+)\.", r"Пропущено звуковых записей и видео: \1."),
+    (r"The recording of the book being read aloud was left out\.", "Аудиозапись чтения книги вслух пропущена."),
     (r"This document contains macros \(small programs\)\. They were left out\.",
      "Документ содержит макросы (небольшие программы). Они пропущены."),
     (r"the names of the files inside are damaged", "имена файлов внутри повреждены"),
@@ -688,15 +716,16 @@ ERRORS = [
      r"Or choose LibreOffice: --pdf-maker libreoffice \(in the interface: Settings\)\.",
      "Для создания PDF нужен пакет ReportLab, а он не установлен (pip install reportlab). "
      "Или выберите LibreOffice: --pdf-maker libreoffice (в интерфейсе: «Настройки»)."),
-    (r"An? (Word file|web page|Markdown file|text file|RTF file|ODT file|comic book|EPUB book|Kindle book) can be "
+    (r"An? (Word file|web page|Markdown file|text file|RTF file|ODT file|comic book|FB3 book|EPUB book|Kindle book) can be "
      r"converted to (.+); the result's name "
      r"must end in (.+)\.",
      lambda m: f"{KINDS[m.group(1)][0].upper()}{KINDS[m.group(1)][1:]} можно конвертировать в {m.group(2).replace(' or ', ' или ')}; "
                f"имя результата должно оканчиваться на {m.group(3).replace(' or ', ' или ')}."),
+    (r"(.+) is not a valid FB3 book: it has no text", r"\1 — некорректная книга FB3: в ней нет текста"),
+    (r"(.+) is not a valid FB3 book: (.*)", r"\1 — некорректная книга FB3: \2"),
+    (r"This file holds only a sample of the book, not the whole text\.", "В этом файле не вся книга, а только ознакомительный фрагмент."),
     (r"(.+) is not a valid comic book: (.*)", r"\1 — повреждённый файл комикса: \2"),
     (r"(.+) has no pictures to convert\.", r"\1: в комиксе нет рисунков, конвертировать нечего."),
-    (r"(.+) is a flat OpenDocument file \(\.fodt\); save it as \.odt to convert it\.",
-     r"\1 — это «плоский» файл OpenDocument (.fodt); сохраните его как .odt, чтобы конвертировать."),
     (r"(.+) is not a text document but an OpenDocument (\S+) file, which cannot be converted\.",
      r"\1 — это не текстовый документ, а файл OpenDocument (\2); его нельзя конвертировать."),
     (r"(.+) unpacks to far more than its size, so it was refused for safety\.",
@@ -721,10 +750,6 @@ ERRORS = [
     (r"Reading Markdown files needs the Markdown package, which is not installed \(pip install markdown\)\.",
      "Для чтения файлов Markdown нужен пакет Markdown, а он не установлен (pip install markdown)."),
     (r"(.+) is not a valid Word file: (.*)", r"\1 — повреждённый файл Word: \2"),
-    (r"(.+) is saved as \"Strict Open XML\", which cannot be read\. Open it in Word and save it as an "
-     r"ordinary Word document \(\.docx\) first\.",
-     r"\1 сохранён в формате «Strict Open XML», который не читается. Откройте его в Word и сохраните "
-     r"как обычный документ Word (.docx)."),
     (r"(.+) is not an old Word document \(\.doc\)\.", r"\1 — это не старый документ Word (.doc)."),
     (r"(.+) is not a valid Word document: it is damaged(.*)\.", r"\1 — повреждённый документ Word\2."),
     (r"(.+) was made by Word 6 or Word 95, which cannot be read\. Open it in Word or LibreOffice and save it "
@@ -804,7 +829,7 @@ ERRORS = [
 
 KINDS = {"Word file": "файл Word", "web page": "веб-страницу", "Markdown file": "файл Markdown",
          "text file": "текстовый файл", "RTF file": "файл RTF", "ODT file": "файл ODT", "old Word document": "старый документ Word", "comic book": "комикс",
-         "EPUB book": "книгу EPUB", "Kindle book": "книгу Kindle"}
+         "FB3 book": "книгу FB3", "EPUB book": "книгу EPUB", "Kindle book": "книгу Kindle"}
 
 language = "en"
 
@@ -873,9 +898,9 @@ def load_language():
     global language
     try:
         saved = json.loads(_settings_to_read().read_text(encoding="utf-8")).get("language")
-    except (OSError, ValueError, AttributeError):
+    except (OSError, ValueError, AttributeError, RecursionError):
         saved = None
-    language = saved if saved in LANGUAGES else "en"
+    language = saved if isinstance(saved, str) and saved in LANGUAGES else "en"
     return language
 
 
@@ -883,7 +908,9 @@ def load_settings():
     """Everything saved in the settings file; empty if there is none."""
     try:
         data = json.loads(_settings_to_read().read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        whole = json.dumps(data, ensure_ascii=False).encode("utf-8", "replace")  # without halves of letters
+        data = json.loads(whole.decode("utf-8"))
+    except (OSError, ValueError, RecursionError):
         return {}
     return data if isinstance(data, dict) else {}
 
