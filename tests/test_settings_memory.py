@@ -9,6 +9,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 tk = pytest.importorskip("tkinter")
+from tkinter import font as tkfont  # noqa: E402
 
 import fb2_dialogs  # noqa: E402
 import fb2_gui  # noqa: E402
@@ -68,7 +69,7 @@ def test_choices_are_remembered(start, tmp_path):
     app.font_size.set("14")
     app.margins.set("Wide (2.5 cm)")
     app.paper.set("A5 (14.8 × 21 cm)")
-    app.encoding.set("Windows-1251 (Cyrillic, for older e-book readers)")
+    app.encoding.set("Windows-1251 (Cyrillic)")
     app.pdf_maker.set("LibreOffice")
     app.epub_spacing.set("Double")
     tick(app, "epub")
@@ -123,6 +124,47 @@ def test_unusable_own_name_is_not_taken(start, tmp_path, pattern):
     assert start().name_pattern() == "{file}"
 
 
+@pytest.mark.parametrize("language", ["en", "ru"])
+def test_lists_are_as_wide_as_their_longest_choice(start, language):
+    app = start()
+    fb2_i18n.language = language
+    app.show_settings()
+    app.root.update()
+    boxes = [w for w in every_widget(app.settings_window) if isinstance(w, tk.ttk.Combobox)]
+    assert len(boxes) >= 14
+    for box in boxes:
+        measure = tkfont.nametofont(str(box.cget("font"))).measure
+        longest = max(map(measure, box.cget("values")))
+        assert longest <= int(box.cget("width")) * measure("0") <= longest + 2 * measure("0")
+
+
+def test_hints_appear_under_the_mouse_and_go(start, monkeypatch):
+    monkeypatch.setattr(fb2_dialogs.Hint, "WAIT", 1)
+    app = start()
+    app.show_settings()
+    win = app.settings_window
+    app.root.update()
+
+    def hints():
+        return [w for w in every_widget(win) if w.winfo_class() == "Label"]
+    assert not hints()  # nothing is explained before it is asked for
+    box = win.picture_box
+    for leaving in ("<Leave>", "<ButtonPress-3>"):
+        box.event_generate("<Enter>")
+        for _ in range(100):
+            app.root.update()
+            if hints():
+                break
+            app.root.after(5)
+        assert len(hints()) == 1 and "from 300 to 10000" in hints()[0].cget("text")
+        box.event_generate(leaving)
+        assert not hints()
+    box.event_generate("<Enter>")
+    win.destroy()  # while a hint is on its way
+    app.root.after(20)
+    app.root.update()
+
+
 def test_text_in_settings_can_be_selected(start):
     app = start()
     app.show_settings()
@@ -171,7 +213,7 @@ def test_size_of_very_large_pictures(start, language):
     win = app.settings_window
     box, hint = win.picture_box, win.picture_note.text
     assert box.get() == fb2_i18n.tr("No") and app.options().picture_limit == 0
-    e_readers = fb2_i18n.tr("To 1700 pixels (e-readers)")
+    e_readers = fb2_i18n.tr("To 1700 pixels")
     for typed, pixels, shown in (
             ("2000", 2000, "2000"), (" 3 200 px", 3200, "3200"), ("300", 300, "300"), ("10,000", 10000, "10000"),
             (e_readers.replace("1700", "1500"), 1500, "1500"), ("1700", 1700, e_readers), (fb2_i18n.tr("No"), 0, fb2_i18n.tr("No"))):

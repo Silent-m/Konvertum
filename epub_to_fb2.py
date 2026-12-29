@@ -60,12 +60,13 @@ OWN_LOOK = {"subtitle", "subheading", "subhead", "cite", "quote", "blockquote", 
             "author", "signature", "text-author", "date", "sign"}  # classes of parts that have a look of their own
 # Attribute: the place of a comment, a line across the page and the like, in pages that the readers of ODT, RTF and
 # old Word files make.
-FRAME = "data-konvertum-frame"  # the sides of a paragraph on which it has a line
+FRAME = "data-konvertum-frame"  # the lines at the sides of a paragraph, as extras.frame_text gives them
 BESIDE = "data-konvertum-beside"  # the side on which a picture stands beside the paragraph after it
 PLAIN_FRAMES = {"p", "div", "figure", "span", "a", "center", "picture"}  # round a picture, they say how it stands
 KEEPS_PICTURES = {"td", "th", "li", "dd", "dt", "pre", "figure", "aside", "h1", "h2", "h3", "h4", "h5", "h6"}  # pictures stay in these
 SMALL_PICTURE = 40  # points: a lower one, such as the first letter of a chapter, stays in its line
 MARK = "data-konvertum-mark"
+ENDNOTE = "data-konvertum-endnote"  # attribute: this is an endnote; how these are numbered, one of extras.NUMBERS
 SHOWN = "data-konvertum-label"  # attribute: the number of a list item as the file shows it
 FIGURE = "data-konvertum-figure"  # attribute: a link in a list of figures or a cross-reference: to no chapter and no note
 ITEM = "data-konvertum-item"  # attribute: the place of a paragraph in a list, in pages of the same kind
@@ -97,28 +98,34 @@ NAMED_CODE = re.compile(rb"&([A-Za-z][A-Za-z0-9]{1,31});")
 XML_NAMES = {b"amp", b"lt", b"gt", b"quot", b"apos"}
 
 
-def add_rule(parts, el):
-    """Note among the parts for draw_lines that a line across the page stands after the element el; not at the beginning."""
-    if el is not None and not (parts and parts[-1][0] is el and parts[-1][1] == "rule"):
-        parts.append((el, "rule"))
+def add_rule(parts, el, line="1"):
+    """Note among the parts for draw_lines that a line across the page stands after the element el; not at the beginning.
+    line: what LineFinder gave."""
+    if el is not None and not (parts and parts[-1][0] is el and is_line(parts[-1][1])):
+        parts.append((el, "rule " + line))
+
+
+def is_line(mark):
+    return isinstance(mark, str) and mark.startswith("rule")
 
 
 def draw_lines(places, parts=(), body=None):
     """Put a line across the page after each of these elements. The readers of office files do so after tidy(): the
     title and the authors are found without them. parts: [(element or None, what Heads.section gave)], the parts of the
-    document that begin after these elements of the body, or at its beginning; (look,) stands for an empty line there, and "rule" for a line across the page."""
+    document that begin after these elements of the body, or at its beginning; (look,) stands for an empty line there, and
+    "rule" with what LineFinder gave for a line across the page. places: [(element, what LineFinder gave)]"""
     for el, mark in reversed(parts):
         if isinstance(mark, tuple):  # an empty line, with its look
             new = lxml_html.Element("hr", {MARK: "space", extras.STYLE: mark[0]})
         else:
-            new = lxml_html.Element("hr", {MARK: mark if mark == "rule" else "part " + mark})
+            new = lxml_html.Element("hr", {MARK: mark if is_line(mark) else "part " + mark})
         if el is None or el.getparent() is None:
             body.insert(0, new)
         else:
             el.addnext(new)
-    for el in dict.fromkeys(places):
+    for el, line in dict(places).items():
         if el.getparent() is not None:
-            el.addnext(lxml_html.Element("hr", {MARK: "rule"}))
+            el.addnext(lxml_html.Element("hr", {MARK: "rule " + line}))
 
 
 def web_codes(data):
@@ -1508,7 +1515,7 @@ class Epub:
     def par_look(self, el, page):
         """The look of the paragraph el: its alignment, and how far it is set in."""
         if el.get(extras.STYLE) is not None:  # from the file of a word processor
-            return extras.framed(extras.css(extras.looks(el.get(extras.STYLE))), (el.get(FRAME) or "").split())
+            return extras.framed(extras.css(extras.looks(el.get(extras.STYLE))), extras.frame_sides(el.get(FRAME)))
         align = self.alignment(el) or self.outer_alignment(el)
         left = self.indent(el)
         if tag(el) in ("p", "div") and not left:  # a block around several paragraphs may set them in
@@ -1519,7 +1526,7 @@ class Epub:
                 if body is not None and self.lengths(around)[0] < 0.5 * self.lengths(body)[0]:
                     left = self.indent(around)
         first = extras.points(self.style(el, "text-indent")) if self.document else 0
-        return extras.framed(extras.par_look(align, left, first), (el.get(FRAME) or "").split())
+        return extras.framed(extras.par_look(align, left, first), extras.frame_sides(el.get(FRAME)))
 
     def outer_alignment(self, el):
         """The alignment that the blocks around el give it."""
@@ -1679,7 +1686,7 @@ class Epub:
     # ---------- blocks ----------
     def blocks(self, el, page, ctx=None):
         """Block items of the content of el: ("heading", level, Inline), ("p"/"cite", Inline,
-        alignment), ("table", element), ("image", ids, anchors), ("empty",) or ("empty", True) for a line across the page."""
+        alignment), ("table", element), ("image", ids, anchors), ("empty",) or ("empty", line) for a line across the page."""
         ctx = ctx or {}
         name_of_el = tag(el)
         items = []
@@ -1809,7 +1816,7 @@ class Epub:
             out = self.new_inline()
             out.heading = True
             out.look = "" if not extras.wanted() else self.par_look(el, page) if el.get(extras.STYLE) is not None else \
-                extras.framed("", (el.get(FRAME) or "").split())
+                extras.framed("", extras.frame_sides(el.get(FRAME)))
             self.inline(el, out, page)
             self.finish(out)
             if not out.has_text():
@@ -1825,7 +1832,8 @@ class Epub:
             if el.get(MARK) == "space" and extras.wanted():
                 self.office = True
                 return [("empty", False, self.par_look(el, page))]
-            return [("empty", el.get(MARK) == "rule" and extras.wanted())]
+            line = (el.get(MARK) or "").removeprefix("rule ") if is_line(el.get(MARK)) and extras.wanted() else None
+            return [("empty", line if line is None or extras.EDGE.match(line) else "1")]
         if name in ("img", "svg"):
             out = self.new_inline()
             self.inline_child(el, out, page, frozenset())
@@ -1894,7 +1902,7 @@ class Epub:
         self.inline(el, out, page, self.block_format(el))
         if extras.wanted():
             out.look = self.par_look(el, page) if out.item is None or el.get(extras.STYLE) is not None else \
-                extras.framed("", (el.get(FRAME) or "").split())
+                extras.framed("", extras.frame_sides(el.get(FRAME)))
         if cls & {"subtitle", "subheading", "subhead"} or re.fullmatch(r"\s*(\*\s*){3}|\s*⁂\s*", out.plain()) or (
                 (cls & {"centered", "center"} or (self.style(el, "text-align") or "").strip() == "center")
                 and re.fullmatch(r"[*\s⁂•~-]+", out.plain() or "x")):
@@ -2588,6 +2596,8 @@ class Epub:
                 sec = etree.SubElement(notes, fb("section"), id=f"n{number}")
                 etree.SubElement(etree.SubElement(sec, fb("title")), fb("p")).text = str(number)
                 note_items = []
+                if extras.wanted() and not isinstance(note, tuple) and note.get(ENDNOTE) in extras.NUMBERS:
+                    sec.set(extras.END, note.get(ENDNOTE))
                 for el in (note if isinstance(note, tuple) else (note,)):
                     page = self.page_of(el)
                     self.consumed.discard(el)

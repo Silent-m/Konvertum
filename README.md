@@ -35,7 +35,7 @@ EPUB, Word, ODT, RTF and web page files can contain things that FB2 has no place
 
 "As text" means: a formula in one line of text, a list with its bullets and numbers as text, and the lists, tables and paragraphs in a table cell as plain text. Colours (also of table cells), fonts and text sizes are kept if that is chosen in Settings.
 
-Files made in word processors also keep their layout: tab stops, page breaks, the spacing of lines and paragraphs, the column widths, row heights and lines of tables, landscape pages and columns of text. The paper size and margins are those chosen in Settings. PDF files and web pages show the text in one column, and in e-books the spacing and the pages are left to the e-reader.
+Files made in word processors also keep their layout: tab stops, page breaks, the spacing of lines and paragraphs, the column widths, row heights and lines of tables, landscape pages and columns of text. Pictures in headers and footers, such as logos, the colour and thickness of frames and lines, and endnotes at the end of the document are kept too. The paper size and margins are those chosen in Settings, or those of the document if you tick **Paper size and margins as in the document** there. PDF files and web pages show the text in one column, and in e-books the spacing and the pages are left to the e-reader.
 
 In PDF files, a small yellow icon marks the place of a comment; click it to read the comment. PDF files made with LibreOffice have the headers and footers but not the comments.
 
@@ -120,6 +120,7 @@ python fb2_to_docx.py --font "Times New Roman" book.fb2  # one font for all text
 python fb2_to_docx.py --font-size 13 book.fb2      # body text size in points; headings grow in proportion (default 11)
 python fb2_to_docx.py --margins 2.5 book.fb2       # page margins in cm (default 2)
 python fb2_to_docx.py --paper a5 book.fb2          # a4 (default), a5, b5 or letter
+python fb2_to_docx.py --document-page a.odt a.docx  # paper size and margins as in the document (Word, ODT, RTF)
 python fb2_to_docx.py --info-page book.fb2         # a page with the annotation, series, translator and publisher
 python fb2_to_docx.py --cover-thumbnail book.fb2   # the cover as the file's picture in Windows Explorer (DOCX only)
 python fb2_to_docx.py --epub-maker libreoffice book.fb2 book.epub  # make the EPUB with LibreOffice
@@ -169,7 +170,7 @@ A Word file (`.docx`, or `.docm` with macros) is converted the other way, to an 
 
 - Headings (Word's Heading 1, Heading 2 and so on) become the book's chapters and sections, nested by level. Text before the first heading becomes an untitled first section.
 - Bold, italic, struck-out, raised and lowered text, monospaced text, web links and links inside the document are kept. Cross-references, also in old Word, ODT and RTF files, stay links to the place they name.
-- Horizontal lines between paragraphs are kept, also from old Word, ODT and RTF files. FB2, Kindle, TXT and Markdown files get an empty line instead. Lines in tables and notes, frames around paragraphs and lines at headings are kept too; those of paragraphs are thin and black, and those of tables keep their colour and thickness.
+- Horizontal lines between paragraphs are kept, also from old Word, ODT and RTF files. FB2, Kindle, TXT and Markdown files get an empty line instead. Lines in tables and notes, frames around paragraphs and lines at headings are kept too, with their colour and thickness.
 - Word footnotes and endnotes become FB2 notes, numbered [1], [2] and so on.
 - Pictures are kept; GIF, BMP, TIFF and WebP pictures are turned into PNG or, if they are photos, into JPEG. EMF and WMF pictures, charts, SmartArt and drawn shapes become PNG pictures, also from old Word, ODT and RTF files; the text of WordArt is kept. A picture that stands before any text becomes the cover. In EPUB, Kobo, DOCX, ODT, RTF, PDF and HTML files the text flows round a picture that stands beside it, also from old EPUB, Word, ODT, RTF and HTML files. In the other formats such a picture comes after its paragraph; so does, in every format, a picture that takes up most of the width of the text or stands behind or in front of the text.
 - Lists of figures and tables are kept, also from old Word, ODT and RTF files, but without page numbers. Their lines become links to the figures and tables when the file has such links. Word's own table of contents is left out, because the converted book makes its own.
@@ -251,9 +252,9 @@ While a conversion runs, the **Convert** button becomes **Cancel**. Pressing it 
 
 If a file takes far longer than usual for its kind and size (at least 2 minutes, and up to 30 minutes for very large files), a message says so and asks whether to keep waiting or to stop this file. The program never stops a file by itself. When many files are converted, the others go on meanwhile, and the files you stopped are named at the end.
 
-The **Settings** menu, next to **Help**, opens a window with three tabs.
+The **Settings** menu, next to **Help**, opens a window with three tabs. For some settings, a short hint appears when the mouse pointer rests on them.
 
-- **Main** tab, the look of the result: how many heading levels the table of contents lists, which headings start on a new page, whether to leave out pictures or the cover and title page, whether table-of-contents links are blue and underlined, and whether to add the information page. Under **Page and text**: the font, the font size, the margins, the paper size and the line spacing of EPUB files made by Konvertum.
+- **Main** tab, the look of the result: how many heading levels the table of contents lists, which headings start on a new page, whether to leave out pictures or the cover and title page, whether table-of-contents links are blue and underlined, and whether to add the information page. Under **Page and text**: the font, the font size, the margins, the paper size, whether both are taken from the document, and the line spacing of EPUB files made by Konvertum.
 - **Main** tab, the names of the output files when many files are converted at once:
    – the same base name as the input file (the default): my_book.fb2 becomes my_book.docx;
    – a folder for each author, with the titles inside: Smith John\My book.docx;
@@ -269,9 +270,9 @@ All settings are remembered for the next start, except the language of the book 
 
 ### Text files: setting paragraphs and chapters by hand
 
-- **Preview…** shows the first lines of the chosen text, FB2, HTML or Markdown file as they read in the chosen encoding. You can try other encodings there until the letters are right. It also shows how the file marks its paragraphs.
+- **Preview…** shows the first lines of the chosen text, FB2, HTML or Markdown file as they read in the chosen encoding. You can try other encodings there until the letters are right. It also shows how the file marks its paragraphs. A file that starts with a byte order mark (BOM) is always read by that mark.
 - **A new paragraph begins with** has four choices: automatic, each line, after an empty line, or with an indent (`--paragraphs`). With an indent, an empty line begins a paragraph too, unless the file has an empty line after nearly every line.
-- **Lines that begin a part** and **Lines that begin a chapter** take the beginnings of such lines, separated by semicolons, for example `Day 1; Epilogue` (`--part-lines`, `--chapter-lines`). A number stands for any number, also a Roman one, so `Day 1` finds "Day 2" and "Day 15. The storm". Signs such as `* * *` can be used too; if a short title follows them, it becomes the heading. Lines of more than 100 characters are never headings. If you fill in either box, only these lines become headings.
+- **Lines that begin a part** and **Lines that begin a chapter** take the beginnings of such lines, separated by semicolons, for example `Day 1; Epilogue` (`--part-lines`, `--chapter-lines`). A number stands for any number, also a Roman one, so `Day 1` finds "Day 2" and "Day 15. The storm". Signs such as `* * *` can be used too; if a short title follows them, it becomes the heading. Lines of more than 100 characters are never headings. If you fill in either box, only these lines become headings. If both are empty, the headings are found automatically.
 
 ### Your own replacements
 

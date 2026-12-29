@@ -175,7 +175,8 @@ class RtfWriter:
         self.colors = {}  # "RRGGBB" -> number (from 1; 0 is the automatic colour)
         self.style_numbers = {}  # style id -> RTF style number
         self.bookmarks = {}  # bookmark id -> name
-        self.footnotes = {}
+        self.notes = {}  # ("footnote" or "endnote", id) -> (the note, the part that holds it)
+        self.end_form = None  # how endnotes are numbered, one of extras.NUMBERS
         self.props_cache = {}
         self.copies = PictureCopies("RTF")
         self.shapes = 0  # pictures beside the text
@@ -189,15 +190,19 @@ class RtfWriter:
         self.default_para = next((s.get(W + "styleId") for s in self.style_els.values()
                                   if s.get(W + "type") == "paragraph" and on_default(s)), "Normal")
         self.style_numbers[self.default_para] = 0
-        footnotes_part = next((p for r, p in self.part.related_parts.items()
-                               if self.part.rels[r].reltype == RT.FOOTNOTES), None)
-        self.footnotes_part = footnotes_part
-        self.links_part = self.part  # the part whose links are being read: the body or the footnotes
-        if footnotes_part is not None:
-            root = getattr(footnotes_part, "element", None)
+        self.sect = next(iter(self.sections()), None)  # the part of the document that is being written
+        self.links_part = self.part  # the part whose links are being read: the body or the notes
+        for kind, relation in (("footnote", RT.FOOTNOTES), ("endnote", RT.ENDNOTES)):
+            part = next((p for r, p in self.part.related_parts.items() if self.part.rels[r].reltype == relation), None)
+            if part is None:
+                continue
+            root = getattr(part, "element", None)
             if root is None:
-                root = etree.fromstring(footnotes_part.blob)
-            self.footnotes = {fn.get(W + "id"): fn for fn in root.iter(W + "footnote")}
+                root = etree.fromstring(part.blob)
+            self.notes.update({(kind, note.get(W + "id")): (note, part) for note in root.iter(W + kind)})
+            if kind == "endnote":
+                form = doc.settings.element.find(f"{W}endnotePr/{W}numFmt")
+                self.end_form = form.get(W + "val") if form is not None else extras.USUAL_END
         self.items = getattr(doc, "list_items", {})  # the paragraphs of lists -> their places (extras.Item)
         self.list_numbers = {}  # Word's number of a list that is used -> its number in the RTF file
         self.comments = self.read_comments()
@@ -226,12 +231,12 @@ class RtfWriter:
         return [*body.iterfind(f"{W}p/{W}pPr/{W}sectPr"), *body.iterfind(W + "sectPr")]
 
     def heads(self, sect):
-        """[(kind, page, its root element)] of the headers and footers of a part; page is "default", "first" or "even"."""
+        """[(kind, page, its part of the file)] of the headers and footers of a part; page is "default", "first" or "even"."""
         found = []
         for ref in sect:
             kind = ref.tag[len(W):].removesuffix("Reference")
             if kind in ("header", "footer") and ref.get(R + "id") in self.part.rels:
-                found.append((kind, ref.get(W + "type", "default"), self.part.related_parts[ref.get(R + "id")].element))
+                found.append((kind, ref.get(W + "type", "default"), self.part.related_parts[ref.get(R + "id")]))
         return found
 
     def background(self, props):
@@ -318,11 +323,13 @@ class RtfWriter:
             out.append(PAGE_FORMATS.get(numbers.get(W + "fmt"), ""))
             if numbers.get(W + "start"):
                 out.append(rf"\pgnrestart\pgnstarts{int(numbers.get(W + 'start'))}")
-        for kind, page, root in self.heads(sect):
+        for kind, page, part in self.heads(sect):
             letter = {"first": "f", "even": "l"}.get(page, "r" if both else "")
             lines = []
-            for p in root.iter(W + "p"):
+            self.links_part, self.sect = part, sect
+            for p in part.element.iter(W + "p"):
                 self.paragraph(p, lines)
+            self.links_part = self.part
             out.append("{" + rf"\{kind}{letter} " + "".join(lines) + "}")
         return "".join(out)
 
@@ -641,10 +648,10 @@ class RtfWriter:
                 parts.append(r"\_")
             elif tag == W + "softHyphen":
                 parts.append(r"\-")
-            elif tag == W + "footnoteRef":
+            elif tag in (W + "footnoteRef", W + "endnoteRef"):
                 parts.append(r"\chftn ")
-            elif tag == W + "footnoteReference":  # the number, then the note in its own group
-                out.append("{" + look + " " + "".join(parts) + r"\chftn}" + self.footnote(child.get(W + "id")))
+            elif tag in (W + "footnoteReference", W + "endnoteReference"):  # the number, then the note in its own group
+                out.append("{" + look + " " + "".join(parts) + r"\chftn}" + self.note(tag[len(W):-len("Reference")], child.get(W + "id")))
                 parts = []
             elif tag == W + "commentReference":
                 out.append(self.comment(child.get(W + "id")))
@@ -671,12 +678,12 @@ class RtfWriter:
             return None
         return web_address(rels[rid].target_ref)
 
-    def footnote(self, fid):
-        fn = self.footnotes.get(fid)
-        out = [r"{\footnote"]
-        if fn is not None:
-            paras = [p for p in fn if p.tag == W + "p"]
-            saved, self.links_part = self.links_part, self.footnotes_part
+    def note(self, kind, number):
+        note, part = self.notes.get((kind, number), (None, None))
+        out = [r"{\footnote" + (r"\ftnalt" if kind == "endnote" else "")]
+        if note is not None:
+            paras = [p for p in note if p.tag == W + "p"]
+            saved, self.links_part = self.links_part, part
             try:
                 for i, p in enumerate(paras):
                     self.paragraph(p, out, end="" if i == len(paras) - 1 else r"\par")
@@ -717,10 +724,22 @@ class RtfWriter:
         shown = rf"{{\*\picprop{{\sp{{\sn wzDescription}}{{\sv {alt}}}}}}}" if alt else ""
         pict = (rf"{{\pict{shown}{kind}\picw{size[0]}\pich{size[1]}\picwgoal{width}\pichgoal{height}"
                 f"\n{lines}\n}}")
-        side = self.side_of(drawing)
-        if side is None:
+        side, free = self.side_of(drawing), self.free_place(drawing)
+        if side is None and free is None:
             return pict
         self.shapes += 1
+        if free is not None:
+            x, y, on_page, wrap = free
+            left, top, align = int(x or 0) // EMU_PER_TWIP, y // EMU_PER_TWIP, 2 if x is None else 0
+            if x is None:
+                left = (self.text_width() - width) // 2
+            properties = "".join(rf"{{\sp{{\sn {name}}}{{\sv {value}}}}}" for name, value in (
+                ("shapeType", 75), ("fFlipH", 0), ("fFlipV", 0), ("pib", pict), ("fLine", 0), ("posh", align), ("posrelh", 0),
+                ("posrelv", 1 if on_page else 2), ("fBehindDocument", int(not wrap)), ("fLayoutInCell", 1)))
+            around = {"square": r"\shpwr2\shpwrk0", "line": r"\shpwr1"}.get(wrap, r"\shpwr3")
+            return (rf"{{\shp{{\*\shpinst\shpleft{left}\shptop{top}\shpright{left + width}\shpbottom{top + height}\shpfhdr1"
+                    rf"\shpbxmargin\shpbxignore\shpby{'page' if on_page else 'para'}\shpbyignore{around}\shpfblwtxt{int(not wrap)}"
+                    rf"\shpz{self.shapes}\shplid{1025 + self.shapes}{properties}}}}}")
         room = self.text_width()
         left = 0 if side == "left" else max(0, room - width)
         top = self.top_of(drawing) // EMU_PER_TWIP
@@ -736,8 +755,24 @@ class RtfWriter:
     @staticmethod
     def side_of(drawing):
         """"left" or "right" for a picture that stands beside the text (see docx_extras.stand_beside), else None."""
+        if drawing.find(f"{WP}anchor/{WP}positionH[@relativeFrom='margin']") is not None:
+            return None
         place = drawing.find(f"{WP}anchor/{WP}positionH/{WP}align")
         return place.text if place is not None and place.text in ("left", "right") else None
+
+    @staticmethod
+    def free_place(drawing):
+        """For a picture that stands freely in a header or footer (see docx_extras.free_anchor): how far it is from the left
+        edge of the text in EMU, None if in its middle, how far below its paragraph or the upper edge of the page, True for
+        the page, and how words stand beside it, as extras.Logo has it. Otherwise None."""
+        across = drawing.find(f"{WP}anchor/{WP}positionH[@relativeFrom='margin']")
+        if across is None:
+            return None
+        x, down = across.find(WP + "posOffset"), drawing.find(f"{WP}anchor/{WP}positionV")
+        wrap = next((shown for name, shown in (("wrapSquare", "square"), ("wrapTopAndBottom", "line"))
+                     if drawing.find(f"{WP}anchor/{WP}{name}") is not None), "")
+        return (int(x.text) if x is not None else None, int(down.find(WP + "posOffset").text),
+                down.get("relativeFrom") == "page", wrap)
 
     @staticmethod
     def top_of(drawing):
@@ -753,7 +788,7 @@ class RtfWriter:
 
     def text_width(self):
         """The width of the text on the page, in twips."""
-        sect = self.doc.element.body.find(W + "sectPr")
+        sect = self.sect
         size, margins = sect.find(W + "pgSz"), sect.find(W + "pgMar")
         return int(size.get(W + "w")) - int(margins.get(W + "left")) - int(margins.get(W + "right"))
 
@@ -863,8 +898,10 @@ class RtfWriter:
                 this = sections[sections.index(el.find(f"{W}pPr/{W}sectPr")) + 1]
                 kind = this.find(W + "type")
                 begins = BREAKS.get(kind.get(W + "val") if kind is not None else None, r"\sbkpage")
-                self.paragraph(el, out, end=r"\sect\sectd" + begins + self.shape(this) + self.heads_rtf(this),
-                               new_page=held is not None)
+                before = self.sect  # this paragraph still belongs to the part that ends with it
+                heads, self.sect = self.heads_rtf(this), before
+                self.paragraph(el, out, end=r"\sect\sectd" + begins + self.shape(this) + heads, new_page=held is not None)
+                self.sect = this
                 held = None
             elif el.tag == W + "p":
                 if held is not None:  # the next page starts with this paragraph, without an empty line
@@ -883,7 +920,7 @@ class RtfWriter:
 
     # ---------- the whole file ----------
     def page(self):
-        sect = self.doc.element.body.find(W + "sectPr")
+        sect = next(iter(self.sections()), None)
         out = []
         if sect is not None:
             size = sect.find(W + "pgSz")
@@ -896,19 +933,31 @@ class RtfWriter:
                 for side, word in (("left", "margl"), ("right", "margr"), ("top", "margt"), ("bottom", "margb")):
                     if margins.get(W + side):
                         out.append(rf"\{word}{abs(int(margins.get(W + side)))}")
+                out.append(self.head_distances(margins))
             if sect.find(W + "bidi") is not None:
                 out.append(r"\rtldoc")
         return "".join(out)
 
+    @staticmethod
+    def head_distances(margins):
+        """How far headers and footers are from the edge of the page, if it is not as usual."""
+        return "".join(rf"\{word}{abs(int(margins.get(W + side)))}" for side, word in (("header", "headery"), ("footer", "footery"))
+                       if margins.get(W + side, "720") != "720")
+
     def shape(self, sect):
-        """The size of the pages of a part of the document, if not all have the same, and its columns."""
+        """The size of the pages of a part of the document and their margins, if not all have the same, and its columns."""
         sizes = [part.find(W + "pgSz") for part in self.sections()]
         out = ""
-        if len({attribute(size, "w") for size in sizes}) > 1:
+        if len({(attribute(size, "w"), attribute(size, "h")) for size in sizes}) > 1:
             size = sect.find(W + "pgSz")
             out = rf"\pgwsxn{int(size.get(W + 'w'))}\pghsxn{int(size.get(W + 'h'))}"
             if size.get(W + "orient") == "landscape":
                 out += r"\lndscpsxn"
+        sides = "left", "right", "top", "bottom", "header", "footer"
+        if len({tuple(attribute(part.find(W + "pgMar"), side) for side in sides) for part in self.sections()}) > 1:
+            margins = sect.find(W + "pgMar")
+            out += "".join(rf"\marg{side[0]}sxn{abs(int(attribute(margins, side, '1440')))}" for side in sides[:4])
+            out += self.head_distances(margins)
         count = attribute(sect.find(W + "cols"), "num", "1")
         if count.isdigit() and int(count) > 1:
             out += rf"\cols{int(count)}\colsx{int(attribute(sect.find(W + 'cols'), 'space', '708'))}"
@@ -949,8 +998,13 @@ class RtfWriter:
             head.append(r"\hyphauto1")
         head.append(r"{\*\ftnsep \pard\plain\sa0\sl240\slmult1 {\chftnsep}\par}"
                     r"{\*\ftnsepc \pard\plain\sa0\sl240\slmult1 {\chftnsepc}\par}")  # the short line above footnotes
+        ends = END_FORMS.get(self.end_form, END_FORMS[extras.USUAL_END]) if self.end_form else ""
+        if ends:
+            head.append(r"{\*\aftnsep \pard\plain\sa0\sl240\slmult1 {\chftnsep}\par}"
+                        r"{\*\aftnsepc \pard\plain\sa0\sl240\slmult1 {\chftnsepc}\par}")
         own = r"\pgn" in heads  # LibreOffice reads how the first part numbers its pages only without \sbknone
-        head.append(r"\widowctrl\ftnbj\ftnnar\ftnrstcont\fet0\viewkind1\sectd" + ("" if own else r"\sbknone") + self.page()
+        head.append(r"\widowctrl\ftnbj\ftnnar\ftnrstcont" + (rf"\fet2\aenddoc\aftnrstcont\aftn{ends}" if ends else r"\fet0")
+                    + r"\viewkind1\sectd" + ("" if own else r"\sbknone") + self.page()
                     + "".join(map(self.shape, self.sections()[:1])) + heads + "\n")
         # Written piece by piece: joined into one text first, a book with many pictures (whose text form
         # is twice their size) would be held in memory twice more.
@@ -959,6 +1013,10 @@ class RtfWriter:
             for piece in body:
                 f.write(piece)
             f.write("}")
+
+
+END_FORMS = {"decimal": "nar", "lowerRoman": "nrlc", "upperRoman": "nruc", "lowerLetter": "nalc", "upperLetter": "nauc",
+             "numberInDash": "nar"}  # how endnotes are numbered: the ends of the RTF words for it
 
 
 def only_page_break(p):

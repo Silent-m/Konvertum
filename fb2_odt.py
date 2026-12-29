@@ -102,7 +102,7 @@ class OdtWriter(RtfWriter):
         self.has_ruby = False  # words with reading marks
         self.next_page = None  # the page style that begins with the next paragraph or table
         self.next_number = None  # the number of that page, if it does not go on from the page before
-        self.note_count = 0
+        self.note_count = self.end_count = 0
         self.table_count = self.column_parts = 0
         self.field = []  # stack of fields: True while their instruction is read, False in their result
         self.in_note = False
@@ -172,6 +172,8 @@ class OdtWriter(RtfWriter):
                 b = bdr.find(W + side)
                 if b is not None and b.get(W + "val") not in (None, "nil", "none"):
                     out[f"fo:border-{side}"] = self.border_odf(b)
+                    if b.get(W + "val") == "double":
+                        out[f"style:border-line-width-{side}"] = double_line(b)
                     if b.get(W + "space"):
                         out[f"fo:padding-{side}"] = pt(int(b.get(W + "space")))
                     indent = (ind.get(W + side) or "") if ind is not None and side in ("left", "right") else ""
@@ -181,7 +183,7 @@ class OdtWriter(RtfWriter):
 
     def border_odf(self, b):
         kind = BORDER_KINDS.get(b.get(W + "val"), "solid")
-        width = max(0.25, int(b.get(W + "sz", "4")) / 8)
+        width = max(0.25, int(b.get(W + "sz", "4")) / 8) * (3 if kind == "double" else 1)  # both lines and the room between them
         color = b.get(W + "color")
         color = "#" + color.lower() if color and color != "auto" and len(color) == 6 else "#000000"
         return f"{pt(width)} {kind} {color}"
@@ -476,7 +478,8 @@ class OdtWriter(RtfWriter):
 
     def begin_pages(self, n):
         """The part of the document with this number, counted from 0, begins with the next paragraph or table."""
-        numbers = self.sections()[n].find(W + "pgNumType")
+        self.sect = self.sections()[n]
+        numbers = self.sect.find(W + "pgNumType")
         self.next_number = numbers.get(W + "start") if numbers is not None else None
         if n or self.next_number is not None:
             self.next_page = self.page_name(n)
@@ -492,14 +495,17 @@ class OdtWriter(RtfWriter):
         title = sect.find(W + "titlePg")
         shown = {"default": True, "even": settings is not None and on(settings), "first": title is not None and on(title)}
         layout, content = "", []
+        self.sect = sect
         for kind in ("header", "footer"):
             for page, tag in (("default", kind), ("even", f"{kind}-left"), ("first", f"{kind}-first")):
-                root = next((el for k, p, el in self.heads(sect) if (k, p) == (kind, page)), None)
-                if root is None or not shown[page]:
+                part = next((held for k, p, held in self.heads(sect) if (k, p) == (kind, page)), None)
+                if part is None or not shown[page]:
                     continue
                 lines = []
-                for p in root.iter(W + "p"):
+                self.links_part = part
+                for p in part.element.iter(W + "p"):
                     self.paragraph(p, lines, in_table=True)
+                self.links_part = self.part
                 content.append(f"<style:{tag}>{self.joined(lines)}</style:{tag}>")
                 if f"<style:{kind}-style>" not in layout:
                     layout += (f'<style:{kind}-style><style:header-footer-properties '
@@ -510,12 +516,12 @@ class OdtWriter(RtfWriter):
 
     def head_room(self, kind):
         """The height of the header or footer in twips. Word puts it into the margin of the page, ODF inside it."""
-        margins = self.doc.element.body.find(f"{W}sectPr/{W}pgMar")
+        margins = self.sect.find(W + "pgMar")
         margin = abs(int(margins.get(W + ("top" if kind == "header" else "bottom"), "1440")))
         return max(200, margin - self.head_distance(kind))
 
     def head_distance(self, kind):
-        margins = self.doc.element.body.find(f"{W}sectPr/{W}pgMar")
+        margins = self.sect.find(W + "pgMar")
         margin = abs(int(margins.get(W + ("top" if kind == "header" else "bottom"), "1440")))
         return min(margin, abs(int(margins.get(W + kind, "720"))))
 
@@ -628,11 +634,11 @@ class OdtWriter(RtfWriter):
                 reading = escape(clean("".join(t.text or "" for t in child.find(W + "rt").iter(W + "t"))))
                 out.append(f'<text:ruby text:style-name="{style}"><text:ruby-base>{"".join(word)}</text:ruby-base>'
                            f'<text:ruby-text text:style-name="Rubies">{reading}</text:ruby-text></text:ruby>')
-            elif tag == W + "footnoteRef":
+            elif tag in (W + "footnoteRef", W + "endnoteRef"):
                 pass  # the note's own number: ODF puts it in by itself
-            elif tag == W + "footnoteReference":
+            elif tag in (W + "footnoteReference", W + "endnoteReference"):
                 flush()
-                out.append(self.footnote(child.get(W + "id")))
+                out.append(self.note(tag[len(W):-len("Reference")], child.get(W + "id")))
             elif tag == W + "commentReference":
                 flush()
                 out.append(self.comment(child.get(W + "id")))
@@ -641,16 +647,18 @@ class OdtWriter(RtfWriter):
                 out.append(self.picture(child))
         flush()
 
-    def footnote(self, fid):
-        fn = self.footnotes.get(fid)
+    def note(self, kind, number):
+        note, part = self.notes.get((kind, number), (None, None))
         self.note_count += 1
+        self.end_count += kind == "endnote"
+        shown = extras.page_number(self.end_count, self.end_form) if kind == "endnote" else self.note_count - self.end_count
         body = []
-        if fn is not None and not self.in_note:
+        if note is not None and not self.in_note:
             self.in_note = True
             fields, self.field = self.field, []
-            saved, self.links_part = self.links_part, self.footnotes_part
+            saved, self.links_part = self.links_part, part
             try:
-                for p in (p for p in fn if p.tag == W + "p"):
+                for p in (p for p in note if p.tag == W + "p"):
                     self.paragraph(p, body)
             finally:
                 self.links_part = saved
@@ -658,8 +666,8 @@ class OdtWriter(RtfWriter):
             self.in_note = False
         if not body:
             body.append('<text:p text:style-name="Footnote"/>')
-        return (f'<text:note text:id="ftn{self.note_count}" text:note-class="footnote">'
-                f"<text:note-citation>{self.note_count}</text:note-citation>"
+        return (f'<text:note text:id="ftn{self.note_count}" text:note-class="{kind}">'
+                f"<text:note-citation>{shown}</text:note-citation>"
                 f"<text:note-body>{self.joined(body)}</text:note-body></text:note>")
 
     def picture(self, drawing):
@@ -696,7 +704,7 @@ class OdtWriter(RtfWriter):
         height = cm(int(extent.get("cy", "0")) / EMU_PER_CM)
         alt = clean(self.description(drawing))
         alt = f"<svg:desc>{escape(alt)}</svg:desc>" if alt else ""
-        side = self.side_of(drawing)
+        side, free = self.side_of(drawing), self.free_place(drawing)
         place, anchor, shift = 'style:vertical-pos="top" style:vertical-rel="baseline"', "as-char", ""
         lower = self.reach(drawing) / 2
         if lower and not side:
@@ -712,6 +720,16 @@ class OdtWriter(RtfWriter):
             if top:
                 place = place.replace('vertical-pos="top"', 'vertical-pos="from-top"')
                 shift = f'svg:y="{cm(top / EMU_PER_CM)}" '
+        if free is not None:
+            x, y, on_page, wrap = free
+            around = {"square": 'style:wrap="parallel" style:number-wrapped-paragraphs="no-limit"',
+                      "line": 'style:wrap="none"'}.get(wrap, 'style:wrap="run-through" style:run-through="background"')
+            gap = cm(GAP / EMU_PER_CM) if wrap == "square" else "0cm"
+            place = (f'{around} style:vertical-pos="from-top" style:vertical-rel="{"page" if on_page else "paragraph"}" '
+                     f'style:horizontal-pos="{"center" if x is None else "from-left"}" style:horizontal-rel="page-content" '
+                     f'style:flow-with-text="false" fo:margin-left="{gap}" fo:margin-right="{gap}"')
+            anchor = "paragraph"
+            shift = ("" if x is None else f'svg:x="{cm(x / EMU_PER_CM)}" ') + f'svg:y="{cm(y / EMU_PER_CM)}" '
         frame = self.auto_style("graphic", "Graphics", {}, f'<style:graphic-properties {place} fo:border="none" fo:padding="0cm"/>')
         return (f'<draw:frame draw:style-name="{frame}" draw:name="Picture{len(self.files)}_{self.note_count}" '
                 f'text:anchor-type="{anchor}" {shift}svg:width="{width}" svg:height="{height}" draw:z-index="0">'
@@ -824,8 +842,7 @@ class OdtWriter(RtfWriter):
                     if b is not None and b.get(W + "val") not in (None, "nil", "none"):
                         cell_props[f"fo:border-{side}"] = self.border_odf(b)
                         if b.get(W + "val") == "double":
-                            third = pt(max(0.25, int(b.get(W + "sz", "4")) / 24))
-                            cell_props[f"style:border-line-width-{side}"] = f"{third} {third} {third}"
+                            cell_props[f"style:border-line-width-{side}"] = double_line(b)
                     else:
                         cell_props[f"fo:border-{side}"] = "none"
                 place = attribute(tc.find(f"{W}tcPr/{W}vAlign"), "val")
@@ -1002,6 +1019,11 @@ class OdtWriter(RtfWriter):
                       'text:citation-style-name="Footnote_20_Symbol" '
                       'text:citation-body-style-name="Footnote_20_anchor" style:num-format="1" '
                       'text:start-value="0" text:footnotes-position="page" text:start-numbering-at="document"/>')
+        if self.end_form:
+            styles.append('<text:notes-configuration text:note-class="endnote" '
+                          'text:citation-style-name="Footnote_20_Symbol" '
+                          'text:citation-body-style-name="Footnote_20_anchor" '
+                          f'style:num-format="{NUM_FORMATS.get(self.end_form, "1")}" text:start-value="0"/>')
         if self.has_ruby:
             styles.append('<style:style style:name="Rubies" style:family="text"><style:text-properties fo:font-size="50%" '
                           'style:font-size-asian="50%" style:font-size-complex="50%"/></style:style>')
@@ -1062,6 +1084,11 @@ class OdtWriter(RtfWriter):
             z.writestr("META-INF/manifest.xml", self.manifest_xml())
 
 
+def double_line(b):
+    """How thick the two lines of a double border are, and the room between them."""
+    return " ".join([pt(max(0.25, int(b.get(W + "sz", "4")) / 8))] * 3)
+
+
 FIELDS = {"page": '<text:page-number%s text:select-page="current">1</text:page-number>',
           "pages": "<text:page-count%s>1</text:page-count>"}
 NUM_FORMATS = {"lowerRoman": "i", "upperRoman": "I", "lowerLetter": "a", "upperLetter": "A"}
@@ -1070,7 +1097,8 @@ PARA_KEYS = {"tabs", "fo:text-align", "fo:margin-top", "fo:margin-bottom", "fo:l
              "fo:keep-with-next", "fo:keep-together", "fo:break-before", "fo:widows", "fo:orphans",
              "fo:border-top", "fo:border-left", "fo:border-bottom", "fo:border-right", "fo:padding-top",
              "fo:padding-left", "fo:padding-bottom", "fo:padding-right", "style:tab-stop-distance",
-             "style:writing-mode"}
+             "style:border-line-width-top", "style:border-line-width-left", "style:border-line-width-bottom",
+             "style:border-line-width-right", "style:writing-mode"}
 OFF_VALUES = {"fo:font-weight": "normal", "style:font-weight-asian": "normal", "style:font-weight-complex": "normal",
               "fo:font-style": "normal", "style:font-style-asian": "normal", "style:font-style-complex": "normal",
               "style:text-underline-style": "none", "style:text-line-through-style": "none",

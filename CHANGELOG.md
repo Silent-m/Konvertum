@@ -4,6 +4,14 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses [Semantic Versioning](https://semver.org/).
 
+## [0.39.0] - 2026-12-29
+
+### New
+- Paper size and margins can be taken from the document: tick **Paper size and margins as in the document** in Settings (Word, ODT and RTF files).
+- Pictures in headers and footers, such as logos, are kept in Word, ODT, RTF and PDF files.
+- Endnotes stay endnotes in Word, ODT and RTF files, and stand at the end of the document in PDF files.
+- Frames around paragraphs and lines between them keep their colour and thickness.
+
 ## [0.38.1] - 2026-12-28
 
 ### Fixed

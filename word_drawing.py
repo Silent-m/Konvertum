@@ -1,5 +1,7 @@
 """The pictures and drawings in the text of a Word file, for docx_to_fb2: pictures are taken as they are (cut and turned
 as Word shows them); charts, SmartArt, groups and shapes are drawn."""
+import re
+
 from lxml import etree
 
 import book_extras as extras
@@ -41,6 +43,63 @@ def own_parts(el):
             chosen = choice_of(part)
             children = [chosen] if chosen is not None else []
         todo += reversed([c for c in children if isinstance(c.tag, str)])
+
+
+WRAPS = {"wrapSquare": "square", "wrapTight": "square", "wrapThrough": "square", "wrapTopAndBottom": "line",
+         "square": "square", "tight": "square", "through": "square", "topandbottom": "line"}
+AREAS = {"page": "page", "margin": "text", "column": "text", "character": "text", "leftMargin": "left", "rightMargin": "right",
+         "insideMargin": "left", "outsideMargin": "right", "text": "text", "char": "text", "left-margin-area": "left",
+         "right-margin-area": "right", "inner-margin-area": "left", "outer-margin-area": "right"}
+DOWN_AREAS = {"page": "page", "margin": "text", "topMargin": "top", "bottomMargin": "bottom", "insideMargin": "top",
+              "outsideMargin": "bottom", "top-margin-area": "top", "bottom-margin-area": "bottom"}  # others: the paragraph
+ALIGNS = {"left": "left", "inside": "left", "center": "center", "right": "right", "outside": "right", "top": "top",
+          "bottom": "bottom"}
+
+
+def head_place(el):
+    """Where the drawing of a header or footer stands, for extras.logo_place: (across, down, wrap); None if it stands in
+    its line."""
+    parts = list(own_parts(el))
+    anchor = next((part for part in parts if name_of(part) == "anchor"), None)
+    if anchor is not None:
+        found = []
+        for name, areas in (("positionH", AREAS), ("positionV", DOWN_AREAS)):
+            place = child(anchor, name)
+            align, offset = (child(place, part) if place is not None else None for part in ("align", "posOffset"))
+            found.append((areas.get(place.get("relativeFrom") if place is not None else "", "text" if areas is AREAS else "par"),
+                          ALIGNS.get((align.text or "").strip(), "") if align is not None else "",
+                          whole_number(offset.text) / 12700 if offset is not None else 0))
+        return *found, next((WRAPS[name_of(part)] for part in anchor if name_of(part) in WRAPS), "")
+    from docx_to_fb2 import lengths
+    shape = next((part for part in el if part.tag in {"{%s}%s" % (V, name) for name in vml_shapes.SHAPES | {"group"}}), None)
+    style = lengths(shape.get("style")) if shape is not None else {}
+    if style.get("position") != "absolute":
+        return None
+
+    def offset(*names):
+        return next((style[name] for name in names if isinstance(style.get(name), float)), 0)
+    wrap = child(shape, "wrap")
+    return ((AREAS.get(style.get("mso-position-horizontal-relative"), "text"), ALIGNS.get(style.get("mso-position-horizontal"), ""),
+             offset("margin-left", "left")),
+            (DOWN_AREAS.get(style.get("mso-position-vertical-relative"), "par"), ALIGNS.get(style.get("mso-position-vertical"), ""),
+             offset("margin-top", "top")), WRAPS.get((wrap.get("type") or "").lower(), "") if wrap is not None else "")
+
+
+def paleness(el):
+    """(how much of the contrast of the picture in the drawing is left, how much brighter it is), as fb2_pictures.paler takes
+    them."""
+    gain, black = 1, 0
+    for part in own_parts(el):
+        if name_of(part) == "lum":
+            gain, black = 1 + whole_number(part.get("contrast")) / 100000, whole_number(part.get("bright")) / 200000
+        elif name_of(part) == "alphaModFix":
+            gain = whole_number(part.get("amt") or "100000") / 100000
+            black = (1 - gain) / 2
+        elif name_of(part) == "imagedata":
+            gain, black = (int(m[1]) / (65536 if m[2] else 1) if (m := re.fullmatch(r"(-?\d{1,6})(f?)", part.get(name) or "")) else
+                           float(part.get(name)) if re.fullmatch(r"-?\d?\.\d{1,6}", part.get(name) or "") else usual
+                           for name, usual in (("gain", 1), ("blacklevel", 0)))
+    return gain, black
 
 
 def whole_number(text):

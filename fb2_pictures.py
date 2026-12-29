@@ -99,6 +99,30 @@ def changed(data, crop=(0, 0, 0, 0), turn=0, flip=(False, False), size=(None, No
         return out.getvalue(), size
 
 
+def paler(data, gain=1, black=0):
+    """The picture file data as a document shows it behind the text: gain: how much of the contrast is left, from 0 to 1;
+    black: how much is added to each colour, from -0.5 to 0.5. None if it cannot be changed or looks the same."""
+    from fb2_to_docx import open_image, resolution
+    if not (0 <= gain <= 1 and -0.5 <= black <= 0.5) or gain > 0.99 and abs(black) < 0.01:
+        return None
+    try:
+        with open_image(data) as image:
+            image.load()
+            kind, dpi = image.format, resolution(data)
+            clear = image.mode in ("RGBA", "LA", "PA") or "transparency" in image.info
+            image = image.convert("RGBA" if clear else "RGB")
+            look = [max(0, min(255, round(255 * (0.5 + (value / 255 - 0.5) * gain + black)))) for value in range(256)]
+            image = image.point(look * 3 + list(range(256)) * clear)
+            out = io.BytesIO()
+            if kind == "JPEG":
+                image.save(out, "JPEG", quality=92, dpi=dpi)
+                return out.getvalue()
+            image.format = kind
+            return pack(image, data, dpi)
+    except Exception:  # damaged; Cancel (not an Exception) goes through
+        return None
+
+
 def bitmap(data):
     """The bytes of a BMP file for a bitmap that a document holds without the first 14 bytes of the file."""
     if len(data) < 16:

@@ -285,6 +285,13 @@ def whole(el, name):
     return int(text) if text and is_number(text.removeprefix("-")) else None
 
 
+def edge_of(line):
+    """The border of a cell or a paragraph as extras.edge gives it."""
+    size = whole(line, "sz")
+    return extras.edge(extras.EDGE_KINDS.get(line.get(w("val")), "single"), 0.5 if size is None else size / 8,
+                       extras.color("#" + (line.get(w("color")) or "")))
+
+
 def list_value(el, name):
     """The number that the child of el called name gives, or None."""
     found = el.find(w(name))
@@ -316,9 +323,7 @@ class TableLines:
     def read(borders, into):
         for line in borders if borders is not None else ():
             name = {"start": "left", "end": "right"}.get(local(line.tag), local(line.tag))
-            color = extras.color("#" + (line.get(w("color")) or ""))
-            size = whole(line, "sz")
-            into[name] = extras.edge(extras.EDGE_KINDS.get(line.get(w("val")), "single"), 0.5 if size is None else size / 8, color)
+            into[name] = edge_of(line)
 
     def row(self, tr, row):
         self.at += 1
@@ -448,6 +453,7 @@ PICTURE_ENDINGS = (".jpg", ".jpeg", ".png", ".gif", ".bmp", ".tif", ".tiff", ".e
 PARAGRAPH_TAG = re.compile(rb"<(?:[A-Za-z][\w.-]*:)?p[\s/>]")
 MAX_PACKED_PICTURE = 32 * 1024 * 1024  # unpacked size of a picture up to which it may be packed to any size
 MAX_PART_ENTRIES = 200_000  # links and pictures that the parts name; each takes far more memory than a paragraph
+MAX_HEAD_SHAPES = 20  # sizes of pages for which the pictures of one header or footer are placed anew
 
 
 def unpacked_size(src):
@@ -789,7 +795,7 @@ class Book:
                                  kind not in ("continuous", "nextColumn"),
                                  extras.Pages.of(form, int(start) if is_number(start) else None,
                                                  {"oddPage": "odd", "evenPage": "even"}.get(kind, ""),
-                                                 bool(wide and high and wide > high), columns))
+                                                 bool(wide and high and wide > high), columns, self.paper_of(section)))
             if mark:
                 self.part_ends[last] = mark
             last = section
@@ -805,22 +811,113 @@ class Book:
             rel = self.part.rels.get(ref.get("{%s}id" % R))
             if kind not in ("header", "footer") or rel is None or rel.is_external:
                 continue
-            name = str(rel.target_part.partname)
+            shape = self.page_edges(section)
+            file = str(rel.target_part.partname)
+            name = (file, None) if (file, None) in self.head_lines else (file, shape)
             if name not in self.head_lines:
                 root = etree.fromstring(rel.target_part.blob, safe_parser())
-                self.head_lines[name] = [self.head_line(p) for p in root.iter(w("p"))
-                                         if not any(local(a.tag) == "Fallback" for a in p.iterancestors())]
+                self.rel_part = rel.target_part
+                lines = self.head_lines[name] = self.head_blocks(root, shape)
+                self.rel_part = self.part
+                # Only pictures that stand by themselves depend on the size of the page; so it is read once for all
+                # parts without them, and not for more than a few sizes with them.
+                if not any(isinstance(piece, extras.Logo) and piece.side for _, pieces in lines for piece in pieces) or \
+                        sum(known == file for known, _ in self.head_lines) >= MAX_HEAD_SHAPES:
+                    self.head_lines[file, None] = lines
             found[kind, page] = self.head_lines[name]
         return found
 
-    def head_line(self, p):
-        """(alignment, [pieces]) of a line of a header or footer, as Extras.head takes it."""
+    @staticmethod
+    def paper_of(section):
+        """The extras.Paper of the part of the document, or None."""
+        size, edges = section.find(w("pgSz")), section.find(w("pgMar"))
+        found = [whole(el, name) for el, names in ((size, ("w", "h")), (edges, ("left", "right", "top", "bottom", "header", "footer")))
+                 for name in names]
+        if None in found[:2]:
+            return None
+        if found[2] is not None and edges.get(w("gutter")):  # room for the binding
+            found[2] += whole(edges, "gutter") or 0
+        return extras.Paper.of(*(value / 20 if value is not None else None for value in found))
+
+    @staticmethod
+    def page_edges(section):
+        """(width, height, and the margins at the left, right, top and bottom) of the pages of the part, in points."""
+        size, edges = section.find(w("pgSz")), section.find(w("pgMar"))
+        found = [whole(el, name) for el, name in ((size, "w"), (size, "h"), (edges, "left"), (edges, "right"), (edges, "top"), (edges, "bottom"))]
+        return tuple((abs(value) if value is not None else usual) / 20 for value, usual in zip(found, (12240, 15840, 1440, 1440, 1440, 1440)))
+
+    def head_blocks(self, container, page):
+        """The lines of the paragraphs and tables in a header or footer, or in a part of it. page: what page_edges() gives."""
+        lines = []
+        for el in container:
+            fb2_cancel.check()
+            if el.tag == w("p"):
+                lines += self.head_line(el, page)
+            elif el.tag == w("tbl"):
+                for tr in table_parts(el, "tr"):
+                    lines += extras.row_lines([self.head_blocks(tc, page) for tc in table_parts(tr, "tc")])
+            elif el.tag == "{%s}AlternateContent" % MC and len(el):
+                lines += self.head_blocks(el[0], page)
+            elif local(el.tag) in ("sdt", "sdtContent", "customXml", "ins", "moveTo", "txbxContent"):
+                lines += self.head_blocks(el, page)
+        return lines
+
+    def head_logos(self, el, page):
+        """The pictures (extras.Logo) of a drawing in a header or footer, whose text boxes then wait in self.pending."""
+        if not extras.holds("heads"):
+            return []
+        known = len(self.warnings)
+        found = self.drawing_pictures(el)
+        if len(self.warnings) > known and word_drawing.LEFT_OUT in self.warnings[known:] and not any(
+                local(part.tag) in ("chart", "relIds") for part in el.iter() if isinstance(part.tag, str)):
+            self.warnings.remove(word_drawing.LEFT_OUT)  # a line or an arrow, which only adorns the page
+        place = word_drawing.head_place(el)
+        made = []
+        for pic in found:
+            size = tuple(extras.length(pic.details, name) for name in (extras.WIDTH, extras.HEIGHT))
+            made.append(extras.Logo.of(pic, pic.details.get("alt"), *size, *(extras.logo_place(page, size, *place) if place else ())))
+        return [logo.paler(self.paler, *word_drawing.paleness(el)) for logo in made if logo is not None]
+
+    def paler(self, bid, gain, black):
+        """The name in the book of the picture called bid after fb2_pictures.paler, or None if it stays as it is."""
+        import fb2_pictures
+        key = f"{bid} {gain} {black}"
+        if key not in self.binaries:
+            data = next((data for name, _, data in self.binaries.values() if name == bid), None)
+            data = data and fb2_pictures.paler(data, gain, black)
+            if not data:
+                return None
+            ctype = fb2_pictures.kind_of(data)
+            self.binaries[key] = f"pale{len(self.binaries) + 1}.{KEPT_PICTURES[ctype]}", ctype, data
+        return self.binaries[key][0]
+
+    def head_line(self, p, page):
+        """The line [(alignment, [pieces])] of a header or footer for a paragraph, as Extras.head takes it, and those of the
+        text boxes in it."""
         pieces, instr, state = [], "", None
+        around, self.pending = self.pending, []
+        drawings = {w("drawing"), w("pict"), w("object")}
 
         def number():
             return extras.page_field(instr)
-        for el in p.iter():
-            if el.tag == w("fldSimple"):
+
+        def parts(el):
+            for child in el:
+                if child.tag == "{%s}AlternateContent" % MC:
+                    chosen = word_drawing.choice_of(child)
+                    if chosen is not None:
+                        yield from parts(chosen)
+                    continue
+                yield child
+                if child.tag not in drawings:
+                    yield from parts(child)
+        sides = self.borders(p, self.style_name(p)[0])
+        if sides.pop("between", None) is not None or sides:
+            pieces.append(("frame", extras.framed("", sides)))
+        for el in parts(p):
+            if el.tag in drawings:
+                pieces += self.head_logos(el, page)
+            elif el.tag == w("fldSimple"):
                 instr = el.get(w("instr")) or ""
                 if number():
                     pieces.append(number())
@@ -842,7 +939,8 @@ class Book:
                 if not any(a.tag == w("fldSimple") and extras.page_field(a.get(w("instr")) or "")
                            for a in el.iterancestors()):
                     pieces.append("\t" if el.tag == w("tab") else el.text or "")
-        return self.layout(p).get("align", ""), pieces
+        boxes, self.pending = self.pending, around
+        return [(self.layout(p).get("align", ""), pieces)] + [line for box in boxes for line in self.head_blocks(box, page)]
 
     # ---------- looks ----------
     def of_style(self, sid, part):
@@ -1494,6 +1592,13 @@ class Book:
         self.notes.append((number, source, kind))
         return number
 
+    def end_form(self):
+        """How the document numbers its endnotes, one of extras.NUMBERS."""
+        places = [*self.doc.element.body.iter(w("sectPr"))][:1] + [self.doc.settings.element]
+        forms = [el.find(f"{w('endnotePr')}/{w('numFmt')}") for el in places]
+        form = next((form.get(w("val")) for form in forms if form is not None), "")
+        return form if form in extras.NUMBERS else extras.USUAL_END
+
     def inline(self, el, prefix=""):
         """The paragraph el as a list of FB2 <p> lines (soft line breaks start a new line)."""
         out = Inline(self)
@@ -1505,12 +1610,13 @@ class Book:
     # ---------- blocks ----------
     def blocks(self, container):
         """Block items in order: ("heading", level, Inline), ("p", Inline, style, alignment),
-        ("table", element), ("image", ids), ("empty",)."""
+        ("table", element), ("image", ids), ("empty",) or ("empty", line) for a line across the page."""
         items = []
         for el in container:
             fb2_cancel.check()
-            if self.lines and el.tag in (w("p"), w("tbl")) and self.line_before(el):
-                items.append(("empty", extras.wanted()))
+            line = self.line_before(el) if self.lines and el.tag in (w("p"), w("tbl")) else None
+            if line:
+                items.append(("empty", line if extras.wanted() else None))
             if el.tag == w("p"):
                 items += self.paragraph(el)
                 end = el.find(f"{w('pPr')}/{w('sectPr')}") if self.part_ends else None
@@ -1537,7 +1643,7 @@ class Book:
         return items
 
     def line_before(self, el):
-        """True if a line across the page stands between the paragraph or table el and the paragraph before it."""
+        """The line across the page between the paragraph or table el and the paragraph before it, or None."""
         if el.tag == w("tbl"):
             return self.lines.paragraph()
         sid, name = self.style_name(el)
@@ -1547,21 +1653,24 @@ class Book:
                                     self.heading_level(el, sid, name) is not None)
 
     def borders(self, p, sid):
-        """The sides on which the paragraph p of the style sid has a line."""
+        """{side: line as extras.edge gives it} of the sides on which the paragraph p of the style sid has a line."""
         own = p.find(f"{w('pPr')}/{w('pBdr')}")
-        shown = set()
+        shown = {}
         for frame in (self.of_style(sid or self.normal, "pPr").get("pBdr"), own):
             for side in frame if frame is not None else ():
                 name_of = {"start": "left", "end": "right"}.get(local(side.tag), local(side.tag))
-                (shown.discard if side.get(w("val")) in ("nil", "none") else shown.add)(name_of)
+                shown.pop(name_of, None)
+                if side.get(w("val")) not in ("nil", "none"):
+                    shown[name_of] = edge_of(side)
         return shown
 
     def blocks_apart(self, container):
         """The blocks of a text that does not stand between the paragraphs of the page: a note or a text box."""
         before, self.lines = self.lines, extras.LineFinder() if extras.wanted() else None
         items = self.blocks(container)
-        if self.lines and self.lines.paragraph():
-            items.append(("empty", True))
+        line = self.lines.paragraph() if self.lines else None
+        if line:
+            items.append(("empty", line))
         self.lines = before
         return items
 
@@ -1684,7 +1793,7 @@ class Book:
                     layout.pop(name, None)
             out.look = extras.par_look(**layout)
             sides = self.borders(p, sid)
-            if heading or in_cell or sides & {"left", "right"}:  # others are lines across the page (see line_before)
+            if heading or in_cell or "left" in sides or "right" in sides:  # others are lines across the page (see line_before)
                 out.look = extras.framed(out.look, sides)
         if prefix:
             out.label(prefix, item)
@@ -1730,7 +1839,7 @@ class Book:
             before, self.lines = self.lines, extras.LineFinder()
             self.runs(el, out)
             if self.lines.paragraph() and place is not None:  # a line drawn in the cell
-                place.set(extras.STYLE, extras.framed(place.get(extras.STYLE), {*extras.frame(place.get(extras.STYLE)), "bottom"}))
+                place.set(extras.STYLE, extras.framed(place.get(extras.STYLE), {"bottom": "", **extras.frame(place.get(extras.STYLE))}))
             self.lines = before
 
     def cell_blocks(self, tc):
@@ -1837,8 +1946,9 @@ class Book:
         self.read_heads()
         self.lines = extras.LineFinder()
         items = self.blocks(self.doc.element.body)
-        if self.lines.paragraph():
-            items.append(("empty", extras.wanted()))
+        line = self.lines.paragraph()
+        if line:
+            items.append(("empty", line if extras.wanted() else None))
         self.lines = None
         core = self.doc.core_properties
         author_text, comments = core_texts(core)
@@ -1940,6 +2050,8 @@ class Book:
                 i += 1
                 self.rel_part = self.note_part[kind]
                 sec = etree.SubElement(notes, fb("section"), id=f"n{number}")
+                if kind == "endnote" and extras.wanted():
+                    sec.set(extras.END, self.end_form())
                 etree.SubElement(etree.SubElement(sec, fb("title")), fb("p")).text = str(number)
                 self.sections_content(sec, self.blocks_apart(source))
                 fix_section(sec)
@@ -2064,7 +2176,7 @@ class Book:
             if kind != "cite":
                 cite = None
             if kind == "empty":
-                etree.SubElement(sec, fb("empty-line"), {extras.RULE: "1"} if item[1:] == (True,) else
+                etree.SubElement(sec, fb("empty-line"), {extras.RULE: item[1]} if item[1:] and item[1] else
                                  {extras.STYLE: item[2]} if item[2:] and item[2] else {})
             elif kind == "part":
                 sec.append(extras.part_mark(item[1], etree.Element))
@@ -2129,7 +2241,7 @@ def poems(items):
     out, i, n = [], 0, len(items)
 
     def kind(at):
-        if at < n and items[at] == ("empty", True):
+        if at < n and items[at][0] == "empty" and items[at][1:] and items[at][1]:
             return "line"
         return items[at][0] if at < n else None
 

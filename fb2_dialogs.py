@@ -120,6 +120,53 @@ class Words(ttk.Frame):
             self.box.tag_remove("sel", "1.0", "end")
 
 
+class Hint:
+    """A short explanation that appears when the mouse rests on a widget, and goes when it leaves or a button is pressed."""
+    WAIT = 500  # milliseconds
+
+    def __init__(self, widget, text, wraplength):
+        self.widget, self.text, self.wraplength = widget, text, wraplength
+        self.window = self.waiting = None
+        inside = [widget]
+        for part in inside:  # the parts of a frame, too: the mouse is over them, not over the frame
+            inside.extend(part.winfo_children())
+            part.bind("<Enter>", self.wait, add="+")
+            part.bind("<Motion>", self.move, add="+")
+            for event in ("<Leave>", "<ButtonPress>", "<KeyPress>", "<Destroy>"):
+                part.bind(event, self.hide, add="+")
+
+    def wait(self, event):
+        self.hide()
+        self.place = event.x_root, event.y_root
+        self.waiting = self.widget.after(self.WAIT, self.show)
+
+    def move(self, event):
+        self.place = event.x_root, event.y_root
+
+    def show(self):
+        self.waiting = None
+        win = self.window = tk.Toplevel(self.widget)
+        win.withdraw()
+        win.overrideredirect(True)  # no title bar
+        tk.Label(win, text=self.text, wraplength=self.wraplength, justify="left", background="#ffffff",
+                 foreground="#000000", relief="solid", borderwidth=1, padx=6, pady=4, font="TkDefaultFont").pack()
+        win.update_idletasks()
+        x, y = self.place
+        width, height = win.winfo_reqwidth(), win.winfo_reqheight()
+        if y + 20 + height > win.winfo_screenheight():
+            y -= height + 30  # above the mouse
+        win.geometry(f"+{max(0, min(x + 10, win.winfo_screenwidth() - width))}+{y + 20}")
+        win.deiconify()
+        win.lift()
+
+    def hide(self, event=None):
+        if self.waiting is not None:
+            self.widget.after_cancel(self.waiting)
+        if self.window is not None:
+            self.window.destroy()
+        self.window = self.waiting = None
+
+
 class Tick(ttk.Frame):
     """A tick box whose text can be selected too: a click on the text ticks the box, as usual, and dragging
     the mouse over it selects it."""

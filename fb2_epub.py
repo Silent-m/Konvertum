@@ -67,13 +67,14 @@ BORDER_ROOM = {"top": "0.1em", "left": "0.4em", "bottom": "0.1em", "right": "0.4
 
 
 def border(sides):
-    """The style with lines on these sides of a block."""
-    return ";".join(f"border-{side}:1px solid;padding-{side}:{BORDER_ROOM[side]}" for side in sides)
+    """The style with lines on these sides of a block, as extras.frame gives them."""
+    return ";".join(f"border-{side}:{extras.css_line(line) if line else '1px solid'};padding-{side}:{BORDER_ROOM[side]}"
+                    for side, line in sides.items())
 
 
 class Framed(str):
     """A paragraph with lines around it. Its neighbours with the same frame stand together inside it."""
-    frame = ((), "")  # the sides with a line, and the style with the left margin
+    frame = ({}, "")  # the sides with a line, and the style with the left margin
 
 
 def in_frames(parts):
@@ -271,7 +272,7 @@ class EpubWriter:
         # Lengths are counted in the size of the text, so that they grow with it.
         lines = [f"{name}:{extras.length(found, name) / self.options.font_size:.3g}em" if name in (
             "margin-left", "margin-right", "text-indent", "margin-top", "margin-bottom") else f"{name}:{value}"
-            for name, value in found.items() if name not in ("border", "tab-stops", "line-height")]
+            for name, value in found.items() if name not in ("border", "border-lines", "tab-stops", "line-height")]
         height = extras.line_height(found, self.options.font_size)
         if height:
             lines.append(f"line-height:{height / self.options.font_size:.3g}")
@@ -431,12 +432,12 @@ class EpubWriter:
         side = self.direction(el)
         look = el.get(extras.STYLE) if look is None else look
         mirrored = side == ' dir="rtl"' or self.rtl_book and not side
-        sides = extras.frame(look) if tag == "p" else ()
+        sides = extras.frame(look) if tag == "p" else {}
         if sides:  # the frame stands around the paragraph and begins at its margin
             found = extras.looks(look)
             room = f"margin-left:{extras.length(found, 'margin-left') / self.options.font_size:.3g}em;" \
                 if "margin-left" in found else ""
-            look = extras.css({name: value for name, value in found.items() if name not in ("border", "margin-left")})
+            look = extras.css({name: value for name, value in found.items() if name not in ("border", "border-lines", "margin-left")})
         words, shape = self.tabbed(el, look) if extras.has_tabs(el) and not mirrored else (self.inline(el), "")
         style = self.styled(look, mirrored)
         if shape:
@@ -546,7 +547,7 @@ class EpubWriter:
             elif tag in ("text-author", "date"):
                 out.append(self.para(child, tag))
             elif tag == "empty-line":
-                out.append("<hr/>" if child.get(extras.RULE) else f'<p class="empty-line"{self.styled(child.get(extras.STYLE))}> </p>')
+                out.append(self.rule(child.get(extras.RULE)) if child.get(extras.RULE) else f'<p class="empty-line"{self.styled(child.get(extras.STYLE))}> </p>')
             elif child.tag == extras.PART:
                 if extras.part_of(child)[1]:
                     out.append('<div style="page-break-before:always;break-before:page"></div>')
@@ -613,13 +614,17 @@ class EpubWriter:
                 + "".join(rows) + "</table>")
 
     @staticmethod
+    def rule(line):
+        """A line across the page."""
+        return "<hr/>" if not extras.EDGE.match(line) else f'<hr style="border:0;border-top:{extras.css_line(line)}"/>'
+
+    @staticmethod
     def cell_lines(cell):
         """The lines of a table cell and the place of its text in it, as entries of a style."""
         style = []
         sides = extras.edges(cell)
         if sides:
-            lines = {side: "none" if kind == "none" else f"{max(size, 1.5 if kind == 'double' else 0.75):.3g}pt "
-                     f"{'solid' if kind == 'single' else kind} {colour}" for side, (kind, size, colour) in sides.items()}
+            lines = {side: extras.css_line(line) for side, line in zip(extras.SIDES, cell.get(extras.LINES).split(","))}
             if len(set(lines.values())) == 1:
                 style.append("border:" + lines["top"])
             else:

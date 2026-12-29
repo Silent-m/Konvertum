@@ -40,7 +40,7 @@ import old_shapes
 import symbol_fonts
 from docx_to_fb2 import MACROS_MESSAGE
 from drawing import DrawingError
-from epub_to_fb2 import BESIDE, FIGURE, FRAME, add_rule, draw_lines
+from epub_to_fb2 import BESIDE, ENDNOTE, FIGURE, FRAME, add_rule, draw_lines
 from html_to_fb2 import EPUB_NS, MAX_PICTURE_SIZE, DocumentError, Pictures, looks_like_names, page_book, split_names, tidy
 from rtf_to_fb2 import LANGUAGES, Reference, joined_text, paragraph_element, without_page_number
 from zip_limits import MAX_ELEMENTS, ElementBudget, TooManyElements, too_many
@@ -371,8 +371,8 @@ def para_props(grpprl, base=None):
             props["valigns"] = props.get("valigns", ()) + ((op[0], op[1], op[2]),)
         elif sprm in BORDERS and len(op) in (4, 8):
             shown = op[1 if len(op) == 4 else 5] not in (0, 0xFF)
-            others = (props.get("borders") or frozenset()) - {BORDERS[sprm]}
-            props["borders"] = others | {BORDERS[sprm]} if shown else others
+            others = {side: line for side, line in props.get("borders", {}).items() if side != BORDERS[sprm]}
+            props["borders"] = {**others, BORDERS[sprm]: line_of(op)} if shown else others
         elif sprm == 0xD612:  # the backgrounds of the first 22 cells of a row, ten bytes each
             props["fills"] = [color_of(op[at + 4:at + 8]) for at in range(0, len(op) - 9, 10)]
         elif sprm == 0x2416 and op:
@@ -907,6 +907,7 @@ class Builder:
         self.too_many_heads = False
         self.rooms = []  # [(end of a part of the document, (the width of the text on its pages, the margin at its left))]
         self.notes = []  # (number, [elements])
+        self.ends = set()  # the numbers of those that are endnotes
         self.note_at = {}  # reference cp -> (start, end)
         # [kind, instruction characters, link, in a table of contents, in a list of figures], all but the first two with
         # those around it
@@ -946,15 +947,19 @@ class Builder:
         self.comments = doc.comments() if extras.holds("comments") else {}  # place -> (author, start, end)
         self.look_counts = {}  # font and size as a style sheet says it -> letters
 
-    def plain_lines(self, start, end):
-        """The paragraphs of a comment, a header or a footer as [(alignment, [pieces])] (see Extras.head)."""
+    def plain_lines(self, start, end, page=None):
+        """The paragraphs of a comment, a header or a footer as [(alignment, [pieces])] (see Extras.head). page: for a header
+        or footer, as extras.logo_place has it; then pictures, lines and tables are read too."""
         doc, lines, cp = self.doc, [], start
+        cells, cell = [], []  # of the row of a table being read
         while cp < end:
             fb2_cancel.check()
             stop = self.paragraph_end(cp, end)
             pieces, instr, state = [], "", None
-            for ch in doc.text[cp:stop + (doc.text[stop] not in "\r\x07\x0c")]:
-                if ch == "\x13":
+            for at, ch in enumerate(doc.text[cp:stop + (doc.text[stop] not in "\r\x07\x0c")], cp):
+                if ch in "\x01\x08" and page and state != "instr":
+                    pieces += self.head_logos(at, page)
+                elif ch == "\x13":
                     instr, state = "", "instr"
                 elif ch == "\x14" or ch == "\x15":
                     m = extras.page_field(instr) if state == "instr" else None
@@ -968,9 +973,50 @@ class Builder:
             joined = []
             for is_text, group in itertools.groupby(pieces, lambda piece: isinstance(piece, str)):
                 joined += ["".join(group)] if is_text else group
-            lines.append((doc.paragraph_at(stop)[0].get("align") or "", joined))
+            look = doc.paragraph_at(stop)[0]
+            sides = {side: line for side, line in look.get("borders", {}).items() if side != "between"} if page else {}
+            line = look.get("align") or "", [("frame", extras.framed("", sides))] * bool(sides) + joined
+            if not page or not look.get("table"):
+                lines.append(line)
+            elif look.get("ttp"):
+                lines += extras.row_lines(cells)
+                cells = []
+            else:
+                cell.append(line)
+                if doc.text[stop] == "\x07":
+                    cells.append(cell)
+                    cell = []
             cp = stop + 1
-        return lines
+        return lines + [line for one in cells for line in one]
+
+    def head_logos(self, cp, page):
+        """The pictures (extras.Logo) of the sign at cp in a header or footer."""
+        props = self.doc.chars_at(cp, self.doc.style_props(self.doc.paragraph_at(cp)[1])[1])
+        if not props.get("spec"):
+            return []
+        drawn, known = self.lines.drawn, len(self.waiting_pictures)
+        out, place = [], ()
+        if self.doc.text[cp] == "\x01":
+            name = self.picture(props.get("pic"))
+            if name:
+                out.append(("img", name, self.picture_size(props.get("pic")), ""))
+        elif self.drawn(cp, out) or self.floating_pictures(cp, out):
+            first = self.drawings[cp][0]
+            start, top, over, under = first["at"]
+            place = ({0: "text", 1: "page"}.get(first.get(OVER, over), "text"),
+                     {1: "left", 2: "center", 3: "right", 4: "left", 5: "right"}.get(first.get(ACROSS), ""), start), (
+                {0: "text", 1: "page"}.get(first.get(UNDER, under), "par"), {1: "top", 2: "center", 3: "bottom"}.get(first.get(DOWN), ""),
+                top), {0: "square", 1: "line", 2: "square", 4: "square", 5: "square"}.get(first.get("round"), "")
+        waited, self.waiting_pictures[known:] = [picture for picture, _ in self.waiting_pictures[known:]], []
+        self.lines.drawn = drawn  # lines in them only adorn the page
+        found = []
+        for piece in out + waited:
+            size = [extras.points(length) for length in re.findall(r"(?:width|height): ([^;]+)", piece[2] if piece[0] == "img" else "")]
+            if len(size) == 2 and all(size):
+                found.append(extras.Logo.of(piece[1], piece[3], *size, *(
+                    extras.logo_place(page, size, *place) if place and piece in waited else ())))
+        gain, black = (signed(first[name]) / 65536 if name in first else usual for name, usual in ((GAIN, 1), (BLACK, 0))) if place else (1, 0)
+        return [logo.paler(self.pictures.paler, gain, black) for logo in found if logo is not None]
 
     def read_beyond(self):
         """Read the headers and footers of the parts of the document, if the result can hold them, and where others begin."""
@@ -991,10 +1037,12 @@ class Builder:
         own, found, before = {}, extras.Heads(self.pictures.extras), 0
         for n, (end, props) in enumerate(sections):
             fb2_cancel.check()
+            page = [abs(signed_short(number(props, sprm, usual))) / 20 for sprm, usual in (
+                (0xB01F, 12240), (0xB020, 15840), (0xB021, 1800), (0xB022, 1800), (0x9023, 1440), (0x9024, 1440))]
+            paper = extras.Paper.of(*page, *(number(props, sprm, 720) / 20 for sprm in (0xB017, 0xB018)))
             for key, (first, last) in self.doc.head_stories(n).items():
-                lines = self.plain_lines(first, last)
-                while len(lines) > 1 and not "".join(p for p in lines[-1][1] if isinstance(p, str)).strip() and \
-                        not any(isinstance(p, tuple) for p in lines[-1][1]):
+                lines = self.plain_lines(first, last, page)
+                while len(lines) > 1 and not extras.is_shown(lines[-1]):
                     lines.pop()
                 own[key] = lines
             pages = ["default"] + ["first"] * any(props.get(0x300A, b"")) + ["even"] * both
@@ -1004,7 +1052,7 @@ class Builder:
                                      number(props, 0x7044, number(props, 0x501C, 1)) if number(props, 0x3011, 0) else None,
                                      {3: "even", 4: "odd"}.get(number(props, 0x3009, 2), ""),
                                      number(props, 0xB01F, 12240) > number(props, 0xB020, 15840),
-                                     min(number(props, 0x500B, 0), 19) + 1))
+                                     min(number(props, 0x500B, 0), 19) + 1, paper))
             if mark:
                 self.part_marks[before] = mark
             before = end
@@ -1036,6 +1084,9 @@ class Builder:
         self.trees, self.box_of = shape_trees(self.doc) if self.drawings else {}, {}
         self.boxes, last_boxes = text_boxes(self.doc, self.drawings, self.box_of)
         self.find_schemes()
+        if extras.holds("heads"):
+            self.drawings.update(drawings(self.doc, 41, self.doc.ccp["text"] + self.doc.ccp["ftn"]))
+            self.trees = self.trees or shape_trees(self.doc)
         self.bookmarks = self.doc.bookmarks()
         self.places = {name for names in self.bookmarks.values() for name in names}
         self.numbered = set(re.findall(r'"([^"]+!\d+\|sequence)"', self.doc.text))
@@ -1051,7 +1102,7 @@ class Builder:
             total += max(0, end - start)
             if total > 2 * len(doc.text):  # notes do not share text
                 raise doc.ole.damaged()
-            self.note_at[ref] = (start, end)
+            self.note_at[ref] = (start, end, start >= edn_start)
         self.read_beyond()
         self.read_range(0, main_end, self.blocks, main=True)
         self.end_table()
@@ -1077,11 +1128,13 @@ class Builder:
         if apart:
             self.lines = extras.LineFinder()
 
-        def draw_line():
+        def draw_line(line):
+            if not line:
+                return
             if target is self.blocks:
-                target.append(("rule", None))
+                target.append(("rule", line))
             else:
-                self.rules.extend(target[-1:])
+                self.rules.extend((el, line) for el in target[-1:])
         waiting = []  # the text of paragraphs whose end was deleted: it goes to the paragraph after them
         while cp < end:
             stop = cp
@@ -1097,10 +1150,9 @@ class Builder:
                 self.end_table()  # before this paragraph is read, so that its text boxes stay with it
             if main or apart:
                 outline = pp.get("outline")
-                if self.lines.paragraph() if in_table else self.lines.paragraph(
-                        pp.get("borders") or (), pp.get("left") or 0, outline is not None and outline < 9 or any(
-                            style.match(name) for name in names for style in (TITLE_STYLE, SUBTITLE_STYLE, HEADING_STYLE))):
-                    draw_line()
+                draw_line(self.lines.paragraph() if in_table else self.lines.paragraph(
+                    pp.get("borders") or (), pp.get("left") or 0, outline is not None and outline < 9 or any(
+                        style.match(name) for name in names for style in (TITLE_STYLE, SUBTITLE_STYLE, HEADING_STYLE))))
             segments = waiting + self.segments(cp, stop, style_chars)
             if self.figure_line:
                 self.figure_line, segments, pp = False, without_page_number(segments), dict(pp, figures=True)
@@ -1110,7 +1162,7 @@ class Builder:
                 self.waiting_pictures = []
                 if extras.wanted() and self.lines.drawn:  # and the lines drawn in it
                     if self.lines.drawn <= 2:
-                        pp = dict(pp, borders=(pp.get("borders") or frozenset()) | {"bottom"})
+                        pp = dict(pp, borders={"bottom": "", **pp.get("borders", {})})
                     self.lines.drawn = 0
             if stop + 1 < end and text[stop] == "\r" and not pp.get("table") and not fb2_changes.kept() and \
                     doc.chars_at(stop, style_chars).get("deleted") and \
@@ -1163,8 +1215,8 @@ class Builder:
             if main and cp in self.part_marks:
                 self.end_table()
                 self.blocks.append(("part", self.part_marks[cp]))
-        if (main or apart) and self.lines.paragraph():
-            draw_line()
+        if main or apart:
+            draw_line(self.lines.paragraph())
         self.lines = around
 
     def paragraph_end(self, cp, end):
@@ -1330,9 +1382,17 @@ class Builder:
                 raise TooManyElements(too_many(doc.ole.src))
         return [("text", "".join(part[1]), *part[2:]) if part[0] == "text" else part for part in out]
 
+    def end_form(self):
+        """How the document numbers its endnotes, one of extras.NUMBERS."""
+        props = next((props for _, props in self.doc.sections()), {})
+        said = props.get(0x5042, b"")
+        return {0: "decimal", **PAGE_FORMATS}.get(said[0], extras.USUAL_END) if said else extras.USUAL_END
+
     def note(self, ref):
         number = len(self.notes) + 1
-        start, end = self.note_at.pop(ref)
+        start, end, at_end = self.note_at.pop(ref)
+        if at_end:
+            self.ends.add(number)
         paragraphs = []
         self.notes.append((number, paragraphs))
         fields, self.fields = self.fields, []
@@ -1553,12 +1613,12 @@ class Builder:
     def add_paragraph(self, segments, pp, names, target, in_cell=False, raw=None, whole=False):
         """whole: also if it is empty."""
         p = paragraph_element(joined_text(segments), pp.get("label", ""), pp.get("item"), self.budget)
-        sides = set(pp.get("borders") or ()) - {"between"} if extras.wanted() else set()
+        sides = {side: line for side, line in pp.get("borders", {}).items() if side != "between"} if extras.wanted() else {}
         if p is None:
             p = lxml_html.Element("p")
             if target is self.cell and (sides or extras.holds("space")):
                 if sides:
-                    p.set(FRAME, " ".join(sides))
+                    p.set(FRAME, extras.frame_text(sides))
                 p.set(extras.STYLE, self.layout(p, pp))
                 target.append(p)
             elif whole and extras.holds("space") and not self.is_contents(names, raw):
@@ -1592,9 +1652,9 @@ class Builder:
         if extras.wanted():
             look += "".join(f"; {name}: {pp[key] / 20:g}pt" for name, key in (("margin-left", "left"), ("text-indent", "first"))
                             if pp.get(key))
-        if target is self.cell or sides & {"left", "right"} or kind in ("h", "title", "subtitle"):
+        if target is self.cell or "left" in sides or "right" in sides or kind in ("h", "title", "subtitle"):
             if sides:  # others are lines across the page (see read_range)
-                p.set(FRAME, " ".join(sides))
+                p.set(FRAME, extras.frame_text(sides))
         if in_cell or target is not self.blocks:
             if look:
                 p.set("style", look)
@@ -1803,12 +1863,14 @@ class Builder:
                 self.parts.append((body[-1] if len(body) else None, el))
                 continue
             if kind == "rule":
-                add_rule(self.parts, body[-1] if len(body) else None)
+                add_rule(self.parts, body[-1] if len(body) else None, el)
                 continue
             body.append(el)
         for number, paragraphs in self.notes:
             aside = lxml_html.Element("aside", id=f"docnote{number}")
             aside.set(f"{{{EPUB_NS}}}type", "footnote")
+            if number in self.ends:
+                aside.set(ENDNOTE, self.end_form())
             for item in paragraphs:
                 aside.append(item[1] if isinstance(item, tuple) else item)
             if not len(aside):
@@ -1896,6 +1958,8 @@ def metafile(data):
 # Properties of a drawn shape: its text, its picture, whether it stands in the line, and flags such as "dividing line".
 SHAPE_TEXT, SHAPE_PICTURE, PSEUDO_INLINE, GROUP_FLAGS = 0x80, 0x104, 0x53F, 0x3BF
 ACROSS = 0x38F  # where a drawing stands across the page: 1 at the left, 2 in the middle, 3 at the right
+GAIN, BLACK = 0x108, 0x109  # the contrast and the brightness of a picture
+OVER, DOWN, UNDER = 0x390, 0x391, 0x392  # what that is measured from; the same two for its place down the page
 FILL_KIND, FILL_PICTURE, PICTURE_FILL = 0x180, 0x186, 3  # a shape painted with a picture
 TURNED = 0x04
 HIDDEN = 0x20002  # in GROUP_FLAGS
@@ -1908,6 +1972,11 @@ def shape_changes(shape):
     turned, how it is mirrored."""
     crop = tuple(signed(shape.get(name, 0)) / 65536 for name in (0x102, 0x100, 0x103, 0x101))
     return crop, signed(shape.get(TURNED, 0)) / 65536, shape.get("flip", (False, False))
+
+
+def signed_short(value):
+    """A margin may be negative, which says that headers do not move the text."""
+    return value - 65536 if 32768 <= value < 65536 else value
 
 
 def signed(value):
@@ -1948,10 +2017,10 @@ def shapes(data, start, end, depth=0):
             yield from shapes(data, body, i, depth + 1)
 
 
-def drawings(doc):
+def drawings(doc, part=40, start=0):
     """{place of a drawing in the text: [its shapes]}, each shape as shapes() gives it, with its "size" (width, height) in
-    points. A group of shapes is one drawing."""
-    places = doc.part(40)
+    points. A group of shapes is one drawing. part: 41 for the drawings in headers and footers, whose text begins at start."""
+    places = doc.part(part)
     count = max(0, (len(places) - 4) // 30)
     if count > MAX_NOTES:
         return {}
@@ -1974,7 +2043,8 @@ def drawings(doc):
         if len(group) == 1:  # where it stands: its left edge, what that is measured from, how the text goes round it
             group[0]["wrap"] = left / 20, flags >> 1 & 3, flags >> 5 & 15, flags >> 9 & 15
         group[0]["at"] = left / 20, top / 20, flags >> 1 & 3, flags >> 3 & 3
-        found[struct.unpack_from("<I", places, k * 4)[0]] = group
+        group[0]["round"] = flags >> 5 & 15
+        found[start + struct.unpack_from("<I", places, k * 4)[0]] = group
     return found
 
 

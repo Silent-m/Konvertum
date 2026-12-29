@@ -50,7 +50,7 @@ KEPT_ATTRIBUTES = {"id", "href", "src", "alt", "title", "class", "style", "colsp
                    "data-konvertum-figure"}
 LOOK_ATTRIBUTES = {"width", "height", "color", "face", "size", "bgcolor",
                    fb2_math.FORMULA, "data-konvertum-mark", "data-konvertum-item", "data-konvertum-frame",
-                   "data-konvertum-beside"}  # for results that can show them
+                   "data-konvertum-beside", "data-konvertum-endnote"}  # for results that can show them
 # The tags of web pages. Some sites make up their own, such as <v> for a line of verse: see own_tags.
 HTML_TAGS = set("""
 a abbr acronym address applet area article aside audio b base basefont bdi bdo bgsound big blink blockquote body br
@@ -271,6 +271,7 @@ class Pictures:
     def __init__(self, base=None):
         self.base = Path(base).resolve() if base else None  # the folder of the HTML or Markdown file
         self.files = {}  # name in the book -> (bytes, media type)
+        self.paled = {}  # (name in the book, gain, black) -> the name of that picture after paler(), or None
         self.by_source = {}
         self.total = 0
         self.web = 0  # pictures on the internet, which are not fetched
@@ -323,6 +324,15 @@ class Pictures:
         except Exception:  # damaged: it is kept as it is, and looked at again when the result is written
             return self.add(data, label, size), size
         return self.add(changed, label, drawn=drawn), size
+
+    def paler(self, name, gain, black):
+        """The name of the picture called name after fb2_pictures.paler, or None if it stays as it is."""
+        import fb2_pictures
+        key = name, gain, black  # the same one may stand in the header of every part
+        if key not in self.paled:
+            data = fb2_pictures.paler(self.files[name][0], gain, black) if name in self.files else None
+            self.paled[key] = self.add(data, "picture") if data else None
+        return self.paled[key]
 
     def is_sharp(self, name, size, crop=(0, 0, 0, 0)):
         """False for a drawing with too few pixels for this size of what is left of it when it is cut."""
@@ -539,7 +549,7 @@ def page_book(src, body, info, pictures, version="", labels=None, kind="file"):
             root.set(extras_names.NAMELESS, "1")
         if pictures.office == "sum":
             extras_names.settle(root)
-    pictures.extras.attach(root)
+    pictures.extras.attach(root, pictures.files)
     return root, pictures.warnings() + warnings
 
 

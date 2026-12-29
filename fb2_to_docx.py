@@ -72,8 +72,8 @@ import fb2_rules
 from fb2_lang import LONG_CODES, XML_LANG, passages
 from zip_limits import RepeatedPictures, TooManyElements, check_elements, check_tree, open_zip
 
-__version__ = "0.38.1"
-__date__ = "2026-12-28"  # the release date of this version, shown in the About window and by --version
+__version__ = "0.39.0"
+__date__ = "2026-12-29"  # the release date of this version, shown in the About window and by --version
 MONTHS = ("January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
           "November", "December")
 
@@ -152,6 +152,8 @@ FOOTNOTE_STYLES_XML = (
     '<w:name w:val="footnote reference"/><w:basedOn w:val="DefaultParagraphFont"/>'
     '<w:uiPriority w:val="99"/><w:unhideWhenUsed/><w:rPr><w:vertAlign w:val="superscript"/></w:rPr></w:style>',
 )
+NOTE_KINDS = {  # kind of notes: (type of the part, its relation to the text)
+    "footnote": (CT.WML_FOOTNOTES, RT.FOOTNOTES), "endnote": (CT.WML_ENDNOTES, RT.ENDNOTES)}
 TOC_LABELS = {"ru": "Содержание", "uk": "Зміст", "be": "Змест", "fr": "Table des matières", "de": "Inhalt",
               "es": "Índice", "it": "Indice", "pl": "Spis treści",
               "he": "תוכן העניינים", "ar": "المحتويات", "fa": "فهرست مطالب", "ur": "فہرست"}
@@ -264,12 +266,17 @@ def word_lang(code):
     return LANG_TAGS.get(code.lower(), code)
 
 
+def as_endnotes(xml):
+    """The XML for footnotes as that for endnotes."""
+    return xml.replace("footnote", "endnote").replace("Footnote", "Endnote")
+
+
 def footnote_mark_run(mark):
-    """A run holding a footnote reference (mark="footnoteReference") or the note's own number."""
+    """A run holding a reference to a note (mark="footnoteReference" or "endnoteReference") or the note's own number."""
     run = OxmlElement("w:r")
     rpr = OxmlElement("w:rPr")
     rstyle = OxmlElement("w:rStyle")
-    rstyle.set(qn("w:val"), "FootnoteReference")
+    rstyle.set(qn("w:val"), "EndnoteReference" if mark.startswith("endnote") else "FootnoteReference")
     rpr.append(rstyle)
     run.append(rpr)
     run.append(OxmlElement(f"w:{mark}"))
@@ -277,8 +284,9 @@ def footnote_mark_run(mark):
 
 
 class NotesPart(StoryPart):
-    """The footnotes of a Word document, which can hold pictures."""
+    """The footnotes or endnotes of a Word document, which can hold pictures."""
     last_id = 0
+    last_note = 0
 
     @property
     def next_id(self):
@@ -496,6 +504,7 @@ class Options:
     font_size: float = DEFAULT_FONT_SIZE  # body text in points; headings grow in proportion
     margins: float = 2.0  # page margins in cm
     paper: str = "a4"  # a key of PAPER_SIZES
+    document_page: bool = False  # the paper size and margins of a Word, RTF or ODT file, where it says them, instead of these
     info_page: bool = False  # a page with the annotation, series, translator and publisher
     cover_thumbnail: bool = False  # the cover as the picture Windows Explorer shows for the file
     text_encoding: str = "utf-8"  # for .txt output: a name in TEXT_ENCODINGS
@@ -624,11 +633,10 @@ class Converter:
         self.sect_pr = self.doc.element.body.sectPr
         self.style_ids = {}  # name of a style -> the name for it in the file, None for the usual one
         self.styles = {}
-        self.target = None  # the <w:footnote> being written, or None for the document body
-        self.footnotes = None  # <w:footnotes> element, created on first use
-        self.footnotes_part = None
+        self.target = None  # the <w:footnote> or <w:endnote> being written, or None for the document body
+        self.note_parts = {}  # "footnote" or "endnote" -> the part that holds them, made on first use
+        self.target_part = None  # the one that holds the note being written
         self.in_link = False  # inside a clickable web link (links cannot be nested)
-        self.next_footnote_id = 1
         # The binary elements themselves: their base64 text is read and decoded only on use, so unused or
         # corrupt images cost nothing and no second copy of every picture's text is held.
         self.binaries = {
@@ -675,7 +683,8 @@ class Converter:
         self.max_image_width = self.page_width - 2 * self.margin
         self.max_image_height = int((self.page_height - 2 * self.margin) * 0.9)
         self.pages = extras.pages_of(root)  # number of a part -> the shape of its pages
-        self.room = self.room_of(1)  # the width of the text
+        self.papers = extras.papers(root)  # number of a part -> its paper, if it is that of the document
+        self.take_paper(1)
         self.cover_data = None  # the cover picture's bytes, for the file's thumbnail
         self.beside = []  # [(picture, side)] of the pictures that stand beside the next paragraph
         self.pictures_beside = self.picture_count = 0
@@ -718,7 +727,7 @@ class Converter:
 
     def shape(self, run, data, size):
         """The picture data put into run, in the text or in a footnote."""
-        part = self.doc.part if self.target is None else self.footnotes_part  # footnotes have a list of pictures of their own
+        part = self.doc.part if self.target is None else self.target_part  # notes have a list of pictures of their own
         link, image = part.get_or_add_image(io.BytesIO(data))
         self.picture_count += 1  # python-docx would look through the whole document for the next free number
         inline = CT_Inline.new_pic_inline(self.picture_count, link, image.filename, *image.scaled_dimensions(**size))
@@ -744,6 +753,21 @@ class Converter:
             except Exception:  # Cancel (not an Exception) goes through
                 pass
         return self.packed[href]
+
+    def head_picture(self, run, logo, part, width, height):
+        """Put the picture of a header or footer, an extras.Logo, into the run in this part of the file, not larger than
+        width and height; return it, or None."""
+        self.target, self.target_part = run._r, part
+        try:
+            shape = self.add_picture(run, logo.element(ET.Element))
+        finally:
+            self.target = self.target_part = None
+        if shape is None:
+            run._r.getparent().remove(run._r)
+            return None
+        scale = min(1, width / Pt(logo.width), height / Pt(logo.height))
+        shape.width, shape.height = int(Pt(logo.width) * scale), int(Pt(logo.height) * scale)
+        return shape
 
     def picture_shape(self, run, href, size):
         text = self.binary_text(href)
@@ -813,7 +837,8 @@ class Converter:
                 Paragraph(p, self.doc._body).paragraph_format.page_break_before = True
         else:
             self.target.append(p)
-            style = "footnote text" if style is None or style in BOOK_STYLES else style
+            if style is None or style in BOOK_STYLES:
+                style = "endnote text" if self.target_part is self.note_parts.get("endnote") else "footnote text"
         par = Paragraph(p, self.doc._body)
         if style:
             # "par.style = ..." compares with the usual style of the document, which is found anew every time.
@@ -824,14 +849,14 @@ class Converter:
         return par
 
     @staticmethod
-    def line_under(par):
-        """Draw a line across the page under the paragraph par, as Word does for "---"."""
-        docx_extras.set_borders(par, ("bottom",), 6)
+    def line_under(par, line="1"):
+        """Draw a line across the page under the paragraph par, as Word does for "---". line: as extras.RULE has it."""
+        docx_extras.set_borders(par, {"bottom": line if extras.EDGE.match(line) else extras.USUAL_RULE})
 
     def heading(self, text, level, title=None):
         """Add a heading. title: the <title> element of the text, for formulas, comments and notes in it."""
         lines = [p for p in title if local(p.tag) == "p"] if title is not None else ()
-        sides = {side for p in lines for side in extras.frame(p.get(extras.STYLE))}
+        sides = {side: line for p in lines for side, line in extras.frame(p.get(extras.STYLE)).items()}
         if title is not None and not any(el.tag in (extras.MATH, extras.COMMENT, extras.RUBY) or
                                          local(el.tag) == "a" and self.is_note(el) for el in title.iter()):
             title = None
@@ -867,7 +892,7 @@ class Converter:
         par = self.new_par("Title" if level == 0 else f"Heading {min(level, 9)}")
         par.paragraph_format.page_break_before = new_page or None
         add_text(par)
-        if level or sides != {"bottom"}:  # the style Title has a line of its own there
+        if level or sides != {"bottom": ""}:  # the style Title has a line of its own there
             docx_extras.set_borders(par, sides)
         self.align_heading(par, lines)
         return par
@@ -982,41 +1007,48 @@ class Converter:
         self.page_break()
 
     # ---------- footnotes ----------
-    def footnotes_element(self):
-        if self.footnotes is None:
-            part = NotesPart(PackURI("/word/footnotes.xml"), CT.WML_FOOTNOTES,
-                           parse_xml(FOOTNOTES_XML), self.doc.part.package)
-            self.doc.part.relate_to(part, RT.FOOTNOTES)
+    def notes_part(self, kind, form=None):
+        """The part of the document for its notes of this kind. form: how endnotes are numbered, one of extras.NUMBERS."""
+        if kind not in self.note_parts:
+            made = as_endnotes if kind == "endnote" else str
+            content, relation = NOTE_KINDS[kind]
+            part = NotesPart(PackURI(f"/word/{kind}s.xml"), content, parse_xml(made(FOOTNOTES_XML)), self.doc.part.package)
+            self.doc.part.relate_to(part, relation)
             for xml in FOOTNOTE_STYLES_XML:
-                self.doc.styles.element.append(parse_xml(xml))
+                self.doc.styles.element.append(parse_xml(made(xml)))
             settings = self.doc.settings.element
-            pr = parse_xml(f'<w:footnotePr {nsdecls("w")}><w:footnote w:id="-1"/><w:footnote w:id="0"/></w:footnotePr>')
-            compat = settings.find(qn("w:compat"))
-            if compat is not None:  # the schema puts footnotePr right before compat
-                compat.addprevious(pr)
-            self.footnotes = part.element
-            self.footnotes_part = part
-        return self.footnotes
+            pr = parse_xml(made(f'<w:footnotePr {nsdecls("w")}>' + (f'<w:numFmt w:val="{form}"/>' if form else "")
+                                + '<w:footnote w:id="-1"/><w:footnote w:id="0"/></w:footnotePr>'))
+            # The schema puts footnotePr and endnotePr right before compat.
+            after = settings.find(qn("w:endnotePr"))
+            after = after if after is not None else settings.find(qn("w:compat"))
+            if after is not None:
+                after.addprevious(pr)
+            self.note_parts[kind] = part
+        return self.note_parts[kind]
 
     def footnote(self, par, link, fmt=None):
-        """Turn a note link into a Word footnote; return False if it cannot be one. fmt: the look of words that
-        lead to the note, None in a heading."""
+        """Turn a note link into a Word footnote or endnote; return False if it cannot be one. fmt: the look of words
+        that lead to the note, None in a heading."""
         sec = self.notes.get(get_href(link))
         if sec is None or self.target is not None or sec in self.used_notes:
             # unknown target, a note inside a note, or a note that already has its footnote
             # (copying it again for every reference would let a small book grow without limit)
             return False
-        fn = OxmlElement("w:footnote")
-        fn.set(qn("w:id"), str(self.next_footnote_id))
-        self.next_footnote_id += 1
-        self.footnotes_element().append(fn)
-        self.target = fn
+        form = extras.endnote(sec)
+        kind = "endnote" if form else "footnote"
+        part = self.notes_part(kind, form)
+        fn = OxmlElement(f"w:{kind}")
+        part.last_note += 1
+        fn.set(qn("w:id"), str(part.last_note))
+        part.element.append(fn)
+        self.target, self.target_part = fn, part
         try:
             self.block(sec, 0)
             if not len(fn):
                 self.new_par()
         finally:
-            self.target = None
+            self.target = self.target_part = None
         first = fn[0]
         anchor = first.find(qn("w:pPr"))
         space = OxmlElement("w:r")
@@ -1025,11 +1057,11 @@ class Converter:
         space[0].set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
         if anchor is None:
             first.insert(0, space)
-            first.insert(0, footnote_mark_run("footnoteRef"))
+            first.insert(0, footnote_mark_run(f"{kind}Ref"))
         else:
             anchor.addnext(space)
-            anchor.addnext(footnote_mark_run("footnoteRef"))
-        ref = footnote_mark_run("footnoteReference")
+            anchor.addnext(footnote_mark_run(f"{kind}Ref"))
+        ref = footnote_mark_run(f"{kind}Reference")
         ref[-1].set(qn("w:id"), fn.get(qn("w:id")))
         self.used_notes.add(sec)
         if not is_mark(link):
@@ -1220,7 +1252,7 @@ class Converter:
             link = OxmlElement("w:hyperlink")
             link.set(qn("w:anchor"), anchor)
         else:
-            part = self.footnotes_part if self.target is not None else self.doc.part
+            part = self.target_part if self.target is not None else self.doc.part
             if part not in self.web_addresses:
                 self.web_addresses[part] = docx_extras.WebAddresses(part)
             rid = self.web_addresses[part].number(web_address(get_href(el)))
@@ -1304,11 +1336,17 @@ class Converter:
                 first.addprevious(run._r)
         self.beside = []
 
-    def room_of(self, part):
-        """The width of the text in the part of the document with this number."""
-        pages = self.pages.get(part, extras.Pages())
-        room = (self.page_height if pages.turned else self.page_width) - 2 * self.margin
-        return int(room / int(pages.columns) * 0.93) if pages.columns else room
+    def take_paper(self, part):
+        """Write for the pages of the part of the document with this number."""
+        pages, paper = self.pages.get(part, extras.Pages()), self.papers.get(part)
+        if paper is not None:
+            room = self.max_image_width = Pt(paper.width - paper.left - paper.right)
+            self.max_image_height = int(Pt(paper.height - paper.top - paper.bottom) * 0.9)
+        else:
+            room = (self.page_height if pages.turned else self.page_width) - 2 * self.margin
+            self.max_image_width = self.page_width - 2 * self.margin  # as before a part with a paper of its own
+            self.max_image_height = int((self.page_height - 2 * self.margin) * 0.9)
+        self.room = int(room / int(pages.columns) * 0.93) if pages.columns else room  # the width of the text
 
     def new_part(self, el):
         """Begin a part of the document with headers and footers of its own."""
@@ -1324,7 +1362,7 @@ class Converter:
             self.at_page_start = self.at_page_start or new_page
         else:
             self.parts[-1] = number
-        self.room = self.room_of(number)
+        self.take_paper(number)
 
     def table(self, el, into=None):
         """Add a table to the document, or to the table cell into."""
@@ -1438,7 +1476,7 @@ class Converter:
             elif tag == "empty-line":
                 par = self.new_par()
                 if child.get(extras.RULE):
-                    self.line_under(par)
+                    self.line_under(par, child.get(extras.RULE))
                 self.set_place(par, child, None)
             elif tag == "image":
                 side = extras.beside(child, Emu(self.max_image_width).pt) if self.target is None else None
@@ -1504,11 +1542,11 @@ class Converter:
                 self.heading(NOTE_HEADINGS.get((self.lang or "").split("-")[0].lower(), "Notes"), 1)
             self.block(body, 1, headings=False)
         self.comments.finish()
-        docx_extras.add_heads(self.doc, self.root, self.parts)
+        docx_extras.add_heads(self.doc, self.root, self.parts, self.head_picture)
         self.set_fonts()
         found, rtl_book = fb2_bidi.directions(self.root)
         if found:
-            docx_extras.set_directions(self.doc, self.footnotes, rtl_book)
+            docx_extras.set_directions(self.doc, [part.element for part in self.note_parts.values()], rtl_book)
         if self.cover_data:
             add_thumbnail(self.doc, self.cover_data)
         return self.doc
@@ -3285,7 +3323,8 @@ def write_result(src, out, options, report, root, final=None):
             raise ConversionError(f"{article} {name} can be converted to {', '.join(names[:-1])} or {names[-1]}; "
                                   f"the result's name must end in {', '.join(ends[:-1])} or {ends[-1]}.")
         maker = {"rtf": options.rtf_maker, "epub": options.epub_maker, "pdf": options.pdf_maker}.get(fmt)
-        with extras.using("libreoffice" if maker == "libreoffice" else fmt, options.text_look):
+        with extras.using("libreoffice" if maker == "libreoffice" else fmt, options.text_look,
+                          options.document_page):
             root, warnings = fb2_source(src)
         options = base_look(options, root)
         if report is not None:
@@ -3751,6 +3790,8 @@ def main():
                     help="one font for all text, e.g. 'Times New Roman' (default: Word's Calibri and Cambria)")
     ap.add_argument("--font-size", type=float, default=DEFAULT_FONT_SIZE,
                     help=f"size of body text in points; headings grow in proportion (default: {DEFAULT_FONT_SIZE})")
+    ap.add_argument("--document-page", action="store_true",
+                    help="take the paper size and margins from the document (Word, RTF and ODT files)")
     ap.add_argument("--margins", type=float, default=2.0, help="page margins in cm (default: 2)")
     ap.add_argument("--paper", choices=tuple(PAPER_SIZES), default="a4", help="paper size (default: a4)")
     ap.add_argument("--info-page", action="store_true",
@@ -3828,6 +3869,7 @@ def main():
             page_breaks=0 if args.page_breaks == "never" else levels(args.page_breaks),
             pictures=not args.no_pictures, title_page=not args.no_title_page, blue_links=args.blue_links,
             font=args.font, font_size=args.font_size, margins=args.margins, paper=args.paper,
+            document_page=args.document_page,
             info_page=args.info_page, cover_thumbnail=args.cover_thumbnail,
             text_encoding=args.encoding, epub_maker=args.epub_maker, pdf_maker=args.pdf_maker,
             epub_spacing=args.epub_spacing, rtf_maker=args.rtf_maker, input_encoding=args.input_encoding,

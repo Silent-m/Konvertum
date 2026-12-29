@@ -122,7 +122,7 @@ def lined(tmp_path):
 
 def test_lines_of_old_word_in_a_web_page(lined):
     page = m.convert_file(lined, lined.with_name("b.html")).read_text(encoding="utf-8")
-    page = page[page.index("<section"):].replace("<hr/>", "<p>---</p>")
+    page = re.sub("<hr[^>]*/>", "<p>---</p>", page[page.index("<section"):])
     assert [re.sub("<.*?>", "", x) for x in re.findall(r"<(?:p|h1)[^>]*>.*?</(?:p|h1)>", page)] == LINES
 
 
@@ -139,7 +139,7 @@ def test_lines_of_old_word_in_word_and_odt(lined):
 
 def test_lines_of_old_word_in_epub_and_pdf(lined):
     with zipfile.ZipFile(m.convert_file(lined, lined.with_name("b.epub"))) as z:
-        assert sum(z.read(name).decode().count("<hr/>") for name in z.namelist() if name.endswith(".xhtml")) == 4
+        assert sum(len(re.findall("<hr[^>]*/>", z.read(name).decode())) for name in z.namelist() if name.endswith(".xhtml")) == 4
     assert m.convert_file(lined, lined.with_name("b.pdf")).stat().st_size
 
 
@@ -184,7 +184,7 @@ def lined_word_file(tmp_path):
 
 def lines_and_texts(src, name="b.html"):
     page = m.convert_file(src, src.with_name(name)).read_text(encoding="utf-8")
-    page = page[page.index("<section"):].replace("<hr/>", "<p>---</p>")
+    page = re.sub("<hr[^>]*/>", "<p>---</p>", page[page.index("<section"):])
     return [re.sub("<.*?>", "", x) for x in re.findall(r"<(?:p|h1|td)[^>]*>.*?</(?:p|h1|td)>", page)]
 
 

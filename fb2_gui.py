@@ -5,6 +5,7 @@ Usage:
     python fb2_gui.py
 """
 import gc
+import math
 import re
 import sys
 
@@ -25,7 +26,7 @@ import tkinter as tk
 import webbrowser
 from datetime import date
 from pathlib import Path
-from tkinter import filedialog, scrolledtext, ttk
+from tkinter import filedialog, font as tkfont, scrolledtext, ttk
 
 import fb2_cancel
 import fb2_i18n
@@ -36,7 +37,7 @@ import fb2_watch
 from fb2_i18n import LANGUAGES, message, tr
 from fb2_replace_box import ReplaceBox, wrong_line
 import fb2_dialogs as messagebox  # own windows: the system's boxes ignore the chosen language
-from fb2_dialogs import Tick, Words, group, keys_in_every_layout, let_copy
+from fb2_dialogs import Hint, Tick, Words, group, keys_in_every_layout, let_copy
 from fb2_to_docx import (
     ALL_LEVELS, DEFAULT_FONT_SIZE, ALL_FORMATS, FEWEST_PIXELS, FILE_KINDS, FORMATS, IN_PROGRESS, LIBREOFFICE_URL, Cancelled, Options,
     MONTHS, MOST_PIXELS, USUAL_FORMATS, __version__, convert_file, release_date, batch_notes, books_for, convert_many, lost_and_other, default_output, ending, find_books, find_soffice,
@@ -102,14 +103,14 @@ PUNCTUATION_CHOICES = {
 }
 PICTURE_CHOICES = {  # the longer side, in pixels, that larger pictures are reduced to; another number can be typed
     "No": 0,
-    "To 2500 pixels (large tablets, printing)": 2500,
-    "To 1700 pixels (e-readers)": 1700,
-    "To 1200 pixels (phones)": 1200,
+    "To 2500 pixels": 2500,
+    "To 1700 pixels": 1700,
+    "To 1200 pixels": 1200,
 }
 ENCODING_CHOICES = {
     "UTF-8 (recommended)": "utf-8",
-    "UTF-8 with BOM (for older Windows programs)": "utf-8-bom",
-    "Windows-1251 (Cyrillic, for older e-book readers)": "windows-1251",
+    "UTF-8 with BOM": "utf-8-bom",
+    "Windows-1251 (Cyrillic)": "windows-1251",
     "KOI8-R (legacy Russian encoding)": "koi8-r",
     "UTF-16": "utf-16",
 }
@@ -195,7 +196,7 @@ NAME_CHOICES = {  # how the results are named when many books are converted at o
 REMEMBERED = {
     "toc_levels": TOC_CHOICES, "breaks": BREAK_CHOICES, "no_pictures": None, "no_title_page": None,
     "blue_links": None, "info_page": None, "cover_thumbnail": None, "deleted_text": None,
-    "text_look": None, "punctuation": PUNCTUATION_CHOICES, "dashes": None, "font": FONT_CHOICES,
+    "text_look": None, "document_page": None, "punctuation": PUNCTUATION_CHOICES, "dashes": None, "font": FONT_CHOICES,
     "font_size": SIZE_CHOICES, "margins": MARGIN_CHOICES, "paper": PAPER_CHOICES, "encoding": ENCODING_CHOICES,
     "epub_maker": EPUB_CHOICES, "epub_spacing": SPACING_CHOICES, "pdf_maker": EPUB_CHOICES,
     "rtf_maker": EPUB_CHOICES, "names": NAME_CHOICES, "subfolders": None, "keep_structure": None,
@@ -272,13 +273,21 @@ def center(win, parent):
     win.deiconify()
 
 
-def choice_box(parent, var, keys, width, rows=10):
+def fitting_width(box, texts):
+    """The width, in letters, of a box in which the longest of the texts can be read in full."""
+    font = tkfont.nametofont(str(box.cget("font")) or "TkTextFont")
+    return math.ceil((max(map(font.measure, texts)) + px(4)) / font.measure("0"))
+
+
+def choice_box(parent, var, keys, rows=10):
     """A drop-down list that shows the choices in the interface language but keeps the
-    English key of the chosen one in var.
+    English key of the chosen one in var. It is as wide as its longest choice.
 
     rows: how many choices the open list shows without scrolling. never_blue keeps the list from staying blue
     after a click."""
-    box = ttk.Combobox(parent, values=[tr(k) for k in keys], width=width, height=rows, state="readonly", takefocus=False)
+    texts = [tr(k) for k in keys]
+    box = ttk.Combobox(parent, values=texts, height=rows, state="readonly", takefocus=False)
+    box.configure(width=fitting_width(box, texts))
     box.current(keys.index(var.get()))
     box.bind("<<ComboboxSelected>>", lambda event: var.set(keys[box.current()]))
     never_blue(box)
@@ -334,6 +343,7 @@ class App:
         self.font_size = tk.StringVar(value=str(DEFAULT_FONT_SIZE))
         self.margins = tk.StringVar(value="Normal (2 cm)")
         self.paper = tk.StringVar(value=next(iter(PAPER_CHOICES)))
+        self.document_page = tk.BooleanVar(value=False)
         self.encoding = tk.StringVar(value=next(iter(ENCODING_CHOICES)))
         self.epub_maker = tk.StringVar(value=next(iter(EPUB_CHOICES)))
         self.epub_spacing = tk.StringVar(value=next(iter(SPACING_CHOICES)))
@@ -674,12 +684,22 @@ class App:
         tabs.select(self.settings_tab)
         tabs.bind("<<NotebookTabChanged>>", lambda event: setattr(self, "settings_tab", tabs.index("current")))
 
+        def line(parent, row, label, anchor="center"):
+            """A line of its own in a group: the label, and right after it what is packed into the frame given back."""
+            frame = ttk.Frame(parent)
+            frame.grid(row=row, column=0, columnspan=2, sticky="w", pady=3)
+            Words(frame, text=tr(label)).pack(side="left", anchor=anchor, padx=(0, 5))
+            return frame
+
+        def hint(widget, text):
+            Hint(widget, text, px(360))
+
         book = group(main, tr("Output file"), (10, 5))
         book.grid(row=0, column=0, sticky="ew")
         Words(book, text=tr("Levels in the table of contents:")).grid(row=0, column=0, sticky="w")
-        choice_box(book, self.toc_levels, list(TOC_CHOICES), 6).grid(row=0, column=1, sticky="w", padx=5, pady=3)
+        choice_box(book, self.toc_levels, list(TOC_CHOICES)).grid(row=0, column=1, sticky="w", padx=5, pady=3)
         Words(book, text=tr("Start on a new page:")).grid(row=1, column=0, sticky="w")
-        choice_box(book, self.breaks, list(BREAK_CHOICES), 30).grid(row=1, column=1, sticky="w", padx=5, pady=3)
+        choice_box(book, self.breaks, list(BREAK_CHOICES)).grid(row=1, column=1, sticky="w", padx=5, pady=3)
         Tick(book, text=tr("Leave out pictures"), variable=self.no_pictures).grid(
             row=2, column=0, columnspan=2, sticky="w", pady=(5, 0))
         Tick(book, text=tr("Leave out the cover and the title page"), variable=self.no_title_page).grid(
@@ -691,21 +711,24 @@ class App:
 
         page = group(main, tr("Page and text"), (10, 5))
         page.grid(row=1, column=0, sticky="ew", pady=(10, 0))
-        for row, (label, var, keys, width) in enumerate((
-                ("Font:", self.font, list(FONT_CHOICES), 36),
-                ("Font size:", self.font_size, list(SIZE_CHOICES), 6),
-                ("Margins:", self.margins, list(MARGIN_CHOICES), 24),
-                ("Paper size:", self.paper, list(PAPER_CHOICES), 30),
-                ("EPUB line spacing:", self.epub_spacing, list(SPACING_CHOICES), 36))):
+        for row, (label, var, keys) in enumerate((
+                ("Font:", self.font, list(FONT_CHOICES)),
+                ("Font size:", self.font_size, list(SIZE_CHOICES)),
+                ("Margins:", self.margins, list(MARGIN_CHOICES)),
+                ("Paper size:", self.paper, list(PAPER_CHOICES)),
+                ("EPUB line spacing:", self.epub_spacing, list(SPACING_CHOICES)))):
+            row += row == 4  # the paper of the document comes before it
             Words(page, text=tr(label)).grid(row=row, column=0, sticky="w")
-            choice_box(page, var, keys, width).grid(row=row, column=1, sticky="w", padx=5, pady=3)
+            choice_box(page, var, keys).grid(row=row, column=1, sticky="w", padx=5, pady=3)
+        Tick(page, text=tr("Paper size and margins as in the document"), variable=self.document_page).grid(
+            row=4, column=0, columnspan=2, sticky="w", pady=(0, 3))
 
         many = group(main, tr("When converting many files at once"), (10, 5))
         many.grid(row=2, column=0, sticky="ew", pady=(10, 0))
         Words(many, text=tr("File names:")).grid(row=0, column=0, sticky="w")
         naming = ttk.Frame(many)
         naming.grid(row=0, column=1, sticky="w", padx=5, pady=3)
-        names = choice_box(naming, self.names, list(NAME_CHOICES), 36)
+        names = choice_box(naming, self.names, list(NAME_CHOICES))
         names.pack(side="left")
         names.bind("<<ComboboxSelected>>", lambda event: self.names.get() == "My own" and self.show_own_name(), add="+")
         change = win.change_name = ttk.Button(naming, text=tr("Change…"), command=self.show_own_name, takefocus=False)
@@ -719,20 +742,18 @@ class App:
 
         reading = group(advanced, tr("Input files"), (10, 5))
         reading.grid(row=0, column=0, sticky="ew")
-        Words(reading, text=tr("Language of the book:")).grid(row=0, column=0, sticky="w")
+        speech = line(reading, 0, "Language of the book:")
         first, *others = list(LANGUAGE_CHOICES)
         languages = [first, *others[:2], *sorted(others[2:], key=tr)]
-        choice_box(reading, self.book_language, languages, 30, rows=20).grid(row=0, column=1, sticky="w", padx=5, pady=3)
-        Words(reading, text=tr("Choose it when the file states a wrong language: hyphenation, spell checking and "
-                                   "dashes depend on it."),
-                  foreground="gray", wraplength=px(520)).grid(row=1, column=0, columnspan=2, sticky="w")
+        choice_box(speech, self.book_language, languages, rows=20).pack(side="left")
+        hint(speech, tr("Choose it when the file states a wrong language: hyphenation, spell checking and "
+                        "dashes depend on it."))
         Tick(reading, text=tr("Keep text deleted with Track Changes, struck out (Word, ODT and RTF files)"),
-                        variable=self.deleted_text).grid(row=2, column=0, columnspan=2, sticky="w", pady=(8, 0))
+                        variable=self.deleted_text).grid(row=2, column=0, columnspan=2, sticky="w", pady=(5, 0))
         Tick(reading, text=tr("Keep the colours, fonts and text sizes of the input file"),
                         variable=self.text_look).grid(row=3, column=0, columnspan=2, sticky="w")
-        Words(reading, text=tr("Spaces before punctuation marks:")).grid(row=4, column=0, sticky="w", pady=(5, 0))
-        choice_box(reading, self.punctuation, list(PUNCTUATION_CHOICES), 30).grid(
-            row=4, column=1, sticky="w", padx=5, pady=(8, 3))
+        choice_box(line(reading, 4, "Spaces before punctuation marks:"), self.punctuation,
+                   list(PUNCTUATION_CHOICES)).pack(side="left")
         Tick(reading, text=tr("Replace hyphens used as dashes with dashes"),
                         variable=self.dashes).grid(row=5, column=0, columnspan=2, sticky="w")
         own = ttk.Frame(reading)
@@ -754,37 +775,31 @@ class App:
 
         letters = group(texts, tr("Encoding"), (10, 5))
         letters.grid(row=0, column=0, sticky="ew")
-        Words(letters, text=tr("Encoding of text files:")).grid(row=0, column=0, sticky="w")
-        choosing = ttk.Frame(letters)
-        choosing.grid(row=0, column=1, sticky="w", padx=5, pady=3)
+        choosing = line(letters, 0, "Encoding of text files:")
         self.encoding_box(choosing).pack(side="left")
+        hint(choosing, tr("For FB2, TXT, HTML and Markdown files whose letters come out wrong."))  # not for the button
         win.preview_button = ttk.Button(choosing, text=tr("Preview…"), command=self.show_preview, takefocus=False)
         win.preview_button.pack(side="left", padx=(5, 0))
-        Words(letters, text=tr("For FB2, TXT, HTML and Markdown files whose letters come out wrong. A file that "
-                                   "starts with a byte order mark (BOM) is always read by that mark."),
-                  foreground="gray", wraplength=px(520)).grid(row=1, column=0, columnspan=2, sticky="w")
 
         lines = group(texts, tr("Paragraphs and chapters in TXT files"), (10, 5))
         lines.grid(row=1, column=0, sticky="ew", pady=(10, 0))
         Words(lines, text=tr("A new paragraph begins with:")).grid(row=0, column=0, sticky="w")
-        choice_box(lines, self.paragraphs, list(PARAGRAPH_CHOICES), 30).grid(row=0, column=1, sticky="w", padx=5, pady=3)
+        choice_box(lines, self.paragraphs, list(PARAGRAPH_CHOICES)).grid(row=0, column=1, sticky="w", padx=5, pady=3)
         short = (win.register(lambda text: len(text) <= MARKS_LENGTH), "%P")
         win.mark_boxes = []
         for row, (label, var) in enumerate((("Lines that begin a part:", self.part_lines),
                                             ("Lines that begin a chapter:", self.chapter_lines)), 1):
-            Words(lines, text=tr(label)).grid(row=row, column=0, sticky="w")
-            box = ttk.Entry(lines, textvariable=var, width=42, validate="key", validatecommand=short, takefocus=False)
-            box.grid(row=row, column=1, sticky="w", padx=5, pady=3)
+            words = Words(lines, text=tr(label))
+            words.grid(row=row, column=0, sticky="w")
+            box = ttk.Entry(lines, textvariable=var, width=1, validate="key", validatecommand=short, takefocus=False)
+            box.grid(row=row, column=1, sticky="ew", padx=5, pady=3)  # as wide as the list above
             win.mark_boxes.append(box)
-        Words(lines, text=tr("Type how such lines begin, for example: Day 1; Epilogue. A number stands for any number, and "
-                                 "a semicolon separates several beginnings. If you fill in either box, only these lines "
-                                 "become headings. If both are empty, the headings are found automatically."),
-                  foreground="gray", wraplength=px(520)).grid(row=3, column=0, columnspan=2, sticky="w")
+            for widget in (words, box):
+                hint(widget, tr("For example: Day 1; Epilogue. If both boxes are empty, the headings are found automatically."))
         folder = group(advanced, tr("Folders and many files"), (10, 5))
         folder.grid(row=1, column=0, sticky="ew", pady=(10, 0))
-        Words(folder, text=tr("Files to look for:")).grid(row=0, column=0, sticky="nw", pady=3)
-        ticks = ttk.Frame(folder)
-        ticks.grid(row=0, column=1, sticky="w", padx=5, pady=3)
+        ticks = ttk.Frame(line(folder, 0, "Files to look for:", anchor="n"))
+        ticks.pack(side="left")
         for place, (kind, var) in enumerate(self.kinds.items()):
             Tick(ticks, text=tr(KIND_NAMES[kind]), variable=var, takefocus=False).grid(
                 row=place // 4, column=place % 4, sticky="w", padx=(0, 6))
@@ -798,9 +813,7 @@ class App:
             structure.enable(self.subfolders.get())
         show_structure()
         self.while_open(win, show_structure, self.subfolders)
-        Words(folder, text=tr("Largest number of files at once:")).grid(row=3, column=0, sticky="w")
-        most = ttk.Frame(folder)
-        most.grid(row=3, column=1, sticky="w", padx=5, pady=3)
+        most = line(folder, 3, "Largest number of files at once:")
         number = win.limit_box = ttk.Spinbox(most, textvariable=self.file_limit, from_=1, to=MOST_FILES, increment=100,
                                              format="%.0f", width=6, validate="key",
                                              validatecommand=(win.register(limit_typed), "%P"))
@@ -820,11 +833,18 @@ class App:
                 ("Make RTF files with:", self.rtf_maker, list(EPUB_CHOICES)),
                 ("Make PDF files with:", self.pdf_maker, list(EPUB_CHOICES)),
                 ("TXT file encoding:", self.encoding, list(ENCODING_CHOICES)))):
-            Words(files, text=tr(label)).grid(row=row, column=0, sticky="w")
-            choice_box(files, var, keys, 40).grid(row=row, column=1, sticky="w", padx=5, pady=3)
-        Words(files, text=tr("Reduce very large pictures:")).grid(row=4, column=0, sticky="w")
-        self.picture_box(win, files).grid(row=4, column=1, sticky="w", padx=5, pady=3)
-        win.picture_note.grid(row=5, column=0, columnspan=2, sticky="w")
+            words, box = Words(files, text=tr(label)), choice_box(files, var, keys)
+            words.grid(row=row, column=0, sticky="w")
+            box.grid(row=row, column=1, sticky="w", padx=5, pady=3)
+        for widget in (words, box):  # of the encoding
+            hint(widget, tr("UTF-8 with BOM is meant for older Windows programs, Windows-1251 for older e-book readers."))
+        words, box = Words(files, text=tr("Reduce very large pictures:")), self.picture_box(win, files)
+        words.grid(row=4, column=0, sticky="w")
+        box.grid(row=4, column=1, sticky="w", padx=5, pady=3)
+        for widget in (words, box):
+            hint(widget, tr("2500 pixels are enough for large tablets and printing, 1700 for e-readers, 1200 for phones. You "
+                            "can also type your own number for the longer side, from {least} to {most}.",
+                            least=FEWEST_PIXELS, most=MOST_PIXELS))
         Tick(files, text=tr("Show the cover as the file thumbnail in Windows Explorer (DOCX only)"),
                         variable=self.cover_thumbnail).grid(row=6, column=0, columnspan=2, sticky="w", pady=(5, 0))
         Tick(files, text=tr("Comics (CBZ) as PDF: pages the size of the pictures, without margins"),
@@ -834,21 +854,21 @@ class App:
         window.grid(row=3, column=0, sticky="ew", pady=(10, 0))
         Words(window, text=tr("Language:")).grid(row=0, column=0, sticky="w")
         codes = list(LANGUAGES)
-        language = ttk.Combobox(window, values=list(LANGUAGES.values()), width=10, state="readonly",
-                                takefocus=False)
+        language = ttk.Combobox(window, values=list(LANGUAGES.values()), state="readonly", takefocus=False)
+        language.configure(width=fitting_width(language, LANGUAGES.values()))
         language.current(codes.index(fb2_i18n.language))
         language.bind("<<ComboboxSelected>>", lambda event: self.set_language(codes[language.current()]))
         never_blue(language)
         language.grid(row=0, column=1, sticky="w", padx=5, pady=3)
-        Words(window, text=tr("Output formats shown:")).grid(row=1, column=0, sticky="nw", pady=3)
+        words = Words(window, text=tr("Output formats shown:"))
+        words.grid(row=1, column=0, sticky="nw", pady=3)
         ticks = ttk.Frame(window)
         ticks.grid(row=1, column=1, sticky="w", padx=5, pady=3)
         for place, (fmt, var) in enumerate(self.shown.items()):
             Tick(ticks, text=fmt.upper(), variable=var, takefocus=False).grid(  # e-books, documents, simple text
                 row=place // 4, column=place % 4, sticky="w", padx=(0, 6))
-        Words(window, text=tr("Untick the formats you never use to hide them in the main window. At least two "
-                                  "must stay ticked."), foreground="gray", wraplength=px(520)).grid(
-            row=2, column=0, columnspan=2, sticky="w")
+        for widget in (words, ticks):
+            hint(widget, tr("Untick the formats you never use to hide them in the main window. At least two must stay ticked."))
 
         Tick(frame, text=tr("Keep the settings"), variable=self.keep_all).grid(
             row=4, column=0, sticky="w", pady=(10, 0))
@@ -866,16 +886,16 @@ class App:
     def picture_box(self, win, parent):
         """The box for very large pictures: a list in which a number can be typed, too. It counts when the user leaves the
         box, presses Enter, closes the window or starts a conversion (see take_picture_size)."""
-        box = win.picture_box = ttk.Combobox(parent, values=[tr(k) for k in PICTURE_CHOICES], width=40, takefocus=False)
-        win.picture_note = Words(parent, foreground="gray", wraplength=px(520))
+        box = win.picture_box = ttk.Combobox(parent, values=[tr(k) for k in PICTURE_CHOICES], takefocus=False)
+        box.configure(width=fitting_width(box, box.cget("values")))
+        win.picture_note = Words(parent, foreground="#a00000", wraplength=px(520))  # seen only when it has something to say
 
         def show(*_):
             choice = self.picture_limit.get()
             box.set(tr(choice) if choice in PICTURE_CHOICES else choice)
             box.selection_clear()
-            win.picture_note.set(tr("Or type your own number for the longer side, from {least} to {most} pixels.",
-                                    least=FEWEST_PIXELS, most=MOST_PIXELS))
-            win.picture_note.box.configure(foreground="gray")
+            win.picture_note.set("")
+            win.picture_note.grid_remove()
 
         def select():
             """Select the text when the box is entered, so that typing replaces it."""
@@ -914,7 +934,7 @@ class App:
         if choice is None:
             win.picture_note.set(tr("Type a number from {least} to {most}. The previous choice has been kept.",
                                     least=FEWEST_PIXELS, most=MOST_PIXELS))
-            win.picture_note.box.configure(foreground="#a00000")
+            win.picture_note.grid(row=5, column=0, columnspan=2, sticky="w")
         return choice is not None
 
     def name_example(self):
@@ -964,7 +984,7 @@ class App:
     def encoding_box(self, parent):
         """The list of encodings for the text files read."""
         encodings = list(INPUT_ENCODING_CHOICES)
-        return choice_box(parent, self.input_encoding, encodings, 42, rows=len(encodings))
+        return choice_box(parent, self.input_encoding, encodings, rows=len(encodings))
 
     def show_preview(self):
         """The window that shows how the first text file chosen reads in the chosen encoding. The encoding can be
@@ -1102,6 +1122,7 @@ class App:
             font_size=SIZE_CHOICES[self.font_size.get()],
             margins=MARGIN_CHOICES[self.margins.get()],
             paper=PAPER_CHOICES[self.paper.get()],
+            document_page=self.document_page.get(),
             info_page=self.info_page.get(),
             cover_thumbnail=self.cover_thumbnail.get(),
             text_encoding=ENCODING_CHOICES[self.encoding.get()],

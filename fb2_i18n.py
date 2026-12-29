@@ -58,6 +58,7 @@ RU = {
     "Font size:": "Размер шрифта:",
     "Margins:": "Поля:",
     "Paper size:": "Размер бумаги:",
+    "Paper size and margins as in the document": "Размер бумаги и поля как в документе",
     "Standard (Calibri, headings Cambria)": "Стандартный (Calibri, заголовки Cambria)",
     "Narrow (1.5 cm)": "Узкие (1,5 см)",
     "Normal (2 cm)": "Обычные (2 см)",
@@ -72,10 +73,8 @@ RU = {
     "Input files": "Входные файлы",
     "Output files": "Выходные файлы",
     "Encoding of text files:": "Кодировка текстовых файлов:",
-    "For FB2, TXT, HTML and Markdown files whose letters come out wrong. A file that starts with a byte order "
-    "mark (BOM) is always read by that mark.":
-        "Для файлов FB2, TXT, HTML и Markdown, в которых буквы отображаются неправильно. Для файла, начинающегося с "
-        "метки порядка байтов (BOM), кодировка всегда определяется по этой метке.",
+    "For FB2, TXT, HTML and Markdown files whose letters come out wrong.":
+        "Для файлов FB2, TXT, HTML и Markdown, в которых буквы отображаются неправильно.",
     "Encoding": "Кодировка",
     "Preview…": "Просмотр…",
     "Preview of a text file": "Просмотр текстового файла",
@@ -97,12 +96,8 @@ RU = {
     "An indent": "С отступа",
     "Lines that begin a part:": "Строки, с которых начинается часть:",
     "Lines that begin a chapter:": "Строки, с которых начинается глава:",
-    "Type how such lines begin, for example: Day 1; Epilogue. A number stands for any number, and a semicolon separates "
-    "several beginnings. If you fill in either box, only these lines become headings. If both are empty, the headings "
-    "are found automatically.":
-        "Введите начало таких строк, например: День 1; Эпилог. Число в образце означает любое число, а несколько "
-        "образцов разделяются точкой с запятой. Если заполнено хотя бы одно поле, заголовками станут только такие "
-        "строки. Если оба поля пусты, заголовки определяются автоматически.",
+    "For example: Day 1; Epilogue. If both boxes are empty, the headings are found automatically.":
+        "Например: День 1; Эпилог. Если оба поля пусты, заголовки определяются автоматически.",
     "Language of the book:": "Язык книги:",
     "Choose it when the file states a wrong language: hyphenation, spell checking and dashes depend on it.":
         "Выберите язык, если в файле он указан неверно: от языка зависят переносы, проверка правописания и вид тире.",
@@ -198,11 +193,13 @@ RU = {
     "Make EPUB files with:": "Чем создавать EPUB:",
     "TXT file encoding:": "Кодировка файлов TXT:",
     "Reduce very large pictures:": "Уменьшать очень большие рисунки:",
-    "To 2500 pixels (large tablets, printing)": "До 2500 пикселей (большие планшеты, печать)",
-    "To 1700 pixels (e-readers)": "До 1700 пикселей (устройства для чтения)",
-    "To 1200 pixels (phones)": "До 1200 пикселей (телефоны)",
-    "Or type your own number for the longer side, from {least} to {most} pixels.":
-        "Можно ввести и своё число: от {least} до {most} пикселей по длинной стороне.",
+    "To 2500 pixels": "До 2500 пикселей",
+    "To 1700 pixels": "До 1700 пикселей",
+    "To 1200 pixels": "До 1200 пикселей",
+    "2500 pixels are enough for large tablets and printing, 1700 for e-readers, 1200 for phones. You can also type your "
+    "own number for the longer side, from {least} to {most}.":
+        "Для больших планшетов и печати достаточно 2500 пикселей, для устройств для чтения — 1700, для телефонов — 1200. "
+        "Можно ввести и своё число от {least} до {most}: это длина большей стороны рисунка.",
     "Type a number from {least} to {most}. The previous choice has been kept.":
         "Введите число от {least} до {most}. Пока остаётся прежний выбор.",
     "Comics (CBZ) as PDF: pages the size of the pictures, without margins":
@@ -215,8 +212,9 @@ RU = {
     "LibreOffice": "LibreOffice",
     "Konvertum": "Konvertum",
     "UTF-8 (recommended)": "UTF-8 (рекомендуется)",
-    "UTF-8 with BOM (for older Windows programs)": "UTF-8 с BOM (для старых программ Windows)",
-    "Windows-1251 (Cyrillic, for older e-book readers)": "Windows-1251 (кириллица, для старых программ для чтения электронных книг)",
+    "UTF-8 with BOM": "UTF-8 с BOM",
+    "UTF-8 with BOM is meant for older Windows programs, Windows-1251 for older e-book readers.":
+        "Кодировка UTF-8 с BOM нужна старым программам Windows, а Windows-1251 — старым программам для чтения электронных книг.",
     "KOI8-R (legacy Russian encoding)": "KOI8-R (устаревшая русская кодировка)",
     "UTF-16": "UTF-16",
     "LibreOffice is chosen in Settings for making EPUB files, but it is not installed on this "

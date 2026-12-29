@@ -15,7 +15,7 @@ from docx.oxml.ns import qn
 from docx.parts.comments import CommentsPart
 from docx.package import ImageParts
 from docx.parts.hdrftr import FooterPart, HeaderPart
-from docx.shared import Pt, RGBColor
+from docx.shared import Emu, Pt, RGBColor
 from docx.text.run import Run
 
 import book_extras as extras
@@ -215,14 +215,17 @@ BEFORE_BORDERS = ("shd", "tabs", "suppressAutoHyphens", "kinsoku", "wordWrap", "
                   "autoSpaceDN", "bidi")  # what the schema puts after the borders of a paragraph, with AFTER_BIDI
 
 
-def set_borders(par, sides, size=4):
-    """Draw a line on these sides of the paragraph par. size: how thick, in eighths of a point."""
+def set_borders(par, sides):
+    """Draw a line on these sides of the paragraph par: {side: line, as extras.frame gives it}."""
     if not sides:
         return
     borders = element("pBdr")
     for side in extras.SIDES:
         if side in sides:
-            borders.append(element(side, val="single", sz=size, space=FRAME_ROOM if side in ("left", "right") else 1, color="auto"))
+            kind, size, colour = extras.line_parts(sides[side])
+            borders.append(element(side, val=EDGE_KINDS[kind], sz=max(2, min(round(size * 8), 96)),
+                                   space=FRAME_ROOM if side in ("left", "right") else 1,
+                                   color="auto" if colour == "#000000" else colour[1:].upper()))
     insert_before(par._p.get_or_add_pPr(), borders, BEFORE_BORDERS + AFTER_BIDI)
 
 
@@ -239,6 +242,11 @@ def stand_beside(inline, side, number, top=0):
     """Make the picture inline, which stands in the line, stand at the side of the paragraph, whose text flows round it;
     top is how far below the beginning of the paragraph, in EMU."""
     anchor = parse_xml(MIDDLE_ANCHOR % (WP, GAP, GAP, 1024 + number, side, top))
+    take_place(inline, anchor)
+
+
+def take_place(inline, anchor):
+    """Move the picture inline to the anchor."""
     before = anchor.find("{%s}effectExtent" % WP)
     for child in list(inline):
         if child.tag == "{%s}extent" % WP:
@@ -268,12 +276,13 @@ def insert_before(parent, new, names):
     parent.append(new) if after is None else after.addprevious(new)
 
 
-def set_directions(doc, footnotes, rtl_book):
-    """Mark the paragraphs, the parts of the text, the tables and the pages that run from right to left."""
+def set_directions(doc, notes, rtl_book):
+    """Mark the paragraphs, the parts of the text, the tables and the pages that run from right to left. notes: the
+    elements that hold the footnotes and the endnotes."""
     body = doc.element.body
     lang = (doc.core_properties.language or "") if rtl_book else ""
-    for part in (body, footnotes):
-        for p in part.iter(qn("w:p")) if part is not None else ():
+    for part in (body, *notes):
+        for p in part.iter(qn("w:p")):
             text = "".join(t.text or "" for t in p.iter(qn("w:t")))
             style = p.find(f"{qn('w:pPr')}/{qn('w:pStyle')}")
             contents = style is not None and style.get(qn("w:val")) == "TOCHeading"  # stands over the lines below it
@@ -564,12 +573,37 @@ AFTER_COLUMNS = ("formProt", "vAlign", "noEndnote", "titlePg", "textDirection", 
                  "printerSettings", "sectPrChange")
 
 
-def add_heads(doc, root, parts=(1,)):
+def free_anchor(inline, logo, number, room, page_height):
+    """Make the picture inline, which stands in the line, stand where the extras.Logo of a header or footer says. room:
+    the width of the text; page_height; both in points."""
+    width, height = inline.extent.cx, inline.extent.cy
+    if logo.side == "center" and not logo.x:
+        across = "<wp:align>center</wp:align>"
+    else:
+        middle = (Pt(room) - width) // 2
+        start = {"left": 0, "center": middle, "right": Pt(room) - width}[logo.side] + Pt(logo.x)
+        across = f"<wp:posOffset>{int(start)}</wp:posOffset>"
+    down = int(Pt(page_height) - Pt(logo.y) - height if logo.base == "bottom" else Pt(logo.y))
+    gap = GAP if logo.wrap == "square" else 0
+    anchor = parse_xml(
+        f'<wp:anchor xmlns:wp="{WP}" distT="0" distB="0" distL="{gap}" distR="{gap}" simplePos="0" relativeHeight="{number}" '
+        f'behindDoc="{int(not logo.wrap)}" locked="0" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/>'
+        f'<wp:positionH relativeFrom="margin">{across}</wp:positionH><wp:positionV relativeFrom='
+        f'"{"paragraph" if logo.base == "par" else "page"}"><wp:posOffset>{down}</wp:posOffset></wp:positionV>'
+        '<wp:effectExtent l="0" t="0" r="0" b="0"/>'
+        + {"square": '<wp:wrapSquare wrapText="bothSides"/>', "line": "<wp:wrapTopAndBottom/>"}.get(logo.wrap, "<wp:wrapNone/>")
+        + "</wp:anchor>")
+    take_place(inline, anchor)
+
+
+def add_heads(doc, root, parts=(1,), picture=None):
     """Write the headers and footers of the book root into the document. parts: the number of the part of the book that each
-    section of the document holds."""
+    section of the document holds. picture(run, logo, part, width, height): puts the picture of an extras.Logo into the run
+    in that part of the file, not wider or higher than these, and returns it."""
+    pictures = 0
     used = set()  # those that a section takes over from the one before it, if it says nothing about them
     every = extras.heads_of(root)
-    numbers = extras.pages_of(root)
+    numbers, papers = extras.pages_of(root), extras.papers(root)
     two_sided = any(page == "even" for _, _, page, _ in every)
     for section, part in zip(doc.sections, parts):
         heads = [head[1:] for head in every if head[0] == part]
@@ -578,7 +612,13 @@ def add_heads(doc, root, parts=(1,)):
             said = element("pgNumType", **{"fmt": pages.format} if pages.format else {},
                            **{"start": pages.start} if pages.start is not None else {})
             insert_before(section._sectPr, said, ("cols", *AFTER_COLUMNS))
-        if pages.turned:
+        if part in papers:
+            paper = papers[part]
+            for name, size in zip(("page_width", "page_height", "left_margin", "right_margin", "top_margin", "bottom_margin",
+                                   "header_distance", "footer_distance"), paper):
+                setattr(section, name, Pt(size))
+            section.orientation = WD_ORIENT.LANDSCAPE if paper.width > paper.height else WD_ORIENT.PORTRAIT
+        elif pages.turned:
             section.page_width, section.page_height = section.page_height, section.page_width
             section.orientation = WD_ORIENT.LANDSCAPE
         if pages.columns:
@@ -604,13 +644,34 @@ def add_heads(doc, root, parts=(1,)):
                 doc.settings.odd_and_even_pages_header_footer = True
             holder = getattr(section, {"default": "", "first": "first_page_", "even": "even_page_"}[page] + kind)
             holder.is_linked_to_previous = False
+            side = {"header": "top_margin", "footer": "bottom_margin"}[kind]
+            need = extras.logo_room(lines, kind, Emu(section.page_height).pt, Emu(getattr(section, kind + "_distance")).pt)
+            if need and need + 6 > Emu(getattr(section, side)).pt:  # the text keeps clear of them
+                setattr(section, side, Pt(need + 6))
+            room = section.page_width - section.left_margin - section.right_margin
+            beside = extras.logo_indents(lines, kind, Emu(getattr(section, kind + "_distance")).pt, Emu(room).pt)
             for n, (align, pieces) in enumerate(lines):
                 par = holder.paragraphs[0] if n == 0 else holder.add_paragraph()
                 if align in ALIGN:
                     par.alignment = ALIGN[align]
+                if any(isinstance(piece, extras.Logo) for _, pieces in lines for piece in pieces):
+                    par.paragraph_format.space_after = Pt(0)
+                for side, size in zip(("left_indent", "right_indent"), beside[n]):
+                    if size > 0:
+                        setattr(par.paragraph_format, side, Pt(size))
                 for piece in pieces:
                     if isinstance(piece, str):
                         par.add_run(piece)
+                        continue
+                    if piece[0] == "frame":
+                        set_borders(par, extras.frame(piece[1]))
+                        continue
+                    if isinstance(piece, extras.Logo):
+                        most = (section.page_width, section.page_height) if piece.side else (room, int(section.page_height * 0.3))
+                        shown = picture and picture(par.add_run(), piece, holder.part, *most)
+                        if shown is not None and piece.side:
+                            pictures += 1
+                            free_anchor(shown._inline, piece, pictures, Emu(room).pt, Emu(section.page_height).pt)
                         continue
                     field = element("fldSimple", instr=f" {extras.field_of(piece)} ")
                     run = par.add_run("1")

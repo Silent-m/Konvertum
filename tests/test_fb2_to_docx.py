@@ -473,9 +473,11 @@ def test_russian_window_texts(monkeypatch):
               "Narrow (1.5 cm)", "Normal (2 cm)", "Wide (2.5 cm)", "Very wide (3 cm)", "A4 (21 × 29.7 cm)",
               "A5 (14.8 × 21 cm)", "B5 (17.6 × 25 cm)", "US Letter (21.6 × 27.9 cm)",
               "Make EPUB files with:", "TXT file encoding:", "LibreOffice",
+              "Language of the book:", "Spaces before punctuation marks:", "Encoding of text files:", "Files to look for:",
+              "Largest number of files at once:",
               "EPUB line spacing:", "Standard", "1.5", "Double", "Let the e-book reader decide",
               "Konvertum", "UTF-8 (recommended)",
-              "UTF-8 with BOM (for older Windows programs)", "Windows-1251 (Cyrillic, for older e-book readers)",
+              "UTF-8 with BOM", "Windows-1251 (Cyrillic)",
               "KOI8-R (legacy Russian encoding)"}
     missing = sorted(t for t in texts if t not in fb2_i18n.RU and t not in {"1", "2", "3"})
     assert not missing
