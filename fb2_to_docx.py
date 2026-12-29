@@ -43,6 +43,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from docx import Document
+from docx.blkcntnr import BlockItemContainer
 from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_BREAK
 from docx.opc.constants import CONTENT_TYPE as CT, RELATIONSHIP_TYPE as RT
 from docx.opc.packuri import PackURI
@@ -51,9 +52,11 @@ from docx.image.image import Image as WordImage
 from docx.oxml import OxmlElement, parse_xml
 from docx.oxml.ns import nsdecls, qn
 from docx.oxml.shape import CT_Inline
+from docx.oxml.table import CT_Tbl
 from docx.parts.story import StoryPart
 from docx.shape import InlineShape
 from docx.shared import Cm, Emu, Inches, Pt, RGBColor
+from docx.table import Table
 from docx.text.paragraph import Paragraph
 
 import book_extras as extras
@@ -72,7 +75,7 @@ import fb2_rules
 from fb2_lang import LONG_CODES, XML_LANG, passages
 from zip_limits import RepeatedPictures, TooManyElements, check_elements, check_tree, open_zip
 
-__version__ = "0.39.0"
+__version__ = "0.40.0"
 __date__ = "2026-12-29"  # the release date of this version, shown in the About window and by --version
 MONTHS = ("January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
           "November", "December")
@@ -271,15 +274,22 @@ def as_endnotes(xml):
     return xml.replace("footnote", "endnote").replace("Footnote", "Endnote")
 
 
-def footnote_mark_run(mark):
-    """A run holding a reference to a note (mark="footnoteReference" or "endnoteReference") or the note's own number."""
+def footnote_mark_run(mark, own=""):
+    """A run holding a reference to a note (mark="footnoteReference" or "endnoteReference") or the note's own number
+    (mark="footnoteRef" or "endnoteRef"). own: the mark typed by hand that it has instead."""
     run = OxmlElement("w:r")
     rpr = OxmlElement("w:rPr")
     rstyle = OxmlElement("w:rStyle")
     rstyle.set(qn("w:val"), "EndnoteReference" if mark.startswith("endnote") else "FootnoteReference")
     rpr.append(rstyle)
     run.append(rpr)
-    run.append(OxmlElement(f"w:{mark}"))
+    if not own or mark.endswith("Reference"):
+        run.append(OxmlElement(f"w:{mark}"))
+    if own:
+        if mark.endswith("Reference"):
+            run[-1].set(qn("w:customMarkFollows"), "1")
+        run.append(OxmlElement("w:t"))
+        run[-1].text = own
     return run
 
 
@@ -620,6 +630,20 @@ def book_info(root):
     }
 
 
+class HeadHolder:
+    """A header, a footer, a table cell in one, or a note, as Converter.table takes what it puts a table into."""
+
+    def __init__(self, holder, width, part=None):
+        self.holder, self.width, self.part = holder, width, part
+
+    def add_table(self, rows, cols):
+        if hasattr(self.holder, "tag"):  # the element of a note
+            made = CT_Tbl.new_tbl(rows, cols, self.width)
+            self.holder.append(made)
+            return Table(made, self.part)
+        return BlockItemContainer.add_table(self.holder, rows, cols, self.width)  # a cell would add a paragraph after it
+
+
 class Converter:
     def __init__(self, root, footnotes=True, toc=True, options=None):
         if options is None:
@@ -688,6 +712,7 @@ class Converter:
         self.cover_data = None  # the cover picture's bytes, for the file's thumbnail
         self.beside = []  # [(picture, side)] of the pictures that stand beside the next paragraph
         self.pictures_beside = self.picture_count = 0
+        self.end_forms = {}  # number of a section of the document, counted from 1 -> how its endnotes are numbered
         self.parts = [1]  # for each section of the document, the number of the part of the book that it holds
         self.lists = docx_extras.Lists(self.doc)
         self.comments = docx_extras.Comments(self.doc, root)
@@ -1038,6 +1063,9 @@ class Converter:
         form = extras.endnote(sec)
         kind = "endnote" if form else "footnote"
         part = self.notes_part(kind, form)
+        own = extras.own_mark(sec)
+        if form:
+            self.end_forms.setdefault(len(self.parts), form)
         fn = OxmlElement(f"w:{kind}")
         part.last_note += 1
         fn.set(qn("w:id"), str(part.last_note))
@@ -1045,8 +1073,11 @@ class Converter:
         self.target, self.target_part = fn, part
         try:
             self.block(sec, 0)
-            if not len(fn):
+            if not len(fn) or fn[-1].tag == qn("w:tbl"):
                 self.new_par()
+            if fn[0].tag == qn("w:tbl"):  # the number of the note needs a paragraph
+                self.new_par()
+                fn.insert(0, fn[-1])
         finally:
             self.target = self.target_part = None
         first = fn[0]
@@ -1057,14 +1088,14 @@ class Converter:
         space[0].set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
         if anchor is None:
             first.insert(0, space)
-            first.insert(0, footnote_mark_run(f"{kind}Ref"))
+            first.insert(0, footnote_mark_run(f"{kind}Ref", own))
         else:
             anchor.addnext(space)
-            anchor.addnext(footnote_mark_run(f"{kind}Ref"))
-        ref = footnote_mark_run(f"{kind}Reference")
-        ref[-1].set(qn("w:id"), fn.get(qn("w:id")))
+            anchor.addnext(footnote_mark_run(f"{kind}Ref", own))
+        ref = footnote_mark_run(f"{kind}Reference", own)
+        ref[1].set(qn("w:id"), fn.get(qn("w:id")))
         self.used_notes.add(sec)
-        if not is_mark(link):
+        if not own and not is_mark(link):
             if fmt is None:
                 self.add_title_runs(par, link)
             else:
@@ -1364,18 +1395,24 @@ class Converter:
             self.parts[-1] = number
         self.take_paper(number)
 
-    def table(self, el, into=None):
-        """Add a table to the document, or to the table cell into."""
+    def head_table(self, el, holder, room, write):
+        """Put the table el into a header or footer, or a cell of a table there; see docx_extras.add_heads."""
+        self.table(el, HeadHolder(holder, room), write)
+
+    def table(self, el, into=None, write=None):
+        """Add a table to the document, or to the table cell into. write(cell, element of the cell): writes the content of
+        the cells in another way than as text."""
         rows = [r for r in el if local(r.tag) == "tr"]
         if not rows:
             return
-        if self.target is not None:  # inside a footnote: one tab-separated line per row
-            for row_el in rows:
-                par = self.new_par()
-                for i, cell_el in enumerate(row_el):
-                    if i:
-                        par.add_run("\t")
-                    self.add_runs(par, cell_el)
+        if self.target is not None and into is None:  # inside a footnote or endnote
+            if len(self.target) and self.target[-1].tag == qn("w:tbl"):
+                self.new_par()  # two tables would become one
+            self.table(el, HeadHolder(self.target, self.room, self.doc._body), write)
+            style = "EndnoteText" if self.target_part is self.note_parts.get("endnote") else "FootnoteText"
+            for p in self.target[-1].iter(qn("w:p")):
+                if p.pPr is None or p.pPr.pStyle is None:
+                    p.get_or_add_pPr().get_or_add_pStyle().val = style
             return
         if self.page_waits and into is None:  # a table cannot begin a page by itself
             self.page_break()
@@ -1390,7 +1427,7 @@ class Converter:
             for row_el, row in zip(rows, table.rows):
                 for cell_el, cell in zip(row_el, row.cells):  # one cell lookup per row
                     fmt = frozenset({"bold"}) if local(cell_el.tag) == "th" else frozenset()
-                    self.fill_cell(cell, cell_el, fmt)
+                    self.fill_cell(cell, cell_el, fmt, write)
             docx_extras.set_table_shape(table, el, cols, room)
             return
         cells = table._cells  # looked up once: python-docx goes through the whole table for each table.cell()
@@ -1400,14 +1437,17 @@ class Converter:
             if rowspan > 1 or colspan > 1:
                 cell = cell.merge(cells[(r + rowspan - 1) * cols + c + colspan - 1])
             fmt = frozenset({"bold"}) if local(cell_el.tag) == "th" else frozenset()
-            self.fill_cell(cell, cell_el, fmt)
+            self.fill_cell(cell, cell_el, fmt, write)
         docx_extras.set_table_shape(table, el, cols, room)
 
-    def fill_cell(self, cell, cell_el, fmt):
+    def fill_cell(self, cell, cell_el, fmt, write=None):
         fill = cell_el.get(extras.FILL) or ""
         if extras.COLOR.match(fill):
             cell._tc.get_or_add_tcPr().append(docx_extras.shading(fill))
         docx_extras.set_cell_lines(cell, cell_el)
+        if write is not None:
+            write(cell, cell_el)
+            return
         if not extras.has_parts(cell_el):
             self.add_runs(cell.paragraphs[0], cell_el, fmt)
             return
@@ -1542,7 +1582,8 @@ class Converter:
                 self.heading(NOTE_HEADINGS.get((self.lang or "").split("-")[0].lower(), "Notes"), 1)
             self.block(body, 1, headings=False)
         self.comments.finish()
-        docx_extras.add_heads(self.doc, self.root, self.parts, self.head_picture)
+        docx_extras.add_heads(self.doc, self.root, self.parts, self.head_picture, self.head_table)
+        docx_extras.set_endnotes(self.doc, self.root, self.parts, self.end_forms)
         self.set_fonts()
         found, rtl_book = fb2_bidi.directions(self.root)
         if found:
@@ -2058,7 +2099,7 @@ def tidy_spaces(root, punctuation=None, dashes=None):
         if local(element.tag) in SPACED_BLOCKS:
             blocks.append((element, lang))
             return
-        for child in element:
+        for child in element if element.tag != extras.HEAD else ():
             if isinstance(child.tag, str):
                 look(child, lang)
     look(root, book_lang)
@@ -3326,6 +3367,8 @@ def write_result(src, out, options, report, root, final=None):
         with extras.using("libreoffice" if maker == "libreoffice" else fmt, options.text_look,
                           options.document_page):
             root, warnings = fb2_source(src)
+        if options.text_look:
+            extras.show_pale(root)
         options = base_look(options, root)
         if report is not None:
             report.extend(warnings)

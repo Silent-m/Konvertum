@@ -9,6 +9,7 @@ import base64
 import re
 from xml.sax.saxutils import escape
 
+import book_extras as extras
 from fb2_epub import EpubWriter, attr, nested
 from fb2_to_docx import DEFAULT_FONT_SIZE, TOC_LABELS, full_name
 from zip_limits import PictureCopies
@@ -28,6 +29,8 @@ blockquote.epigraph { margin-left: 35%; font-size: 0.95em; }
 div.poem { margin: 1em 0 1em 2em; }
 div.stanza { margin-bottom: 1em; }
 p.v { text-indent: 0; text-align: left; }
+div.columns { column-gap: 1.5em; }
+div.columns h1, div.columns h2, div.columns h3, div.columns h4, div.columns h5, div.columns h6 { break-after: avoid; }
 div.image { text-align: center; margin: 1em 0; text-indent: 0; }
 div.image img { max-width: 100%; }
 img.inline { height: 1em; }
@@ -64,6 +67,10 @@ class HtmlWriter(EpubWriter):
     def current(self, value):
         pass
 
+    def __init__(self, root, options):
+        super().__init__(root, options)
+        self.shapes = extras.pages_of(root)  # number of a part of a document -> its extras.Pages
+
     def plan(self):
         pages = super().plan()
         self.ids = {key: ("", value) for key, (_, value) in self.ids.items()}
@@ -78,6 +85,14 @@ class HtmlWriter(EpubWriter):
         # (Zero characters cannot occur in a book's text: XML does not allow them.)
         return f"\0{name}\0"
 
+    def part(self, el):
+        number, _ = extras.part_of(el)
+        return super().part(el) + (self.columns(number) if number else "")
+
+    def columns(self, number):
+        """A mark for the place where the text goes on in other columns; see in_columns()."""
+        return f"\1{self.shapes[number].columns if number in self.shapes else ''}\1"
+
     def contents(self):
         entries = [e for e in self.toc if e[3]]  # the notes heading has no place to link to
         if not self.options.toc or not entries:
@@ -89,14 +104,20 @@ class HtmlWriter(EpubWriter):
     def page(self):
         self.build_pages()
         parts, contents_done = [], False
+        columns = any(shape.columns for shape in self.shapes.values())
         for name, _, html in self.pages:
             if not contents_done and (html.startswith("<section") or name.startswith("notes")):
                 parts.append(self.contents())
                 contents_done = True
+                if columns:
+                    parts.append(self.columns(1))
+            if columns and name.startswith("notes"):
+                parts.append("\1\1")
             parts.append(html)
         if not contents_done:
             parts.append(self.contents())
         body = "\n".join(p for p in parts if p)
+        body = in_columns(body) if columns else body.replace("\1\1", "")
         body = re.sub(r' epub:type="[^"]*"', "", body)
         font = f'font-family: "{self.options.font}", serif;' if self.options.font else ""
         if self.options.font_size != DEFAULT_FONT_SIZE:
@@ -114,6 +135,33 @@ class HtmlWriter(EpubWriter):
                 '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
                 f"<title>{escape(self.details['title'] or 'Book')}</title>\n{authors}"
                 f"<style>\n{style}</style>\n</head>\n<body>\n{body}\n</body>\n</html>\n")
+
+
+VOID = {"br", "img", "hr", "col", "meta", "link", "input", "wbr"}
+COLUMN_MARK = re.compile("\1([^\1]*)\1|<(/?)(\\w+)([^<>]*)>")
+
+
+def in_columns(body):
+    """The page with the parts between its marks in columns. What is open at a mark, such as a chapter, is closed before it
+    and opened again after it."""
+    out, at, around, within = [], 0, [], False
+    for m in COLUMN_MARK.finditer(body):
+        if m[1] is None:
+            if m[2]:
+                if around and around[-1][0] == m[3]:
+                    around.pop()
+            elif not m[4].endswith("/") and m[3] not in VOID:
+                around.append((m[3], re.sub(r' (?:id|epub:type)="[^"]*"', "", m[4])))
+            continue
+        if not m[1] and not within:
+            out.append(body[at:m.start()])
+        else:
+            out += [body[at:m.start()], *(f"</{name}>" for name, _ in reversed(around)), "</div>" * within]
+            within = bool(m[1])
+            out += [f'<div class="columns" style="columns:{m[1]} 12em">' * within, *(f"<{name}{look}>" for name, look in around)]
+        at = m.end()
+    out += [body[at:], "</div>" * within]
+    return "".join(out)
 
 
 PICTURE_MARK = re.compile("\0([^\0]*)\0")

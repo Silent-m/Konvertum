@@ -531,6 +531,8 @@ ERRORS = [
      "Букв, которые не удалось определить: \\1; они показаны знаком \ufffd."),
     (r"(\d+) page\(s\) are only pictures \(scans\) and are kept as pictures\.",
      r"Страниц, которые состоят только из рисунка (сканов): \1; они сохранены как рисунки."),
+    (r"Files attached to the PDF file were left out: (\d+)\.",
+     r"Файлы, приложенные к документу PDF, пропущены: \1."),
     (r"(\d+) page\(s\) are scans with recognised text, which may contain mistakes\.",
      r"Страниц-сканов с распознанным текстом: \1; в тексте могут быть ошибки."),
     (r"(\d+) table\(s\) could not be read and are kept as pictures\.",

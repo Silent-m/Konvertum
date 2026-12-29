@@ -4,6 +4,31 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses [Semantic Versioning](https://semver.org/).
 
+## [0.40.0] - 2026-12-29
+
+### New
+- Headers and footers of Word, ODT and RTF files keep their tables, bold and italic text and, with **Keep the colours, fonts and text sizes of the input file**, colours, fonts and sizes.
+- Text in columns stays in columns in PDF files and web pages too.
+- Borders round the page, and lines and arrows that stand alone, are kept.
+- WordArt made in Word 2007 or earlier, or in LibreOffice, keeps its shape in Word, ODT, RTF and PDF files, as do large pale words across the page such as DRAFT.
+- Endnotes at the end of each section stay there, and each section keeps its own numbering. Note marks typed by hand, such as *, are kept.
+- Tables inside notes stay tables, and PDF files keep the spacing between letters.
+- EPUB files: a picture that is the background of a page without other content is kept.
+- Reading PDF files: comments are kept in Word, ODT and RTF files, with their authors, dates and answers.
+- Reading PDF files: text filled into a form or typed onto a page is read, and struck-through and underlined words stay so.
+
+### Fixed
+- Old Word `.doc` files: notes with a mark typed by hand and text boxes in headers and footers are read, and so are the descriptions of pictures.
+- White text from dark boxes can be read when colours are kept.
+- Documents with text only in their headers or footers can be converted.
+- EPUB files with control characters in their pages can be converted.
+- Documents with a very narrow table column can be converted to PDF.
+- Reading PDF files: more tables are read correctly: tables without a line at the foot, tables with several lines in a cell, and tables that go on over several pages. The title and notes of a table printed sideways stay with it.
+- Reading PDF files: two columns that stand very close to each other are read one after the other.
+- Reading PDF files: captions inside the frame of a picture are read as text.
+- Reading PDF files: hidden text of drawings is left out.
+- Hebrew and Arabic PDF files: foreign names, numbers and brackets keep their order.
+
 ## [0.39.0] - 2026-12-29
 
 ### New

@@ -9,9 +9,10 @@ import drawing
 import office_shapes
 import old_shapes
 import svg_drawing
-from book_extras import is_rule, points
+from book_extras import holds, is_rule, points
 from drawing import DrawingError
 from old_shapes import EMU, KINDS, A, make, texts
+from office_shapes import child
 from word_drawing import MOST_HEIGHT, MOST_LETTERS
 
 DRAW = "urn:oasis:names:tc:opendocument:xmlns:drawing:1.0"
@@ -465,10 +466,38 @@ def draw(reader, els, data):
         raise DrawingError(drawing.DRAWN) from None
 
 
+def is_word_art(el):
+    """True for a shape that its words fill, as they fill old WordArt."""
+    geometry = el.find(q(DRAW, "enhanced-geometry"))
+    return geometry is not None and geometry.get(q(DRAW, "text-path")) == "true"
+
+
+def word_art(shapes, el):
+    """The drawing.Drawn of such a shape, or None if it says nothing."""
+    import vml_shapes
+    lines = [" ".join("".join(p.itertext()).split()) for p in el.iterfind(q(TEXT, "p"))]
+    box = shapes.box(el)
+    if not any(lines) or box is None:
+        return None
+    look = etree.Element("look")
+    shapes.look(look, el, False)
+    fill = child(look, "solidFill", "srgbClr")
+    line = child(look, "ln", "solidFill", "srgbClr")
+    alpha = child(fill, "alpha") if fill is not None else None
+    style = el.find(q(TEXT, "p")).get(q(TEXT, "style-name"))
+    marks = shapes.reader.text_format("paragraph", style)
+    font = re.search(r"font-family:\s*'?([^;']+)", " ".join(str(part) for mark in marks if isinstance(mark, tuple) for part in mark))
+    return vml_shapes.word_art("\n".join(lines)[:1000], box[2:4], box[4], font and font[1], fill is not None and "#" + fill.get("val"),
+                               int(alpha.get("val")) / 100000 if alpha is not None else 1, line is not None and "#" + line.get("val"),
+                               "b" in marks, "i" in marks)
+
+
 def drawn(reader, els, data):
     """The drawing.Drawn of the shapes els of an ODT file, or None if they are better kept as their texts and pictures. One
     shape alone becomes a picture only without text. data(name): the file data of a picture. Raises DrawingError."""
     shapes = Shapes(reader)
+    if len(els) == 1 and is_word_art(els[0]) and holds("heads"):  # e-books and plain texts have its words
+        return word_art(shapes, els[0])
     made = [one for one in map(shapes.element, els) if one is not None]
     if not made or shapes.letters > MOST_LETTERS:
         return None
@@ -479,9 +508,8 @@ def drawn(reader, els, data):
     left, top, right, bottom = edges_of(root)
     size = right - left, bottom - top
     if root.tag != "grpSp":
-        kind = office_shapes.child(root, "spPr", "prstGeom")
-        if shapes.letters or root.tag == "pic" or size[1] > MOST_HEIGHT or max(size) < 4 or is_rule(*size) or \
-                kind is not None and kind.get("prst") == "line" or els[0].tag.endswith("}frame"):
+        if shapes.letters or root.tag == "pic" or size[1] > MOST_HEIGHT or max(size) < 4 or \
+                is_rule(*size) and not reader.in_head or els[0].tag.endswith("}frame"):
             return None
     elif max(size) < 4 or max(size) > 1500 or size[1] > MOST_HEIGHT and not shapes.letters or not old_shapes.group_wanted(root, shapes.letters):
         return None

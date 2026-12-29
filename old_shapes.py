@@ -7,7 +7,7 @@ from lxml import etree
 
 import drawing
 import office_shapes
-from book_extras import is_rule, points
+from book_extras import holds, is_rule, points
 from drawing import DrawingError
 from office_shapes import EMU, A, R, W, child
 from word_drawing import MOST_HEIGHT, MOST_LETTERS, Drawings
@@ -17,8 +17,8 @@ MOST_LEVELS = 20  # groups in groups
 MOST_POINTS = 20_000  # of an outline drawn by hand
 # Numbers of properties.
 TURNED, PICTURE, BOLD = 0x04, 0x104, 0x105
-LETTERS, LETTERS_SIZE, LETTERS_FONT = 0xC0, 0xC3, 0xC5
-LEFT, TOP, RIGHT, BOTTOM, CORNERS, STEPS, FIRST_CHANGE = 0x140, 0x141, 0x142, 0x143, 0x145, 0x146, 0x147
+LETTERS, LETTERS_SIZE, LETTERS_FONT, ART = 0xC0, 0xC3, 0xC5, 0xFF
+LEFT, TOP, RIGHT, BOTTOM, CORNERS, STEPS, FIRST_CHANGE, GUIDES = 0x140, 0x141, 0x142, 0x143, 0x145, 0x146, 0x147, 0x156
 FILL_KIND, FILL, FILL_SOLID, FILL_BACK, FILL_PICTURE, FILLED = 0x180, 0x181, 0x182, 0x183, 0x186, 0x1BF
 LINE, LINE_SOLID, LINE_WIDTH, DASHES, START, END, DRAWN = 0x1C0, 0x1C1, 0x1CB, 0x1CE, 0x1D0, 0x1D1, 0x1FF
 MARGINS, ANCHOR, FLAGS = (0x81, 0x82, 0x83, 0x84), 0x87, 0x3BF
@@ -51,7 +51,8 @@ NAMES = {  # of the properties, in RTF files
     **{f"adjust{'' if n == 1 else n}Value": FIRST_CHANGE + n - 1 for n in range(1, 9)}}
 
 
-SWITCHES = {"fFilled": (FILLED, 4), "fLine": (DRAWN, 3), "fHidden": (FLAGS, 1), "fBehindDocument": (FLAGS, 5)}
+SWITCHES = {"gtextFBold": (ART, 5), "gtextFItalic": (ART, 4), "fFilled": (FILLED, 4), "fLine": (DRAWN, 3),
+            "fHidden": (FLAGS, 1), "fBehindDocument": (FLAGS, 5)}
 PLACES = {f"{word}{edge}": (which, k) for word, which in (("rel", "place"), ("group", "room"))
           for k, edge in enumerate(("Left", "Top", "Right", "Bottom"))}
 
@@ -141,6 +142,9 @@ def tree(data, start, end, level=0, budget=None):
     return found
 
 
+LISTS = {0x145, 0x146, 0x151, 0x152, 0x155, 0x156, 0x157, 0x197, 0x1CF, 0x383}  # properties that hold a list of numbers
+
+
 def one(data, start, end):
     shape, at = Shape(), start
     while at + 8 <= end:
@@ -162,6 +166,10 @@ def one(data, start, end):
             for k in range(count):
                 name, value = struct.unpack_from("<HI", data, at + k * 6)
                 if name & 0x8000:  # what it is stands after the list
+                    if name & 0x3FFF in LISTS and value and more + 6 <= at + size:
+                        many, _, each = struct.unpack_from("<3H", data, more)
+                        if many * (4 if each == 0xFFF0 else each) == value:  # LibreOffice does not count its beginning
+                            value += 6
                     if more + value <= at + size:
                         shape.props[name & 0x3FFF] = data[more:more + value]
                     more += value
@@ -274,10 +282,11 @@ def changes(shape):
     return tuple(number(shape, name) / 65536 for name in (0x102, 0x100, 0x103, 0x101)), turned(shape), shape.flip
 
 
-def is_scheme(kinds):
-    """Whether loose shapes of these kinds are a scheme, such as boxes with lines between them."""
+def is_scheme(kinds, rules=False):
+    """Whether loose shapes of these kinds are a scheme, such as boxes with lines between them. rules: all are lines across
+    the page."""
     lines = sum(kind == "line" or "onnector" in kind for kind in kinds)
-    return lines < len(kinds) and (lines > 0 or sum(kind != "rect" for kind in kinds) > 1)
+    return lines == len(kinds) and not rules or lines < len(kinds) and (lines > 0 or sum(kind != "rect" for kind in kinds) > 1)
 
 
 def is_line(shape):
@@ -309,12 +318,28 @@ def numbers_of(value, pair):
     return found if pair else [part[0] for part in found]
 
 
+def worked_out(value):
+    """The results of the formulas of an outline, if each of them is only a sum of numbers; else None."""
+    if not isinstance(value, bytes) or len(value) < 6 or struct.unpack_from("<H", value, 4)[0] != 8:
+        return None
+    count = min(struct.unpack_from("<H", value)[0], (len(value) - 6) // 8, MOST_POINTS)
+    found = [struct.unpack_from("<H3h", value, 6 + k * 8) for k in range(count)]
+    return None if any(way for way, *_ in found) else [a + b - c for _, a, b, c in found]
+
+
 def own_outline(props, shape):
     """Put the outline of a shape drawn by hand into props; False if it has none that is understood."""
     corners = numbers_of(shape.props[CORNERS], True)
     steps = numbers_of(shape.props[STEPS], False) if isinstance(shape.props.get(STEPS), (bytes, str)) else []
     left, top = number(shape, LEFT), number(shape, TOP)
     wide, high = number(shape, RIGHT, 21600) - left, number(shape, BOTTOM, 21600) - top
+    if any(min(corner) < -0x7FFF0000 for corner in corners):  # LibreOffice writes them as formulas, of one number each
+        said = worked_out(shape.props.get(GUIDES))
+        if said is None or any(value < -0x7FFF0000 and value & 0xFFFF >= len(said) for corner in corners for value in corner):
+            return False
+        corners = [tuple(said[value & 0xFFFF] if value < -0x7FFF0000 else value for value in corner) for corner in corners]
+        wide, high = wide or max(x for x, _ in corners) - left, high or max(y for _, y in corners) - top
+        wide, high = max(wide, 1), max(high, 1)
     if len(corners) < 2 or wide <= 0 or high <= 0:
         return False
     steps = steps or [0x4000] + [len(corners) - 1]
@@ -372,6 +397,20 @@ def letters(el, shape, width, height):
     if name:
         make(look, "latin", typeface=name)
     make(run, "t").text = said
+
+
+def word_art(shape, size):
+    """The drawing.Drawn of old WordArt that stands by itself."""
+    import vml_shapes
+    colours = []
+    for name, shown, usual in ((FILL, shape.on(FILLED, 4), 0xFFFFFF), (LINE, shape.on(DRAWN, 3), 0)):
+        value = shape.props.get(name, usual)
+        value = value if isinstance(value, int) and not value >> 24 & 0xFF else usual
+        colours.append("#%02x%02x%02x" % (value & 255, value >> 8 & 255, value >> 16 & 255) if shown else None)
+    lines = re.split(r"[\r\n\x0b]+", written(shape.props.get(LETTERS)).strip())
+    return vml_shapes.word_art("\n".join(" ".join(line.split()) for line in lines)[:1000], size[::-1] if sideways(shape) else size, turned(shape),
+                               written(shape.props.get(LETTERS_FONT)), colours[0], max(0, min(1, number(shape, FILL_SOLID, 65536) / 65536)),
+                               colours[1], shape.on(ART, 5, False), shape.on(ART, 4, False))
 
 
 def word(parent, name, value=None, attribute="val"):
@@ -464,23 +503,26 @@ def group_wanted(el, said):
                 or not said and not shapes and len(photos) == 1)
 
 
-def draw(shape, size, pictures=None):
+def draw(shape, size, pictures=None, rules=False):
     """See drawn; what cannot be understood raises DrawingError."""
     try:
-        return drawn(shape, size, pictures)
+        return drawn(shape, size, pictures, rules)
     except DrawingError:
         raise
     except (ArithmeticError, AttributeError, LookupError, TypeError, ValueError, RecursionError, struct.error):  # damaged
         raise DrawingError(drawing.DRAWN) from None
 
 
-def drawn(shape, size, pictures):
+def drawn(shape, size, pictures, rules):
     """The drawing.Drawn of the shape or group in the size (width, height) in points, or None if it is better kept as its
-    texts and pictures. pictures(number): the file data of a picture that shapes show, or None. Raises DrawingError."""
-    if min(size) < 0 or max(size) < 4 or min(size) < 0.5 and shape.inside is None or shape.hidden:
+    texts and pictures. pictures(number): the file data of a picture that shapes show, or None. rules: lines across the page are drawn as
+    well, which are found elsewhere in the text. Raises DrawingError."""
+    if min(size) < 0 or max(size) < 4 or min(size) < 0.5 and shape.inside is None and not is_line(shape) and CORNERS not in shape.props or shape.hidden:
         return None
-    if shape.inside is None and (is_rule(*size) or not shape.kind and CORNERS not in shape.props or is_line(shape)):
-        return None  # an arrow without what it points to says nothing; a line across the page is found elsewhere
+    if shape.said and shape.inside is None:
+        return word_art(shape, size) if holds("heads") else None  # e-books and plain texts have its words
+    if shape.inside is None and (is_rule(*size) and not rules or not shape.kind and CORNERS not in shape.props):
+        return None
     el = element(shape, (0, 0, *size), pictures=pictures)
     if not is_wanted(shape, el, size[1]):
         return None

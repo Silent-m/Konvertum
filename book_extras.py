@@ -8,6 +8,7 @@ plain form. The readers make additions only while a conversion says that its res
 book that becomes FB2, TXT or Markdown is read exactly as FB2 allows."""
 import base64
 import contextvars
+import copy
 import re
 from collections import namedtuple
 
@@ -34,17 +35,19 @@ DOWN = "{%s}down" % K  # attribute of a picture in a line of text: how far it re
 PART = "{%s}part" % K  # stands between blocks: a part of the document with headers and footers of its own begins,
 # or, with the number 0, only a new page
 END = "{%s}end" % K  # attribute of the section of a note: it is an endnote; how these are numbered, one of NUMBERS
+OWN_MARK = "{%s}mark" % K  # attribute of the section of a note: the mark typed by hand that it has in the place of a number
 NAMELESS = "{%s}nameless" % K  # attribute of the root: the document has no title, the name of its file stands for it
 PAPER = re.compile(r"^\d{1,4}(\.\d{1,2})?( \d{1,4}(\.\d{1,2})?){7}$")
 PAGES = "{%s}pages" % K  # in the root: how a part of the document numbers its pages
 COMMENTS, NOTE = "{%s}comments" % K, "{%s}note" % K  # the texts of the comments, in the root of the book
 HEAD, LINE, FIELD = "{%s}head" % K, "{%s}line" % K, "{%s}field" % K  # headers and footers, in the root
 LOGO = "{%s}image" % K  # a picture in one of their lines
+WORDS = "{%s}words" % K  # a text in one of their lines with marks such as "strong emphasis", or a look (style)
 FONT, SIZE = "{%s}font" % K, "{%s}size" % K  # attributes of the root: the font and size of ordinary text
 
 HOLDS = {  # what each kind of result can hold beyond underlining, alignment, lists and the like
     "docx": {"math", "comments", "heads", "space"}, "odt": {"math", "comments", "heads", "space"},
-    "rtf": {"math", "comments", "heads", "space"}, "epub": {"math"}, "kepub": {"math"}, "html": {"math", "space"},
+    "rtf": {"math", "comments", "heads", "space"}, "epub": {"math"}, "kepub": {"math"}, "html": {"math", "space", "columns"},
     "pdf": {"math", "comments", "heads", "space"}, "libreoffice": {"heads", "space"},
 }  # "space": the room between lines and paragraphs, and text that is not justified; an e-reader has its own
 WITH_READINGS = {"docx", "odt", "epub", "kepub", "azw3", "html", "pdf"}  # results that show reading marks over the words
@@ -76,6 +79,13 @@ def wanted():
 def sizes():
     """True if the result has pages of a fixed width, on which a picture is as large as the book shows it."""
     return NOW.get()[0] in ("docx", "odt", "rtf", "pdf", "libreoffice")
+
+
+def description(text):
+    """What a file says of a picture, in one line. Older versions of Word put there where its file was, which says nothing of
+    it but may tell who made the document."""
+    text = " ".join(clean((text or "")[:2000]).split())
+    return "" if re.fullmatch(r"(?i)(?:[a-z]:[\\/]|\\\\|file:)[^<>|*?\"]*\.\w{2,5}", text) else text
 
 
 def holds(what):
@@ -333,7 +343,6 @@ def tab_pieces(el):
 
 
 def cut_at_tabs(el):
-    import copy
 
     def another():
         return el.makeelement(el.tag, {name: value for name, value in el.attrib.items() if name != "id" or not pieces})
@@ -392,6 +401,25 @@ def line_height(look, size):
 def without(look, *names):
     """The look text without the properties with these names."""
     return css({name: value for name, value in looks(look).items() if name not in names})
+
+
+def show_pale(root):
+    """Take the colour off white and nearly white words that would stand on white paper, where nobody could read them: what was
+    dark behind them, such as a box or the page of an e-book, is not in the result."""
+    for el in list(root.iter(LOOK, WORDS, FIELD, "{*}p")):
+        name = STYLE if el.get(STYLE) else "style"
+        look = looks(el.get(name))
+        if not look.get("color") or min(int(look["color"][n:n + 2], 16) for n in (1, 3, 5)) < 0xF0:
+            continue
+        around = [el, *el.iterancestors()]
+        behind = any(part.get(FILL) or "background-color" in looks(part.get(STYLE) or part.get("style")) for part in around)
+        head = next((part for part in around if part.tag == HEAD), None)
+        if not behind and (head is None or not any(logo.get("side") and not logo.get("wrap") for logo in head.iter(LOGO))):
+            left = without(el.get(name), "color")
+            if left:
+                el.set(name, left)
+            else:
+                del el.attrib[name]
 
 
 def cut_lines(look, count):
@@ -595,7 +623,7 @@ class Picture(str):
     def __new__(cls, name, alt="", width=None, height=None, side=None, down=0):
         self = super().__new__(cls, name)
         self.details = {}
-        alt = " ".join(clean((alt or "")[:2000]).split())
+        alt = description(alt)
         if alt:
             self.details["alt"] = alt
         if wanted():
@@ -773,7 +801,6 @@ class Counter:
 def cell_parts(cell):
     """The content of a table cell in pieces: [("p", paragraph element, look, list text) or ("table", element)].
     The paragraphs are copies, so the book itself stays as it is."""
-    import copy
     parts, current = [], None
 
     def start(look, item):
@@ -824,7 +851,7 @@ class Logo(namedtuple("Logo", "kind id alt width height side x base y wrap", def
         """The same from what a file says; None if it is no picture that can be shown."""
         if not id or not all(size and 1 <= size <= 5000 for size in (width, height)):
             return None
-        return cls("picture", str(id), " ".join(clean((alt or "")[:2000]).split()), round(width, 2), round(height, 2), *place)
+        return cls("picture", str(id), description(alt), round(width, 2), round(height, 2), *place)
 
     def paler(self, change, gain, black):
         """The same with a paler picture, as many documents have behind their text. change: gives the name of the picture
@@ -853,11 +880,299 @@ class Logo(namedtuple("Logo", "kind id alt width height side x base y wrap", def
         return cls.of((el.get("href") or "").removeprefix("#"), el.get("alt"), *picture_size(el), *place)
 
 
-def logo_place(page, size, across, down, wrap):
+class Words(str):
+    """A text in a line of a header or footer that is bold, coloured or the like. marks: names of FB2 marks ("strong",
+    "emphasis", "strikethrough", "sup", "sub", "code") and an entry of text_look()."""
+
+    def __new__(cls, text, marks=()):
+        self = super().__new__(cls, text)
+        self.marks = frozenset(marks)
+        return self
+
+
+class Field(tuple):
+    """The number of the page, or of all pages, as Extras.head takes it, with marks as Words has them."""
+
+    def __new__(cls, piece, marks=()):
+        self = super().__new__(cls, piece)
+        self.marks = frozenset(marks)
+        return self
+
+
+PLAIN_MARKS = ("strong", "emphasis", "strikethrough", "sup", "sub", "code")  # in the order in which they are written
+
+
+def marks_of(piece):
+    """({names of FB2 marks}, look text) of a piece of a header or footer."""
+    marks = getattr(piece, "marks", ())
+    return {mark for mark in marks if mark in PLAIN_MARKS}, next((mark[1] for mark in marks if isinstance(mark, tuple)), "")
+
+
+def marked(piece, marks):
+    """The piece, a text or the number of a page, with these marks."""
+    marks = [mark for mark in marks if mark in PLAIN_MARKS or isinstance(mark, tuple) and mark[0] == "look"]
+    if not marks:
+        return piece
+    return Words(piece, marks) if isinstance(piece, str) else Field(piece, marks)
+
+
+def joined_pieces(pieces):
+    """The pieces with neighbouring texts of the same marks joined into one."""
+    found, texts = [], []
+
+    def finish():
+        if texts:
+            found.append(marked("".join(texts), marks))
+            texts.clear()
+    marks = frozenset()
+    for piece in pieces:
+        if isinstance(piece, str):
+            if getattr(piece, "marks", frozenset()) != marks:
+                finish()
+                marks = getattr(piece, "marks", frozenset())
+            if piece:
+                texts.append(piece)
+        else:
+            finish()
+            found.append(piece)
+    finish()
+    return found
+
+
+def put_line(parent, align, pieces):
+    """Add a line of a header or footer (see Extras.head) to the element parent."""
+    from lxml import etree
+    line = etree.SubElement(parent, LINE)
+    if align in ("center", "right", "end"):
+        line.set("align", "center" if align == "center" else "right")
+    for piece in pieces:
+        names, look = marks_of(piece)
+        said = {**({"marks": " ".join(name for name in PLAIN_MARKS if name in names)} if names else {}), **({"style": look} if look else {})}
+        if isinstance(piece, str):
+            if said:
+                etree.SubElement(line, WORDS, said).text = clean(piece)
+            else:
+                add_text(line, clean(piece))
+        elif piece[0] == "frame":
+            line.set(STYLE, css(looks(piece[1])))
+            if len(piece) > 2 and piece[2]:
+                line.set("room", f"{piece[2]:g}")
+        elif piece[0] == "table":
+            line.append(piece[1])
+        elif isinstance(piece, Logo):
+            line.append(piece.element(etree.Element))
+        else:
+            etree.SubElement(line, FIELD, {**dict(zip(("kind", "format"), piece)), **said})
+    return line
+
+
+def read_line(line):
+    """(alignment, [pieces]) of the element LINE, as Extras.head takes it."""
+    def text_of(el):
+        marks = [name for name in (el.get("marks") or "").split() if name in PLAIN_MARKS]
+        look = css(looks(el.get("style")))
+        return marks + ([("look", look)] if look else [])
+    room = line.get("room") or ""
+    room = float(room) if re.fullmatch(r"\d{1,4}(\.\d{1,3})?", room) else 0
+    pieces = [("frame", line.get(STYLE), room) if css(looks(line.get(STYLE))) else "", line.text or ""]
+    for part in line:
+        if part.tag == LOGO:
+            pieces.append(Logo.read(part) or "")
+        elif part.tag == TABLE:
+            pieces.append(("table", part))
+        elif part.tag == WORDS:
+            pieces.append(marked(part.text or "", text_of(part)))
+        else:
+            form = (part.get("format"),) if part.get("format") in NUMBERS else ()
+            pieces.append(marked(("pages" if part.get("kind") == "pages" else "page", *form), text_of(part)))
+        pieces.append(part.tail or "")
+    return line.get("align", ""), [piece for piece in pieces if piece]
+
+
+def pieces_in(lines):
+    """All pieces of the lines of a header or footer, with those in its tables."""
+    for _, pieces in lines:
+        for piece in pieces:
+            yield piece
+            if isinstance(piece, tuple) and piece[0] == "table":
+                yield from pieces_in(map(read_line, piece[1].iter(LINE)))
+
+
+HEAD_MARK = "{%s}lines" % K + "-at"  # attribute of a paragraph in a table cell: it stands for these lines (see head_table)
+
+
+def head_table(table, contents):
+    """The lines for a table in a header or footer, whose cells keep their places. table: the element of the table; each
+    paragraph in its cells with the attribute HEAD_MARK stands for the lines contents[its number]. Pictures that stand by
+    themselves come before the table."""
+    from lxml import etree
+    made = etree.Element(TABLE)
+    free, shown, cells = [], False, []
+
+    def copy_said(source, into, *names):
+        for name in names:
+            if source.get(name):
+                into.set(name, source.get(name))
+    copy_said(table, made, COLUMNS, PLACE)
+    for tr in table.iter():
+        if not is_row(tr):
+            continue
+        row = etree.SubElement(made, ROW)
+        copy_said(tr, row, HEIGHT)
+        for td in tr:
+            cell = etree.SubElement(row, CELL)
+            copy_said(td, cell, "colspan", "rowspan", LINES, VALIGN, FILL)
+            fill = re.search(r"background-color:\s*(#[0-9a-f]{6})", td.get("style") or "")
+            if fill and look_wanted():
+                cell.set(FILL, fill[1])
+            lines = [line for p in td.iter() if isinstance(p.tag, str) and p.get(HEAD_MARK) for line in contents[int(p.get(HEAD_MARK))]]
+            for n, (align, pieces) in enumerate(lines):
+                free += [piece for piece in pieces if isinstance(piece, Logo) and piece.side]
+                lines[n] = align, [piece for piece in pieces if not (isinstance(piece, Logo) and piece.side)]
+            lines = [line for line in lines if line[1]] if any(map(is_shown, lines)) else []
+            shown = shown or bool(lines)
+            cells.append((cell, lines))
+    for row in [row for row in made if not len(row)]:
+        made.remove(row)
+    above = [("", free)] if free else []
+    if not shown:
+        return above
+    for cell, lines in cells:
+        for align, pieces in lines or [("", [])]:
+            put_line(cell, align, pieces)
+    return above + [("", [("table", made)])]
+
+
+def at_breaks(pieces):
+    """The pieces of a paragraph of a header or footer, divided at its line breaks, which are "\n": the first lines, as many
+    as a header or footer can have, and one more."""
+    rows = [[]]
+    for piece in pieces:
+        if piece == "\n":
+            if len(rows) > MAX_HEAD_LINES:
+                break
+            rows.append([])
+        else:
+            rows[-1].append(piece)
+    return rows
+
+
+HTML_MARKS = {"strong": "strong", "b": "strong", "em": "emphasis", "i": "emphasis", "s": "strikethrough", "sup": "sup", "sub": "sub"}
+HEAD_SAID = "data-konvertum-mark"  # what the readers mark with it: a tab, a new page, the label of a list
+HEAD_FRAME = "data-konvertum-frame"
+
+
+def html_lines(blocks, room, base=""):
+    """The lines of a header or footer, as Extras.head takes them, that a reader has read as a page of HTML. blocks: its
+    paragraphs and tables; ("mark", (look,)) stands for an empty paragraph. In the paragraphs, elements FIELD and LOGO stand
+    for the numbers of pages and the pictures. room: how wide the text is; base: the look of ordinary text."""
+    base = looks(exact_look(base))
+    lines = []
+
+    def line(look, sides, css_text, pieces):
+        align = re.search(r"text-align:\s*(center|right)", css_text or "")
+        look = head_look(framed(look, sides), room)
+        for row in at_breaks(pieces):
+            lines.append((align[1] if align else "", look + joined_pieces(row)))
+
+    breaks = [0]  # the line breaks in the paragraph being read
+
+    def walk(el, pieces, marks, look, depth):
+        def add(text):
+            if text:
+                pieces.append(marked(text.replace("\n", " "), [*marks, ("look", look)] if look else marks))
+        add(el.text)
+        for child in el if depth < 60 else ():
+            if breaks[0] > MAX_HEAD_LINES:  # more lines than a header or footer can have
+                return
+            said, name = child.get(HEAD_SAID) or "", child.tag
+            if name == LOGO:
+                pieces += [logo for logo in [Logo.read(child)] if logo]
+            elif name == FIELD:
+                piece = (child.get("kind"), child.get("format")) if child.get("format") in NUMBERS else (child.get("kind"),)
+                pieces.append(marked(piece, [*marks, ("look", look)] if look else marks))
+            elif said == "tab":
+                add("\t")
+            elif name == "br":
+                pieces.append("\n")
+                breaks[0] += 1
+            elif name == "img":
+                size = [points(length) for length in re.findall(r"(?:width|height): ([^;]+)", child.get("style") or "")[:2]]
+                logo = Logo.of(child.get("src"), child.get("alt"), *size) if len(size) == 2 else None
+                pieces += [logo] if logo else []
+            elif isinstance(name, str) and said.partition(" ")[0] not in ("page", "comment"):
+                own = {key: value for key, value in looks(exact_look(child.get("style"))).items() if base.get(key) != value}
+                own.update(looks(child.get(STYLE)))
+                if name == "u":
+                    own.setdefault("text-decoration", "underline")
+                walk(child, pieces, marks | ({HTML_MARKS[name]} if name in HTML_MARKS else set()), joined(look, css(own)), depth + 1)
+            add(child.tail)
+    for block in blocks:
+        kind, el = block if isinstance(block, tuple) else ("p", block)
+        if kind == "mark":
+            if isinstance(el, tuple):
+                line(el[0], {}, el[0], [])
+        elif kind == "table" or getattr(el, "tag", None) == "table":
+            contents = []
+            cells = [td for td in el.iter("td") if next(td.iterancestors("table")) is el]
+            if len(cells) > MAX_HEAD_CELLS:
+                for td in cells:
+                    if len(lines) >= MAX_HEAD_LINES:
+                        break
+                    lines += html_lines(list(td), room, css(base))
+                continue
+            for td in el.iter("td"):
+                if next(td.iterancestors("table")) is el:
+                    contents.append(html_lines(list(td), room, css(base)))
+                    del td[:]
+                    td.append(el.makeelement("p", {HEAD_MARK: str(len(contents) - 1)}))
+            lines += head_table(el, contents)
+        elif hasattr(el, "tag"):
+            pieces, breaks[0] = [], 0
+            walk(el, pieces, frozenset(), "", 0)
+            line(el.get(STYLE), frame_sides(el.get(HEAD_FRAME)), el.get("style"), pieces)
+    return lines
+
+
+def exact_look(text):
+    """What the style sheet text says of the letters, as looks() reads it."""
+    found = dict(re.findall(r"([\w-]+):\s*([^;]+)", text or ""))
+    size = found.get("font-size", "")
+    entry = text_look(
+        fore=color(found.get("color")), back=color(found.get("background-color")), font=family(found.get("font-family")),
+        size=None if size.endswith("%") else points(size), small="small" in found.get("font-variant", ""))
+    return entry[1] if entry else ""
+
+
+def head_look(look, room):
+    """The piece of a line of a header or footer that says how it looks: the lines around it, its indents and its tab
+    stops; [] if there is nothing to say. look: as par_look and framed give it; room: the width of the text on the page.
+    The usual stops, in the middle and at the right end, are left out: those of the result do the same."""
+    known = ("border", "border-lines", "tab-stops", "margin-left", "margin-right", "text-indent")
+    found = {name: value for name, value in looks(look).items() if name in known}
+    stops = tab_stops(found)
+    if [kind for _, kind, _ in stops] == ["c", "r"] and not any(leader for *_, leader in stops) and abs(stops[0][0] - stops[1][0] / 2) < 30:
+        found.pop("tab-stops")
+    text = css(found)
+    return [("frame", text, round(room or 0, 1))] if text else []
+
+
+def head_stops(piece, room):
+    """The tab stops, as tab_stops gives them, of a line of a header or footer whose text is room points wide. piece: what
+    head_look gave for it. They keep their place in relation to the width of the text."""
+    stops = tab_stops(looks(piece[1]))
+    scale = room / piece[2] if len(piece) > 2 and piece[2] > 72 else 1
+    return [(min(place * scale, room) if kind == "r" or place * scale > room - 20 else place * scale, kind, leader) for place, kind, leader in stops]
+
+
+def logo_place(page, size, across, down, wrap, frame=None):
     """The last members of a Logo for a picture of this size that does not stand in a line. page: (width, height, and the
     margins at the left, right, top and bottom) of the page. across, down: (what its place is measured from, how it is
     lined up there or "", how far from its beginning it is): "page", "text" (the page without its margins), one of the
-    margins "left", "right", "top" and "bottom", or for down "par", its paragraph."""
+    margins "left", "right", "top" and "bottom", or for down "par", its paragraph. frame: the size that the document gives,
+    if the picture is a turned one that reaches beyond it on all sides."""
+    if frame is not None:
+        across, down = (place if place[1] else (*place[:2], (place[2] or 0) + (frame[n] - size[n]) / 2) for n, place in enumerate((across, down)))
     wide, high, left, right, top, bottom = page
 
     def at(place, areas, length):
@@ -890,10 +1205,21 @@ def logo_room(lines, kind, height, distance):
     if kind == "header":
         room += [distance + 15 * n + piece.y + piece.height for n, (_, pieces) in enumerate(lines) for piece in pieces
                  if isinstance(piece, Logo) and piece.side and piece.base == "par" and piece.height < height / 4]
-    inside = [max([piece.height for piece in pieces if isinstance(piece, Logo) and not piece.side], default=0) for _, pieces in lines]
-    if any(inside):  # about as high as the lines will be
-        room.append(distance + sum(max(size + 4, 15) for size in inside))
+    if any(isinstance(piece, Logo) and not piece.side for piece in pieces_in(lines)):
+        room.append(distance + height_of(lines))
     return max([size for size in room if size < height / 3], default=0)
+
+
+def height_of(lines):
+    """About how high the lines of a header or footer will be, in points."""
+    high = 0
+    for _, pieces in lines:
+        table = next((piece[1] for piece in pieces if isinstance(piece, tuple) and piece[0] == "table"), None)
+        if table is not None:
+            high += sum(max([height_of(list(map(read_line, cell.iterfind(LINE)))) for cell in row], default=0) for row in table)
+        else:
+            high += max([piece.height + 4 for piece in pieces if isinstance(piece, Logo) and not piece.side], default=0) or 15
+    return high
 
 
 def logo_indents(lines, kind, distance, room):
@@ -922,28 +1248,7 @@ def logo_indents(lines, kind, distance, room):
 
 def is_shown(line):
     """True if a line of a header or footer shows more than empty room."""
-    return any(isinstance(piece, tuple) or piece.strip() for piece in line[1])
-
-
-def row_lines(cells):
-    """The lines for a row of a table in a header or footer. cells: the lines of each cell. One cell after the other, but a
-    cell with only pictures stands beside the text of the others."""
-    cells = [[line for line in lines if is_shown(line)] for lines in cells]
-    logos = [n for n, lines in enumerate(cells) if lines and all(
-        isinstance(piece, Logo) and not piece.side if isinstance(piece, tuple) else not piece.strip() for _, pieces in lines for piece in pieces)]
-    texts = [n for n, lines in enumerate(cells) if lines and n not in logos]
-    found = [line for n in texts for line in cells[n]]
-    if not logos or not texts:
-        return [line for lines in cells for line in lines]
-    for sides, side in ((logos, "left"), (logos[::-1], "right")):
-        x = 0
-        for n in sides:
-            if n < texts[0] if side == "left" else n > texts[-1]:
-                for _, pieces in cells[n]:
-                    for logo in [piece for piece in pieces if isinstance(piece, Logo)]:
-                        found[0] = found[0][0], [logo._replace(side=side, x=x if side == "left" else -x, wrap="square"), *found[0][1]]
-                        x += logo.width + 6
-    return [line for n in logos if texts[0] < n < texts[-1] for line in cells[n]] + found
+    return any((piece[0] != "frame" or bool(frame(piece[1]))) if isinstance(piece, tuple) else piece.strip() for piece in line[1])
 
 
 class Extras:
@@ -967,13 +1272,18 @@ class Extras:
                                  [clean(line) for line in lines] or [""])
 
     def head(self, kind, page, lines):
-        """A header or footer. The pieces of a line are texts, ("page",) or ("pages",) for the number of the page
-        and of all pages, with a second member if it is shown in one of the NUMBERS of its own, pictures (Logo), and
-        ("frame", look) for the lines around it, as framed() gives them."""
+        """A header or footer. The pieces of a line are texts (plain ones or Words), ("page",) or ("pages",) for the number of
+        the page and of all pages, with a second member if it is shown in one of the NUMBERS of its own (a Field if it has
+        marks), pictures (Logo), what head_look() gives, and tables that head_table() made."""
         if any(map(is_shown, lines)):
             self.heads.append((kind, page, lines, self.parts))
         elif page != "default":  # an empty one keeps the header of the other pages off these
             self.heads.append((kind, page, [], self.parts))
+
+    def has_words(self):
+        """Whether a header or footer says more than the number of the page: that is worth keeping even above an empty text."""
+        return any(isinstance(piece, str) and re.search(r"\w", piece) or isinstance(piece, tuple) and piece[0] == "table"
+                   for *_, lines, _ in self.heads for piece in pieces_in(lines))
 
     def attach(self, root, files=None):
         """files: {name of a picture: (its data, its kind)}; those in headers and footers go into the book."""
@@ -985,11 +1295,10 @@ class Extras:
                 for line in lines:
                     etree.SubElement(note, LINE).text = line
         shown = {part for *_, lines, part in self.heads if lines}
-        numbered = any(isinstance(piece, tuple) and piece[0] == "page" for *_, lines, _ in self.heads for _, pieces in lines
-                       for piece in pieces)
+        numbered = any(isinstance(piece, tuple) and piece[0] == "page" for *_, lines, _ in self.heads for piece in pieces_in(lines))
         if not numbered:  # then only the page on which a part begins counts
             self.pages = {part: pages._replace(format="", start=None) for part, pages in self.pages.items()
-                          if pages.side or pages.turned or pages.columns or pages.paper}
+                          if pages.side or pages.turned or pages.columns or pages.border or pages.paper}
         leave_out_parts(root, bool(shown or self.pages), () if numbered else self.renumbered - set(self.pages))
         for part, pages in self.pages.items():
             etree.SubElement(root, PAGES, {name: str(value) for name, value in zip(Pages._fields, pages) if value not in ("", None)},
@@ -998,19 +1307,8 @@ class Extras:
             head = etree.SubElement(root, HEAD, kind=kind, page=page)
             if part > 1:
                 head.set("part", str(part))
-            for align, pieces in lines[:20]:
-                line = etree.SubElement(head, LINE)
-                if align in ("center", "right", "end"):
-                    line.set("align", "center" if align == "center" else "right")
-                for piece in pieces:
-                    if isinstance(piece, str):
-                        add_text(line, clean(piece))
-                    elif piece[0] == "frame":
-                        line.set(STYLE, css(looks(piece[1])))
-                    elif isinstance(piece, Logo):
-                        line.append(piece.element(etree.Element))
-                    else:
-                        etree.SubElement(line, FIELD, dict(zip(("kind", "format"), piece)))
+            for line in copy.deepcopy(lines[:MAX_HEAD_LINES]):  # several parts can share a table
+                put_line(head, *line)
         for number, name in enumerate(dict.fromkeys(el.get("href")[1:] for el in root.iter(LOGO)) if files else (), 1):
             if name in files:
                 data, kind = files[name]
@@ -1061,18 +1359,55 @@ def papers(root):
     return found
 
 
-class Pages(namedtuple("Pages", "format start side turned columns paper", defaults=("", None, "", "", "", ""))):
-    """The pages of a part of the document. How it numbers them: one of NUMBERS ("" is the usual 1, 2, 3), the number of its
-    first page (None goes on from the part before), and "odd" or "even" if it begins on such a page. turned: "1" if they
-    are wider than high. columns: "2" to "9" if the text runs in so many columns side by side. paper: a Paper as text, if
-    the result has the paper of the document."""
+class Border(namedtuple("Border", "base show room sides")):
+    """The lines round the pages. base: "text" (with the header and footer) or "page", from whose edges they are away; show: "all", "first" or "others", the
+    pages of the part that have them. room: how far they are away at the left, top, right and bottom, in points. sides: {side:
+    line as edge() gives it}."""
+    FORM = re.compile(r"(text|page) (all|first|others)((?: \d{1,3}(?:\.\d+)?){4}) ((?:(?:top|left|bottom|right) single"
+                      r"|(?:top|left|bottom|right) (?:double|dotted|dashed)).{1,200})")
 
     @classmethod
-    def of(cls, form, start, side="", turned=False, columns=1, paper=None):
-        """The same from what a file says, which may be anything. paper: a Paper or None."""
+    def of(cls, sides, base="text", show="all"):
+        """sides: {side: (line as edge() gives it, how far away in points)}. None if no line is seen."""
+        sides = {side: sides[side] for side in SIDES if side in sides and EDGE.match(sides[side][0]) and sides[side][0] != NO_EDGE}
+        if not sides:
+            return None
+        return cls(base, show, tuple(round(max(0, min(sides.get(side, ("", 0))[1], 500)), 1) for side in ("left", "top", "right", "bottom")),
+                   {side: line for side, (line, _) in sides.items()})
+
+    @classmethod
+    def read(cls, text):
+        m = cls.FORM.fullmatch(text or "")
+        return m and cls(m[1], m[2], tuple(map(float, m[3].split())), frame_sides(m[4]))
+
+    def __str__(self):
+        return f"{self.base} {self.show} {' '.join(f'{room:g}' for room in self.room)} {frame_text(self.sides)}"
+
+    def box(self, paper, heads=()):
+        """(left, top, right, bottom) of the lines, how far they are from the edges of a page like this Paper. As in Word, those
+        away from the text go round the header and footer too, if they are in heads; and they do not touch the text."""
+        inside = (paper.left, min(paper.header, paper.top) if "header" in heads else paper.top, paper.right,
+                  min(paper.footer, paper.bottom) if "footer" in heads else paper.bottom)
+        wanted = self.room if self.base == "page" else [edge - room for edge, room in zip(inside, self.room)]
+        return tuple(max(0, min(room, edge - 1)) for room, edge in zip(wanted, inside))
+
+    def on_page(self, paper):
+        """The same, away from the edges of the page: for lines that do not go round the header and footer."""
+        return self if self.base == "page" or paper is None else self._replace(base="page", room=self.box(paper))
+
+
+class Pages(namedtuple("Pages", "format start side turned columns notes border paper", defaults=("", None, "", "", "", "", "", ""))):
+    """The pages of a part of the document. How it numbers them: one of NUMBERS ("" is the usual 1, 2, 3), the number of its
+    first page (None goes on from the part before), and "odd" or "even" if it begins on such a page. turned: "1" if they
+    are wider than high. columns: "2" to "9" if the text runs in so many columns side by side. notes: what is
+    special in its endnotes, as note_words gives it. border: a Border as text. paper: a Paper as text, if the result has the paper of the document."""
+
+    @classmethod
+    def of(cls, form, start, side="", turned=False, columns=1, paper=None, border=None, notes=""):
+        """The same from what a file says, which may be anything. paper: a Paper or None; border: a Border or None."""
         return cls(form if form in NUMBERS and form != "decimal" else "",
                    start if start is not None and 0 <= start <= MAX_PAGE else None, side,
-                   "1" if turned else "", str(columns) if columns and 2 <= columns <= 9 else "",
+                   "1" if turned else "", str(columns) if columns and 2 <= columns <= 9 else "", notes, str(border or ""),
                    str(paper) if paper is not None and paper_wanted() else "")
 
 
@@ -1115,6 +1450,27 @@ def page_number(number, form=""):
 USUAL_END = "lowerRoman"  # how endnotes are numbered if the document says nothing: i, ii, iii
 
 
+def note_words(form="", at_end=False, again=False):
+    """What is special in the endnotes of a part of the document, as Pages.notes has it. form: how they are numbered, one of
+    NUMBERS, if that is not said for the whole document. at_end: they stand at the end of the part and not of the document.
+    again: they are numbered from 1 again."""
+    return " ".join([*[form] * (form in NUMBERS), *["end"] * at_end, *["again"] * again])
+
+
+def own_mark(section):
+    """The mark typed by hand, such as "*", that the note in this section of the book has in the place of a number, or ""."""
+    return section.get(OWN_MARK, "") if section is not None else ""
+
+
+def typed_mark(text):
+    """text as the mark of a note typed by hand; "" if it cannot be one."""
+    text = "".join(c for c in text if c.isprintable()).strip()
+    return text if len(text) <= MAX_MARK else ""
+
+
+MAX_MARK = 10
+
+
 def endnote(section):
     """How the note in this section of the book is numbered, one of NUMBERS, if it is an endnote; else None."""
     form = section.get(END)
@@ -1129,7 +1485,7 @@ class Heads:
         self.extras = found
         self.last = None  # {(kind, page): lines} of the section before
         self.form = ""  # how its pages are numbered
-        self.shape = ("", "", "")  # the last three members of its Pages
+        self.shape = Pages()[3:]  # the last members of its Pages
         self.letters = 0
         self.full = False  # there were too many
 
@@ -1138,7 +1494,7 @@ class Heads:
         beginning of this section in the text if they, or its page numbers, are others than before: "2 page", "3 on" and so
         on. If only a new page begins, that is NEW_PAGE, and otherwise None. pages: how it numbers its pages, and their shape."""
         if not holds("heads"):  # an e-book or a web page has pages neither to number nor to turn
-            heads, pages = {}, Pages()
+            heads, pages = {}, Pages(columns=pages.columns if holds("columns") else "")
         heads = {key: lines for key, lines in heads.items() if key[1] != "default" or words_of(lines)}
         if self.last is None:
             self.last, self.form, self.shape = heads, pages.format, pages[3:]
@@ -1153,7 +1509,7 @@ class Heads:
             before = {key: value for key, value in before.items() if key[1] != "first"}
         same = words == before and not any(key[1] == "first" for key in words) or not any((*words.values(), *before.values()))
         renumbered = pages.start is not None or pages.format != self.form or pages.side
-        turned = pages[3:] != self.shape
+        turned = pages[3:] != self.shape or {"end", "again"} & {*pages.notes.split()}  # the notes of two such parts stay apart
         if same and not renumbered and not turned or self.full:
             return usual
         size = sum(len(line) for lines in words.values() for line in lines)
@@ -1176,6 +1532,8 @@ class Heads:
 
 
 MAX_PARTS = 1000
+MAX_HEAD_LINES = 40  # of a header or footer
+MAX_HEAD_CELLS = 400  # of a table in one; the cells of a larger table are read as lines, the first of them
 MAX_HEAD_LETTERS = 1_000_000
 PART_MARK = re.compile(r"^(\d{1,4}) (page|on)$")
 NEW_PAGE = "0 page"  # as Heads.section gives it: only a new page begins
@@ -1185,8 +1543,14 @@ TOO_MANY_HEADS = ("The document has too many different headers and footers. The 
 
 def words_of(lines):
     """What the lines of a header or footer say, line by line; nothing if that is only empty room."""
-    words = tuple("".join(piece if isinstance(piece, str) else "\0" + " ".join(map(str, piece)) for piece in pieces) + f"\1{align}"
-                  for align, pieces in lines)
+    def said(piece):
+        if isinstance(piece, tuple) and piece[0] == "table":
+            from lxml import etree
+            return etree.tostring(piece[1], encoding="unicode")
+        marks, look = marks_of(piece)
+        marks = "\2" + " ".join([*sorted(marks), look]) if marks or look else ""
+        return marks + (piece if isinstance(piece, str) else "\0" + " ".join(map(str, piece)))
+    words = tuple("".join(map(said, pieces)) + f"\1{align}" for align, pieces in lines)
     return words if any(map(is_shown, lines)) else ()
 
 
@@ -1355,17 +1719,7 @@ def heads_of(root):
         if not re.fullmatch(r"\d{1,4}", part) or head.get("kind") not in ("header", "footer") \
                 or head.get("page") not in ("default", "first", "even"):
             continue
-        lines = []
-        for line in head.iterfind(LINE):
-            pieces = [("frame", line.get(STYLE)) if frame(line.get(STYLE)) else "", line.text or ""]
-            for field in line:
-                if field.tag == LOGO:
-                    pieces += [Logo.read(field) or "", field.tail or ""]
-                    continue
-                form = (field.get("format"),) if field.get("format") in NUMBERS else ()
-                pieces += [("pages" if field.get("kind") == "pages" else "page", *form), field.tail or ""]
-            lines.append((line.get("align", ""), [piece for piece in pieces if piece]))
-        found.append((int(part), head.get("kind"), head.get("page"), lines))
+        found.append((int(part), head.get("kind"), head.get("page"), [read_line(line) for line in head.iterfind(LINE)]))
     return found
 
 
@@ -1378,7 +1732,8 @@ def pages_of(root):
             found[int(part)] = Pages.of(el.get("format"), int(start) if re.fullmatch(r"\d{1,7}", start) else None,
                                         el.get("side") if el.get("side") in ("odd", "even") else "", el.get("turned") == "1",
                                         int(el.get("columns")) if re.fullmatch("[2-9]", el.get("columns") or "") else 1
-                                        )._replace(paper=el.get("paper") if PAPER.match(el.get("paper") or "") else "")
+                                        )._replace(notes=el.get("notes", ""), border=str(Border.read(el.get("border")) or ""),
+                                                   paper=el.get("paper") if PAPER.match(el.get("paper") or "") else "")
     return found
 
 

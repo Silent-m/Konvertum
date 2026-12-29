@@ -176,6 +176,7 @@ class RtfWriter:
         self.style_numbers = {}  # style id -> RTF style number
         self.bookmarks = {}  # bookmark id -> name
         self.notes = {}  # ("footnote" or "endnote", id) -> (the note, the part that holds it)
+        self.end_places = False
         self.end_form = None  # how endnotes are numbered, one of extras.NUMBERS
         self.props_cache = {}
         self.copies = PictureCopies("RTF")
@@ -190,6 +191,7 @@ class RtfWriter:
         self.default_para = next((s.get(W + "styleId") for s in self.style_els.values()
                                   if s.get(W + "type") == "paragraph" and on_default(s)), "Normal")
         self.style_numbers[self.default_para] = 0
+        self.found_sections = None
         self.sect = next(iter(self.sections()), None)  # the part of the document that is being written
         self.links_part = self.part  # the part whose links are being read: the body or the notes
         for kind, relation in (("footnote", RT.FOOTNOTES), ("endnote", RT.ENDNOTES)):
@@ -202,6 +204,7 @@ class RtfWriter:
             self.notes.update({(kind, note.get(W + "id")): (note, part) for note in root.iter(W + kind)})
             if kind == "endnote":
                 form = doc.settings.element.find(f"{W}endnotePr/{W}numFmt")
+                self.end_places = doc.settings.element.find(f"{W}endnotePr/{W}pos") is not None  # each part has its own at its end
                 self.end_form = form.get(W + "val") if form is not None else extras.USUAL_END
         self.items = getattr(doc, "list_items", {})  # the paragraphs of lists -> their places (extras.Item)
         self.list_numbers = {}  # Word's number of a list that is used -> its number in the RTF file
@@ -226,9 +229,12 @@ class RtfWriter:
         return found
 
     def sections(self):
-        """The properties (<w:sectPr>) of the parts of the document that have headers and footers of their own."""
-        body = self.doc.element.body
-        return [*body.iterfind(f"{W}p/{W}pPr/{W}sectPr"), *body.iterfind(W + "sectPr")]
+        """The properties (<w:sectPr>) of the parts of the document that have headers and footers of their own. The document
+        is finished when it is read here, so they are looked for once."""
+        if self.found_sections is None:
+            body = self.doc.element.body
+            self.found_sections = [*body.iterfind(f"{W}p/{W}pPr/{W}sectPr"), *body.iterfind(W + "sectPr")]
+        return self.found_sections
 
     def heads(self, sect):
         """[(kind, page, its part of the file)] of the headers and footers of a part; page is "default", "first" or "even"."""
@@ -327,8 +333,11 @@ class RtfWriter:
             letter = {"first": "f", "even": "l"}.get(page, "r" if both else "")
             lines = []
             self.links_part, self.sect = part, sect
-            for p in part.element.iter(W + "p"):
-                self.paragraph(p, lines)
+            for el in part.element:
+                if el.tag == W + "p":
+                    self.paragraph(el, lines)
+                elif el.tag == W + "tbl":
+                    self.table(el, lines)
             self.links_part = self.part
             out.append("{" + rf"\{kind}{letter} " + "".join(lines) + "}")
         return "".join(out)
@@ -651,8 +660,13 @@ class RtfWriter:
             elif tag in (W + "footnoteRef", W + "endnoteRef"):
                 parts.append(r"\chftn ")
             elif tag in (W + "footnoteReference", W + "endnoteReference"):  # the number, then the note in its own group
-                out.append("{" + look + " " + "".join(parts) + r"\chftn}" + self.note(tag[len(W):-len("Reference")], child.get(W + "id")))
+                own = child.get(W + "customMarkFollows") == "1"  # or the mark typed by hand
+                mark = "".join(text(t.text or "") for t in child.itersiblings(W + "t")) if own else r"\chftn"
+                note = self.note(tag[len(W):-len("Reference")], child.get(W + "id"))
+                out.append("{" + look + " " + "".join(parts) + mark + (note + "}" if own else "}" + note))
                 parts = []
+                if own:
+                    break
             elif tag == W + "commentReference":
                 out.append(self.comment(child.get(W + "id")))
             elif tag == W + "drawing":
@@ -682,10 +696,13 @@ class RtfWriter:
         note, part = self.notes.get((kind, number), (None, None))
         out = [r"{\footnote" + (r"\ftnalt" if kind == "endnote" else "")]
         if note is not None:
-            paras = [p for p in note if p.tag == W + "p"]
+            paras = [p for p in note if p.tag in (W + "p", W + "tbl")]
             saved, self.links_part = self.links_part, part
             try:
                 for i, p in enumerate(paras):
+                    if p.tag == W + "tbl":
+                        self.table(p, out)
+                        continue
                     self.paragraph(p, out, end="" if i == len(paras) - 1 else r"\par")
             finally:
                 self.links_part = saved
@@ -958,6 +975,18 @@ class RtfWriter:
             margins = sect.find(W + "pgMar")
             out += "".join(rf"\marg{side[0]}sxn{abs(int(attribute(margins, side, '1440')))}" for side in sides[:4])
             out += self.head_distances(margins)
+        border = sect.find(W + "pgBorders")
+        if border is not None:
+            shown = {"firstPage": 1, "notFirstPage": 2}.get(border.get(W + "display"), 0)
+            out += rf"\bordersurhdr\bordersurftr\pgbrdropt{shown + 32 * (border.get(W + 'offsetFrom') == 'page')}"
+            out += "".join(rf"\pgbrdr{side.tag[len(W)]}" + self.border(side) for side in border)
+        notes = sect.find(W + "endnotePr")
+        if self.end_places and sect.find(W + "noEndnote") is None:
+            out += r"\endnhere"
+        if notes is not None:
+            out += r"\saftnrestart" * (notes.find(W + "numRestart") is not None)
+            if notes.find(W + "numFmt") is not None:
+                out += rf"\saftn{END_FORMS.get(attribute(notes.find(W + 'numFmt'), 'val'), 'nar')}"
         count = attribute(sect.find(W + "cols"), "num", "1")
         if count.isdigit() and int(count) > 1:
             out += rf"\cols{int(count)}\colsx{int(attribute(sect.find(W + 'cols'), 'space', '708'))}"
@@ -975,6 +1004,7 @@ class RtfWriter:
     def write(self, out):
         body = list(self.body())  # made first: it chooses the fonts and colours the head lists
         heads = "".join(map(self.heads_rtf, self.sections()[:1]))
+        shape = "".join(map(self.shape, self.sections()[:1]))
         settings = self.doc.settings.element
         tab = settings.find(W + "defaultTabStop")
         head = [r"{\rtf1\ansi\ansicpg1252\deff0\uc1"]
@@ -1002,10 +1032,12 @@ class RtfWriter:
         if ends:
             head.append(r"{\*\aftnsep \pard\plain\sa0\sl240\slmult1 {\chftnsep}\par}"
                         r"{\*\aftnsepc \pard\plain\sa0\sl240\slmult1 {\chftnsepc}\par}")
-        own = r"\pgn" in heads  # LibreOffice reads how the first part numbers its pages only without \sbknone
-        head.append(r"\widowctrl\ftnbj\ftnnar\ftnrstcont" + (rf"\fet2\aenddoc\aftnrstcont\aftn{ends}" if ends else r"\fet0")
+        places = r"\aendnotes" if self.end_places else r"\aenddoc"
+        # LibreOffice reads how the first part numbers its pages, and the lines round them, only without \sbknone.
+        own = r"\pgn" in heads or r"\pgbrdr" in shape
+        head.append(r"\widowctrl\ftnbj\ftnnar\ftnrstcont" + (rf"\fet2{places}\aftnrstcont\aftn{ends}" if ends else r"\fet0")
                     + r"\viewkind1\sectd" + ("" if own else r"\sbknone") + self.page()
-                    + "".join(map(self.shape, self.sections()[:1])) + heads + "\n")
+                    + shape + heads + "\n")
         # Written piece by piece: joined into one text first, a book with many pictures (whose text form
         # is twice their size) would be held in memory twice more.
         with open(out, "w", encoding="ascii", newline="\r\n") as f:

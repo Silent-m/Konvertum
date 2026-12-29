@@ -156,6 +156,9 @@ def ends_early(page, part, first):
 def parts_meet(page, area, after, areas):
     """The lines between a table and the end or, with after=False, the start of its page, if they do not part it from
     the next page: a word that the table is continued. None if there is anything else."""
+    own = area.after if after else area.before
+    if own:  # it is printed sideways, and the rest of the page does not belong to it
+        return [] if CONTINUED.search(" ".join(line.text for line in own[-3:])) else None
     items = page.items
     at = next(n for n, i in enumerate(items) if i is area)
     rest = items[at + 1:] if after else items[:at]
@@ -178,7 +181,7 @@ def join_tables(pages, area_kind):
             whole, _, part, rest = before
             lines = parts_meet(page, first, False, area_kind)
             if lines is not None:
-                named = bool(lines) or bool(rest)
+                named = bool(lines) or bool(rest) or bool(first.before)
                 count, columns = repeated(part, first)
                 if not named and ends_early(pages[number - 1], part, first):
                     columns = None
@@ -209,6 +212,8 @@ def join_tables(pages, area_kind):
 
 def add(whole, part, skip, columns):
     """The rows of a part go under those of the whole table, without the repeated head."""
+    if part.after:
+        whole.after = [line for line in whole.after if not CONTINUED.search(line.text)] + part.after
     count, rows = whole.rows
     if len(rows) > 1 and CONTINUED.fullmatch(" ".join(w.text for cell in rows[-1].values() for w in cell[1] if w).strip("() .,→")):
         rows = rows[:-1]

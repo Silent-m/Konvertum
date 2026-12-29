@@ -25,7 +25,7 @@ import fb2_changes
 import old_shapes
 import symbol_fonts
 from drawing import DrawingError
-from epub_to_fb2 import BESIDE, ENDNOTE, FIGURE, FRAME, ITEM, MARK, SHOWN, add_rule, draw_lines
+from epub_to_fb2 import BESIDE, FIGURE, FRAME, ITEM, MARK, SHOWN, add_rule, draw_lines, note_aside
 
 from html_to_fb2 import EPUB_NS, MAX_PICTURE_SIZE, DocumentError, Pictures, looks_like_names, page_book, split_names, tidy
 from zip_limits import OFFICE_MARKS, ElementBudget, ZipTooLarge, check_elements, is_number, open_zip
@@ -91,6 +91,8 @@ class Style:
         self.parent = None
         self.props = {}  # bold, italic, underline, strike, position, align, outline
         self.columns = 1  # of a section
+        self.notes = None  # of a section with its endnotes at its end: how they are numbered, "" as all others, and
+        # whether they begin with 1 again
         self.layout = {}  # what paragraph-properties say, and "tabs", the tab stops
         self.table = {}  # what the properties of a table, a column, a row or a cell say
         self.automatic = False  # made by the program for one paragraph or a few, not by a person
@@ -127,7 +129,7 @@ class ListLevel:
 OUTLINE = "\0outline"  # the name of the list style with the numbers of headings
 MAX_LABEL = 255
 NO_LEVEL = ListLevel()
-NO_LAYOUT = None, "", False, 1  # of the pages of a page style: see Reader.layouts
+NO_LAYOUT = None, "", False, 1, None  # of the pages of a page style: see Reader.layouts
 
 
 class TableLines:
@@ -203,7 +205,10 @@ class Reader:
         self.styles = {}  # (family, name) -> Style
         self.list_styles = {None: {}}  # name -> {level: ListLevel}; OUTLINE: the numbers of headings
         self.notes = []  # (number, [paragraph elements])
-        self.ends = set()  # the numbers of those that are endnotes
+        self.ends = {}  # number of an endnote -> how it is numbered, one of extras.NUMBERS
+        self.own_marks = {}  # number of a note -> the mark typed by hand that it has in the place of a number
+        self.section_notes = 0, "", ""  # of the section being read: its number if the endnotes stand at its end, how they
+        # are numbered if it says so, and that as extras.Pages has it
         self.end_form = extras.USUAL_END  # how these are numbered, one of extras.NUMBERS
         self.deleted = {}  # change id -> the text deleted with Track Changes, if it is to be kept
         self.struck = False  # inside such text
@@ -227,14 +232,17 @@ class Reader:
         self.room = extras.USUAL_ROOM, 72  # the width of the text on the page, and the margin at its left
         self.papers = {}  # name of a page style -> the extras.Paper of its pages, or None
         self.paper = None  # that of the part being read
+        self.border = None  # and the lines round its pages
         self.rooms = {}  # name of a page style -> the same for its pages
         self.layouts = {}  # name of a page style -> (how its pages are numbered, "odd" or "even" if all are such pages,
         # whether they are wide, their columns)
         self.resolved = {}  # (family, name) -> what styled() found
         self.tabs_from_text = True  # tab stops are counted from where the text begins, not from the margin
         self.break_waits = False  # a new page begins after the paragraph or table that was read last
-        self.now = False, 1, None, 1  # of the pages now: whether they are wide, their columns, how they are numbered, and
-        # the columns of the text there
+        self.now = False, 1, None, 1, 0  # of the pages now: whether they are wide, their columns, how they are numbered, the
+        # columns of the text there and the number of its section, as section_notes has it
+        self.in_head = False  # reading a drawing in a header or footer
+        self.sections_read = 0  # those with their endnotes at the end
         self.columns = 0  # those that the section being read has of its own
         self.done = set()  # shapes that are in a picture already
         self.turned = None  # the size of the last picture that is turned
@@ -306,6 +314,9 @@ class Reader:
                     self.read_look(style, text, para)
                     self.read_layout(style, el, para)
                     style.columns = self.columns_of(el.find(q(STYLE, "section-properties")))
+                    for notes in el.iterfind(f"{q(STYLE, 'section-properties')}/{q(TEXT, 'notes-configuration')}"):
+                        if notes.get(q(TEXT, "note-class")) == "endnote":
+                            style.notes = PAGE_FORMATS.get(notes.get(q(STYLE, "num-format")), ""), notes.get(q(TEXT, "start-value")) is not None
                     style.automatic = container.tag == q(OFFICE, "automatic-styles")
                     if family == "table-cell":
                         cell = el.find(q(STYLE, "table-cell-properties"))
@@ -497,7 +508,7 @@ class Reader:
     def read_heads(self, root):
         """Read the headers and footers of the page styles. To be called before the styles of the text are read, whose
         names may be the same."""
-        for el in root.iter(q(TEXT, "notes-configuration")):
+        for el in root.iterfind(f"{q(OFFICE, 'styles')}/{q(TEXT, 'notes-configuration')}"):
             if el.get(q(TEXT, "note-class")) == "endnote" and el.get(q(STYLE, "num-format")) in PAGE_FORMATS:
                 self.end_form = PAGE_FORMATS[el.get(q(STYLE, "num-format"))]
         pages = root.findall(f"{q(OFFICE, 'master-styles')}/{q(STYLE, 'master-page')}")
@@ -523,14 +534,26 @@ class Reader:
             wide, high, left, right = (extras.points(shown.get(q(FO, name)))
                                        for name in ("page-width", "page-height", "margin-left", "margin-right"))
             columns = self.columns_of(shown)
-            self.layouts[name] += (bool(wide and high and wide > high), columns)
+            border = self.page_border(shown)
+            if border is not None:  # it goes round the headers as well, so it is told by its place on the page
+                edges = [extras.points(shown.get(q(FO, "margin-" + side)) or shown.get(q(FO, "margin"))) or 0
+                         for side in ("left", "top", "right", "bottom")]
+                border = border._replace(base="page", room=tuple(edges))
+            self.layouts[name] += (bool(wide and high and wide > high), columns, border)
             if None not in (wide, left, right):
                 self.rooms[name] = (wide - left - right) / columns, left
         if pages:
             self.room = self.rooms.get(pages[0].get(q(STYLE, "name")), self.room)
 
     @staticmethod
-    def paper_of(layout, page):
+    def page_border(props):
+        """The extras.Border that the properties of a page layout say, or None. room: from the lines to what they go round."""
+        def said(name, side):
+            return props.get(q(FO, f"{name}-{side}")) or props.get(q(FO, name)) or ""
+        return extras.Border.of({side: (line, extras.points(said("padding", side)) or 0) for side in extras.SIDES
+                                 if (line := TableLines.line(said("border", side)))})
+
+    def paper_of(self, layout, page):
         """The extras.Paper of a page style with this layout, or None. page: the element with its headers and footers."""
         props = layout.find(q(STYLE, "page-layout-properties")) if layout is not None else None
         if props is None:
@@ -542,6 +565,11 @@ class Reader:
         size = [length(props, (FO, name)) for name in ("page-width", "page-height")]
         margins = [length(props, (FO, "margin-" + side)) for side in ("left", "right", "top", "bottom")]
         margins = [every if margin is None else margin for margin in margins]
+        border = self.page_border(props)
+        if border is not None:  # it stands at the margins, and the text inside it
+            inside = [room + extras.line_parts(border.sides[side])[1] if side in border.sides else 0
+                      for side, room in zip(("left", "top", "right", "bottom"), border.room)]
+            margins = [margin if margin is None else margin + inside[n] for margin, n in zip(margins, (0, 2, 1, 3))]
         distances = [None, None]
         for n, (kind, inside) in enumerate((("header", "bottom"), ("footer", "top"))):  # they stand inside the margins
             room = layout.find(f"{q(STYLE, kind + '-style')}/{q(STYLE, 'header-footer-properties')}")
@@ -549,7 +577,8 @@ class Reader:
             if shown is None or shown.get(q(STYLE, "display")) == "false" or margins[2 + n] is None:
                 continue
             distances[n] = margins[2 + n]
-            margins[2 + n] += (length(room, (SVG, "height"), (FO, "min-height")) or 14) + (length(room, (FO, "margin-" + inside)) or 0)
+            away = length(room, (FO, "margin-" + inside)) or 0
+            margins[2 + n] += max(length(room, (SVG, "height"), (FO, "min-height")) or 14 + away, away)  # which is a part of it
         return extras.Paper.of(*size, *margins, *distances)
 
     @staticmethod
@@ -571,13 +600,14 @@ class Reader:
 
     def numbers_from(self, name, number):
         """How the pages from one with the page style name on are numbered. number: that of the first, as the file says it."""
-        form, side, turned, columns = self.layouts.get(name, NO_LAYOUT)
+        form, side, turned, columns, border = self.layouts.get(name, NO_LAYOUT)
         after = self.pages.get(name, (None, {}))[0]
         if after in self.pages:  # nearly all pages have that style
             form = self.layouts.get(after, NO_LAYOUT)[0]
-        self.now = turned, columns, form, self.columns or columns
+            border = self.layouts.get(after, NO_LAYOUT)[4]
+        self.now, self.border = (turned, columns, form, self.columns or columns, self.section_notes[0]), border
         self.paper = self.papers.get(after if after in self.pages else name)
-        return extras.Pages.of(form, int(number) if is_number(number) else None, side, turned, self.now[3], self.paper)
+        return extras.Pages.of(form, int(number) if is_number(number) else None, side, turned, self.now[3], self.paper, border, self.section_notes[2])
 
     def begin_part(self, el, before):
         """Note it if a page with other headers or footers begins with the element el, a paragraph, table or list. before:
@@ -607,11 +637,11 @@ class Reader:
         else:
             if waited and before is not None:
                 self.parts.append((before, extras.NEW_PAGE))
-            turned, columns, form, now = self.now
-            if (self.columns or columns) != now and self.heads.last is not None:  # a section with columns begins or ends
-                self.now = turned, columns, form, self.columns or columns
+            turned, columns, form, *now = self.now
+            if [self.columns or columns, self.section_notes[0]] != now and self.heads.last is not None:  # a section begins or ends
+                self.now = turned, columns, form, self.columns or columns, self.section_notes[0]
                 mark = self.heads.section(self.heads.last, False, extras.Pages.of(form, None, "", turned, self.now[3],
-                                                                                          self.paper))
+                                                                                          self.paper, self.border, self.section_notes[2]))
                 if mark:
                     self.parts.append((before, mark))
 
@@ -622,16 +652,32 @@ class Reader:
             fb2_cancel.check()
             if el.tag in (q(TEXT, "p"), q(TEXT, "h")):
                 name = el.get(q(TEXT, "style-name"))
-                sides = self.borders(name)
-                pieces, boxes = [("frame", extras.framed("", sides))] if sides else [], []
-                self.head_pieces(el, pieces, page, boxes)
-                lines.append((self.prop("paragraph", name, "align") or "", pieces))
+                pieces, boxes = [], []
+                self.head_pieces(el, pieces, page, boxes, *self.head_marks("paragraph", name))
+                look = extras.head_look(extras.framed(self.layout(el), self.borders(name)), page[0] - page[2] - page[3])
+                align = self.prop("paragraph", name, "align") or ""
+                for row in extras.at_breaks(pieces):
+                    lines.append((align, look + extras.joined_pieces(row)))
                 for box in boxes:
                     lines += self.head_blocks(box, page, depth + 1)
             elif el.tag == q(TABLE, "table"):
-                for row in el.iter(q(TABLE, "table-row")):
-                    if next(row.iterancestors(q(TABLE, "table"))) is el:
-                        lines += extras.row_lines([self.head_blocks(cell, page, depth + 1) for cell in row.iterchildren(q(TABLE, "table-cell"))])
+                contents = []
+                cells = sum(1 for _ in el.iter(q(TABLE, "table-cell")))
+                if cells > extras.MAX_HEAD_CELLS:  # read as lines, the first of them
+                    for cell in el.iter(q(TABLE, "table-cell")):
+                        if len(lines) >= extras.MAX_HEAD_LINES:
+                            break
+                        lines += self.head_blocks(cell, page, depth + 1)
+                    continue
+
+                def fill(cell, td):
+                    td.append(lxml_html.Element("p", {extras.HEAD_MARK: str(len(contents))}))
+                    contents.append(self.head_blocks(cell, page, depth + 1))
+                table = self.table(el, fill=fill)
+                if table is not None and depth < extras.MAX_NESTED:
+                    lines += extras.head_table(table, contents)
+                else:
+                    lines += [line for found in contents for line in found]
             elif isinstance(el.tag, str) and el.tag.rsplit("}", 1)[-1] not in SKIPPED:
                 lines += self.head_blocks(el, page, depth + 1)
         return lines
@@ -643,9 +689,11 @@ class Reader:
         if box is not None:
             boxes.append(box)
             return []
+        import odf_drawings
         holder, drawn, held = lxml_html.Element("p"), self.lines.drawn, len(self.boxes)
+        self.in_head = True
         (self.frame if el.tag == q(DRAW, "frame") else self.shape)(el, holder, frozenset())
-        self.lines.drawn = drawn  # lines and arrows in them only adorn the page
+        self.in_head, self.lines.drawn = False, drawn
         del self.boxes[held:]
         found, name = [], el.get(q(DRAW, "style-name"))
         for img in holder.iter("img"):
@@ -660,7 +708,8 @@ class Reader:
                     {"page": "page", "page-content": "text"}.get(under, "par"),
                     {"top": "top", "middle": "center", "bottom": "bottom"}.get(down, ""),
                     extras.points(el.get(q(SVG, "y"))) or 0 if down == "from-top" else 0),
-                    {"none": "line", "run-through": ""}.get(wrap, "square"))
+                    {"none": "line", "run-through": ""}.get(wrap, "square"),
+                    tuple(extras.points(el.get(q(SVG, side))) or 0 for side in ("width", "height")) if odf_drawings.is_word_art(el) else None)
             found.append(extras.Logo.of(img.get("src"), img.get("alt"), *size, *place))
         gain, black = 1, 0
         percent = {key: extras.points(self.prop("graphic", name, "drawn " + key) or "", 100) for key in ("luminance", "contrast", "image-opacity")}
@@ -672,27 +721,54 @@ class Reader:
             gain, black = percent["image-opacity"] / 100, (1 - percent["image-opacity"] / 100) / 2
         return [logo.paler(self.pictures.paler, gain, black) for logo in found if logo is not None]
 
-    def head_pieces(self, el, pieces, page, boxes, depth=0):
-        """The pieces of a line of a header or footer, as Extras.head takes them. boxes: takes the text boxes in it."""
+    def head_marks(self, family, name, formats=frozenset(), look=""):
+        """(formats, look) of a text of this style in a header or footer inside one that has these already."""
+        own = self.text_format(family, name)
+        if any(isinstance(entry, tuple) for entry in own):
+            formats = {entry for entry in formats if not isinstance(entry, tuple)}
+        found = extras.looks((self.letters(family, name, own) or {}).get(extras.STYLE))
+        if "u" in own and "text-decoration" not in found:
+            found["text-decoration"] = "underline"
+        found.update(extras.looks(extras.exact_look(self.css(family, name))))
+        if family == "paragraph":  # as large as ordinary text, and in its font
+            usual = extras.looks(extras.exact_look(self.base_css()))
+            found = {key: value for key, value in found.items() if usual.get(key) != value}
+        return formats | own, extras.joined(look, extras.css(found))
+
+    def head_pieces(self, el, pieces, page, boxes, formats=frozenset(), look="", depth=0):
+        """The pieces of a line of a header or footer, as Extras.head takes them, with "\\n" for a line break. boxes: takes the
+        text boxes in it. formats, look: those of its text, as head_marks gives them."""
         self.budget.spend()
-        if depth > 20:
+        if depth > 20 or "hidden" in formats:
             return
-        pieces.append(re.sub(r"\s+", " ", el.text or ""))
+        signs = next((entry[1] for entry in formats if isinstance(entry, tuple)), None)
+        names = {"b": "strong", "i": "emphasis", "s": "strikethrough", "sup": "sup", "sub": "sub"}
+        marks = {names[key] for key in formats if key in names} | ({("look", look)} if look else set())
+
+        def add(text):
+            pieces.append(extras.marked(with_signs(re.sub(r"\s+", " ", text or ""), signs) or "", marks))
+        add(el.text)
         for child in el:
             name = child.tag.rsplit("}", 1)[-1] if isinstance(child.tag, str) else ""
             if name in ("page-number", "page-count"):
                 form = PAGE_FORMATS.get(child.get(q(STYLE, "num-format")))
-                pieces.append(("page" if name == "page-number" else "pages", *([form] if form else [])))
-            elif name in ("tab", "s"):
-                pieces.append("\t" if name == "tab" else " ")
+                pieces.append(extras.marked(("page" if name == "page-number" else "pages", *([form] if form else [])), marks))
+            elif name == "tab":
+                pieces.append(extras.marked("\t", marks))
+            elif name == "s":
+                count = child.get(q(TEXT, "c"), "1")
+                pieces.append(extras.marked(" " * (min(int(count), 200) if is_number(count) else 1), marks))
+            elif name == "line-break":
+                pieces.append("\n")
             elif child.tag == q(DRAW, "frame") or child.tag in SHAPES:
                 logos = self.head_logos(child, page, boxes)
                 pieces += logos
                 if not logos and child.tag in SHAPES and "".join(child.itertext()).strip():
                     boxes.append(child)
             elif name not in SKIPPED:
-                self.head_pieces(child, pieces, page, boxes, depth + 1)
-            pieces.append(re.sub(r"\s+", " ", child.tail or ""))
+                inner = self.head_marks("text", child.get(q(TEXT, "style-name")), formats, look) if name == "span" else (formats, look)
+                self.head_pieces(child, pieces, page, boxes, *inner, depth + 1)
+            add(child.tail)
 
     def names(self, family, name):
         """The names people see of a style and the styles it is based on, nearest first."""
@@ -827,7 +903,10 @@ class Reader:
             paragraphs = []
             self.notes.append((number, paragraphs))
             if child.get(q(TEXT, "note-class")) == "endnote":
-                self.ends.add(number)
+                self.ends[number] = self.section_notes[1] or self.end_form
+            label = child.find(q(TEXT, "note-citation"))
+            if label is not None and label.get(q(TEXT, "label")):
+                self.own_marks[number] = extras.typed_mark(label.get(q(TEXT, "label")))
             body = child.find(q(TEXT, "note-body"))
             if body is not None:
                 around, self.lines, self.in_cell = (self.lines, self.in_cell), extras.LineFinder(), False
@@ -929,7 +1008,7 @@ class Reader:
     def put(self, frame, dst, name, size, said=""):
         """Put the picture called name, which stands for the frame or shape, into dst or beside the paragraph."""
         alt = frame.findtext(q(SVG, "desc")) or frame.findtext(q(SVG, "title")) or said
-        img = lxml_html.Element("img", src=name, alt=" ".join(alt.split())[:2000])
+        img = lxml_html.Element("img", src=name, alt=extras.description(alt))
         side = self.side(frame)
         if side:
             img.set(BESIDE, side)
@@ -1043,7 +1122,7 @@ class Reader:
             if 2 < len(loose) < 1000 and loose[0] is el and old_shapes.is_scheme([
                     "line" if part.tag in (q(DRAW, "line"), q(DRAW, "connector")) else "" if part.find(q(DRAW, "enhanced-geometry")) is not None
                     and part.find(q(DRAW, "enhanced-geometry")).get(q(DRAW, "type")) not in (None, "rectangle", "mso-spt202") else "rect"
-                    for part in loose]) and not any(next(part.iter(q(OFFICE, "annotation"), q(TEXT, "note"), q(TABLE, "table"), q(TEXT, "list")),
+                    for part in loose], all(map(is_line, loose))) and not any(next(part.iter(q(OFFICE, "annotation"), q(TEXT, "note"), q(TABLE, "table"), q(TEXT, "list")),
                                                          None) is not None for part in loose):
                 done = odf_drawings.draw(self, loose, self.file_data)
                 if done:
@@ -1266,7 +1345,7 @@ class Reader:
                 quote = None
                 flush_titles()
                 poem = None
-                nested = in_note and self.in_cell
+                nested = in_note and (self.in_cell or extras.wanted())
                 table = self.table(el, in_note and not nested)
                 if in_note and not nested:
                     out.extend(table)
@@ -1278,11 +1357,14 @@ class Reader:
                          q(TEXT, "index-title")):
                 flush_titles()
                 poem = None
-                around, style = self.columns, self.styles.get(("section", el.get(q(TEXT, "style-name"))))
+                around, style = (self.columns, self.section_notes), self.styles.get(("section", el.get(q(TEXT, "style-name"))))
                 if tag == q(TEXT, "section") and style is not None and style.columns > 1:
                     self.columns = style.columns
+                if tag == q(TEXT, "section") and style is not None and style.notes and extras.wanted():
+                    self.sections_read += 1
+                    self.section_notes = self.sections_read, style.notes[0], extras.note_words(style.notes[0], True, style.notes[1])
                 self.nested_blocks(el, out, in_note)
-                self.columns = around
+                self.columns, self.section_notes = around
             elif tag == q(TEXT, "change"):  # whole paragraphs deleted between two others
                 before, self.struck = self.struck, True
                 self.nested_blocks(self.deleted.pop(el.get(q(TEXT, "change-id")), ()), out, in_note)
@@ -1505,8 +1587,9 @@ class Reader:
                                          form.after or (form.pattern[-1:] if form.numbered else "."), self.list_name)))
         return li
 
-    def table(self, el, in_note=False):
-        """An HTML table; in a note (FB2 notes hold no tables) the paragraphs of its cells."""
+    def table(self, el, in_note=False, fill=None):
+        """An HTML table; in a note (FB2 notes hold no tables) the paragraphs of its cells. fill(cell of the file, cell of
+        the table): writes the content of a cell in another way than as text."""
         rows = []
         for part in el.iter(q(TABLE, "table-row")):
             if next((a for a in part.iterancestors(q(TABLE, "table"))), None) is not el:
@@ -1540,6 +1623,11 @@ class Reader:
                     look = self.css("table-cell", cell.get(q(TABLE, "style-name")), "background-color")
                     if look and extras.look_wanted():
                         td.set("style", look)
+                    if fill is not None:
+                        fill(cell, td)
+                        tr.append(td)
+                        lines.cell(cell, td)
+                        continue
                     around = self.in_cell, self.lines
                     if not in_note:
                         self.in_cell, self.lines = extras.wanted(), extras.LineFinder()
@@ -1583,16 +1671,7 @@ class Reader:
         if line:
             add_rule(self.parts, next(body.iterchildren(reversed=True), None), line)
         for number, paragraphs in self.notes:
-            aside = lxml_html.Element("aside", id=f"odtnote{number}")
-            aside.set(f"{{{EPUB_NS}}}type", "footnote")
-            if number in self.ends:
-                aside.set(ENDNOTE, self.end_form)
-            for p in paragraphs:
-                aside.append(p)
-            if not len(aside):
-                aside.append(lxml_html.Element("p"))
-                aside[0].text = " "
-            body.append(aside)
+            body.append(note_aside("odtnote", number, paragraphs, self.ends.get(number), self.own_marks.get(number, "")))
         self.place_formulas(body)
         return body
 
@@ -1920,7 +1999,7 @@ def odt_book(src, version="", labels=None, data=None):
     draw_lines(reader.rules, reader.parts, body)
     for el in body.iter("h1"):
         el.attrib.pop("class", None)
-    if not body.text_content().strip() and not pictures.files:
+    if not body.text_content().strip() and not pictures.files and not pictures.extras.has_words():
         raise DocumentError(f"{src} has no text to convert.")
     root, warnings = page_book(src, body, info, pictures, version, labels, "ODT file")
     return root, warnings + [extras.TOO_MANY_HEADS] * reader.heads.full

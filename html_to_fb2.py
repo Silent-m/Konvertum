@@ -47,7 +47,7 @@ MAX_SOURCES = 64 * 1024 * 1024  # bytes of the drawings that are kept to be draw
 NAME = re.compile(r"^[a-z][a-z0-9]*$")
 KEPT_ATTRIBUTES = {"id", "href", "src", "alt", "title", "class", "style", "colspan", "rowspan", "align", "role",
                    "lang", "start", "type", "value", "data-konvertum-label",
-                   "data-konvertum-figure"}
+                   "data-konvertum-figure", "data-konvertum-note-mark"}
 LOOK_ATTRIBUTES = {"width", "height", "color", "face", "size", "bgcolor",
                    fb2_math.FORMULA, "data-konvertum-mark", "data-konvertum-item", "data-konvertum-frame",
                    "data-konvertum-beside", "data-konvertum-endnote"}  # for results that can show them

@@ -513,6 +513,10 @@ class EpubWriter:
             if own:
                 self.lang_marks.pop()
 
+    def part(self, el):
+        """What stands for the beginning of a part of a document."""
+        return '<div style="page-break-before:always;break-before:page"></div>' if extras.part_of(el)[1] else ""
+
     def block_of(self, el, depth, notes=False):
         out, held = [], []  # held: the paragraphs of a list
         beside = False
@@ -549,8 +553,7 @@ class EpubWriter:
             elif tag == "empty-line":
                 out.append(self.rule(child.get(extras.RULE)) if child.get(extras.RULE) else f'<p class="empty-line"{self.styled(child.get(extras.STYLE))}> </p>')
             elif child.tag == extras.PART:
-                if extras.part_of(child)[1]:
-                    out.append('<div style="page-break-before:always;break-before:page"></div>')
+                out.append(self.part(child))
             elif tag == "image":
                 name = self.picture(child)
                 if name:

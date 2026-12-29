@@ -7,6 +7,7 @@ headings, page breaks, pictures, tables with joined cells, footnotes and clickab
 contents as the DOCX file. LibreOffice, OpenOffice, Word, Google Docs and other word processors
 open it.
 """
+import copy
 import re
 import zipfile
 from xml.sax.saxutils import escape, quoteattr
@@ -102,10 +103,14 @@ class OdtWriter(RtfWriter):
         self.has_ruby = False  # words with reading marks
         self.next_page = None  # the page style that begins with the next paragraph or table
         self.next_number = None  # the number of that page, if it does not go on from the page before
-        self.note_count = self.end_count = 0
-        self.table_count = self.column_parts = 0
+        self.note_ids, self.note_count = 0, {"footnote": 0, "endnote": 0}  # those with a number, in this part of the document
+        self.part_number = 0  # of the document that is being written, counted from 0
+        self.own_ends = any(el.find(W + "endnotePr") is not None for el in self.sections())
+        self.table_count = self.own_sections = 0
         self.field = []  # stack of fields: True while their instruction is read, False in their result
         self.in_note = False
+        self.note_mark = ""  # the mark typed by hand of the note being written, until its text has begun
+        self.note_tables = 0
         self.rtl_pages = doc.element.body.find(f"{W}sectPr/{W}bidi") is not None  # as in Hebrew and Arabic books
         self.toc_instruction = None
         self.prefix = ""  # of the names of automatic styles, which each file of the document has its own of
@@ -503,8 +508,11 @@ class OdtWriter(RtfWriter):
                     continue
                 lines = []
                 self.links_part = part
-                for p in part.element.iter(W + "p"):
-                    self.paragraph(p, lines, in_table=True)
+                for el in part.element:
+                    if el.tag == W + "p":
+                        self.paragraph(el, lines, in_table=True)
+                    elif el.tag == W + "tbl":
+                        self.table(el, lines)
                 self.links_part = self.part
                 content.append(f"<style:{tag}>{self.joined(lines)}</style:{tag}>")
                 if f"<style:{kind}-style>" not in layout:
@@ -564,7 +572,15 @@ class OdtWriter(RtfWriter):
                 out.append(self.formula(child))
             elif tag == W + "fldSimple" and extras.page_field(child.get(W + "instr", "")):
                 kind, *form = extras.page_field(child.get(W + "instr"))
-                out.append(FIELDS[kind] % (f' style:num-format="{NUM_FORMATS.get(form[0], "1")}"' if form else ""))
+                field = FIELDS[kind] % (f' style:num-format="{NUM_FORMATS.get(form[0], "1")}"' if form else "")
+                run = child.find(W + "r")
+                made = []
+                if run is not None:  # the look of the number is that of its run
+                    run = copy.deepcopy(run)
+                    for text in run.iter(W + "t"):
+                        text.text = FIELD_PLACE
+                    self.run(run, made, base, base_odf)
+                out.append("".join(made).replace(FIELD_PLACE, field, 1) if any(FIELD_PLACE in piece for piece in made) else field)
             elif tag in (W + "smartTag", W + "ins", W + "fldSimple", W + "customXml"):
                 self.inline(child, out, base, base_odf)
 
@@ -614,6 +630,10 @@ class OdtWriter(RtfWriter):
                     self.toc_instruction = child.text
                 continue
             if tag == W + "t":
+                if self.note_mark and (child.text or "").strip():
+                    known, self.note_mark = self.note_mark, ""
+                    if (child.text or "").strip() == known:
+                        continue  # the mark typed by hand: ODF puts it in by itself, as it does the numbers
                 parts.append(odf_text(child.text or ""))
             elif tag == W + "tab":
                 parts.append("<text:tab/>")
@@ -638,7 +658,11 @@ class OdtWriter(RtfWriter):
                 pass  # the note's own number: ODF puts it in by itself
             elif tag in (W + "footnoteReference", W + "endnoteReference"):
                 flush()
-                out.append(self.note(tag[len(W):-len("Reference")], child.get(W + "id")))
+                own = child.get(W + "customMarkFollows") == "1"  # the mark typed by hand stands after it
+                mark = "".join(t.text or "" for t in child.itersiblings(W + "t")) if own else ""
+                out.append(self.note(tag[len(W):-len("Reference")], child.get(W + "id"), mark))
+                if own:
+                    break
             elif tag == W + "commentReference":
                 flush()
                 out.append(self.comment(child.get(W + "id")))
@@ -647,28 +671,58 @@ class OdtWriter(RtfWriter):
                 out.append(self.picture(child))
         flush()
 
-    def note(self, kind, number):
+    def end_notes(self, n):
+        """(how the endnotes of the part of the document with this number, counted from 0, are numbered, True if they begin with
+        1 again, True if they stand at its end)."""
+        sect = self.sections()[n]
+        form = attribute(sect.find(f"{W}endnotePr/{W}numFmt"), "val", self.end_form)
+        return form, sect.find(f"{W}endnotePr/{W}numRestart") is not None, self.end_places and sect.find(W + "noEndnote") is None
+
+    def note(self, kind, number, mark=""):
         note, part = self.notes.get((kind, number), (None, None))
-        self.note_count += 1
-        self.end_count += kind == "endnote"
-        shown = extras.page_number(self.end_count, self.end_form) if kind == "endnote" else self.note_count - self.end_count
+        self.note_ids += 1
+        if not mark:
+            self.note_count[kind] += 1
+        shown, label = self.note_count[kind], bool(mark)
+        if mark:
+            shown = escape(mark)
+        elif kind == "endnote":
+            form, _, at_end = self.end_notes(self.part_number)
+            shown = extras.page_number(shown, form)
+            label = self.own_ends and not at_end  # ODF has one way of numbering for all those at the end of the document
         body = []
         if note is not None and not self.in_note:
-            self.in_note = True
+            self.in_note, self.note_mark = True, mark
             fields, self.field = self.field, []
             saved, self.links_part = self.links_part, part
             try:
-                for p in (p for p in note if p.tag == W + "p"):
-                    self.paragraph(p, body)
+                for p in note:
+                    if p.tag == W + "tbl":
+                        self.table_in_note(p, body)
+                    elif p.tag == W + "p":
+                        self.paragraph(p, body)
             finally:
                 self.links_part = saved
             self.field = fields
-            self.in_note = False
+            self.in_note, self.note_mark = False, ""
         if not body:
             body.append('<text:p text:style-name="Footnote"/>')
-        return (f'<text:note text:id="ftn{self.note_count}" text:note-class="{kind}">'
-                f"<text:note-citation>{shown}</text:note-citation>"
+        label = f' text:label="{shown}"' if label else ""
+        return (f'<text:note text:id="ftn{self.note_ids}" text:note-class="{kind}">'
+                f"<text:note-citation{label}>{shown}</text:note-citation>"
                 f"<text:note-body>{self.joined(body)}</text:note-body></text:note>")
+
+    def table_in_note(self, tbl, out):
+        """A table in a note stands in a frame in the line, because LibreOffice leaves out one that stands there by itself."""
+        made = []
+        self.table(tbl, made)
+        frame = self.auto_style("graphic", "Graphics", {}, '<style:graphic-properties style:vertical-pos="top" '
+                                'style:vertical-rel="baseline" fo:border="none" fo:padding="0cm" fo:margin="0cm"/>')
+        wide = sum(int(col.get(W + "w", "0")) for col in tbl.iterfind(f"{W}tblGrid/{W}gridCol")) or 9000
+        self.note_tables += 1
+        out.append(f'<text:p text:style-name="Footnote"><draw:frame draw:style-name="{frame}" draw:name="Table{self.note_tables}" '
+                   f'text:anchor-type="as-char" svg:width="{twips(wide + 10)}" draw:z-index="0">'
+                   f'<draw:text-box fo:min-height="0.4cm">{self.joined(made)}</draw:text-box></draw:frame></text:p>')
 
     def picture(self, drawing):
         blip = drawing.find(f".//{A}blip")
@@ -731,7 +785,7 @@ class OdtWriter(RtfWriter):
             anchor = "paragraph"
             shift = ("" if x is None else f'svg:x="{cm(x / EMU_PER_CM)}" ') + f'svg:y="{cm(y / EMU_PER_CM)}" '
         frame = self.auto_style("graphic", "Graphics", {}, f'<style:graphic-properties {place} fo:border="none" fo:padding="0cm"/>')
-        return (f'<draw:frame draw:style-name="{frame}" draw:name="Picture{len(self.files)}_{self.note_count}" '
+        return (f'<draw:frame draw:style-name="{frame}" draw:name="Picture{len(self.files)}_{self.note_ids}" '
                 f'text:anchor-type="{anchor}" {shift}svg:width="{width}" svg:height="{height}" draw:z-index="0">'
                 f'<draw:image xlink:href="{name}" xlink:type="simple" xlink:show="embed" '
                 f'xlink:actuate="onLoad"/>{alt}</draw:frame>')
@@ -785,7 +839,7 @@ class OdtWriter(RtfWriter):
         grid = grid + [grid[-1]] * (columns - len(grid))
         self.table_count += 1
         table_props = {"style:width": twips(sum(grid)), "table:align": "left",
-                       "fo:margin-left": twips(-margin) if margin else "0cm"}
+                       "fo:margin-left": twips(-margin) if margin and not self.in_note else "0cm"}
         place = attribute(tpr.find(W + "jc") if tpr is not None else None, "val")
         if place in ("center", "right"):
             table_props = {"style:width": twips(sum(grid)), "table:align": place}
@@ -882,9 +936,8 @@ class OdtWriter(RtfWriter):
         held = None  # a paragraph that holds only a page break
         toc = None  # the paragraphs of the table of contents while they are written
         last_style = None
-        part = 0  # of the document, counted from 0
         begun = 0  # where it begins in out
-        self.begin_pages(part)
+        self.begin_pages(0)
         for el in self.doc.element.body:
             fb2_cancel.check()
             if el.tag == W + "p":
@@ -909,11 +962,13 @@ class OdtWriter(RtfWriter):
                     toc = None
                 ppr = el.find(W + "pPr")
                 if ppr is not None and ppr.find(W + "sectPr") is not None:
-                    self.in_columns(out, begun, part)
-                    part += 1
+                    self.in_section(out, begun, self.part_number)
+                    self.part_number += 1
                     begun = len(out)
-                    if not self.goes_on(part):
-                        self.begin_pages(part)
+                    if not self.goes_on(self.part_number):
+                        self.begin_pages(self.part_number)
+                    if self.end_notes(self.part_number)[1]:
+                        self.note_count["endnote"] = 0
                 style = ppr.find(W + "pStyle") if ppr is not None else None
                 last_style = style.get(W + "val") if style is not None else None
             elif el.tag == W + "tbl":
@@ -922,7 +977,7 @@ class OdtWriter(RtfWriter):
                 last_style = None
         if toc is not None:  # a field that never ends: its paragraphs as they are
             out.extend(toc)
-        self.in_columns(out, begun, part)
+        self.in_section(out, begun, self.part_number)
         return out
 
     def goes_on(self, n):
@@ -932,19 +987,26 @@ class OdtWriter(RtfWriter):
         return attribute(sect.find(W + "type"), "val") == "continuous" and all(
             sect.find(W + name) is None for name in ("headerReference", "footerReference", "pgNumType", "titlePg"))
 
-    def in_columns(self, out, begun, n):
-        """Set what stands in out from the place begun on in columns, if that part of the document has them."""
+    def in_section(self, out, begun, n):
+        """Make a section of what stands in out from the place begun on, if that part of the document has columns or its
+        endnotes at its end."""
         columns = self.sections()[n].find(W + "cols")
         count = attribute(columns, "num", "1")
-        if not count.isdigit() or int(count) < 2 or len(out) == begun:
+        count = int(count) if count.isdigit() else 1
+        form, again, at_end = self.end_notes(n) if self.end_form else (None, False, False)
+        if count < 2 and not at_end or len(out) == begun:
             return
-        self.column_parts += 1
+        self.own_sections += 1
+        notes = ""
+        if at_end:
+            notes = '<text:notes-configuration text:note-class="endnote"' + (' text:start-value="0"' if again else "") + (
+                f' style:num-format="{NUM_FORMATS.get(form, "1")}"' if form != self.end_form else "") + "/>"
         balanced = "false" if n + 1 < len(self.sections()) and self.goes_on(n + 1) else "true"
         self.auto_xml.append(
-            f'<style:style style:name="Se{self.column_parts}" style:family="section"><style:section-properties '
-            f'text:dont-balance-text-columns="{balanced}"><style:columns fo:column-count="{int(count)}" '
-            f'fo:column-gap="{twips(attribute(columns, "space", "708"))}"/></style:section-properties></style:style>')
-        out[begun:] = [f'<text:section text:style-name="Se{self.column_parts}" text:name="Columns{self.column_parts}">'
+            f'<style:style style:name="Se{self.own_sections}" style:family="section"><style:section-properties '
+            f'text:dont-balance-text-columns="{balanced}"><style:columns fo:column-count="{count}" '
+            f'fo:column-gap="{twips(attribute(columns, "space", "708"))}"/>{notes}</style:section-properties></style:style>')
+        out[begun:] = [f'<text:section text:style-name="Se{self.own_sections}" text:name="Section{self.own_sections}">'
                        f"{self.joined(out[begun:])}</text:section>"]
 
     def toc_levels(self):
@@ -975,6 +1037,7 @@ class OdtWriter(RtfWriter):
                 for kind, side in (("header", "top"), ("footer", "bottom")):
                     if f"<style:{kind}-style>" in heads:
                         props[f"fo:margin-{side}"] = twips(self.head_distance(kind))
+            self.page_border(sect.find(W + "pgBorders"), props)
         percent = "%%" if "%" in name else "%"
         side = "right" if "style:writing-mode" in props else "left"
         return (f'<style:page-layout style:name="{name}"><style:page-layout-properties{attrs(props)}>'
@@ -982,6 +1045,23 @@ class OdtWriter(RtfWriter):
                 f'style:distance-after-sep="0.101cm" style:line-style="solid" style:adjustment="{side}" '
                 f'style:rel-width="25{percent}" style:color="#000000"/></style:page-layout-properties>'
                 f"{heads}</style:page-layout>")
+
+    def page_border(self, borders, props):
+        """Put the lines round the page into the properties of its layout. ODF has them at the margins, round the headers too,
+        and what is between them and the text is their padding."""
+        for b in borders if borders is not None and borders.get(W + "display") != "firstPage" else ():
+            side = b.tag[len(W):]
+            if b.get(W + "val") in (None, "nil", "none") or side not in ("top", "left", "bottom", "right"):
+                continue
+            margin, space = extras.points(props.get(f"fo:margin-{side}")) or 0, int(b.get(W + "space") or 0)
+            thick = max(0.25, int(b.get(W + "sz", "4")) / 8) * (3 if b.get(W + "val") == "double" else 1)
+            outside = space if borders.get(W + "offsetFrom") == "page" else margin - space - thick
+            outside = max(0, min(outside, margin - thick))
+            props[f"fo:margin-{side}"] = pt(outside)
+            props[f"fo:padding-{side}"] = pt(max(0, margin - outside - thick))
+            props[f"fo:border-{side}"] = self.border_odf(b)
+            if b.get(W + "val") == "double":
+                props[f"style:border-line-width-{side}"] = double_line(b)
 
     def styles_xml(self):
         head_styles, layouts, master = self.master_pages()
@@ -1089,6 +1169,7 @@ def double_line(b):
     return " ".join([pt(max(0.25, int(b.get(W + "sz", "4")) / 8))] * 3)
 
 
+FIELD_PLACE = "\ue0f0"  # stands for a field while the text around it is written
 FIELDS = {"page": '<text:page-number%s text:select-page="current">1</text:page-number>',
           "pages": "<text:page-count%s>1</text:page-count>"}
 NUM_FORMATS = {"lowerRoman": "i", "upperRoman": "I", "lowerLetter": "a", "upperLetter": "A"}

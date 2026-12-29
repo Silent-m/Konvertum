@@ -16,7 +16,7 @@ import zipfile
 from bisect import bisect_left, bisect_right
 from pathlib import Path
 from types import SimpleNamespace
-from urllib.parse import unquote, unquote_to_bytes, urlsplit
+from urllib.parse import quote, unquote, unquote_to_bytes, urlsplit
 
 from lxml import etree, html as lxml_html
 
@@ -67,7 +67,14 @@ KEEPS_PICTURES = {"td", "th", "li", "dd", "dt", "pre", "figure", "aside", "h1", 
 SMALL_PICTURE = 40  # points: a lower one, such as the first letter of a chapter, stays in its line
 MARK = "data-konvertum-mark"
 ENDNOTE = "data-konvertum-endnote"  # attribute: this is an endnote; how these are numbered, one of extras.NUMBERS
+NOTE_MARK = "data-konvertum-note-mark"  # attribute: the mark typed by hand that a note has in the place of a number
 SHOWN = "data-konvertum-label"  # attribute: the number of a list item as the file shows it
+BACKGROUND = re.compile(r"[;{\s]background(?:-image)?\s*:[^;{}]*?\burl\(\s*(?:\"([^\"]*)\"|'([^']*)'|([^)\"']*))\s*\)", re.I)
+CONTROLS = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]")
+CONTROL_BYTES = re.compile(rb"[\x01-\x08\x0b\x0c\x10-\x1a\x1c-\x1f]")  # without those that some Asian encodings use
+MAX_BACKGROUNDS = 1000  # pictures behind the text in one book
+MOST_OVER_PICTURE = 60  # letters on a page that is mainly the picture behind them
+SMALLEST_BACKGROUND = 200  # pixels: a lower or narrower one is a pattern
 FIGURE = "data-konvertum-figure"  # attribute: a link in a list of figures or a cross-reference: to no chapter and no note
 ITEM = "data-konvertum-item"  # attribute: the place of a paragraph in a list, in pages of the same kind
 OF_LETTERS = ("text-decoration", "text-transform", "letter-spacing")  # what a word processor's text has beside its font
@@ -389,6 +396,18 @@ def is_note_block(el):
     return bool(kinds & {"footnote", "endnote", "rearnote", "note"})
 
 
+def drop_controls(root):
+    """Take out the control characters that a page with errors may hold: no XML file, and so no result, can."""
+    for el in root.iter():
+        for place in ("text", "tail"):
+            text = getattr(el, place)
+            if text and CONTROLS.search(text):
+                setattr(el, place, CONTROLS.sub("", text))
+        for name, value in el.attrib.items() if isinstance(el.tag, str) else ():
+            if CONTROLS.search(value):
+                el.set(name, CONTROLS.sub("", value))
+
+
 def is_label(text):
     """True if text is nothing but the mark of a note, such as "[1]", "*" or "iv"."""
     return bool(NOTE_LABEL.match(text) or ROMAN_LABEL.match(text) or BACK_LABEL.match(text))
@@ -484,6 +503,8 @@ class Epub:
         self.pixels = {}  # name of any other picture -> (width, height) in pixels, which is how large a page shows it
         self.ids = {}  # (file, id) -> FB2 id
         self.notes = []  # (number, element)
+        self.note_labels = []  # what is shown for each of them: its number, or a mark typed by hand
+        self.unnumbered = 0  # those with such a mark
         self.note_numbers = {}  # note element -> number
         self.consumed = set()  # note elements, which are left out of the text
         self.other_names = {}  # an anchor that shares its place with another one -> that one
@@ -538,7 +559,10 @@ class Epub:
         from html_to_fb2 import flatten_deep, free_table_text
         data = self.read(name)
         self.marks = check_elements(data, self.src, self.marks)  # all pages of the book together
+        before = len(self.warnings)
         root = self.parsed_page(name, data)
+        if len(self.warnings) > before or is_plain_html(data):
+            drop_controls(root)
         flatten_deep(root)
         free_table_text(root)
         free_false_readings(root)
@@ -575,6 +599,8 @@ class Epub:
                 return keep_codes(root)
         # What follows an open <br> would be inside it.
         data = VOID_END.sub(b"", VOID_START.sub(lambda m: b"<" + m.group(1).rstrip(b"/ \t\r\n") + b"/>", data))
+        if b"\0" not in data:  # not UTF-16. In an attribute, some versions of the parser would take its end for text.
+            data = CONTROL_BYTES.sub(b"", data)
         root = None
         parser = etree.XMLParser(resolve_entities=False, no_network=True, recover=True, huge_tree=True)
         try:
@@ -846,6 +872,81 @@ class Epub:
                         self.css.setdefault(m.group(1), {}).update(decls)
                     elif selector.strip().lower() in STYLED_TAGS:
                         self.tag_css.setdefault(selector.strip().lower(), {}).update(decls)
+
+    def backgrounds(self, sheet, base):
+        """{(kind of element or "", ".class", "#id" or ""): the picture behind such elements} as the style sheet says.
+        base: the file in which it stands."""
+        found = {}
+        for rule in re.sub(r"/\*.*?(?:\*/|\Z)", "", sheet, flags=re.S).split("}")[:-1]:
+            m = BACKGROUND.search(rule)
+            if not m:
+                continue
+            head = re.split("[{@]", rule[:m.start() + 1].rpartition("{")[0])[-1]
+            picture = self.background(m, base)
+            for selector in head.split(",") if picture else ():
+                m = re.fullmatch(r"\s*([a-z0-9]*)([.#][\w-]+)?\s*", selector, re.I)
+                if m and (m[1] or m[2]):
+                    found[m[1].lower(), m[2] or ""] = picture
+        return found
+
+    def background(self, m, base):
+        """The picture that BACKGROUND has found in the file base: its name in the book, or an address that holds it."""
+        address = (m[1] or m[2] or m[3] or "").strip()
+        return address if address.startswith("data:") else self.resolve(base, address)[0]
+
+    def show_backgrounds(self, pages):
+        """Put the picture behind a page with hardly any text into the page: such a page shows nothing else. One that also stands
+        behind pages with text only adorns them, and so does a small one."""
+        sheets = {}
+        for name, media, _ in self.manifest.values():
+            if media == "text/css" and "background" in self.styles and name in self.names:
+                try:
+                    if self.zip.getinfo(self.real.get(self.found(name), self.found(name))).file_size > MAX_STYLES:
+                        continue
+                    text = self.read(name).decode("utf-8", "replace")
+                except (KeyError, ZipTooLarge):
+                    continue
+                if len(sheets) < MAX_BACKGROUNDS:
+                    sheets.update(self.backgrounds(text, name))
+        places, adorning = [], set()
+        for page, root in pages.items():
+            fb2_cancel.check()
+            own = dict(sheets)
+            for el in root.iter("{*}style"):
+                own.update(self.backgrounds(el.text or "", page))
+            body = next((el for el in root.iter() if tag(el) == "body"), root)
+            empty = len("".join("".join(body.itertext()).split())) <= MOST_OVER_PICTURE and not any(
+                tag(el) in ("img", "image", "svg", "video", "table") for el in body.iter())
+            for el in [root, *body.iter()] if own or empty else ():
+                if not isinstance(el.tag, str):
+                    continue
+                m = BACKGROUND.search("; " + (el.get("style") or ""))
+                name, marks = tag(el), ["." + cls for cls in (el.get("class") or "").split()] + ["#" + (el.get("id") or "")]
+                picture = self.background(m, page) if m else next((own[key] for key in [
+                    *((kind, mark) for mark in marks for kind in (name, "")), (name, "")] if key in own), None)
+                if picture and empty:
+                    places.append((page, body if el in (root, body) else el, picture))
+                elif picture:
+                    adorning.add(picture)
+        for page, el, picture in places[:MAX_BACKGROUNDS]:
+            if picture in adorning or not picture.startswith("data:") and picture not in self.names:
+                continue
+            try:
+                size = fb2_pictures.size_of(self.picture_data(picture))
+            except (KeyError, ZipTooLarge, ValueError, OSError):
+                continue
+            if size is None or min(size) < SMALLEST_BACKGROUND:
+                continue
+            img = el.makeelement(re.sub(r"[^}]*$", "", el.tag) + "img")
+            here = picture.startswith("data:")
+            img.set("src", picture if here else quote(posixpath.relpath(picture, posixpath.dirname(page) or ".")))
+            img.tail, el.text = el.text, None
+            if tag(el) == "body":
+                holder = el.makeelement(re.sub(r"[^}]*$", "", el.tag) + "p")
+                holder.tail, img.tail = img.tail, None
+                holder.append(img)
+                img = holder
+            el.insert(0, img)
 
     def style(self, el, prop):
         """The value of a text style of el, from its style attribute or its classes."""
@@ -1243,6 +1344,9 @@ class Epub:
         if note not in self.note_numbers:
             self.note_numbers[note] = len(self.notes) + 1
             self.notes.append((self.note_numbers[note], note))
+            mark = extras.typed_mark(note.get(NOTE_MARK) or "") if not isinstance(note, tuple) else ""
+            self.unnumbered += bool(mark)
+            self.note_labels.append(mark or str(len(self.notes) - self.unnumbered))
             for el in (note if isinstance(note, tuple) else (note,)):
                 self.consumed.add(el)
         return self.note_numbers[note]
@@ -1299,7 +1403,8 @@ class Epub:
                 words_before = NOTE_WORDS.match("".join(el.itertext()))
                 if words_before:  # the link is on words of the text, not only on a mark
                     out.text(self.clean(words_before.group(1)), fmt)
-                out.note(self.note_number(self.note_of_link[el]))
+                number = self.note_number(self.note_of_link[el])
+                out.note(number, self.note_labels[number - 1])
                 return
             if self.is_backlink(el, page):
                 return
@@ -2435,6 +2540,7 @@ class Epub:
             except (KeyError, ValueError, etree.ParserError) as exc:
                 self.warnings.append(f'Page "{posixpath.basename(name)}" could not be read ({exc}), '
                                      f'so it was left out.')
+        self.show_backgrounds(pages)
         self.find_wrappers(pages)
         self.find_notes(pages)
         self.read_base()
@@ -2594,10 +2700,12 @@ class Epub:
                 number, note = self.notes[i]
                 i += 1
                 sec = etree.SubElement(notes, fb("section"), id=f"n{number}")
-                etree.SubElement(etree.SubElement(sec, fb("title")), fb("p")).text = str(number)
+                etree.SubElement(etree.SubElement(sec, fb("title")), fb("p")).text = self.note_labels[number - 1]
                 note_items = []
                 if extras.wanted() and not isinstance(note, tuple) and note.get(ENDNOTE) in extras.NUMBERS:
                     sec.set(extras.END, note.get(ENDNOTE))
+                if extras.wanted() and not self.note_labels[number - 1].isdigit():
+                    sec.set(extras.OWN_MARK, self.note_labels[number - 1])
                 for el in (note if isinstance(note, tuple) else (note,)):
                     page = self.page_of(el)
                     self.consumed.discard(el)
@@ -2605,7 +2713,8 @@ class Epub:
                     note_items += self.block(el, page, {})
                     self.in_note = False
                     self.consumed.add(el)
-                note_items = self.strip_label(note_items, number)
+                if self.note_labels[number - 1].isdigit():
+                    note_items = self.strip_label(note_items, int(self.note_labels[number - 1]))
                 if all(item[0] in ("cite", "empty") for item in note_items):  # a note that is set in as a whole
                     note_items = [("p", *item[1:]) if item[0] == "cite" else item for item in note_items]
                 self.sections_content(sec, [("p", n[2], "") if n[0] == "heading" else n for n in note_items])
@@ -2684,6 +2793,28 @@ def strip_start(el, count):
     walk(el)
     if el.text:
         el.text = el.text.lstrip()
+
+
+def note_aside(name, number, paragraphs, form=None, mark=""):
+    """The HTML element for a note of a word processor's file. name: the beginning of its id. form: how it is numbered, one of
+    extras.NUMBERS, if it is an endnote. mark: the one typed by hand that it has in the place of a number, which is taken off
+    its beginning."""
+    aside = lxml_html.Element("aside", id=f"{name}{number}")
+    aside.set("{http://www.idpf.org/2007/ops}type", "footnote")
+    if form:
+        aside.set(ENDNOTE, form)
+    for el in paragraphs:
+        aside.append(el)
+    if mark:
+        aside.set(NOTE_MARK, mark)
+        first = "".join(aside[0].itertext()) if len(aside) else ""
+        there = re.match(rf"\s*(?:{re.escape(mark)})+", first)  # LibreOffice writes it twice into RTF
+        if there and tag(aside[0]) == "p":
+            strip_start(aside[0], there.end())
+    if not len(aside):
+        aside.append(lxml_html.Element("p"))
+        aside[0].text = " "
+    return aside
 
 
 def epub_book(src, version="", labels=None, data=None, document=False, sources=None):

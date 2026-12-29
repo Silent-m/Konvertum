@@ -221,8 +221,7 @@ class Old:
         page = self.page
         page.save()
         flip = style.get("flip", "").lower()
-        turn = style.get("rotation", "")
-        turn = fraction(turn[:-2]) / 65536 if turn.endswith("fd") else fraction(turn)
+        turn = turn_of(style)
         if flip or turn:
             cos, sin = math.cos(math.radians(turn)), math.sin(math.radians(turn))
             across, down = -1 if "x" in flip else 1, -1 if "y" in flip else 1
@@ -293,7 +292,7 @@ class Old:
         if letters is not None and letters.get("string") is None:
             letters = child(el, "textpath")
         if letters is not None and letters.get("string"):
-            self.big_letters(letters, w, h, paint if filled else (0, 0, 0), pen)
+            self.big_letters(letters, w, h, paint if filled else None, pen, solid)
             parts = []
         for path, full, edge in parts:
             page.draw(path, paint if filled and full else None, pen if edge else None, even_odd=True, solid=solid)
@@ -305,7 +304,8 @@ class Old:
                 page.draw(shape_outlines.polygon((0, 0), (w, 0), (w, h), (0, h)), pen=pen)
         page.restore()
         body = child(el, "textbox", "txbxContent")
-        if body is not None:
+        drawn = "" if letters is None else (letters.get("string") or "")
+        if body is not None and not (drawn and "".join(el.text or "" for el in body.iter("{*}t")).split() == drawn.split()):  # not the same words twice
             pars = self.words.of_word(body, (0, 0, 0))
             inset = (child(el, "textbox").get("inset") or "").split(",")
             edges = [points(inset[n]) if n < len(inset) and points(inset[n]) is not None else usual for n, usual in enumerate((7.2, 3.6, 7.2, 3.6))]
@@ -362,7 +362,7 @@ class Old:
                                                                   len=sizes.get(line.get(side + "arrowlength"), "med")))
         Shapes(self.page).arrow_heads(path, pen, ends)
 
-    def big_letters(self, letters, w, h, paint, pen):
+    def big_letters(self, letters, w, h, paint, pen, solid=1):
         """WordArt: letters that fill the shape."""
         style = styled(letters)
         text = letters.get("string")[:1000]
@@ -370,18 +370,24 @@ class Old:
         lines = [drawing.shaped(line) for line in text.split("\n")]
         wide = max(sum(map(font.width, line)) for line in lines) or 1
         face = font.main
-        high = (face.ascent - face.descent) * len(lines)
+        above, below = (max((font.face(char).height(char)[k] for char in line if not char.isspace()), default=1 - k) for k, line in enumerate(
+            (lines[0], lines[-1])))
+        pitch = face.ascent - face.descent
+        high = max(0.1, pitch * (len(lines) - 1) + above + below)
         size = 100
         self.page.save()
-        self.page.transform((w / wide / size, 0, 0, h / high / size, 0, 0))
+        across, down = w / wide / size, h / high / size
+        down = min(down, 4 * across)  # not stretched beyond recognition
+        self.page.transform((across, 0, 0, down, 0, (h - down * high * size) / 2))
+        if pen is not None:  # as wide as it is said, though the letters are stretched
+            pen = Pen(pen.paint, pen.width / max(1e-6, across, down))
+        if paint is None and pen is None:
+            paint = 0, 0, 0
         for n, line in enumerate(lines):
             x = (wide - sum(map(font.width, line))) / 2
             for char in line:
-                if isinstance(paint, tuple):
-                    fill = paint
-                else:
-                    fill = drawing.middle_colour(paint)[0]
-                self.page.sign(font, char, size, (1, 0, 0, 1, x * size, (n * (face.ascent - face.descent) + face.ascent) * size), fill)
+                fill = paint if paint is None or isinstance(paint, tuple) else drawing.middle_colour(paint)[0]
+                self.page.sign(font, char, size, (1, 0, 0, 1, x * size, (n * pitch + above) * size), fill, pen, solid)
                 x += font.width(char)
         self.page.restore()
         self.said.append(" ".join(text.split()))
@@ -423,15 +429,41 @@ def page_box(el):
     return tuple(found) if None not in found else None
 
 
+def turned_size(el, size):
+    """The room that the shape el with this size takes on the page when it is turned."""
+    turn = math.radians(turn_of(styled(el)))
+    cos, sin = abs(math.cos(turn)), abs(math.sin(turn))
+    return size[0] * cos + size[1] * sin, size[0] * sin + size[1] * cos
+
+
+def turn_of(style):
+    """How far a shape with this style is turned, in degrees."""
+    turn = style.get("rotation", "")
+    return fraction(turn[:-2]) / 65536 if turn.endswith("fd") else fraction(turn)
+
+
+def word_art(words, size, turn=0, font=None, fill=None, solid=1, line=None, bold=False, italic=False):
+    """The drawing.Drawn of old WordArt: words that fill the size (width, height) in points. fill, line: colours such as
+    "#c0c0c0", or None for none. solid: 1 for letters that nothing shines through."""
+    from lxml import etree
+    el = etree.Element("{%s}shape" % V, filled="t" if fill else "f", fillcolor=fill or "", stroked="t" if line else "f", strokecolor=line or "",
+                       style=f"width:{size[0]:g}pt;height:{size[1]:g}pt;rotation:{turn:g}")
+    etree.SubElement(el, "{%s}fill" % V, opacity=f"{solid:.4f}")
+    look = "font-family:'" + re.sub(r"['\";:]", "", font or "") + "'" + ";font-weight:bold" * bold + ";font-style:italic" * italic
+    etree.SubElement(el, "{%s}textpath" % V, string=words, style=look)
+    return draw_old(el, {})
+
+
 def draw_old(el, kinds, theme=None, picture=None, words=None):
     """The drawing.Drawn of the shape or group el. kinds: the <v:shapetype> elements by their names."""
     size = size_of(el)
     if not size or not max(size) or max(size) > 5000:
         raise DrawingError(drawing.DRAWN)
     edge = 2
-    page = Page(max(size[0], 1) + 2 * edge, max(size[1], 1) + 2 * edge)
+    room = turned_size(el, size) if child(el, "textpath") is not None else size
+    page = Page(max(room[0], 1) + 2 * edge, max(room[1], 1) + 2 * edge)
     page.stretches = True
-    page.transform((1, 0, 0, 1, edge, edge))
+    page.transform((1, 0, 0, 1, edge + (room[0] - size[0]) / 2, edge + (room[1] - size[1]) / 2))
     old = Old(page, kinds, theme, picture, words)
     old.draw(el, (0, 0, *size))
     if not page.shared.parts:

@@ -62,6 +62,8 @@ PASSWORDS = Passwords(lambda name, wrong: None)
 # ---------- in the program itself ----------
 def pdf_book(src, version="", labels=None, data=None, run=None):
     """(FB2 root, warnings) for the PDF file src; run(command, env, timeout) runs the second copy."""
+    from book_extras import holds
+    from epub_to_fb2 import MARK
     from html_to_fb2 import MAX_DOCUMENT_SIZE, MAX_PICTURES_TOTAL, DocumentError, Pictures, page_book, read_document
 
     with tempfile.TemporaryDirectory(prefix="konvertum-pdf-", ignore_cleanup_errors=True) as folder:
@@ -109,8 +111,25 @@ def pdf_book(src, version="", labels=None, data=None, run=None):
                 raise DocumentError(f"{src} is too large to convert")
             pictures.files[name] = (path.read_bytes(), mtype)
         body = read_body(folder / "body.xml", str(src))
+        if holds("comments"):
+            for n, (author, date, lines) in enumerate(result["comments"], 1):
+                pictures.extras.set_comment(n, author, date, lines)
+        else:
+            pictures.comments = len(result["comments"])
+            for el in [el for el in body.iter("span") if (el.get(MARK) or "").startswith("comment ")]:
+                take_out(el)
         root, more = page_book(src, body, result["info"], pictures, version, labels, "PDF file")
         return root, result["warnings"] + more
+
+
+def take_out(el):
+    """Take an empty element out of the page; the text after it stays."""
+    before, parent = el.getprevious(), el.getparent()
+    if before is not None:
+        before.tail = (before.tail or "") + (el.tail or "")
+    else:
+        parent.text = (parent.text or "") + (el.tail or "")
+    parent.remove(el)
 
 
 def read_body(path, label):
@@ -179,7 +198,7 @@ def read(job, folder, password=None):
     (folder / "body.xml").write_bytes(etree.tostring(body, encoding="utf-8"))
     for n, (data, _) in enumerate(pictures.files.values()):
         (folder / f"picture{n}").write_bytes(data)
-    return {"info": info, "warnings": warnings + pictures.warnings(),
+    return {"info": info, "comments": reader.annots.comments, "warnings": warnings + pictures.warnings(),
             "pictures": [(name, mtype) for name, (_, mtype) in pictures.files.items()]}
 
 

@@ -111,18 +111,11 @@ def test_pictures_in_the_headers_of_an_old_word_file(tmp_path):
     assert shown(first.header._element) == [(60, 30, "inline")] and shown(first.footer._element) == [(48, 24, "inline")]
     assert first.header.paragraphs[0]._p.find(".//" + qn("w:bottom")).get(qn("w:color")).upper() == "C00000"
     assert shown(second.header._element) == [(90, 45, "wrapSquare")] and shown(second.footer._element) == [(70, 35, "wrapNone")]
-    assert sorted(shown(third.header._element)) == [(50, 25, "wrapSquare"), (70, 35, "wrapSquare")]
-    assert [par.text for par in third.header.paragraphs if par.text] == ["Company Ltd.", "Street 5, Town"]
+    assert sorted(shown(third.header._element)) == [(50, 25, "inline"), (70, 35, "inline")]
+    row, = third.header.tables[0].rows
+    assert [bool(cell._tc.findall(".//" + qn("w:drawing"))) for cell in row.cells] == [True, False, True] and row.cells[1].text.strip()
+    assert [par.text for par in row.cells[1].paragraphs] == ["Company Ltd.", "Street 5, Town"]
     assert round(first.page_width.cm) == 16 and round(first.page_height.cm) == 24 and round(first.left_margin.cm) == 3
-
-
-def test_a_picture_beside_the_cells_of_a_table():
-    logo = extras.Logo.of("a.png", "", 40, 20)
-    lines = extras.row_lines([[("", [logo])], [("", ["Name"]), ("", ["Street"])], [("", [logo])]])
-    (_, first), (_, second) = lines
-    assert second == ["Street"] and first[-1] == "Name"
-    assert {(piece.side, piece.wrap) for piece in first[:-1]} == {("left", "square"), ("right", "square")}
-    assert extras.row_lines([[("", ["One"])], [("", ["Two"])]]) == [("", ["One"]), ("", ["Two"])]
 
 
 def test_header_pictures_in_a_pdf(letter):

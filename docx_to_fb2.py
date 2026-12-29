@@ -292,6 +292,17 @@ def edge_of(line):
                        extras.color("#" + (line.get(w("color")) or "")))
 
 
+def page_border(el, paper=None):
+    """The extras.Border that <w:pgBorders> says, or None. paper: the extras.Paper, if the header is not inside the lines."""
+    if el is None:
+        return None
+    sides = {local(side.tag): (edge_of(side), min(whole(side, "space") or 0, 31)) for side in el
+             if isinstance(side.tag, str) and side.get(w("val")) not in (None, "nil", "none")}
+    border = extras.Border.of(sides, "page" if el.get(w("offsetFrom")) == "page" else "text",
+                              {"firstPage": "first", "notFirstPage": "others"}.get(el.get(w("display")), "all"))
+    return border and border.on_page(paper)
+
+
 def list_value(el, name):
     """The number that the child of el called name gives, or None."""
     found = el.find(w(name))
@@ -646,6 +657,11 @@ class Book:
         self.beside = []  # pictures beside the text, placed there, too
         self.sides = True  # the text may flow round them where it is read now
         self.rooms = None  # {drawing: (the width of the text on its page, in points, and the margin at its left)}
+        self.note_labels = {}  # number of a note -> what stands for it in the text: its number, or a mark typed by hand
+        self.own_marks = {}  # number of a note -> the mark typed by hand, or ""
+        self.unnumbered = 0  # the notes with such a mark
+        self.note_forms = {}  # number of an endnote -> how it is numbered
+        self.end_forms = {}  # Word id of an endnote -> how it is numbered, one of extras.NUMBERS
         self.part_ends = {}  # <w:sectPr> -> what stands for the part that begins after it (see read_heads)
         self.head_lines = {}  # name of a header or footer in the file -> its lines
         self.built_formulas = 0  # formulas with fractions, roots and the like, written in one line
@@ -777,7 +793,8 @@ class Book:
         if not extras.wanted():
             return
         heads = extras.Heads(self.extras)
-        both = on(self.doc.settings.element.find(w("evenAndOddHeaders")))
+        both, apart = (on(self.doc.settings.element.find(w(name))) for name in ("evenAndOddHeaders", "bordersDoNotSurroundHeader"))
+        self.read_end_forms()
         last, own = None, {}  # own: a part that says nothing about a header has that of the part before it
         for section in self.doc.element.body.iter(w("sectPr")):
             fb2_cancel.check()
@@ -791,11 +808,13 @@ class Book:
             form, start = (numbers.get(w(name)) if numbers is not None else None for name in ("fmt", "start"))
             size, columns = section.find(w("pgSz")), section.find(w("cols"))
             wide, high, columns = (whole(el, name) for el, name in ((size, "w"), (size, "h"), (columns, "num")))
+            paper = None if not apart else self.paper_of(section)
             mark = heads.section({(name, page): own.get((name, page), []) for page in pages for name in ("header", "footer")},
                                  kind not in ("continuous", "nextColumn"),
                                  extras.Pages.of(form, int(start) if is_number(start) else None,
                                                  {"oddPage": "odd", "evenPage": "even"}.get(kind, ""),
-                                                 bool(wide and high and wide > high), columns, self.paper_of(section)))
+                                                 bool(wide and high and wide > high), columns, self.paper_of(section), page_border(section.find(w("pgBorders")), paper),
+                                                 self.note_words(section)))
             if mark:
                 self.part_ends[last] = mark
             last = section
@@ -854,28 +873,47 @@ class Book:
             if el.tag == w("p"):
                 lines += self.head_line(el, page)
             elif el.tag == w("tbl"):
-                for tr in table_parts(el, "tr"):
-                    lines += extras.row_lines([self.head_blocks(tc, page) for tc in table_parts(tr, "tc")])
+                lines += self.head_table(el, page)
             elif el.tag == "{%s}AlternateContent" % MC and len(el):
                 lines += self.head_blocks(el[0], page)
             elif local(el.tag) in ("sdt", "sdtContent", "customXml", "ins", "moveTo", "txbxContent"):
                 lines += self.head_blocks(el, page)
         return lines
 
+    def head_table(self, tbl, page):
+        """The lines for a table in a header or footer (see extras.head_table)."""
+        cells = [tc for tr in table_parts(tbl, "tr") for tc in table_parts(tr, "tc")]
+        if self.nested >= extras.MAX_NESTED or len(cells) > extras.MAX_HEAD_CELLS:
+            lines = []
+            for tc in cells:
+                if len(lines) >= extras.MAX_HEAD_LINES and len(cells) > extras.MAX_HEAD_CELLS:
+                    break
+                lines += self.head_blocks(tc, page)
+            return lines
+        contents = []
+
+        def fill(tc, cell):
+            etree.SubElement(cell, fb("p")).set(extras.HEAD_MARK, str(len(contents)))
+            contents.append(self.head_blocks(tc, page))
+        self.nested += 1
+        table = self.table(tbl, fill)
+        self.nested -= 1
+        return extras.head_table(table, contents) if table is not None else []
+
     def head_logos(self, el, page):
         """The pictures (extras.Logo) of a drawing in a header or footer, whose text boxes then wait in self.pending."""
         if not extras.holds("heads"):
             return []
         known = len(self.warnings)
-        found = self.drawing_pictures(el)
+        found = self.drawing_pictures(el, in_head=True)
         if len(self.warnings) > known and word_drawing.LEFT_OUT in self.warnings[known:] and not any(
                 local(part.tag) in ("chart", "relIds") for part in el.iter() if isinstance(part.tag, str)):
             self.warnings.remove(word_drawing.LEFT_OUT)  # a line or an arrow, which only adorns the page
-        place = word_drawing.head_place(el)
+        place, frame = word_drawing.head_place(el), word_drawing.head_frame(el)
         made = []
         for pic in found:
             size = tuple(extras.length(pic.details, name) for name in (extras.WIDTH, extras.HEIGHT))
-            made.append(extras.Logo.of(pic, pic.details.get("alt"), *size, *(extras.logo_place(page, size, *place) if place else ())))
+            made.append(extras.Logo.of(pic, pic.details.get("alt"), *size, *(extras.logo_place(page, size, *place, frame) if place else ())))
         return [logo.paler(self.paler, *word_drawing.paleness(el)) for logo in made if logo is not None]
 
     def paler(self, bid, gain, black):
@@ -892,14 +930,21 @@ class Book:
         return self.binaries[key][0]
 
     def head_line(self, p, page):
-        """The line [(alignment, [pieces])] of a header or footer for a paragraph, as Extras.head takes it, and those of the
+        """The lines [(alignment, [pieces])] of a header or footer for a paragraph, as Extras.head takes them, and those of the
         text boxes in it."""
-        pieces, instr, state = [], "", None
+        lines, pieces, instr, state = [], [], "", None
         around, self.pending = self.pending, []
         drawings = {w("drawing"), w("pict"), w("object")}
+        sid = self.style_name(p)[0]
+        out = Inline(self)
+        self.start_look(p, out, sid)
+        run, marks, signs = None, frozenset(), None  # the run being read, its look, and its font if this is one with signs
 
         def number():
             return extras.page_field(instr)
+
+        def add(piece):
+            pieces.append(extras.marked(piece, marks))
 
         def parts(el):
             for child in el:
@@ -908,39 +953,67 @@ class Book:
                     if chosen is not None:
                         yield from parts(chosen)
                     continue
+                if child.tag in (w("moveFrom"), w("del"), w("rPr"), w("pPr")):
+                    continue
                 yield child
                 if child.tag not in drawings:
                     yield from parts(child)
-        sides = self.borders(p, self.style_name(p)[0])
-        if sides.pop("between", None) is not None or sides:
-            pieces.append(("frame", extras.framed("", sides)))
+        look = extras.head_look(self.head_shape(p, sid), page[0] - page[2] - page[3])
         for el in parts(p):
+            if el.tag == w("r"):
+                run = el
+                marks = self.run_format(el, out)
+                signs = self.signs_of(el)
+            hidden = marks is None
+            if hidden and el.tag not in (w("fldChar"), w("instrText")):
+                continue
             if el.tag in drawings:
                 pieces += self.head_logos(el, page)
             elif el.tag == w("fldSimple"):
                 instr = el.get(w("instr")) or ""
                 if number():
-                    pieces.append(number())
+                    inner = el.find(w("r"))
+                    marks = self.run_format(inner, out) if inner is not None else frozenset()
+                    if marks is not None:
+                        add(number())
             elif el.tag == w("fldChar"):
                 kind = el.get(w("fldCharType"))
                 if kind == "begin":
                     instr, state = "", "instr"
                 elif kind == "separate":
                     state = "number" if number() else None
-                    if state:
-                        pieces.append(number())
+                    if state and not hidden:
+                        add(number())
                 elif kind == "end":
-                    if state == "instr" and number():  # a field without a result
-                        pieces.append(number())
+                    if state == "instr" and number() and not hidden:  # a field without a result
+                        add(number())
                     state = None
             elif el.tag == w("instrText") and state == "instr" and len(instr) < MAX_INSTRUCTION:
                 instr += el.text or ""
-            elif el.tag in (w("t"), w("tab")) and state is None and el.getparent().tag == w("r"):
-                if not any(a.tag == w("fldSimple") and extras.page_field(a.get(w("instr")) or "")
-                           for a in el.iterancestors()):
-                    pieces.append("\t" if el.tag == w("tab") else el.text or "")
+            elif state is None and el.getparent() is run and not any(
+                    a.tag == w("fldSimple") and extras.page_field(a.get(w("instr")) or "") for a in el.iterancestors()):
+                if el.tag == w("t"):
+                    add(symbol_fonts.text(signs, el.text or ""))
+                elif el.tag in (w("tab"), w("ptab")):
+                    add("\t")
+                elif el.tag == w("sym"):
+                    add(self.sign(el))
+                elif el.tag == w("noBreakHyphen"):
+                    add("\u2011")
+                elif el.tag in (w("br"), w("cr")) and extras.holds("heads"):
+                    lines.append(pieces)
+                    pieces = []
         boxes, self.pending = self.pending, around
-        return [(self.layout(p).get("align", ""), pieces)] + [line for box in boxes for line in self.head_blocks(box, page)]
+        align = self.layout(p).get("align", "")
+        lines.append(pieces)
+        return [(align, look + extras.joined_pieces(line)) for line in lines] + [line for box in boxes for line in self.head_blocks(box, page)]
+
+    def head_shape(self, p, sid):
+        """The look of a paragraph of a header or footer."""
+        layout = self.layout(p)
+        sides = self.borders(p, sid)
+        sides.pop("between", None)
+        return extras.framed(extras.par_look(**{name: value for name, value in layout.items() if name in ("left", "first", "right", "tabs")}), sides)
 
     # ---------- looks ----------
     def of_style(self, sid, part):
@@ -1328,10 +1401,12 @@ class Book:
             self.larger.setdefault(key, []).append(name)
         return self.binaries[name][0]
 
-    def drawing_pictures(self, el):
-        """The pictures (extras.Picture) for a <w:drawing>, <w:pict> or <w:object>."""
+    def drawing_pictures(self, el, in_head=False):
+        """The pictures (extras.Picture) for a <w:drawing>, <w:pict> or <w:object>. in_head: in a header or footer, where a
+        line across the page is a picture as well."""
         if self.drawn is None:
             self.drawn = word_drawing.Drawings(self)
+        self.drawn.in_head = in_head
         return self.drawn.read(el)
 
     def side(self, drawing, own):
@@ -1470,6 +1545,19 @@ class Book:
         return el if el is not None and fb2_math.plain(fb2_math.formula(el)).strip() else None
 
     def run(self, r, out):
+        fmt = self.run_format(r, out)
+        if fmt is not None:
+            self.run_content(list(r), fmt, out, self.signs_of(r))
+
+    @staticmethod
+    def signs_of(r):
+        """The font of the run r if it is one with signs in the places of letters, such as Wingdings, else None."""
+        fonts = r.find(f"{w('rPr')}/{w('rFonts')}")
+        name = fonts.get(w("ascii")) if fonts is not None and fonts.get(w("ascii")) == fonts.get(w("hAnsi")) else None
+        return name if symbol_fonts.is_one(name) else None
+
+    def run_format(self, r, out):
+        """The marks of the text of the run r, such as {"strong", ("look", ...)}; None if it is hidden."""
         props = r.find(w("rPr"))
         fmt = {"strikethrough"} if self.struck else set()
         style = props.find(w("rStyle")) if props is not None else None
@@ -1504,13 +1592,11 @@ class Book:
             if "code" in name or "html" in name and "typewriter" in name:
                 fmt.add("code")
             if on(props.find(w("vanish"))) or on(props.find(w("webHidden"))):
-                return
+                return None
         look = self.look(props, out)
         if look:
             fmt.add(look)
-        fonts = props.find(w("rFonts")) if props is not None else None
-        name = fonts.get(w("ascii")) if fonts is not None and fonts.get(w("ascii")) == fonts.get(w("hAnsi")) else None
-        self.run_content(list(r), fmt, out, name if symbol_fonts.is_one(name) else None)
+        return fmt
 
     def run_content(self, children, fmt, out, signs=None):
         """signs: the font of the text, if it is one with signs in the places of letters, such as Wingdings."""
@@ -1544,9 +1630,17 @@ class Book:
                 out.text("­", fmt)
             elif tag in ("footnoteReference", "endnoteReference"):
                 kind = tag[:-len("Reference")]
-                number = self.note(kind, child.get(w("id")))
+                mark = ""
+                if child.get(w("customMarkFollows"), "0").lower() not in ("0", "false", "off"):  # the rest of the run is the mark typed by hand
+                    rest = children[children.index(child) + 1:]
+                    if all(el.tag in (w("t"), w("sym")) for el in rest):
+                        mark = extras.typed_mark("".join(
+                            self.sign(el) if el.tag == w("sym") else symbol_fonts.text(signs, el.text or "") for el in rest))
+                number = self.note(kind, child.get(w("id")), mark)
                 if number:
-                    out.note(number)
+                    out.note(number, self.note_labels[number])
+                    if mark:
+                        return
             elif tag == "object" and (made := self.old_formula(child)) is not None:
                 self.formula(made, out)
             elif tag in ("drawing", "pict", "object"):
@@ -1580,7 +1674,8 @@ class Book:
             self.unknown_signs += found == "\ufffd"
         return found
 
-    def note(self, kind, word_id):
+    def note(self, kind, word_id, mark=""):
+        """The number in the book of the note of this kind with this id, or None. mark: the mark typed by hand for it."""
         key = (kind, word_id)
         if key in self.note_numbers:
             return self.note_numbers[key]
@@ -1590,14 +1685,65 @@ class Book:
         number = len(self.notes) + 1
         self.note_numbers[key] = number
         self.notes.append((number, source, kind))
+        if kind == "endnote":
+            self.note_forms[number] = self.end_forms.get(word_id, extras.USUAL_END)
+        self.unnumbered += bool(mark)
+        self.note_labels[number] = mark or str(number - self.unnumbered)
+        self.own_marks[number] = mark
+        if mark:
+            self.leave_out_mark(source, mark)
         return number
 
-    def end_form(self):
-        """How the document numbers its endnotes, one of extras.NUMBERS."""
-        places = [*self.doc.element.body.iter(w("sectPr"))][:1] + [self.doc.settings.element]
-        forms = [el.find(f"{w('endnotePr')}/{w('numFmt')}") for el in places]
-        form = next((form.get(w("val")) for form in forms if form is not None), "")
-        return form if form in extras.NUMBERS else extras.USUAL_END
+    def leave_out_mark(self, note, mark):
+        """Take the mark typed by hand off the beginning of the note, where it stands again."""
+        texts = list(next(note.iter(w("p")), note).iter(w("t"), w("sym")))
+        for n, el in enumerate(texts):
+            begin = "".join((one.text or "") if one.tag == w("t") else self.sign(one) for one in texts[:n + 1]).lstrip()
+            if not mark.startswith(begin):
+                if begin.startswith(mark) and el.tag == w("t"):  # the text goes on in the same run
+                    el.text = begin[len(mark):]
+                    texts = texts[:n]
+                else:
+                    texts = []
+                break
+            if begin == mark:
+                texts = texts[:n + 1]
+                break
+        else:
+            texts = []
+        for el in texts:
+            el.getparent().remove(el)
+
+    def end_form(self, section=None):
+        """How the document, or this part of it, numbers its endnotes: one of extras.NUMBERS."""
+        for el in (section, self.doc.settings.element):
+            form = el.find(f"{w('endnotePr')}/{w('numFmt')}") if el is not None else None
+            if form is not None:
+                return form.get(w("val")) if form.get(w("val")) in extras.NUMBERS else extras.USUAL_END
+        return extras.USUAL_END
+
+    def read_end_forms(self):
+        """Find out how each endnote is numbered, which the part of the document says in which it is."""
+        waiting = []
+        if self.word_notes["endnote"]:
+            for el in self.doc.element.body.iter(w("endnoteReference"), w("sectPr")):
+                if el.tag == w("endnoteReference"):
+                    waiting.append(el.get(w("id")))
+                elif local(el.getparent().tag) != "sectPrChange":
+                    self.end_forms.update(dict.fromkeys(waiting, self.end_form(el)))
+                    waiting = []
+
+    def note_words(self, section):
+        """What is special in the endnotes of this part of the document, as extras.Pages has it."""
+        if not self.end_forms:
+            return ""
+        whole, part = (el.find(w("endnotePr")) for el in (self.doc.settings.element, section))
+        said = {local(el.tag): el.get(w("val")) for pr in (whole, part) if pr is not None for el in pr}
+        place = whole.find(w("pos")) if whole is not None else None  # which only the document as a whole can say
+        form = self.end_form(section)
+        return extras.note_words(form if form != self.end_form() else "",
+                                 place is not None and place.get(w("val")) == "sectEnd" and not on(section.find(w("noEndnote"))),
+                                 said.get("numRestart") == "eachSect")
 
     def inline(self, el, prefix=""):
         """The paragraph el as a list of FB2 <p> lines (soft line breaks start a new line)."""
@@ -1864,7 +2010,9 @@ class Book:
                     yield from self.cell_lines(inner)
             self.nested -= 1
 
-    def table(self, tbl):
+    def table(self, tbl, fill=None):
+        """The table of the book for tbl. fill(cell of the file, cell of the book): writes the content of a cell in another
+        way than as text."""
         table = etree.Element(fb("table"))
         lines = TableLines(self, tbl) if extras.wanted() else None
         outside, self.in_table = self.in_table, lines.paragraphs if lines else {}
@@ -1900,11 +2048,12 @@ class Book:
                     cell.set("colspan", str(span))
                 out = Inline(self, cell)
                 if extras.wanted():
-                    self.cell_content(tc, out)
+                    if fill is None:
+                        self.cell_content(tc, out)
                     shade = pr.find(w("shd")) if pr is not None else None
-                    fill = extras.color("#" + (shade.get(w("fill")) or "")) if shade is not None else None
-                    if fill and extras.look_wanted():
-                        cell.set(extras.FILL, fill)
+                    ground = extras.color("#" + (shade.get(w("fill")) or "")) if shade is not None else None
+                    if ground and extras.look_wanted():
+                        cell.set(extras.FILL, ground)
                     lines.put(cell, col, span, pr)
                 else:
                     for n, p in enumerate(self.cell_lines(tc)):
@@ -1915,6 +2064,8 @@ class Book:
                             out.text(prefix)
                         self.runs(p, out)
                 out.finish_cell()
+                if fill is not None:
+                    fill(tc, cell)
                 anchors += out.anchors
                 if merge is not None:
                     spans[col] = [cell, 1]
@@ -2051,8 +2202,10 @@ class Book:
                 self.rel_part = self.note_part[kind]
                 sec = etree.SubElement(notes, fb("section"), id=f"n{number}")
                 if kind == "endnote" and extras.wanted():
-                    sec.set(extras.END, self.end_form())
-                etree.SubElement(etree.SubElement(sec, fb("title")), fb("p")).text = str(number)
+                    sec.set(extras.END, self.note_forms.get(number, extras.USUAL_END))
+                if self.own_marks[number] and extras.wanted():
+                    sec.set(extras.OWN_MARK, self.own_marks[number])
+                etree.SubElement(etree.SubElement(sec, fb("title")), fb("p")).text = self.note_labels[number]
                 self.sections_content(sec, self.blocks_apart(source))
                 fix_section(sec)
         for bid, ctype, data in self.binaries.values():
@@ -2653,13 +2806,15 @@ class Inline:
         self.link_in_word = False
         self.leaf = None
 
-    def note(self, number):
+    def note(self, number, label=None):
+        """A link to the note with this number. label: what is shown for it, if not the number."""
         if self.field_skip or self.in_toc_field:
             return
         self.flush()
         a = etree.SubElement(self.word if self.word is not None else self.current, fb("a"),
                              {HREF: f"#n{number}", "type": "note"})
-        a.text = f"[{number}]"
+        label = str(number) if label is None else label
+        a.text = f"[{label}]" if label.isdigit() else label
         self.leaf = None
 
     def image(self, bid):
@@ -2861,7 +3016,7 @@ def lay_out(root):
     stack = [(root, 0)]
     while stack:
         el, level = stack.pop()
-        if (not len(el) or local(el.tag) in TEXT_HOLDERS or (el.text or "").strip()
+        if (not len(el) or local(el.tag) in TEXT_HOLDERS or el.tag == extras.HEAD or (el.text or "").strip()
                 or any((child.tail or "").strip() for child in el)):
             continue  # running text, or an element with no children
         inner = "\n" + "  " * (level + 1)

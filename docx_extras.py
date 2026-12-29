@@ -573,6 +573,59 @@ AFTER_COLUMNS = ("formProt", "vAlign", "noEndnote", "titlePg", "textDirection", 
                  "printerSettings", "sectPrChange")
 
 
+def set_endnotes(doc, root, parts, forms):
+    """Say where the endnotes of the document stand and how each part numbers its own. parts: as add_heads has it; forms:
+    {number of a section, counted from 1: how its endnotes are numbered}, for those that have some."""
+    whole = doc.settings.element.find(qn("w:endnotePr"))
+    if whole is None:
+        return
+    pages = extras.pages_of(root)
+    usual = whole.find(qn("w:numFmt"))
+    usual = usual.get(qn("w:val")) if usual is not None else None
+    said = [pages.get(part, extras.Pages()).notes.split() for part in parts]
+    at_end = any("end" in words for words in said)
+    if at_end:
+        whole.insert(0, element("pos", val="sectEnd"))
+    for n, (section, words) in enumerate(zip(doc.sections, said), 1):
+        form = forms.get(n, usual)
+        props = element("endnotePr")
+        if form != usual:
+            props.append(element("numFmt", val=form))
+        if "again" in words:
+            props.append(element("numRestart", val="eachSect"))
+        if len(props):
+            insert_before(section._sectPr, props, BEFORE_TYPE)
+        if at_end and "end" not in words and n < len(said):  # they wait for the end of a later part
+            insert_before(section._sectPr, element("noEndnote"), AFTER_COLUMNS[AFTER_COLUMNS.index("noEndnote") + 1:])
+
+
+BEFORE_TYPE = ("type", "pgSz", "pgMar", "paperSrc", "pgBorders", "lnNumType", "pgNumType", "cols", *AFTER_COLUMNS)
+
+
+def border_element(border, section, heads):
+    """The lines round the pages of a section with these heads ("header", "footer"). Word takes no more than 31 points
+    between them and the text, or the edge of the page: the nearer of the two is said."""
+    paper = extras.Paper(*(size.pt for size in (
+        section.page_width, section.page_height, section.left_margin, section.right_margin, section.top_margin,
+        section.bottom_margin, section.header_distance, section.footer_distance)))
+    away = border.box(paper, heads)
+    near = border._replace(base="text", room=(0,) * 4).box(paper, heads)
+    inside = tuple(edge + 1 - room for edge, room in zip(near, away))
+    worst = {base: max(room for side, room in zip(("left", "top", "right", "bottom"), rooms) if side in border.sides)
+             for base, rooms in (("page", away), ("text", inside))}
+    base = border.base if worst[border.base] <= 31 else min(worst, key=worst.get)
+    border = border._replace(base=base, room=away if base == "page" else inside)
+    said = element("pgBorders", offsetFrom=border.base,
+                   **{"display": {"first": "firstPage", "others": "notFirstPage"}[border.show]} if border.show != "all" else {})
+    for side, room in zip(("left", "top", "right", "bottom"), border.room):
+        if side in border.sides:
+            kind, size, colour = extras.line_parts(border.sides[side])
+            said.append(element(side, val=EDGE_KINDS[kind], sz=max(2, min(round(size * 8), 96)), space=max(0, min(round(room), 31)),
+                                color="auto" if colour == "#000000" else colour[1:].upper()))
+    said[:] = sorted(said, key=lambda el: extras.SIDES.index(el.tag.rsplit("}", 1)[-1]))
+    return said
+
+
 def free_anchor(inline, logo, number, room, page_height):
     """Make the picture inline, which stands in the line, stand where the extras.Logo of a header or footer says. room:
     the width of the text; page_height; both in points."""
@@ -596,10 +649,54 @@ def free_anchor(inline, logo, number, room, page_height):
     take_place(inline, anchor)
 
 
-def add_heads(doc, root, parts=(1,), picture=None):
+LINE_MARKS = {"strong": "bold", "emphasis": "italic", "strikethrough": "strike", "sup": "superscript", "sub": "subscript"}
+
+
+def set_marks(run, piece):
+    """Give the run the look of a piece of a header or footer (extras.Words or extras.Field)."""
+    names, look = extras.marks_of(piece)
+    for name in names:
+        if name == "code":
+            run.font.name = "Courier New"
+        else:
+            setattr(run.font, LINE_MARKS[name], True)
+    if look:
+        set_text_look(run, look)
+
+
+def set_head_look(par, piece, room):
+    """Give the paragraph par of a header or footer the look that extras.head_look made. room: the width of its text."""
+    set_borders(par, extras.frame(piece[1]))
+    look = extras.looks(piece[1])
+    place = par.paragraph_format
+    for name, side in (("margin-left", "left_indent"), ("margin-right", "right_indent"), ("text-indent", "first_line_indent")):
+        if name in look:
+            setattr(place, side, Pt(extras.length(look, name)))
+    stops = extras.head_stops(piece, room)
+    if stops:
+        tabs = element("tabs")
+        places = {round(at * 20): (kind, leader) for at, kind, leader in stops}
+        for at in sorted({4680, 9360, *places}):  # the first two are those of the style Header
+            kind, leader = places.get(at, (None, ""))
+            tabs.append(element("tab", val=TABS[kind] if kind else "clear", **{"leader": LEADERS[leader]} if leader else {}, pos=at))
+        insert_before(par._p.get_or_add_pPr(), tabs, BEFORE_BORDERS[2:] + AFTER_BIDI)
+
+
+def small_line(par):
+    """Make the paragraph par, which Word wants after a table, as low as it can be."""
+    par.paragraph_format.space_before = par.paragraph_format.space_after = Pt(0)
+    par.paragraph_format.line_spacing = Pt(1)
+    par.paragraph_format.line_spacing_rule = WD_LINE_SPACING.EXACTLY
+    props = element("rPr")
+    props.append(element("sz", val=2))
+    par._p.get_or_add_pPr().append(props)
+
+
+def add_heads(doc, root, parts=(1,), picture=None, table=None):
     """Write the headers and footers of the book root into the document. parts: the number of the part of the book that each
     section of the document holds. picture(run, logo, part, width, height): puts the picture of an extras.Logo into the run
-    in that part of the file, not wider or higher than these, and returns it."""
+    in that part of the file, not wider or higher than these, and returns it. table(element, holder, room, write): puts a
+    table into the holder, a header, a footer or a cell; write(cell, element) writes the content of its cells."""
     pictures = 0
     used = set()  # those that a section takes over from the one before it, if it says nothing about them
     every = extras.heads_of(root)
@@ -621,6 +718,10 @@ def add_heads(doc, root, parts=(1,), picture=None):
         elif pages.turned:
             section.page_width, section.page_height = section.page_height, section.page_width
             section.orientation = WD_ORIENT.LANDSCAPE
+        border = extras.Border.read(pages.border)
+        if border:
+            insert_before(section._sectPr, border_element(border, section, {kind for kind, _, lines in heads if lines}),
+                          ("lnNumType", "pgNumType", "cols", *AFTER_COLUMNS))
         if pages.columns:
             columns = section._sectPr.find(qn("w:cols"))
             if columns is None:
@@ -650,33 +751,59 @@ def add_heads(doc, root, parts=(1,), picture=None):
                 setattr(section, side, Pt(need + 6))
             room = section.page_width - section.left_margin - section.right_margin
             beside = extras.logo_indents(lines, kind, Emu(getattr(section, kind + "_distance")).pt, Emu(room).pt)
-            for n, (align, pieces) in enumerate(lines):
-                par = holder.paragraphs[0] if n == 0 else holder.add_paragraph()
-                if align in ALIGN:
-                    par.alignment = ALIGN[align]
-                if any(isinstance(piece, extras.Logo) for _, pieces in lines for piece in pieces):
-                    par.paragraph_format.space_after = Pt(0)
-                for side, size in zip(("left_indent", "right_indent"), beside[n]):
-                    if size > 0:
-                        setattr(par.paragraph_format, side, Pt(size))
+            logos = any(isinstance(piece, extras.Logo) for piece in extras.pieces_in(lines))
+
+            def write(into, lines, wide, beside=()):
+                """Write the lines into the header, footer or table cell, which is so wide."""
+                nonlocal pictures
+                par = into.paragraphs[0]  # that it has from the beginning
+                free = True
+                for n, (align, pieces) in enumerate(lines):
+                    inner = next((piece[1] for piece in pieces if isinstance(piece, tuple) and piece[0] == "table"), None)
+                    if inner is not None and table is not None:
+                        if free:
+                            par._p.getparent().remove(par._p)
+                        elif into._element[-1].tag == qn("w:tbl"):
+                            small_line(into.add_paragraph())  # two tables would become one
+                        table(inner, into, wide, lambda cell, el: write(
+                            cell, [extras.read_line(line) for line in el.iterfind(extras.LINE)], cell.width or wide))
+                        free = False
+                        continue
+                    par = par if free else into.add_paragraph()
+                    free = False
+                    if align in ALIGN:
+                        par.alignment = ALIGN[align]
+                    if logos or into is not holder:
+                        par.paragraph_format.space_after = Pt(0)
+                    pictures += write_line(par, pieces, wide)
+                    for side, size in zip(("left_indent", "right_indent"), beside[n] if beside else ()):
+                        if size > 0:
+                            setattr(par.paragraph_format, side, Pt(size))
+                if into._element[-1].tag == qn("w:tbl"):
+                    small_line(into.add_paragraph())
+
+            def write_line(par, pieces, wide):
+                """Write the pieces of a line into the paragraph; returns how many pictures that stand by themselves it has."""
+                count = 0
                 for piece in pieces:
                     if isinstance(piece, str):
-                        par.add_run(piece)
-                        continue
-                    if piece[0] == "frame":
-                        set_borders(par, extras.frame(piece[1]))
-                        continue
-                    if isinstance(piece, extras.Logo):
-                        most = (section.page_width, section.page_height) if piece.side else (room, int(section.page_height * 0.3))
+                        set_marks(par.add_run(piece), piece)
+                    elif piece[0] == "frame":
+                        set_head_look(par, piece, Emu(wide).pt)
+                    elif isinstance(piece, extras.Logo):
+                        most = (section.page_width, section.page_height) if piece.side else (wide, int(section.page_height * 0.3))
                         shown = picture and picture(par.add_run(), piece, holder.part, *most)
                         if shown is not None and piece.side:
-                            pictures += 1
-                            free_anchor(shown._inline, piece, pictures, Emu(room).pt, Emu(section.page_height).pt)
-                        continue
-                    field = element("fldSimple", instr=f" {extras.field_of(piece)} ")
-                    run = par.add_run("1")
-                    field.append(run._r)
-                    par._p.append(field)
+                            count += 1
+                            free_anchor(shown._inline, piece, pictures + count, Emu(room).pt, Emu(section.page_height).pt)
+                    else:
+                        field = element("fldSimple", instr=f" {extras.field_of(piece)} ")
+                        run = par.add_run("1")
+                        set_marks(run, piece)
+                        field.append(run._r)
+                        par._p.append(field)
+                return count
+            write(holder, lines, room, beside)
 
 
 def without_label(p):

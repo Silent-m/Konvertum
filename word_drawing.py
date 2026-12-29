@@ -56,6 +56,12 @@ ALIGNS = {"left": "left", "inside": "left", "center": "center", "right": "right"
           "bottom": "bottom"}
 
 
+def head_frame(el):
+    """The size that the file gives for WordArt of older versions, which stands turned on the page; None for all else."""
+    shape = next((part for part in el if name_of(part) in vml_shapes.SHAPES and child(part, "textpath") is not None), None)
+    return vml_shapes.size_of(shape) if shape is not None else None
+
+
 def head_place(el):
     """Where the drawing of a header or footer stands, for extras.logo_place: (across, down, wrap); None if it stands in
     its line."""
@@ -114,6 +120,8 @@ class Drawings:
         self.theme = None
         self.kinds = {}  # the shape types of older versions of Word, by their names
         self.schemes = {}  # paragraph -> {drawing in it: the pictures for it}
+        self.in_head = False  # reading a header or footer
+        self.apart = set()  # the shapes that stand together with too much text for a picture
 
     # ---------- what the file holds ----------
     def look(self):
@@ -153,6 +161,8 @@ class Drawings:
                 if found:
                     self.schemes[p] = {one[0]: [] for one in loose}
                     self.schemes[p][loose[0][0]] = found
+                elif len(loose) > 5:
+                    self.apart |= {one[0] for one in loose}
         return self.schemes[p].get(el)
 
     def loose(self, p):
@@ -187,16 +197,15 @@ class Drawings:
                     several += name_of(shape) in ("oval", "roundrect", "group") or name_of(shape) == "shape" and not (shape.get("type") or "").endswith(("t202", "t32", "t75"))
                     lines += (shape.get("type") or "").endswith("t32")
                     found.append((el, shape, box, parts))
-        if len(found) < 3 or not (lines or several > 1):
-            return []
-        # Lines alone, without boxes, are no scheme either.
-        return found if lines < len(found) else []
+        if lines == len(found):  # lines alone; those across the page are kept as such
+            return found if lines > 1 and any(box[3] > 2 for _, _, box, _ in found) else []
+        return found if len(found) > 2 and (lines or several > 1) else []
 
     def scheme(self, loose):
         letters = sum(self.letters(list(own_parts(what))) for _, what, _, _ in loose)
         left, top = min(box[0] for _, _, box, _ in loose), min(box[1] for _, _, box, _ in loose)
         width, height = max(box[0] + box[2] for _, _, box, _ in loose) - left, max(box[1] + box[3] for _, _, box, _ in loose) - top
-        if letters > MOST_LETTERS or not 10 < max(width, height) < 1500 or min(width, height) < 1 or not letters and height > MOST_HEIGHT:
+        if letters > max(MOST_LETTERS, 40 * len(loose)) or not 10 < max(width, height) < 1500 or min(width, height) < 1 or not letters and height > MOST_HEIGHT:
             return []
         edge = 2
         page = drawing.Page(width + 2 * edge, height + 2 * edge)
@@ -215,7 +224,7 @@ class Drawings:
                     shapes.group(what, box)
                 else:
                     shapes.shape(what, box)
-            done = drawing.finish(page, " ".join(" ".join(shapes.said).split())[:2000])
+            done = drawing.finish(page, " ".join(" ".join(shapes.said).split())[:4000])
         except DrawingError:
             return []
         bid = self.keep(f"drawing of {len(self.book.binaries)}", done.data, drawn=True)
@@ -315,8 +324,8 @@ class Drawings:
             if yes(place.get("behindDoc")) or max(size) < 4 or size[1] > MOST_HEIGHT or yes(about.get("hidden") if about is not None else None):
                 return []
             kind = child(inside, "spPr", "prstGeom")
-            if name_of(place) == "anchor" and kind is not None and ("onnector" in kind.get("prst", "") or kind.get("prst") == "line"):
-                return self.failed()  # an arrow without what it points to says nothing
+            if el in self.apart and kind is not None and ("onnector" in kind.get("prst", "") or kind.get("prst") == "line"):
+                return self.failed()  # what it joined has become text
             return self.shape(el, parts, key, lambda: self.draw_new(inside, size), alt)
         if kind:
             return self.failed()
@@ -333,6 +342,8 @@ class Drawings:
     def is_line(self, parts):
         """True for a line across the page, which the finder of such lines then knows of."""
         from docx_to_fb2 import is_line
+        if self.in_head:
+            return False  # there it is drawn
         if any(is_line(part) for part in parts):
             if self.book.lines:
                 self.book.lines.drawn += 1
@@ -460,7 +471,16 @@ class Drawings:
         letters = self.letters(own)
         if name != "group" and not photos:
             text = child(shape, "textpath")
-            if text is not None and (text.get("string") or "").strip():  # WordArt
+            art = text is not None and (text.get("string") or "").strip()  # WordArt
+            if art and extras.holds("heads"):  # e-books and plain texts have its words
+                try:
+                    done = self.draw_old(shape)
+                except (DrawingError, ArithmeticError, ValueError):
+                    done = None
+                if done is not None:
+                    return [extras.Picture(self.keep(key, done.data, drawn=True), " ".join(art.split()),
+                                           *self.place(el, parts, (done.width, done.height), alone))]
+            if art:
                 box = etree.Element("{%s}txbxContent" % W)
                 for line in text.get("string").splitlines()[:100]:
                     p = etree.SubElement(box, "{%s}p" % W)
@@ -472,8 +492,8 @@ class Drawings:
                 return []
             if self.is_line(own) or child(shape, "textbox") is not None and not letters:
                 return []
-            if name == "line" or (shape.get("type") or "").endswith("t32"):
-                return self.failed()  # an arrow without what it points to says nothing
+            if el in self.apart and (name == "line" or (shape.get("type") or "").endswith("t32")):
+                return self.failed()  # what it joined has become text
             if not size[0] and not size[1] or (size[1] or 0) > MOST_HEIGHT or "z-index:-" in (shape.get("style") or "").replace(" ", ""):
                 return []
             return self.shape(el, parts, key, lambda: self.draw_old(shape), alt) if alone or name != "shape" or shape.get("type") or shape.get("path") else []

@@ -171,7 +171,7 @@ def runs_of(block):
                         or name_of(el) == "a" and el.get("type") == "note"):
             runs.append([])
         else:
-            if el.tag in (PAR, TABLE, CELL):  # another paragraph of a table cell
+            if el.tag in (PAR, TABLE, CELL, LINE):  # another paragraph of a table cell
                 runs.append([])
             runs[-1].append((el, "text"))
             for child in el:

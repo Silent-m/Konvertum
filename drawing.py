@@ -236,11 +236,25 @@ class Face:
         from reportlab.pdfbase.ttfonts import TTFontFile
         self.file = TTFontFile(path, subfontIndex=index)
         self.bold, self.italic = bold, italic
+        self.place, self.heights = (path, index), {}
         self.glyphs = self.file.charToGlyph
         self.ascent, self.descent = self.file.ascent / 1000, self.file.descent / 1000
 
     def width(self, char):
         return self.file.charWidths.get(ord(char), self.file.defaultWidth) / 1000
+
+    def height(self, char):
+        """(how far the sign reaches above the line, and below it) at size 1."""
+        if char not in self.heights:
+            from PIL import ImageFont
+            if self.place not in self.sized:
+                self.sized.clear()
+                self.sized[self.place] = ImageFont.truetype(self.place[0], 200, self.place[1])
+            _, top, _, bottom = self.sized[self.place].getbbox(char, anchor="ls")
+            self.heights[char] = -top / 200, bottom / 200
+        return self.heights[char]
+
+    sized = {}  # the font whose signs were measured last
 
     @classmethod
     def get(cls, family, bold, italic):

@@ -333,3 +333,29 @@ def test_a_paragraph_split_over_two_pages_keeps_its_spaces_in_pdf_files(tmp_path
         finally:
             document.close()
         assert [w for w in found if w.isascii() and w.isalpha() and w not in words and w != "B"] == []
+
+
+def test_foreign_names_and_brackets_in_a_hebrew_pdf_file(tmp_path):
+    pytest.importorskip("pypdfium2")
+    words = ["הספר על מגפת COVID-19 ועל מטוס F-16 יצא לאור בשנת 2020 (ראו MP3) ובו עוד כמה פרקים.",
+             "הוא כתב לנו מכתב ארוך על הים ועל הספינות (וגם על הנמל), ומאז לא שמענו ממנו."]
+    src = tmp_path / "he.fb2"
+    src.write_text('<FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0"><description><title-info><book-title>ספר</book-title>'
+                   "<lang>he</lang></title-info></description><body><section>" + "".join(f"<p>{w}</p>" for w in words * 3) +
+                   "</section></body></FictionBook>", encoding="utf-8")
+    out = tmp_path / "he.pdf"
+    m.convert_file(src, out)
+    found = " ".join(paragraphs(m.fb2_source(out)[0]))
+    if not fb2_bidi.RTL.search(found):
+        pytest.skip("no font on this computer has these letters")
+    assert all(w in found for w in words)
+
+
+def test_letters_drawn_as_one_keep_their_order_on_a_right_to_left_page():
+    import pdf_rtl
+    signs = [pdf_rtl.Sign(n, c, x, x + 5, 700, 10) for n, (c, x) in enumerate(zip("Offi", (0, 5, 5, 5)))]
+    for s in signs:  # the mirrored page
+        s.x0, s.x1 = 100 - s.x1, 100 - s.x0
+    (line,) = pdf_rtl.rows(signs, True)
+    pdf_rtl.settle([line], True)
+    assert "".join(s.char for s in line) == "Offi"

@@ -38,14 +38,14 @@ def places(raw, textpage, axis, turned):
     axis: the page is mirrored, x becomes axis - x; None for a page that runs from left to right. turned: a function
     that gives the coordinates of a page that is shown turned, or None."""
     signs, marks = read_signs(raw, textpage, axis, turned)
-    lines = rows(signs)
+    lines = rows(signs, axis is not None)
     for mark in marks:
         put_mark(mark, lines)
     parts = [part for line in lines for part in cut(line)]
     settle(parts, axis is not None)
     out = {}
     for part in parts:
-        brackets(part)
+        brackets(part, axis is not None)
         for a, b in zip(part, part[1:]):  # slanted letters reach over their neighbours
             if b.x0 < a.x1:
                 b.x0 = min(a.x1, (b.x0 + b.x1) / 2)
@@ -141,8 +141,9 @@ def backwards(letters, signs):
     return False
 
 
-def rows(signs):
-    """The signs in lines. A letter with marks may be told at the height of the mark."""
+def rows(signs, mirrored):
+    """The signs in lines. A letter with marks may be told at the height of the mark. Letters that are drawn as one, such
+    as "ffi", have one place: on a mirrored page the last of them comes first, like the letters around them."""
     lines = []
     for sign in sorted((s for s in signs if not s.marks), key=lambda s: -s.y):
         if lines and abs(lines[-1][-1].y - sign.y) < 0.12 * sign.size and abs(lines[-1][0].y - sign.y) < 0.3 * sign.size:
@@ -158,7 +159,7 @@ def rows(signs):
             lines.append([sign])
     lines.sort(key=lambda line: -line[0].y)
     for line in lines:
-        line.sort(key=lambda s: (s.x0 + s.x1, s.number))
+        line.sort(key=lambda s: (s.x0 + s.x1, -s.number if mirrored and not fb2_bidi.RTL.match(s.char) else s.number))
         for a, b in zip(line, line[1:]):  # a letter with marks may be told narrower than its place
             if 0 < b.x0 - a.x1 < 0.36 * b.size and (a.marks or b.marks):
                 if b.marks:
@@ -212,6 +213,9 @@ def settle(parts, mirrored):
         text = "".join(s.char for s in part)
         rtl, other = fb2_bidi.counts(text)
         foreign = not rtl and other > 0 or number in inserted if mirrored else rtl > other
+        if foreign and mirrored and not rtl and number and re.search(r"^[^.,:;!?].*[.,:;!?]$", text.strip()) and \
+                near(parts[number - 1], part) and fb2_bidi.counts("".join(s.char for s in parts[number - 1]))[0]:
+            foreign = False  # the full stop at the left end: the last words of a paragraph from right to left
         if foreign and not mirrored and rtl < 3 * other:  # a line of a mixed paragraph
             text += "".join(s.char for p in parts[max(0, number - 1):number + 2] if p is not part and
                             (near(p, part) or near(part, p)) for s in p)
@@ -229,13 +233,15 @@ def settle(parts, mirrored):
                 continue
         elif rtl or mirrored:
             kinds = fb2_bidi.resolved(text, mirrored)
+            if mirrored:
+                names_with_numbers(text, kinds)
             for start, end in formulas(text) if mirrored else ():
                 kinds[start:end] = "L" * (end - start)
             start = 0
             while start < len(part):
                 end = start
                 turned = kinds[start] in ("L", "EN", "AN") if mirrored else kinds[start] == "R"
-                while end < len(part) and turned and (kinds[end] == kinds[start] or not mirrored and kinds[end] in ("EN", "AN")):
+                while end < len(part) and turned and (kinds[end] == kinds[start] or kinds[end] in (("L", "EN") if mirrored else ("EN", "AN"))):
                     end += 1
                 if end - start > 1:
                     turn_round(part, start, end)
@@ -249,6 +255,13 @@ def settle(parts, mirrored):
     small = [run for part in parts for run in runs(part)]
     for stretch in stretches:
         raised(stretch, small)
+
+
+def names_with_numbers(text, kinds):
+    """In a line from right to left, "F-16" looks like "16-F" does. It is taken for a name with its number. text: the
+    line as on the mirrored page. Changes the kinds of the signs."""
+    for m in re.finditer(r"\d+[-\u2013][A-Za-z]*[A-Z](?![A-Za-z])", text):
+        kinds[m.start():m.end()] = ["L"] * (m.end() - m.start())
 
 
 def foreign_sentences(parts):
@@ -375,9 +388,9 @@ def turn_round(part, start, end):
         sign.x0, sign.x1 = low + high - sign.x1, low + high - sign.x0
 
 
-def brackets(part):
+def brackets(part, mirrored):
     """Tell opening brackets from closing ones. Files differ in which of the two they name in text from right to left."""
-    if not any(fb2_bidi.RTL_LETTERS.match(s.char) for s in part):
+    if not any(fb2_bidi.RTL_LETTERS.match(s.char) for s in part) and not mirrored:
         return
     usual = median([s.size for s in part])
     opened = {}
