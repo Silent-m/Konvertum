@@ -24,6 +24,7 @@ class Rules:
     ignore_case: bool = False
     whole_words: bool = False
     patterns: bool = False  # the texts to find are regular expressions
+    all_spaces: bool = False  # spaces in a row, and those at the start of a paragraph, stay (see book_extras.keep_spaces)
 
 
 NOW = contextvars.ContextVar("reading_rules", default=Rules())  # for the conversion that runs now

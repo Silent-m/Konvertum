@@ -43,7 +43,7 @@ import word_index
 from docx_to_fb2 import MACROS_MESSAGE
 from drawing import DrawingError
 from epub_to_fb2 import BESIDE, FIGURE, FRAME, add_rule, draw_lines, note_aside
-from html_to_fb2 import MAX_PICTURE_SIZE, DocumentError, Pictures, looks_like_names, page_book, split_names, tidy
+from html_to_fb2 import MAX_PICTURE_SIZE, DocumentError, Pictures, looks_like_names, page_book, settle_code, split_names, tidy
 from rtf_to_fb2 import (
     LANGUAGES, Reference, field_segments, first_letters, joined_text, paragraph_element, without_page_number)
 from zip_limits import MAX_ELEMENTS, ElementBudget, TooManyElements, too_many
@@ -566,7 +566,7 @@ class Document:
                 fcs.append((start, fc, 1, len(raw)))
             else:
                 raw = self.word[fc:fc + 2 * count]
-                text.append(raw.decode("utf-16-le", "replace"))
+                text.append(halves(raw[:len(raw) & ~1].decode("utf-16-le", "surrogatepass")))
                 fcs.append((start, fc, 2, len(raw) // 2))
         self.text = "".join(text)
         self.pieces = fcs  # (first character, its place in the WordDocument stream, bytes per character)
@@ -975,6 +975,7 @@ class Builder:
         self.ends = set()  # places in the text where a part of the document ends
         self.counters = {}  # list id -> the numbers reached at each level
         self.all_fonts = None  # read when a character asks for its font
+        self.code_fonts = {}  # number of a font -> whether it is a typewriter font
         self.font_names = doc.fonts() if extras.look_wanted() else []
         self.comments = doc.comments() if extras.holds("comments") else {}  # place -> (author, start, end)
         self.look_counts = {}  # font and size as a style sheet says it -> letters
@@ -986,7 +987,7 @@ class Builder:
             fb2_cancel.check()
             stop = self.paragraph_end(cp, end)
             text = self.doc.text[cp:stop + (self.doc.text[stop] not in "\r\x07\x0c")]
-            text = re.sub("\x13[^\x13-\x15]*[\x14\x15]", "", text)  # what fields do
+            text = whole(re.sub("\x13[^\x13-\x15]*[\x14\x15]", "", text))  # without what fields do
             lines.append("".join(ch for ch in text if ch == "\t" or ch >= " ").strip())
             cp = stop + 1
         return lines
@@ -1304,6 +1305,10 @@ class Builder:
             ch = doc.text[cp]
             if not cp % 1000:
                 fb2_cancel.check()
+            if "\ud800" <= ch <= "\udfff":  # half of a sign
+                if ch >= "\udc00" and cp and "\ud800" <= doc.text[cp - 1] <= "\udbff":
+                    continue  # it was read with the first half
+                ch = whole(doc.text[cp:cp + 2])[:1]
             props = doc.chars_at(cp, style_chars)
             if cp in self.bookmarks:
                 out += [("anchor", name) for name in self.bookmarks.pop(cp)]
@@ -1398,7 +1403,7 @@ class Builder:
             if cp in self.note_at:
                 mark = self.own_mark(cp)
                 marked = cp + len(mark)
-                self.put_note(self.note(cp, "" if props.get("sign") else mark), out)
+                self.put_note(self.note(cp, "" if props.get("sign") else whole(mark)), out)
             if cp < marked:
                 continue
             if ch in "\x01\x08" and props.get("spec") and self.head_page:
@@ -1438,6 +1443,8 @@ class Builder:
                 ch = "\u00ad"
             elif ch == "\t" and self.fields and self.fields[-1][4]:
                 self.figure_line = True
+            elif ch == "\t" and "code" in fmt:
+                ch = " " * 4
             elif ch == "\t" and extras.wanted():
                 out.append(("tab", fmt, link))
                 if len(out) > MAX_ELEMENTS:
@@ -1531,7 +1538,18 @@ class Builder:
                                apart=props.get("apart", 0)) if extras.wanted() else None
         if own:
             found |= {("own", own[1])}
+        if self.in_code(props):
+            found |= {"code"}
         return found | {("look", self.look(props))} if look and self.font_names else found
+
+    def in_code(self, props):
+        """True for a text in a typewriter font, which marks program code; not in headers and footers."""
+        number = props.get("font")
+        if number is None:
+            return False
+        if number not in self.code_fonts:
+            self.code_fonts[number] = extras.is_typewriter(self.font(number))
+        return self.code_fonts[number] and not self.head_page
 
     @staticmethod
     def end_form(props):
@@ -1547,7 +1565,8 @@ class Builder:
         size = 0
         while size < extras.MAX_MARK and start + size < end and text[start + size] == text[cp + size] > " ":
             size += 1
-        return text[cp:cp + max(size, 1)]
+        size = max(size, 1)
+        return text[cp:cp + size + ("\ud800" <= text[cp + size - 1] <= "\udbff")]
 
     def note(self, ref, mark=""):
         number = len(self.notes) + 1
@@ -2069,6 +2088,20 @@ BULLETS = {"\uf0b7": "•", "\uf0a7": "▪", "\uf0d8": "➢", "\uf0fc": "✓", "
            "\uf0a8": "◦", "\uf0e0": "➢", "\uf02d": "–", "o": "◦", "\u00b7": "•"}
 
 
+def halves(text):
+    """The text with each sign beyond the first 65,536, such as an emoji, as two characters: Word counts it as two, and all
+    places in a .doc file are such counts."""
+    return re.sub("[\U00010000-\U0010ffff]", lambda m: chr(0xD7C0 + (ord(m.group()) >> 10)) + chr(0xDC00 + (ord(m.group()) & 0x3FF)),
+                  text)
+
+
+def whole(text):
+    """The text with such signs as one character again. A half without its other half becomes the sign for unknown letters."""
+    if not re.search("[\ud800-\udfff]", text):
+        return text
+    return text.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
+
+
 def list_number(number, nfc):
     """A list number written as Word's number format nfc asks: 1, I, i, A, a, 01."""
     if nfc in (1, 2):
@@ -2366,14 +2399,18 @@ def doc_book(src, version="", labels=None, data=None):
     if raw[:4] == b"PK\x03\x04":
         raise DocumentError(f"{src} is a new Word document (.docx) with the wrong name. Rename it to .docx "
                             f"and convert it again.")
-    try:
+    def read():
         doc = Document(src, raw)
         pictures = Pictures()
         builder = Builder(doc, pictures, ElementBudget(src))
         builder.run()
         if builder.index is not None:
             word_index.link_lines(builder.index_lines, builder.index, "#{}".format)
-        body = builder.body()
+        return builder.body(), doc, pictures, builder
+
+    try:
+        body, doc, pictures, builder = extras.readings(read)
+        settle_code(body)
         meta = doc.metadata()
     except (struct.error, IndexError, ValueError) as exc:
         raise DocumentError(f"{src} is not a valid Word document: it is damaged ({exc}).") from exc

@@ -344,6 +344,20 @@ def test_unusable_saved_choices_fall_back_to_defaults(start, tmp_path):
     assert (app.folder_kinds(), app.limit()) == (USUAL_KINDS, 1000)
 
 
+def test_keeping_all_spaces_is_remembered_and_put_back(start):
+    app = start()
+    assert not app.all_spaces.get() and not app.options().all_spaces
+    app.all_spaces.set(True)
+    app.save_choices()
+    again = start()
+    assert again.all_spaces.get() and again.options() == Options(all_spaces=True)
+    again.show_settings()
+    again.usual_settings()
+    assert again.options() == Options()
+    again.settings_window.destroy()
+    assert start().options() == Options()
+
+
 def test_back_to_the_usual_settings(start):
     app = start()
     app.font.set("Arial")

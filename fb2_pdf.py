@@ -57,7 +57,7 @@ import fb2_pictures
 import office_math
 from docx_to_fb2 import comments_note
 from fb2_to_docx import (
-    ConversionError, INFO_LABELS, PAPER_SIZES, TOC_LABELS, book_info, clean, find, full_name, get_href, is_mark, local,
+    ConversionError, INFO_LABELS, PAPER_SIZES, TOC_LABELS, book_info, clean, find, full_name, get_href, hard_spaces, is_mark, local,
     TOO_MANY_PIXELS, WEB_LINK, loads_fully, plain_text, resolution, table_layout, title_text, to_png_or_jpeg,
     too_many_pixels)
 
@@ -1839,6 +1839,7 @@ class PdfWriter:
         self.formula_chars = set()
         self.formula_fonts = None
         self.in_link = 0
+        self.in_code = 0  # inside program code, whose spaces stay
         self.room = None  # the width of the table cell being written
         self.rtl_book = self.has_rtl = False  # written from right to left; has some text that is
         self.readings = self.length = 0  # letters of the reading marks in the book, and of its text
@@ -2506,7 +2507,7 @@ class PdfWriter:
 
     # ---------- inline content ----------
     def text(self, value):
-        value = clean(value)
+        value = hard_spaces(value) if self.in_code else clean(value)
         if self.capitals:
             value = value.upper()
         if self.small_caps:
@@ -2624,7 +2625,9 @@ class PdfWriter:
                 out.append(self.link(child))
             elif tag in INLINE:
                 start, end = INLINE[tag]
+                self.in_code += tag == "code"
                 out.append(start + self.inline(child) + end)
+                self.in_code -= tag == "code"
             elif child.tag == extras.LOOK:
                 out.append(self.look(child))
             elif child.tag == extras.RUBY:
@@ -2766,7 +2769,7 @@ class PdfWriter:
         return number
 
     def para(self, el, style="p", prefix="", suffix=""):
-        markup = self.inline(el).strip()
+        markup = self.inline(el).strip(" \n") if local(el.tag) == "v" else extras.trimmed(self.inline(el))  # a line of verse may be set in with hard spaces
         if el.get("id") in self.ids:
             prefix = f'<a name="{self.ids[el.get("id")]}"/>' + prefix
         return self.make_para(prefix + markup + suffix, self.place(style, el.get(extras.STYLE)))
@@ -2830,7 +2833,7 @@ class PdfWriter:
             label = extras.label_text(item)
             self.chars.update(label)
             prefix = f"<bullet>{escape(label)}</bullet>" + prefix
-        return self.make_para(prefix + wrap[0] + self.inline(el).strip() + wrap[1], style)
+        return self.make_para(prefix + wrap[0] + extras.trimmed(self.inline(el)) + wrap[1], style)
 
     def make_para(self, markup, style, split=True):
         style = self.st[style] if isinstance(style, str) else style
@@ -3020,7 +3023,7 @@ class PdfWriter:
             if parts:
                 grid[r][c] = parts
                 continue
-            markup = self.inline(cell_el).strip()
+            markup = extras.trimmed(self.inline(cell_el))
             if local(cell_el.tag) == "th":
                 markup = f"<b>{markup}</b>"
             grid[r][c] = self.paragraph(markup or "&nbsp;", self.st["cell"])
@@ -3071,7 +3074,7 @@ class PdfWriter:
             elif item is not None:
                 flows.append(self.list_item(part, "cell", item, False, more[0], wrap))
             else:
-                flows.append(self.paragraph(wrap[0] + (self.inline(part).strip() or "&nbsp;") + wrap[1],
+                flows.append(self.paragraph(wrap[0] + (extras.trimmed(self.inline(part)) or "&nbsp;") + wrap[1],
                                             self.place(self.st["cell"], more[0])))
         flows = join_frames(flatten(flows))
         height = sum(flow.wrap(room, 1e6)[1] for flow in flows)

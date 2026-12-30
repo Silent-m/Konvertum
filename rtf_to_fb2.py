@@ -35,7 +35,7 @@ from drawing import DrawingError
 from epub_to_fb2 import BESIDE, FIGURE, FRAME, ITEM, MARK, add_rule, draw_lines, note_aside
 from zip_limits import MAX_ELEMENTS, ElementBudget, TooManyElements, too_many
 from html_to_fb2 import (
-    EPUB_NS, DocumentError, Pictures, looks_like_names, page_book, read_document, split_names, tidy)
+    EPUB_NS, DocumentError, Pictures, looks_like_names, page_book, read_document, settle_code, split_names, tidy)
 from odt_to_fb2 import POEM_STYLES
 from odt_to_fb2 import Reader as OdtReader
 
@@ -285,7 +285,7 @@ def paragraph_element(segments, label="", item=None, budget=None):
     has = False
     anchors = []
     node_stack = [(p, frozenset(), None)]  # (element, formats, link)
-    tags = {"b": "strong", "i": "em", "u": "u", "s": "s", "sup": "sup", "sub": "sub"}
+    tags = {"b": "strong", "i": "em", "u": "u", "s": "s", "sup": "sup", "sub": "sub", "code": "code"}
 
     def append_text(text):
         el = node_stack[-1][0]
@@ -307,7 +307,7 @@ def paragraph_element(segments, label="", item=None, budget=None):
             el.append(a)
             node_stack.append((a, have, link))
             el, have_link = a, link
-        for key in ("b", "i", "u", "s", "sup", "sub"):
+        for key in ("b", "i", "u", "s", "sup", "sub", "code"):
             if key in fmt and key not in have:
                 child = element(tags[key])
                 el.append(child)
@@ -849,6 +849,8 @@ class Reader:
             self.part_page[PART_PAGE[word]] = arg
         elif word in self.page and arg is not None:
             self.page[word] = arg
+        elif word == "pard" and state["list"]:
+            pass  # LibreOffice has it in the number, after the style of the paragraph; it is about the number only
         elif word == "pard":
             self.para = self.new_para()
         elif word == "plain":
@@ -966,6 +968,8 @@ class Reader:
             if word == "tab" and state["figures"] and state["dest"] in ("text", "footnote"):
                 self.para["figures"] = True  # the page number after the tab will be left out
                 self.add_text("\t")
+            elif word == "tab" and state["dest"] in ("text", "footnote") and not state["label"] and self.in_code():
+                self.add_text(" " * 4)
             elif word == "tab" and self.wanted and state["dest"] in ("text", "footnote") and not state["label"]:
                 if not state["discard"] and not self.left_out():
                     self.segments.add("tab", self.text_formats()[0], state["link"])
@@ -1272,6 +1276,13 @@ class Reader:
                                          [str(line).strip() for line in comment["lines"]])
         self.filled.add(number)
         self.segments.add("mark", "here", number)
+
+    def in_code(self):
+        """True if the text being read is in a typewriter font, which marks program code; not in headers and footers, and
+        not the bullet of a list item (Word's "o" is in Courier New)."""
+        state = self.state
+        face = state["face"] if state["face"] is not None else self.default_font
+        return not state["in_head"] and not state["list"] and extras.is_typewriter(self.font_names.get(face))
 
     def look(self):
         """The look of the text being read as a style sheet says it, or ""."""
@@ -1817,7 +1828,7 @@ class Reader:
         """(formats, look) of the text that is being read now."""
         state = self.state
         key = tuple(state[k] for k in ("b", "i", "u", "s", "sup", "sub", "deleted", *NO_LETTERS)) + (
-            self.look() if self.looks else "",)
+            self.in_code(), self.look() if self.looks else "")
         fmt = self.formats.get(key)
         if fmt is None:
             if len(self.formats) > 10_000:
@@ -1825,6 +1836,8 @@ class Reader:
             fmt = frozenset(k for k in ("b", "i", "u", "s", "sup", "sub") if state[k])
             if state["deleted"]:
                 fmt |= {"s"}
+            if key[-2]:
+                fmt |= {"code"}
             if self.looks:
                 fmt |= {("look", key[-1])}
             own = extras.text_look(state["u"] and state["under"], caps=state["caps"], apart=state["apart"]) if self.wanted else None
@@ -2321,12 +2334,16 @@ def rtf_book(src, version="", labels=None, data=None):
     raw = read_document(src, data)
     if not raw.lstrip()[:5] == b"{\\rtf":
         raise DocumentError(f"{src} is not an RTF file.")
-    pictures = Pictures()
-    reader = Reader(raw.decode("latin-1"), pictures, ElementBudget(src))
-    reader.run()
-    if reader.index is not None:
-        word_index.link_lines(reader.index_lines, reader.index, "#{}".format)
-    body = reader.body()
+    def read():
+        pictures = Pictures()
+        reader = Reader(raw.decode("latin-1"), pictures, ElementBudget(src))
+        reader.run()
+        if reader.index is not None:
+            word_index.link_lines(reader.index_lines, reader.index, "#{}".format)
+        return reader.body(), pictures, reader
+
+    body, pictures, reader = extras.readings(read)
+    settle_code(body)
     leave_dead_references(body)
     info = reader.details()
     first = next((el for el in body if isinstance(el.tag, str)), None)

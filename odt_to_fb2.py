@@ -24,6 +24,7 @@ import book_extras as extras
 import fb2_bidi
 import fb2_cancel
 import fb2_changes
+import fb2_rules
 import odt_prepare
 import old_shapes
 import symbol_fonts
@@ -32,7 +33,7 @@ from drawing import DrawingError
 from epub_to_fb2 import BESIDE, FIGURE, FRAME, ITEM, MARK, SHOWN, add_rule, draw_lines, note_aside
 
 from html_to_fb2 import (EPUB_NS, MAX_PICTURE_SIZE, MOST_LEVELS, DocumentError, Pictures, deeper_than, looks_like_names, page_book,
-                         split_names, tidy)
+                         settle_code, split_names, tidy)
 from zip_limits import OFFICE_MARKS, ElementBudget, ZipTooLarge, check_elements, is_number, open_zip
 
 MAX_PART_SIZE = 256 * 1024 * 1024  # content.xml, styles.xml or one picture, unpacked
@@ -306,6 +307,8 @@ class Reader:
                         font = (text.get(q(FO, "font-family")) or self.fonts.get(text.get(q(STYLE, "font-name")), "")).strip("'\" ")
                         if symbol_fonts.is_one(font):
                             style.props["signs"] = font
+                        if font:
+                            style.props["code"] = extras.is_typewriter(font)
                         lang = text.get(q(FO, "language"))
                         if lang and lang not in ("zxx", "none"):
                             style.props["lang"] = lang.lower()
@@ -823,7 +826,7 @@ class Reader:
     # ---------- text ----------
     def text_format(self, family, name):
         out = set()
-        for key in ("b", "i", "u", "s"):
+        for key in ("b", "i", "u", "s", "code"):
             if self.prop(family, name, key):
                 out.add(key)
         pos = self.prop(family, name, "pos")
@@ -847,10 +850,10 @@ class Reader:
             raise RecursionError
         signs = next((entry[1] for entry in formats if isinstance(entry, tuple)), None)
         try:
-            self.add_text(dst, with_signs(src.text, signs))
+            self.put_text(dst, with_signs(src.text, signs), formats)
             for child in src:
                 self.inline_child(child, dst, formats)
-                self.add_text(dst, with_signs(child.tail, signs))
+                self.put_text(dst, with_signs(child.tail, signs), formats)
         finally:
             self.depth -= 1
 
@@ -865,7 +868,9 @@ class Reader:
                 n = 1
             n = min(n, max(1, MAX_SPACES - self.spaces))
             self.spaces += n
-            self.add_text(dst, " " * n)
+            self.put_text(dst, " " * n, formats)
+        elif tag == q(TEXT, "tab") and "code" in formats:
+            self.put_text(dst, " " * 4, formats)
         elif tag == q(TEXT, "tab"):
             if extras.wanted():
                 dst.append(lxml_html.Element("span", {MARK: "tab"}))
@@ -888,6 +893,8 @@ class Reader:
                 into = into[-1]
             if any(isinstance(entry, tuple) for entry in own):
                 formats = {entry for entry in formats if not isinstance(entry, tuple)}
+            if self.prop("text", child.get(q(TEXT, "style-name")), "code") is False:  # words in another font amid the code
+                formats = formats - {"code"}
             self.inline(child, into, formats | own)
         elif tag == q(TEXT, "a"):
             href = child.get(q(XLINK, "href")) or ""
@@ -951,7 +958,7 @@ class Reader:
                 dst.append(lxml_html.Element("ruby"))
                 word = lxml_html.Element("rb")
                 dst[-1].append(word)
-                self.inline(base, word, formats)
+                self.inline(base, word, formats - {"code"})
                 dst[-1].append(lxml_html.Element("rt"))
                 dst[-1][-1].text = "".join(reading.itertext()) if reading is not None else ""
         elif local_name(child) in SKIPPED:
@@ -970,6 +977,17 @@ class Reader:
                 dst.append(el)
                 dst = el
         return dst
+
+    def put_text(self, dst, value, formats):
+        """Add text to dst, in <code> if it is in a typewriter font."""
+        if value and "code" in formats:
+            last = next(reversed(dst), None)
+            if last is None or last.tag != "code" or last.tail:
+                self.budget.spend()
+                last = lxml_html.Element("code")
+                dst.append(last)
+            dst = last
+        self.add_text(dst, value)
 
     @staticmethod
     def add_text(dst, value):
@@ -1439,6 +1457,7 @@ class Reader:
                 poem[0].append(poem[1])
                 poem[1].set("class", "stanza")
             p.attrib.pop("style", None)
+            hard_start(p)
             poem[1].append(p)
             return poem, quote, True
         if poem is None or titles:
@@ -1718,6 +1737,18 @@ def text_position(value):
     except ValueError:
         return None
     return "sup" if shift > 0 else "sub" if shift < 0 else None
+
+
+INLINE_TAGS = {"strong", "em", "u", "s", "span", "a"}
+
+
+def hard_start(p):
+    """Make the spaces that set in the line of verse p hard ones: a page would drop the others."""
+    while not p.text and len(p) and p[0].tag in INLINE_TAGS:  # the line may begin with words in italics
+        p = p[0]
+    if fb2_rules.now().all_spaces:  # all spaces are seen to later
+        return
+    p.text = re.sub("^ {2,}", lambda m: "\xa0" * len(m.group()), p.text or "") or None
 
 
 def with_signs(text, font):
@@ -2019,33 +2050,45 @@ def odt_book(src, version="", labels=None, data=None):
             kind = mimetype.rsplit(".", 1)[-1]
             raise DocumentError(f"{src} is not a text document but an OpenDocument {kind} file, "
                                 f"which cannot be converted.")
-        try:
+        def parts():
             content = xml(zf, "content.xml", src)
             for el in content.iter(f"{{{LOEXT}}}*") if content is not None else ():
                 if local_name(el).startswith("table") or local_name(el) == "covered-table-cell":
                     el.tag = q(TABLE, local_name(el))  # LibreOffice's own name for a table inside a shape
-            styles = xml(zf, "styles.xml", src)
+            return content, xml(zf, "styles.xml", src)
+
+        try:
+            content, styles = parts()
             meta = xml(zf, "meta.xml", src)
         except etree.XMLSyntaxError as exc:
             raise DocumentError(f"{src} is not a valid ODT file: {exc}") from exc
         if content is None:
             raise DocumentError(f"{src} is not a valid ODT file: it has no text part.")
-        pictures = Pictures()
-        reader = Reader(zf, pictures, ElementBudget(src))
-        if styles is not None:
-            reader.read_styles(styles)
-            reader.read_heads(styles)
-        reader.resolved.clear()
-        reader.read_styles(content)
-        if extras.wanted():
-            pictures.office = "larger"
-            try:
-                settings = xml(zf, "settings.xml", src)
-            except etree.XMLSyntaxError:  # the text is read all the same
-                settings = None
-            if settings is not None:
-                reader.read_settings(settings)
-        body = reader.body(content, src)
+        def read():
+            nonlocal content, styles, used
+            if used:  # the second reading: the first one changed what it read
+                content, styles = parts()
+            used = True
+            pictures = Pictures()
+            reader = Reader(zf, pictures, ElementBudget(src))
+            if styles is not None:
+                reader.read_styles(styles)
+                reader.read_heads(styles)
+            reader.resolved.clear()
+            reader.read_styles(content)
+            if extras.wanted():
+                pictures.office = "larger"
+                try:
+                    settings = xml(zf, "settings.xml", src)
+                except etree.XMLSyntaxError:  # the text is read all the same
+                    settings = None
+                if settings is not None:
+                    reader.read_settings(settings)
+            return reader.body(content, src), pictures, reader
+
+        used = False
+        body, pictures, reader = extras.readings(read)
+        settle_code(body)
     info = details(meta)
     if not info["language"]:
         lang = max(reader.lang_counts, key=reader.lang_counts.get) if reader.lang_counts else reader.default_lang

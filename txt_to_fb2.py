@@ -85,12 +85,13 @@ def same_words(text, names):
 
 
 class Line:
-    __slots__ = ("text", "indent", "blank_before", "blank_after", "marked")
+    __slots__ = ("text", "start", "indent", "blank_before", "blank_after", "marked")
 
-    def __init__(self, text, indent, marked=False):
+    def __init__(self, text, start, marked=False):
         self.text = text
+        self.start = start  # the spaces before it
         self.marked = marked  # the file itself marks the line as a heading
-        self.indent = indent
+        self.indent = len(start)
         self.blank_before = 0
         self.blank_after = 0
 
@@ -360,7 +361,7 @@ def read_lines(text, budget=None):
         raw = raw.replace("\x14", "").replace("\x15", "").rstrip()
         if not raw:
             continue
-        line = Line(raw.strip(), len(raw) - len(raw.lstrip()), marked)
+        line = Line(raw.strip(), raw[:len(raw) - len(raw.lstrip())], marked)
         line.blank_before = blanks if lines else 9
         if lines:
             lines[-1].blank_after = blanks
@@ -771,6 +772,14 @@ class TextBook:
         current = None
         quote_indent = 4 if style == "line" and not by_hand else 99
         first_indent = 0  # of the line of verse being written
+        keep = self.rules.all_spaces
+        if keep:
+            quote_indent = 99  # the spaces that set a line in stay, and say the same
+        edge = Counter(line.indent for line in self.lines[start:]).most_common(1)[0][0] if style == "set in" else 0
+
+        def first(line):
+            """A line that begins a paragraph, with the spaces that set it in if they are to stay."""
+            return line.start[edge:] + line.text if keep else line.text
         i = start
         while i < len(self.lines):
             fb2_cancel.check()
@@ -845,7 +854,7 @@ class TextBook:
                     i += 1
                     continue
             if verse and line.blank_before == 0 and current is not None and current[0] == "p":
-                items.append(("p", [line.text]))  # a line of verse that is set in is no quote
+                items.append(("p", [first(line)]))  # a line of verse that is set in is no quote
                 current, first_indent = items[-1], line.indent
                 i += 1
                 continue
@@ -859,7 +868,7 @@ class TextBook:
                 i += 1
                 continue
             if starts:
-                items.append(("p", [line.text]))
+                items.append(("p", [first(line)]))
             else:
                 pieces = items[-1][1]
                 if pieces[-1].endswith("-") and not pieces[-1].endswith(" -") and line.text[:1].islower():

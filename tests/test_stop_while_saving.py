@@ -246,6 +246,21 @@ def test_konvertum_is_closed(tmp_path, monkeypatch, slow):
     assert (out / "0.txt").read_text(encoding="utf-8-sig") == (wanted if slow == "new" else EARLIER)
 
 
+@pytest.mark.parametrize("slow", ["backup", "new", "restore"])
+def test_the_window_is_closed_while_a_result_is_saved(app, tmp_path, monkeypatch, slow):  # noqa: F811
+    """The work folder with the copy of the earlier result is cleared away only when the copy is not needed any more."""
+    wanted, out = books(tmp_path)
+    monkeypatch.setattr(fb2_watch, "patience", lambda src, pictures=False: 60)
+    monkeypatch.setattr(sys.modules[__name__], "PIECES", 70)  # 3.5 seconds
+    disk = SlowDisk(monkeypatch, slow)
+    app.single = True
+    app.busy(app.run, str(tmp_path / "0.fb2"), str(out / "0.txt"), m.Options())
+    turn(app, disk.reached.is_set)
+    app.stop_for_closing()
+    assert (out / "0.txt").read_text(encoding="utf-8-sig") == (EARLIER if slow == "restore" else wanted)
+    assert nothing_left(out) and not m.IN_PROGRESS and not app.worker.is_alive()
+
+
 def test_closing_does_not_wait_for_a_conversion_that_saves_nothing_yet(tmp_path):
     watch = fb2_watch.Watch()
     threading.Thread(target=lambda: pytest.raises(m.Cancelled, watch.run, lambda: time.sleep(5)), daemon=True).start()

@@ -14,6 +14,7 @@ from lxml import etree
 
 import book_extras as extras
 import fb2_cancel
+import fb2_rules
 from epub_to_fb2 import FIGURE, FRAME, MARK, MAX_EPUB_SIZE, NOTE_MARK, EpubError, epub_book
 from html_to_fb2 import MAX_DEPTH, DocumentError, deeper_than
 from zip_limits import ZipTooLarge, check_elements, open_zip
@@ -74,6 +75,9 @@ class Fb3:
         if not self.text_place:
             raise DocumentError(f"{src} is not a valid FB3 book: it has no text")
         self.about, self.text = self.xml(self.about_place), self.xml(self.text_place)
+        if fb2_rules.now().all_spaces:
+            extras.free_kept(self.text)
+            extras.keep_spaces(self.text)
         self.links = {attr(rel, "Id"): self.found(rel, self.text_place) for rel in self.relations(self.text_place)[1]
                       if attr(rel, "Type").lower().endswith(IMAGE)}
         self.is_fragment = child(self.about, "fb3-fragment") is not None or any(
@@ -440,7 +444,7 @@ def fb3_book(src, version="", labels=None, data=None):
         with open_zip(data if data is not None else src, src) as zf, tempfile.TemporaryFile(prefix="~konvertum-") as out:
             book = Fb3(src, zf)
             book.write(out)
-            root, warnings = epub_book(src, version, labels, out)
+            root, warnings = epub_book(src, version, labels, out, marked=True)
             if book.has_title:
                 title_of_book(root)
             return root, book.warnings + warnings

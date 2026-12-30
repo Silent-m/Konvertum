@@ -43,6 +43,7 @@ aside p { text-indent: 0; }
 aside > p:first-child { float: left; margin-right: 0.5em; }
 aside::after { content: ""; display: block; clear: both; }
 p.info { text-indent: 0; text-align: left; }
+code { white-space: pre-wrap; }
 div.cover { text-align: center; margin-bottom: 2em; }
 div.cover img { max-width: 100%; max-height: 70vh; }
 nav.toc { margin: 2em 0; }

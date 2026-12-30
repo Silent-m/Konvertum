@@ -230,3 +230,13 @@ def test_old_word_text_pieces_do_not_share_text(pieces, fine):
     else:
         with pytest.raises(Damaged):
             doc.read_pieces()
+
+
+def test_a_text_file_whose_lines_are_all_set_in_is_read_quickly(tmp_path):
+    """Such a file is one long quotation; whether the quotation has its author is not looked up for every line."""
+    src, out = tmp_path / "a.txt", tmp_path / "a.fb2"
+    src.write_text("\n".join(f"    Line {i} of the text." for i in range(60000)), encoding="utf-8")
+    start = time.monotonic()
+    m.convert_file(src, out, report=[])
+    assert time.monotonic() - start < LIMIT / 3  # it took three times the limit
+    assert out.read_text(encoding="utf-8").count("Line ") == 60000

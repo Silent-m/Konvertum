@@ -634,6 +634,7 @@ class PdfReader:
         charbox = raw.FPDFText_GetCharBox
         left, right, low, high = (ctypes.c_double() for _ in range(4))
         places = Counter()  # how many letters begin at a point
+        spots = {}  # number of a letter that moved: the point where it began before
         slants, pivots = self.slants, {}
         wide = []  # letters f and T: (width, left, right, run, number, font, code, object, place in the run)
         doubts = []  # letters to be told by their shape: (run, place in it, number in the page, font)
@@ -700,6 +701,7 @@ class PdfReader:
                 x0 = x  # the tail of j and of a slanted f reaches under the letter before, also over a space
             wide_as = x1 - x0
             if moved:
+                spots[n] = round(x, 1), round(y, 1)
                 own_char, x0, x1, y = moved[n]
                 x = x0
                 code = ord(own_char) if own_char != "\ufffd" else code
@@ -761,7 +763,7 @@ class PdfReader:
                 width = (wide_as if moved else x1 - x0) / size
                 font.narrow[code] = min(font.narrow.get(code, 9), width)
                 wide.append((width, x, x1, len(runs), n, font, code, key))
-            places[round(x, 1), round(y, 1)] += 1
+            places[spots.get(n) or (round(x, 1), round(y, 1))] += 1
             place = (char, round(x * 2), round(y * 2))
             if char.strip() and n - seen.get(place, n) > 3:
                 continue  # a letter printed twice at one place to look bold ("ff" of a ligature stands there too)
@@ -786,7 +788,7 @@ class PdfReader:
             # A joined pair such as "fi" or "Th" for which the file tells only the first letter.
             if width > 1.3 * font.narrow[code] and width > (0.45 if code == 102 else 0.85) and \
                     font.narrow[code] < 0.45 * (1 if code == 102 else 1.7) and \
-                    places[round(x, 1), round(run[at][3], 1)] < 2:  # else the file told both letters
+                    places[spots.get(n) or (round(x, 1), round(run[at][3], 1))] < 2:  # else the file told both letters
                 if code == 84:
                     run[at] = ("Th", *run[at][1:])
                 else:
@@ -1104,7 +1106,8 @@ class PdfReader:
                 out[-1].space = True
         for char in run:
             if not char[0].strip():
-                close(True)
+                # A space further away stands after a raised figure or a letter of another font: "x² and".
+                close(True if not letters or char[1] - letters[-1][2] < 0.2 * size else narrow)
                 continue
             if letters and char[1] - letters[-1][2] > limit:
                 close(narrow)  # what stands in the gap can be a letter of another font

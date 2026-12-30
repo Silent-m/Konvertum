@@ -15,7 +15,7 @@ pytest.importorskip("pypdfium2")
 def table(changes):
     """A table (ToUnicode) that tells the letters of a font, with changes {code: number of the letter}."""
     codes = {code: code for code in range(32, 127)} | changes
-    lines = "\n".join(f"<{code:02x}> <{number:04x}>" for code, number in codes.items())
+    lines = "\n".join(f"<{code:02x}> <{number if isinstance(number, str) else f'{number:04x}'}>" for code, number in codes.items())
     data = ("/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapType 2 def 1 begincodespacerange <00> <ff> endcodespacerange "
             f"{len(codes)} beginbfchar\n{lines}\nendbfchar endcmap end end").encode()
     packed = zlib.compress(data)

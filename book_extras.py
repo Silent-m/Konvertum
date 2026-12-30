@@ -12,6 +12,8 @@ import copy
 import re
 from collections import namedtuple
 
+import fb2_rules
+
 K = "urn:konvertum:extras"
 LOOK = "{%s}look" % K  # text with a look FB2 has no mark for; style="text-decoration:underline"
 MATH = "{%s}math" % K  # a formula: its text in one line, and its MathML in the attribute mathml
@@ -71,6 +73,148 @@ class using:
 
     def __exit__(self, *exc):
         NOW.reset(self.token)
+
+
+TYPEWRITER = re.compile(r"courier|consolas|mono(?!type|ton|makh|gram)|menlo|lucida console", re.I)  # fonts whose letters are all as wide
+MANUSCRIPT = contextvars.ContextVar("manuscript", default=False)  # the document is read as one whose own font is a typewriter font
+
+
+def is_typewriter(font):
+    """True if a text in this font is read as program code."""
+    return not MANUSCRIPT.get() and TYPEWRITER.search(font or "") is not None
+
+
+def readings(body_of):
+    """The page body that body_of() reads from a file of a word processor. If nearly all of it is in a typewriter font, the
+    file is read once more as a manuscript, whose font says nothing: only so do its tabs and spaces come out as those of
+    ordinary text."""
+    found = body_of()
+    if MANUSCRIPT.get() or not only_code(found[0] if isinstance(found, tuple) else found):
+        return found
+    found = None  # is not needed any more, and may be large
+    token = MANUSCRIPT.set(True)
+    try:
+        return body_of()
+    finally:
+        MANUSCRIPT.reset(token)
+
+
+def only_code(body):
+    """True if nearly all the text of the page body is in <code>: a typewriter font is then the font of the document, as in a
+    manuscript, and says nothing about its text."""
+    def letters(el):
+        return sum(len("".join(piece.split())) for piece in el.itertext())
+    return letters(body) < 10 / 9 * sum(letters(el) for el in body.iter("code", "{*}code"))
+
+
+def clean_code(text):
+    """The text of program code: its spaces stay, a tab is four of them, and a line break of the file is one space."""
+    if "\n" in text or "\r" in text:  # line by line: one pattern for it all would try every space of a long row again
+        lines = re.split(r"[\r\n][ \t\r\n]*", text)
+        text = " ".join([line.rstrip(" \t") for line in lines[:-1]] + lines[-1:])
+    return text.replace("\t", "    ")
+
+
+INLINE = {"a", "abbr", "acronym", "b", "bdi", "bdo", "big", "cite", "del", "dfn", "em", "emphasis", "font", "i", "ins", "label",
+          "mark", "nobr", "q", "s", "small", "span", "strike", "strikethrough", "strong", "style", "sub", "sup", "time", "tt", "u",
+          "underline", "var", "spacing", "smallcaps"}
+# While a book is read, this sign stands for an ordinary space that is to stay (see hard_rows): the spaces that the source
+# itself has as non-breaking ones can so be told apart. It is a blank for Python and may stand in XML. No result holds it: see
+# show_kept. A source that has the sign gets its twin instead: Unicode calls the two the same, and they look alike.
+KEPT, TWIN = "\u2001", "\u2003"
+ROW_OF_SPACES = re.compile(f"[ \t\r\n\xa0{KEPT}]{{2,}}|^[ \t]")
+PLAIN_SPACES = {"docx", "odt", "rtf", "txt"}  # results in which ordinary spaces in a row can be seen
+
+
+def hard_rows(pieces):
+    """Write KEPT for the ordinary spaces of a paragraph that would be lost: those that follow one another and those at its
+    start. Only the last of a row stays an ordinary space, so that a line can end there. pieces: the texts of the
+    paragraph as (element, "text" or "tail"), or (element, None) for a part that is not touched. A line
+    break in the file, with the spaces around it, only sets the text of the file in order."""
+    whole = "".join("\0" if side is None else getattr(el, side) or "" for el, side in pieces)
+    if not whole.strip("\0 \t\r\n\xa0" + KEPT):
+        return
+
+    def hard(found):
+        row = found.group()
+        if "\n" in row or "\r" in row or " " not in row and "\t" not in row:
+            return row
+        row = row.replace("\t", " ")
+        last = row.rfind(" ") if found.start() else len(row)
+        return row[:last].replace(" ", KEPT) + row[last:].replace(" ", KEPT).replace(KEPT, " ", 1)
+    new = ROW_OF_SPACES.sub(hard, whole)
+    if new == whole:
+        return
+    at = 0
+    for el, side in pieces:
+        size = 1 if side is None else len(getattr(el, side) or "")
+        if side is not None and size:
+            setattr(el, side, new[at:at + size])
+        at += size
+
+
+def keep_spaces(root, kept=lambda el, above: True):
+    """hard_rows for every paragraph of a page that is still to be read. kept(el, above): whether the spaces in el count, if
+    above says so of the element that el is in."""
+    pieces = []
+
+    def close():
+        if pieces and pieces[0][1]:  # a line break of the file at the start, such as after <br>
+            el, side = pieces[0]
+            setattr(el, side, re.sub(r"^[ \t]*[\r\n][ \t\r\n]*", "", getattr(el, side)))
+        hard_rows(pieces)
+        pieces.clear()
+
+    def add(el, side, counts):
+        if getattr(el, side):
+            pieces.append((el, side if counts else None))
+
+    def walk(el, above):
+        counts = kept(el, above)
+        add(el, "text", counts)
+        for child in el:
+            name = child.tag.rsplit("}", 1)[-1].lower() if isinstance(child.tag, str) else ""
+            if name in INLINE and child.tag != LABEL:
+                walk(child, counts)
+            elif name in ("img", "code", "kbd", "samp", "math", "image", "ruby", "tab"):
+                pieces.append((child, None))
+            elif name == "pre":
+                close()
+            elif name:
+                close()
+                walk(child, counts)
+                close()
+            add(child, "tail", counts)
+    walk(root, False)
+    close()
+
+
+def change_sign(root, sign, new):
+    """Write new for sign in all texts of a book or a page, and in its attributes except addresses."""
+    for el in root.iter():
+        if el.text and sign in el.text and isinstance(el.tag, str):
+            el.text = el.text.replace(sign, new)
+        if el.tail and sign in el.tail:
+            el.tail = el.tail.replace(sign, new)
+        for name, value in el.attrib.items() if isinstance(el.tag, str) else ():
+            if sign in value and name.rsplit("}", 1)[-1] not in ("id", "name", "href", "src"):
+                el.set(name, value.replace(sign, new))
+
+
+def free_kept(root):
+    """Make sure that every KEPT in a book or a page that is read is one of ours."""
+    change_sign(root, KEPT, TWIN)
+
+
+def show_kept(root, result):
+    """Write the spaces that KEPT stands for as the kind of result shows them: as ordinary ones, or as non-breaking ones where
+    it would show several ordinary ones as one."""
+    change_sign(root, KEPT, " " if result in PLAIN_SPACES else "\xa0")
+
+
+def trimmed(text):
+    """The text of a paragraph without the spaces at its ends; with the setting for all spaces, those that set it in stay."""
+    return text.strip(" \t\r\n") if fb2_rules.now().all_spaces else text.strip()
 
 
 def wanted():
@@ -696,6 +840,8 @@ class Item:
         self.level = max(0, min(level, MAX_LEVEL))
 
     def __str__(self):
+        if self.kind == "more":
+            return f"more {self.level}"
         return f"{self.kind} {self.level} {self.number} {self.sign or '_'} {self.name}"
 
 

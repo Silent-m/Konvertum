@@ -146,5 +146,6 @@ def test_repeated_note_goes_there_and_back(tmp_path, kind):
 
 def test_what_is_no_field_is_left_alone():
     shown = word_fields.Shown()
+    assert shown.parts("EQ \\a\\co" + "9" * 4400 + "(1,2)", None, 0)  # more figures than Python makes a number of
     assert shown.parts("EQ \\f(((((1", None, 0)  # a damaged formula is read as far as it goes
     assert not shown.parts("PAGE", None, 0) and not shown.parts("", None, 0)

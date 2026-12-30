@@ -199,7 +199,7 @@ NAME_CHOICES = {  # how the results are named when many books are converted at o
 REMEMBERED = {
     "toc_levels": TOC_CHOICES, "breaks": BREAK_CHOICES, "no_pictures": None, "no_title_page": None,
     "blue_links": None, "info_page": None, "cover_thumbnail": None, "deleted_text": None,
-    "text_look": None, "document_page": None, "punctuation": PUNCTUATION_CHOICES, "dashes": None, "font": FONT_CHOICES,
+    "text_look": None, "document_page": None, "all_spaces": None, "punctuation": PUNCTUATION_CHOICES, "dashes": None, "font": FONT_CHOICES,
     "font_size": SIZE_CHOICES, "margins": MARGIN_CHOICES, "paper": PAPER_CHOICES, "encoding": ENCODING_CHOICES,
     "epub_maker": EPUB_CHOICES, "epub_spacing": SPACING_CHOICES, "pdf_maker": EPUB_CHOICES,
     "rtf_maker": EPUB_CHOICES, "names": NAME_CHOICES, "subfolders": None, "keep_structure": None,
@@ -354,6 +354,7 @@ class App:
         self.cover_thumbnail = tk.BooleanVar(value=False)
         self.deleted_text = tk.BooleanVar(value=False)
         self.text_look = tk.BooleanVar(value=False)
+        self.all_spaces = tk.BooleanVar(value=False)
         self.punctuation = tk.StringVar(value=next(iter(PUNCTUATION_CHOICES)))
         self.dashes = tk.BooleanVar(value=False)
         self.picture_limit = tk.StringVar(value=next(iter(PICTURE_CHOICES)))
@@ -603,11 +604,13 @@ class App:
 
     def stop_for_closing(self):
         """Stop the conversion that is still running and clear away its half-written result, so that no work folder is
-        left beside the books. A conversion that does not stop in a few seconds is left alone."""
+        left beside the books. A result that is being saved is completed first, because the work folder holds the copy of
+        the earlier one. Any other conversion that does not stop in a few seconds is left alone."""
         worker = self.worker
         if worker is not None and worker.is_alive():
-            fb2_cancel.REQUEST.set()
-            worker.join(3)
+            self.root.withdraw()  # saving may take long on a slow disk
+            self.watch.close()
+            worker.join(fb2_watch.GRACE)
             self.clear_away()
             if not worker.is_alive():
                 fb2_cancel.REQUEST.clear()
@@ -822,12 +825,16 @@ class App:
                         variable=self.deleted_text).grid(row=2, column=0, columnspan=2, sticky="w", pady=(5, 0))
         Tick(reading, text=tr("Keep the colours, fonts and text sizes of the input file"),
                         variable=self.text_look).grid(row=3, column=0, columnspan=2, sticky="w")
-        choice_box(line(reading, 4, "Spaces before punctuation marks:"), self.punctuation,
+        spaces = Tick(reading, text=tr("Keep all spaces"), variable=self.all_spaces)
+        spaces.grid(row=4, column=0, columnspan=2, sticky="w")
+        hint(spaces, tr("Keeps several spaces in a row and spaces at the start of a paragraph. No effect on web pages, EPUB, "
+                        "Kindle and PDF files."))
+        choice_box(line(reading, 5, "Spaces before punctuation marks:"), self.punctuation,
                    list(PUNCTUATION_CHOICES)).pack(side="left")
         Tick(reading, text=tr("Replace hyphens used as dashes with dashes"),
-                        variable=self.dashes).grid(row=5, column=0, columnspan=2, sticky="w")
+                        variable=self.dashes).grid(row=6, column=0, columnspan=2, sticky="w")
         own = ttk.Frame(reading)
-        own.grid(row=6, column=0, columnspan=2, sticky="w")
+        own.grid(row=7, column=0, columnspan=2, sticky="w")
         Tick(own, text=tr("Make my own replacements in the text"), variable=self.replace).pack(side="left")
         edit = win.change_replacements = ttk.Button(own, text=tr("Change…"), command=self.show_replacements, takefocus=False)
 
@@ -1205,6 +1212,7 @@ class App:
             input_encoding=INPUT_ENCODING_CHOICES[self.input_encoding.get()],
             deleted_text=self.deleted_text.get(),
             text_look=self.text_look.get(),
+            all_spaces=self.all_spaces.get(),
             punctuation_spaces=PUNCTUATION_CHOICES[self.punctuation.get()],
             dashes=self.dashes.get(),
             picture_limit=picture_pixels(self.picture_limit.get()),

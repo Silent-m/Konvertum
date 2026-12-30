@@ -40,7 +40,11 @@ def book_texts(xml, lang, punctuation="all"):
     ("<p>A\u00a0\u00a0B  \u2003 C</p>", "<p>A\u00a0\u00a0B \u2003 C</p>"),  # special spaces stay
     ("<p>x <code>  a   b </code>  y</p>", "<p>x <code>  a   b </code> y</p>"),
     ("<p>a <image/> b</p>", "<p>a <image/> b</p>"),
-    ("<v>   set in  line </v>", "<v>   set in line</v>"),  # the indent of a line of verse is meant
+    ("<v>   set in  line </v>", "<v>\u00a0\u00a0\u00a0set in line</v>"),  # the indent of a line of verse is meant
+    ("<v>  <emphasis>set</emphasis> in</v>", "<v>\u00a0\u00a0<emphasis>set</emphasis> in</v>"),
+    ("<v>\tset in</v>", "<v>\u00a0\u00a0\u00a0\u00a0set in</v>"),
+    ("<v> Line</v>", "<v>Line</v>"),  # one space is a slip of the hand
+    ("<v>    </v>", "<v></v>"),
     ("<v>\n  Line <emphasis>x</emphasis> \n</v>", "<v>Line <emphasis>x</emphasis></v>"),
     ("<p>Hello , world !</p>", "<p>Hello , world !</p>"),  # punctuation only with the setting
 ])
@@ -311,7 +315,7 @@ def test_dialogue_in_verse():
 def test_verse_that_is_set_in_and_starts_with_a_hyphen():
     root = etree.fromstring(FB2.format("<poem><stanza><v>One</v><v>    - Two!</v></stanza></poem>").encode())
     m.tidy_spaces(root, dashes=True)
-    assert [v.text for v in root.iter("{*}v")] == ["One", "    — Two!"]
+    assert [v.text for v in root.iter("{*}v")] == ["One", "\u00a0\u00a0\u00a0\u00a0— Two!"]
 
 
 def test_paragraph_of_very_many_formatted_parts():
@@ -329,3 +333,14 @@ def test_dashes_start_off_and_follow_the_setting(tmp_path):
     assert "- Hello , - he said - yes." in texts(out)
     m.convert_file(src, out, options=m.Options(dashes=True, punctuation_spaces="all"))
     assert "— Hello, — he said — yes." in texts(out)
+
+
+def test_dashes_in_an_fb2_book_with_lines_of_dialogue(tmp_path):
+    """An FB2 book is read by a library that does not tell what stands before a paragraph."""
+    src, out = tmp_path / "a.fb2", tmp_path / "a.txt"
+    src.write_text('<?xml version="1.0" encoding="utf-8"?><FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0">'
+                   "<description><title-info><book-title>Talk</book-title><lang>en</lang></title-info></description>"
+                   "<body><section><p>They met - at last.</p><p>- Hello, - he said.</p><p>- Is it you?</p></section></body>"
+                   "</FictionBook>", encoding="utf-8")
+    m.convert_file(src, out, options=m.Options(dashes=True), report=[])
+    assert "They met — at last.\r\n— Hello, — he said.\r\n— Is it you?\r\n" in out.read_bytes().decode()

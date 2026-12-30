@@ -11,9 +11,10 @@ from html import escape as html_escape
 from pathlib import Path
 
 import fb2_cancel
+from book_extras import clean_code, trimmed
 from fb2_epub import EpubWriter, span_attr
-from fb2_to_docx import INFO_LABELS, TOC_LABELS, WEB_LINK, book_info, clean, find, full_name, is_mark, local, \
-    plain_text, title_text
+from fb2_to_docx import INFO_LABELS, TOC_LABELS, WEB_LINK, book_info, clean, find, full_name, \
+    hard_spaces, is_mark, local, plain_text, title_text
 
 NOTE_HEADINGS = {"ru": "Примечания", "uk": "Примітки", "be": "Заўвагі", "fr": "Notes", "de": "Anmerkungen", "es": "Notas",
                  "it": "Note", "pl": "Przypisy", "he": "הערות", "ar": "الهوامش", "fa": "یادداشت‌ها", "ur": "حواشی"}
@@ -67,6 +68,7 @@ class MarkdownWriter:
         self.slugs = {}
         self.targets = {}  # FB2 id that a link inside the book leads to: its anchor in the Markdown file
         self.placed = set()
+        self.in_code = 0  # inside program code, whose spaces stay
 
     # ---------- helpers ----------
     def blank(self):
@@ -87,8 +89,41 @@ class MarkdownWriter:
         alt = next((v for k, v in el.attrib.items() if local(k) == "alt"), "")
         return f"![{escape(clean(alt))}](<{self.folder}/{name.split('/')[-1]}>)"
 
+    @property
+    def clear(self):
+        """What to do with the spaces of the text that is being written."""
+        return hard_spaces if self.in_code else clean
+
+    def code_line(self, el):
+        """The text of a paragraph that is a line of program code and nothing else, or None."""
+        if local(el.tag) not in ("p", "v") or (el.text or "").strip() or el.get("id") in self.targets:
+            return None
+        if not len(el) or any(local(c.tag) != "code" or len(c) or (c.tail or "").strip() for c in el):
+            return None
+        return clean_code("".join(c.text or "" for c in el)).rstrip()
+
+    def code_blocks(self, el):
+        """{number of a child of el: (the lines of program code that begin there, how many children they are)}. Code that
+        needs its spaces is written as a block between two lines of ```; empty lines inside it belong to it."""
+        found, start, lines = {}, None, []
+        for n, child in enumerate([*el, None]):
+            line = self.code_line(child) if child is not None else None
+            if line is not None:
+                start = n if start is None else start
+                lines.append(line)
+            elif start is not None and child is not None and local(child.tag) == "empty-line":
+                lines.append("")
+            elif start is not None:
+                while lines and not lines[-1]:
+                    lines.pop()
+                if any(re.search("^ |  ", line) for line in lines):
+                    found[start] = lines, len(lines)
+                start, lines = None, []
+        return found
+
     def inline(self, el):
-        parts = [escape(clean(el.text or ""))]
+        clear = self.clear
+        parts = [escape(clear(el.text or ""))]
         for child in el:
             tag = local(child.tag)
             if tag == "image":
@@ -105,17 +140,20 @@ class MarkdownWriter:
                 else:
                     parts.append(inner)
             elif tag == "code":
+                self.in_code += 1
                 parts.append(f"<code>{self.inline(child)}</code>")
+                self.in_code -= 1
             elif tag in ("sup", "sub"):
                 parts.append(f"<{tag}>{self.inline(child)}</{tag}>")
             else:
                 parts.append(self.inline(child))
-            parts.append(escape(clean(child.tail or "")))
+            parts.append(escape(clear(child.tail or "")))
         return "".join(parts)
 
     def html_inline(self, el):
         """The text of el in HTML, for the cells of an HTML table, where Markdown marks do not work."""
-        parts = [html_escape(clean(el.text or ""), quote=False)]
+        clear = self.clear
+        parts = [html_escape(clear(el.text or ""), quote=False)]
         for child in el:
             tag = local(child.tag)
             if tag == "image":
@@ -135,10 +173,12 @@ class MarkdownWriter:
                 else:
                     parts.append(self.html_inline(child))
             elif tag in HTML_INLINE:
+                self.in_code += tag == "code"
                 parts.append(f"<{HTML_INLINE[tag]}>{self.html_inline(child)}</{HTML_INLINE[tag]}>")
+                self.in_code -= tag == "code"
             else:
                 parts.append(self.html_inline(child))
-            parts.append(html_escape(clean(child.tail or ""), quote=False))
+            parts.append(html_escape(clear(child.tail or ""), quote=False))
         return "".join(parts)
 
     def link(self, el):
@@ -161,7 +201,7 @@ class MarkdownWriter:
         return f'<a id="{self.targets[target]}"></a>'
 
     def para(self, el, prefix="", before="", after=""):
-        text = self.inline(el).strip()
+        text = trimmed(self.inline(el))
         if text:
             self.add([self.anchor(el) + before + escape_start(text) + after], prefix)
 
@@ -183,8 +223,17 @@ class MarkdownWriter:
     # ---------- blocks ----------
     def block(self, el, depth, prefix="", notes=False):
         parent = local(el.tag)
-        for child in el:
+        code = {} if notes else self.code_blocks(el)
+        passed = 0  # children before this one are written
+        for n, child in enumerate(el):
             fb2_cancel.check()
+            if n in code:
+                lines, count = code[n]
+                passed = n + count
+                fence = "`" * max(3, 1 + max(map(len, re.findall("`+", "\n".join(lines))), default=0))
+                self.add([fence, *lines, fence], prefix)
+            if n < passed:
+                continue
             tag = local(child.tag)
             place = self.anchor(child)
             if place:
@@ -228,7 +277,7 @@ class MarkdownWriter:
                 verses = []
                 for v in child:
                     if local(v.tag) == "v":
-                        text = self.inline(v).strip()
+                        text = self.inline(v).strip(" \n")
                         if text:
                             verses.append(self.anchor(v) + escape_start(text))
                     elif local(v.tag) == "subtitle":
@@ -256,7 +305,7 @@ class MarkdownWriter:
             html = ["<table>"]
             for r in rows:
                 cells = "".join(f"<{local(c.tag)}{span_attr(c, 'colspan')}{span_attr(c, 'rowspan')}>"
-                                f"{self.anchor(c)}{self.html_inline(c).strip()}</{local(c.tag)}>" for c in r)
+                                f"{self.anchor(c)}{trimmed(self.html_inline(c))}</{local(c.tag)}>" for c in r)
                 html.append(f"<tr>{cells}</tr>")
             html.append("</table>")
             self.add(html, prefix)
@@ -264,7 +313,7 @@ class MarkdownWriter:
         width = max(len(r) for r in rows)
         lines = []
         for i, r in enumerate(rows):
-            cells = [self.anchor(c) + self.inline(c).strip().replace("\n", " ") for c in r] + [""] * (width - len(r))
+            cells = [self.anchor(c) + trimmed(self.inline(c)).replace("\n", " ") for c in r] + [""] * (width - len(r))
             lines.append("| " + " | ".join(cells) + " |")
             if i == 0:
                 lines.append("|" + "|".join(["---"] * width) + "|")

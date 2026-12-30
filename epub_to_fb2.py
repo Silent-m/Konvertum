@@ -27,6 +27,7 @@ import fb2_cancel
 from fb2_genres import genre_codes
 import fb2_math
 import fb2_pictures
+import fb2_rules
 import page_pictures
 from fb2_lang import LONG_CODES, book_language
 from zip_limits import AttributeCount, TooManyElements, ZipTooLarge, check_elements, is_number, open_zip
@@ -54,7 +55,7 @@ TABLE_TAGS = {"tr", "td", "th", "tbody", "thead", "tfoot"}
 MAX_READING = 200  # letters of the reading of one word; a longer one is text after a mark that was not closed
 LETTERS = re.compile(r"[^\W_]")
 TERMS = ("cite", "var", "dfn")  # italic unless a style sheet says not; em and the like mean stress in any look
-STYLED_TAGS = {"html", "body", "p", *TERMS}  # elements whose style sheet rules are read
+STYLED_TAGS = {"html", "body", "p", "code", "tt", "kbd", "samp", *TERMS}  # elements whose style sheet rules are read
 BOLD = ("bold", "bolder", "600", "700", "800", "900")  # values of font-weight
 OWN_LOOK = {"subtitle", "subheading", "subhead", "cite", "quote", "blockquote", "epigraph", "poem", "stanza", "verse",
             "author", "signature", "text-author", "date", "sign"}  # classes of parts that have a look of their own
@@ -518,6 +519,7 @@ class Epub:
         self.warnings = []
         self.built_formulas = 0  # formulas with fractions, roots and the like, written in one line
         self.office = False  # made from the file of a word processor
+        self.marked = False  # its pages may hold extras.KEPT already
         self.document = False  # made from a document or a web page (see epub_book)
         self.nested = 0  # tables inside the cells of tables
         self.lists = 0  # the lists met so far
@@ -952,9 +954,10 @@ class Epub:
     # ---------- style sheets ----------
     def read_css(self):
         """Text styles given to classes in the book's style sheets, such as .italic { font-style: italic }."""
+        self.code_spaces = False  # inside program code whose style keeps the spaces
         self.css = {}
         self.tag_css = {}  # the styles of whole kinds of elements, such as body
-        known = ("font-style", "font-weight", "text-align", "vertical-align", "text-decoration", "text-decoration-line")
+        known = ("white-space", "font-style", "font-weight", "text-align", "vertical-align", "text-decoration", "text-decoration-line")
         if extras.wanted():
             known += ("margin", "margin-left", "text-indent", "width", "height", "float")
         if extras.look_wanted():
@@ -1082,6 +1085,11 @@ class Epub:
             if prop in self.css.get(cls, {}):
                 value = self.css[cls][prop]
         return value
+
+    def shows_spaces(self, el, above):
+        """True if a browser shows every space in el, because its style says so. above: the same for what el is in."""
+        value = self.style(el, "white-space") or self.tag_css.get(tag(el), {}).get("white-space", "")
+        return value in ("pre", "pre-wrap", "break-spaces") if value and value != "inherit" else above
 
     # ---------- pictures ----------
     def picture(self, name, size=None):
@@ -1291,7 +1299,7 @@ class Epub:
     def begins_block(a):
         """True if no text stands before the link a in its paragraph, except a bracket around the link."""
         def is_text(text):
-            return bool((text or "").strip(" \t\r\n\f\xa0[({"))
+            return bool((text or "").strip(" \t\r\n\f\xa0[({" + extras.KEPT))
 
         while a is not None and tag(a) not in BLOCKS:
             before = a.getprevious()
@@ -1493,6 +1501,8 @@ class Epub:
             out.text(self.clean(child.tail), fmt)
 
     def clean(self, text):
+        if self.code_spaces and text:
+            return extras.clean_code(text)
         return WHITESPACE.sub(" ", text) if text else ""
 
     def inline_child(self, el, out, page, fmt):
@@ -1603,6 +1613,13 @@ class Epub:
             new.add("sub")
         if name in ("code", "tt", "kbd", "samp"):
             new.add("code")
+            space = self.style(el, "white-space") or self.tag_css.get(name, {}).get("white-space", "")
+            if not self.code_spaces and space in ("pre", "pre-wrap", "break-spaces"):
+                self.code_spaces = True
+                try:
+                    return self.inline_child(el, out, page, fmt)
+                finally:
+                    self.code_spaces = False
         if extras.wanted():
             if cell and name == "table" and self.nested < extras.MAX_NESTED:
                 self.nested += 1
@@ -2164,7 +2181,7 @@ class Epub:
             self.finish(run)
             if len(run.line_els) > 1 or has_content(run.line_els[0]):
                 loose = None
-            if not run.lines():
+            if not run.lines(verse=True):
                 self.pending_anchors = run.anchors + self.pending_anchors
             stanza = None
             for line in list(run.line_els):
@@ -2185,7 +2202,7 @@ class Epub:
             else:
                 self.inline_child(node, out, page, frozenset())  # with its own italics and the like
             self.finish(out)
-            return out.lines()
+            return out.lines(verse=True)
 
         def add_lines(stanza, node):
             for line in lines_of(node):
@@ -2669,6 +2686,11 @@ class Epub:
                 self.warnings.append(f'Page "{posixpath.basename(name)}" could not be read ({exc}), '
                                      f'so it was left out.')
         self.show_backgrounds(pages)
+        if fb2_rules.now().all_spaces:
+            for root in pages.values():
+                if not self.marked:
+                    extras.free_kept(root)
+                extras.keep_spaces(root, self.shows_spaces)
         self.find_wrappers(pages)
         self.find_notes(pages)
         self.read_base()
@@ -2945,13 +2967,13 @@ def note_aside(name, number, paragraphs, form=None, mark=""):
     return aside
 
 
-def epub_book(src, version="", labels=None, data=None, document=False, sources=None):
+def epub_book(src, version="", labels=None, data=None, document=False, sources=None, marked=False):
     """(FB2 root, warnings) for the EPUB file src; raises EpubError if it cannot be read.
     data, if given, is a file object with the book (for a book inside a zip archive). document says that the book
     was made from a document or a web page, whose first lines are set in on purpose, not as in every novel.
-    sources: see Epub.sources."""
+    sources: see Epub.sources; marked: see Epub.marked."""
     book = Epub(src, version, labels, data)
-    book.document = document
+    book.document, book.marked = document, marked
     book.sources = sources or {}
     try:
         root = book.build()

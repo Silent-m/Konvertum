@@ -75,8 +75,8 @@ import fb2_rules
 from fb2_lang import LONG_CODES, XML_LANG, passages
 from zip_limits import RepeatedPictures, TooManyElements, check_elements, check_tree, open_zip
 
-__version__ = "0.41.0"
-__date__ = "2026-12-29"  # the release date of this version, shown in the About window and by --version
+__version__ = "0.41.1"
+__date__ = "2026-12-30"  # the release date of this version, shown in the About window and by --version
 MONTHS = ("January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
           "November", "December")
 
@@ -181,6 +181,8 @@ LINK_COLOR = RGBColor(0x05, 0x63, 0xC1)  # Word's usual hyperlink blue
 WEB_LINK = re.compile(r"^(https?://|ftp://|mailto:|tel:)", re.I)
 URL_UNSAFE = re.compile(r'[\x00-\x20"<>\\^`{|}\x7f]')
 LIBREOFFICE_URL = "https://www.libreoffice.org/download/"
+CODE_FONT = "Courier New"  # of program code in a Word document
+BROKEN_LINE = re.compile(r"(?<![ \t])[ \t]*[\r\n][ \t\r\n]*")
 WHITESPACE = re.compile(r"[ \t\r\n]+")  # not \s, which would also swallow non-breaking spaces
 
 
@@ -215,6 +217,20 @@ def web_address(href):
 
 def clean(text):
     return WHITESPACE.sub(" ", text)
+
+
+def hard_spaces(text):
+    """Program code for where several spaces in a row would become one: only the last of them can break the line, and
+    none at the start."""
+    text = re.sub(" +(?= )", lambda m: "\xa0" * len(m.group()), extras.clean_code(text))
+    return "\xa0" + text[1:] if text.startswith(" ") else text
+
+
+def shown_text(text):
+    """clean(text) for a result that shows ordinary spaces in a row, which stay if the user wants to keep all spaces."""
+    if fb2_rules.now().all_spaces:
+        return BROKEN_LINE.sub(" ", text).replace("\t", " ")
+    return clean(text)
 
 
 def plain_text(el):
@@ -272,6 +288,12 @@ def word_lang(code):
 def as_endnotes(xml):
     """The XML for footnotes as that for endnotes."""
     return xml.replace("footnote", "endnote").replace("Footnote", "Endnote")
+
+
+def is_code(run):
+    """Whether the run is program code, as put_run makes it."""
+    fonts = run.find(f"{qn('w:rPr')}/{qn('w:rFonts')}")
+    return fonts is not None and fonts.get(qn("w:ascii")) == CODE_FONT
 
 
 def footnote_mark_run(mark, own=""):
@@ -528,6 +550,7 @@ class Options:
     input_encoding: str = ""  # encoding of text, Markdown, web page and FB2 files read; "" finds it itself
     deleted_text: bool = False  # keep text deleted with Track Changes in Word, RTF and ODT files, struck out
     text_look: bool = False  # keep the colours, fonts and text sizes of documents, web pages and e-books
+    all_spaces: bool = False  # keep spaces in a row and at the start of a paragraph, except in web pages, e-books and PDF
     punctuation_spaces: str = "keep"  # "commas" or "all": take out spaces before punctuation (PUNCTUATION_SPACES)
     dashes: bool = False  # hyphens used as dashes ("word - word", "-- " at the start of dialogue) become dashes
     picture_limit: int = 0  # larger pictures are reduced to this many pixels: FEWEST_PIXELS to MOST_PIXELS; 0: never
@@ -590,7 +613,7 @@ class Options:
         """The rules set by hand for reading the files."""
         return fb2_rules.Rules(self.paragraphs, tuple(self.part_lines), tuple(self.chapter_lines), self.language,
                                tuple(map(tuple, self.replacements)), self.replace_ignore_case, self.replace_whole_words,
-                               self.replace_patterns)
+                               self.replace_patterns, self.all_spaces)
 
 
 def people(info, tag):
@@ -938,7 +961,7 @@ class Converter:
     def add_title_runs(self, par, el):
         """The text of a heading without the looks of its parts, but with formulas, comments and footnotes."""
         if el.text:
-            par.add_run(clean(el.text))
+            par.add_run(shown_text(el.text))
         for child in el:
             if child.tag == extras.COMMENT:
                 self.comments.place(par, child)
@@ -949,7 +972,7 @@ class Converter:
             elif child.tag != extras.MATH or not self.formula(par, child):
                 self.add_title_runs(par, child)
             if child.tail:
-                par.add_run(clean(child.tail))
+                par.add_run(shown_text(child.tail))
 
     def page_break(self):
         self.page_waits = False
@@ -1158,7 +1181,7 @@ class Converter:
     def put(self, par, text, fmt):
         """Add text to par as runs formatted as fmt says. A passage in another language than the
         book's, as the book marks it or as fb2_lang finds it, is marked with its own language."""
-        text = clean(text)
+        text = extras.clean_code(text) if "code" in fmt else shown_text(text)
         if not text:
             return
         book = (self.lang or "").split("-")[0].lower()
@@ -1203,7 +1226,7 @@ class Converter:
         elif "subscript" in fmt:
             run.font.subscript = True
         if "code" in fmt:
-            run.font.name = "Courier New"
+            run.font.name = CODE_FONT
         if "link" in fmt:  # a web link looks as Word shows one: blue and underlined
             run.font.color.rgb = LINK_COLOR
             run.font.underline = True
@@ -1353,7 +1376,7 @@ class Converter:
         runs = list(par._p.iter(qn("w:r")))
         if runs:
             first, last = runs[0].find(qn("w:t")), runs[-1].find(qn("w:t"))
-            if first is not None and first.text:
+            if first is not None and first.text and not is_code(runs[0]) and not fb2_rules.now().all_spaces:
                 first.text = first.text.lstrip(" ")
             if last is not None and last.text:
                 last.text = last.text.rstrip(" ")
@@ -1539,7 +1562,7 @@ class Converter:
             elif tag == "title":
                 if self.target is not None:
                     continue  # a note's own label; Word numbers footnotes itself
-                text = " ".join(plain_text(p) for p in child if local(p.tag) == "p")
+                text = " ".join(shown_text("".join(p.itertext())).strip(" ") for p in child if local(p.tag) == "p")
                 if not text:
                     continue
                 if local(el.tag) == "body" and depth == 0 and not self.options.title_page:
@@ -2041,7 +2064,7 @@ def flatten_cells(root):
             fb2_cancel.check()
             unwrap(cell, block)
             changed = True
-        if changed:  # no space at the very start or end of the cell
+        if changed and not fb2_rules.now().all_spaces:  # no space at the very start or end of the cell
             cell.text = (cell.text or "").lstrip() or None
             if len(cell):
                 cell[-1].tail = (cell[-1].tail or "").rstrip() or None
@@ -2059,6 +2082,7 @@ BLOCK_HOLDERS = {"body", "section", "title", "epigraph", "annotation", "cite", "
 
 
 SPACE_RUN = re.compile(r"[ \t\r\n]+")
+ANY_SPACES = re.compile(r"[ \t\r\n\xa0]+")
 SPACED_BLOCKS = {"p", "v", "subtitle", "text-author", "td", "th"}
 # Spaces before punctuation marks: kept (the default), taken out before commas only, or before all of , . ; : ! ?
 # (and inside brackets: "( word )").
@@ -2099,7 +2123,7 @@ LIGATURES = str.maketrans({"\ufb00": "ff", "\ufb01": "fi", "\ufb02": "fl", "\ufb
 # a list (see dialogue_lines), not in tables or program code.
 SPACED_DASH = re.compile(r"(?<=[^\W\d_]|[.,;:!?…»”’)\]\"']) (-{1,3}) (?=[^\W\d_]|[«“‘(\"'])")
 JOINED_DASH = re.compile(r"(?<=[^\W\d_])(--|---)(?=[^\W\d_])")
-DIALOGUE_DASH = re.compile(r" *(-{1,3}) (?=[^\W\d_]|[«“‘\"'¿¡…]|\.\.)")
+DIALOGUE_DASH = re.compile(r"[ \xa0]*(-{1,3}) (?=[^\W\d_]|[«“‘\"'¿¡…]|\.\.)")
 SAID = re.compile(r"[^\W_][»”\"']?[,.!?…]+[»”\"']? ?[-–—]{1,3} (?=[^\W\d_])")  # "- Yes, - he said. - Of course."
 ASKED = re.compile(r"[^\W_][»”\"']?[!?]+[.…]*(?:[»”\"')]*(?:\s|$))")  # "Why?", not "?(a" or "/?x"
 SENTENCE_END = re.compile(r"[.!?…][»”’\"')\]]*(?:\s*\[\w{1,4}\])*$")  # also with the number of a note after it
@@ -2125,14 +2149,16 @@ class tidying:
         TIDYING.reset(self.token)
 
 
-def tidy_spaces(root, punctuation=None, dashes=None):
+def tidy_spaces(root, punctuation=None, dashes=None, keep=False):
     """Runs of ordinary spaces inside a paragraph become one space, also where they meet at the edge of a bold or
     italic part ("x <strong> bold </strong> y"); the spaces at the start and end of a paragraph go. Non-breaking and
     other special spaces stay, and so does everything inside <code>. Words that were apart stay apart. Zero-width
     leftovers go and joined letters ("ﬁ") become plain ones.
     punctuation and dashes (by default the settings of this conversion) may also take out the spaces before
     punctuation marks (see PUNCTUATION_SPACES; in French text the space before ; : ! ? becomes a non-breaking one)
-    and put dashes for the hyphens used as dashes."""
+    and put dashes for the hyphens used as dashes.
+    keep: the spaces in a row and at the start of a paragraph stay (see harden_spaces for what follows). Those at the end
+    go, and those at the start of a heading, whose place its style sets."""
     chosen = TIDYING.get()
     punctuation = chosen[0] if punctuation is None else punctuation
     dashes = chosen[1] if dashes is None else dashes
@@ -2140,19 +2166,29 @@ def tidy_spaces(root, punctuation=None, dashes=None):
     book_lang = own_lang({XML_LANG: (lang.text or "") if lang is not None else ""})
     blocks = []  # (block, its language)
 
-    def look(element, lang):
+    headings = set()
+
+    def look(element, lang, heading=False):
         lang = own_lang(element) or lang
+        heading = heading or local(element.tag) in ("title", "subtitle", "text-author")
         if local(element.tag) in SPACED_BLOCKS:
             blocks.append((element, lang))
+            if heading:
+                headings.add(element)
             return
         for child in element if element.tag != extras.HEAD else ():
             if isinstance(child.tag, str):
-                look(child, lang)
+                look(child, lang, heading)
     look(root, book_lang)
     for block, lang in blocks:
-        pieces = pieces_of(block)
+        pieces = pieces_of(block, keep)
+        if keep and plain_spaces(pieces, block in headings):
+            if punctuation in SPACE_BEFORE:
+                rewrite(pieces, lambda whole, first: spaces_before(whole, punctuation, lang, book_lang), keep)
+            continue
         spaced, started = True, False  # the text so far ends with a space; anything but spaces came
         last = None  # the place of the last text that ends with a space
+        indent = None  # the place of the spaces that set in a line of verse
         for element, side in pieces:
             if side is None:
                 spaced, started, last = False, True, None
@@ -2163,9 +2199,10 @@ def tidy_spaces(root, punctuation=None, dashes=None):
             text = ZERO_WIDTH.sub("", text).translate(LIGATURES)
             kept = ""
             if not started and local(block.tag) == "v":  # a line of verse may be set in with spaces on purpose
-                start = SPACE_RUN.match(text)
-                if start and not text.isspace() and not set(start.group()) & {"\n", "\r"}:
-                    kept, text = start.group(), text[start.end():]
+                start = re.match(r"[ \t]*", text).group().replace("\t", "    ")
+                rest = text.lstrip(" \t")
+                if len(start) > 1 and rest[:1] not in ("\n", "\r"):  # hard spaces, which every format keeps
+                    kept, text, indent = "\xa0" * len(start), rest, (element, side)
             text = SPACE_RUN.sub(" ", text)
             if spaced and text.startswith(" "):
                 text = text[1:]
@@ -2175,6 +2212,8 @@ def tidy_spaces(root, punctuation=None, dashes=None):
                 spaced = text.endswith(" ")
                 last = (element, side) if spaced else None
             setattr(element, side, text)
+        if indent is not None and not started:  # there is nothing else in the line
+            setattr(*indent, "")
         if last is not None:  # the space at the end of the paragraph
             element, side = last
             setattr(element, side, getattr(element, side)[:-1])
@@ -2182,21 +2221,95 @@ def tidy_spaces(root, punctuation=None, dashes=None):
             rewrite(pieces, lambda whole, first: spaces_before(whole, punctuation, lang, book_lang))
     if dashes:
         book_dash = dash_of_book(blocks)
-        spoken = dialogue_lines([block for block, _ in blocks])
+        spoken = dialogue_lines([block for block, _ in blocks], keep, root)
         for block, lang in blocks:
             if local(block.tag) not in ("td", "th"):
                 dash = book_dash or ("–" if lang in EN_DASH_LANGS else "—")
                 rewrite(pieces_of(block),
-                        lambda whole, first: hyphens_to_dashes(whole, first and block in spoken, dash))
+                        lambda whole, first: hyphens_to_dashes(whole, first and block in spoken, dash), keep)
 
 
-def pieces_of(block):
+def plain_spaces(pieces, heading):
+    """Put the spaces of a paragraph in order for the setting that keeps them all: rows of them stay, as ordinary spaces, so
+    that replacements and the like find them as they are typed; a tab is four, and a line break of the file is one.
+    Non-breaking spaces stay as they are.
+    Returns False, with nothing done, if the paragraph has no text."""
+    if not any(side and (getattr(el, side) or "").strip() for el, side in pieces):
+        return False
+    runs, run = [], []  # the texts between the parts that are not touched
+    for el, side in pieces:
+        if side is None:
+            runs.append(run)
+            run = []
+        elif getattr(el, side):
+            setattr(el, side, ZERO_WIDTH.sub("", getattr(el, side)).translate(LIGATURES))
+            run.append((el, side))
+    runs.append(run)
+    for n, run in enumerate(runs):
+        whole = "".join(getattr(el, side) for el, side in run)
+        changes = []
+        for found in ANY_SPACES.finditer(whole):
+            row = found.group()
+            starts, ends = n == 0 and not found.start(), n == len(runs) - 1 and found.end() == len(whole)
+            broken = "\n" in row or "\r" in row
+            new = SPACE_RUN.sub(" ", row) if broken else row.replace("\t", "    ")
+            if ends:
+                new = new.rstrip(" ")
+            if starts and (broken or heading):
+                new = new.lstrip(" ")
+            if new != row:
+                changes.append((*found.span(), new))
+        if changes:
+            fb2_replace.change_run(run, changes)
+    return True
+
+
+def trim_notes(root):
+    """Take out the spaces at the start of each note: in a document they stand between its number and its text."""
+    for body in root:
+        for section in body.iter() if local(body.tag) == "body" and body.get("name") else ():
+            first = next((p for p in section if local(p.tag) == "p"), None) if local(section.tag) == "section" else None
+            for el, side in pieces_of(first, True) if first is not None else ():
+                if side is None:
+                    break
+                setattr(el, side, (getattr(el, side) or "").lstrip(" \xa0" + extras.KEPT) or None)
+                if getattr(el, side):
+                    break
+
+
+def harden_spaces(el):
+    """Mark the spaces of the book that are to stay, so that nothing takes them out until the result is written."""
+    if local(el.tag) in SPACED_BLOCKS:
+        extras.hard_rows(pieces_of(el, True))
+    elif el.tag != extras.HEAD:
+        for child in el:
+            if isinstance(child.tag, str):
+                harden_spaces(child)
+
+
+def one_space(whole):
+    """(whole with one space for each row of them, also with non-breaking ones among them, the place in whole of each sign of
+    it and of its end)"""
+    shown, places, at = [], [], 0
+    for found in re.finditer("[ \xa0]{2,}", whole):
+        if " " not in found.group():
+            continue
+        shown += whole[at:found.start()], " "
+        places += range(at, found.start() + 1)
+        at = found.end()
+    shown.append(whole[at:])
+    places += range(at, len(whole) + 1)
+    return "".join(shown), places
+
+
+def pieces_of(block, keep=False):
     """The texts of a paragraph as (element, "text" or "tail") in the order of reading; (element, None) stands for a
-    part that is not touched: program code or a picture."""
+    part that is not touched: program code or a picture; with keep also a tab and a new paragraph in a table cell."""
+    left = ("code", "image", "tab", "par") if keep else ("code", "image")
     pieces = []
 
     def walk(element, top=False):
-        if not isinstance(element.tag, str) or local(element.tag) in ("code", "image"):
+        if not isinstance(element.tag, str) or local(element.tag) in left:
             pieces.append((element, None))
         else:
             pieces.append((element, "text"))
@@ -2224,11 +2337,11 @@ def dash_of_book(blocks):
     return None
 
 
-def rewrite(pieces, changes):
+def rewrite(pieces, changes, keep=False):
     """Changes the texts of one paragraph as one text, also where a change spans parts, such as
     "<emphasis>word </emphasis>, next". changes(whole, first) gives [(start, end, new text)] for each run of texts
     with no code or picture between them; first is True for the run at the start of the paragraph. Web and mail
-    addresses written in the text are not changed."""
+    addresses written in the text are not changed. keep: rows of spaces count as one space each."""
     run, first = [], True  # (element, side) whose texts follow one another
     for element, side in pieces + [(None, None)]:
         if side is not None:
@@ -2236,9 +2349,14 @@ def rewrite(pieces, changes):
                 run.append((element, side))
             continue
         whole = "".join(getattr(e, s) for e, s in run)
+        if fb2_rules.now().all_spaces:
+            whole = whole.replace(extras.KEPT, "\xa0")
+        whole, places = one_space(whole) if keep else (whole, None)
         borders = [border for found in ADDRESS.finditer(whole) for border in found.span()]  # start, end, start, end ...
         found = [(start, end, new) for start, end, new in (changes(whole, first) if whole else ())
                  if not (bisect.bisect_right(borders, start) % 2 or bisect.bisect_left(borders, end) % 2)]
+        if places:
+            found = [(places[start], places[end], new) for start, end, new in found]
         if found:
             fb2_replace.change_run(run, found)
         run, first = [], False
@@ -2338,7 +2456,7 @@ def spaces_before(whole, punctuation, lang, book_lang):
     return moved + [(at, at + 1, new) for at, new in changes.items()]
 
 
-def dialogue_lines(blocks):
+def dialogue_lines(blocks, keep=False, root=None):
     """The paragraphs and lines of verse that start with a hyphen as lines of dialogue, not as items of a list.
     Those that follow one another are looked at together. They are dialogue if they have its signs: words of the
     narrator set off inside ("- Yes, - he said."), a question or an exclamation. They are a list if as many of them do
@@ -2346,9 +2464,15 @@ def dialogue_lines(blocks):
     rest of the book has more of, and the hyphen stays if that does not tell. "-- " does not start items of a list."""
     groups, group = [], []
     before = None  # the block before this one
+    # what stands directly before each part of the book: an FB2 book is read by a library that does not tell
+    earlier = {el: first for parent in (root.iter() if root is not None else ()) for first, el in zip(parent, parent[1:])}
     for block in blocks:
-        follows = before is not None and before.getparent() is block.getparent() and before.getnext() is block
+        follows = before is not None and earlier.get(block) is before
         text = "".join(block.itertext())
+        if keep:
+            text = one_space(SPACE_RUN.sub(" ", text))[0]
+        elif fb2_rules.now().all_spaces:
+            text = text.replace(extras.KEPT, "\xa0")
         starts = local(block.tag) not in ("td", "th") and DIALOGUE_DASH.match(text)
         if starts:
             if not (group and follows):
@@ -3017,21 +3141,34 @@ def fb2_source(src):
         raise ConversionError(str(exc)) from exc
     if kind_of(src) not in ("epub", "kindle", "fb3"):  # e-books name their authors themselves
         details_from_file_name(root, src)
-    return root, warnings + by_rules(root)
+    return root, warnings + by_rules(root, kind_of(src))
 
 
-def by_rules(root):
+ONE_SPACE = ("epub", "kindle", "html", "pdf")  # these files show several ordinary spaces as one, or hold none
+
+
+def by_rules(root, kind="fb2"):
     """Put the spaces of a book in order (see tidy_spaces) and apply the language and the replacements that the user has
-    chosen. Returns notes."""
+    chosen. kind: what kind of file it was read from. Returns notes."""
     fb2_rules.set_language(root)
-    tidy_spaces(root)
+    keep = fb2_rules.now().all_spaces and kind not in ONE_SPACE
+    if fb2_rules.now().all_spaces:
+        trim_notes(root)
+    if keep and kind in ("word", "fb2"):
+        extras.free_kept(root)
+    elif keep:  # the spaces that count are marked by now, the others only part words
+        tidy_spaces(root, "keep", False)
+        extras.change_sign(root, extras.KEPT, " ")
+    tidy_spaces(root, keep=keep)
     try:
         made = fb2_replace.replace_in(root, run_stoppable)
     except fb2_replace.ReplaceError as exc:
         raise ConversionError(str(exc)) from exc
+    if keep:
+        harden_spaces(root)
     if made is None:
         return []
-    if made:
+    if made and not keep:
         tidy_spaces(root, "keep", False)  # the spaces that stood around a text taken out
     return [f"Replacements made: {made}."]
 
@@ -3423,6 +3560,8 @@ def write_result(src, out, options, report, root, final=None):
         if report is not None:
             report.extend(warnings)
         if fmt == "fb2":
+            if options.all_spaces:
+                extras.show_kept(root, fmt)
             tidy_pictures(root)
             if options.picture_limit:
                 reduce_pictures(root, options.picture_limit)
@@ -3435,6 +3574,8 @@ def write_result(src, out, options, report, root, final=None):
                               ".docx, .odt, .rtf, .pdf, .txt, .html or .md")
     if root is None:
         root = load_book(src, report)
+    if options.all_spaces:
+        extras.show_kept(root, fmt)
     tidy_pictures(root)
     comic = []
     if options.comic_pages and fmt == "pdf" and options.pictures and is_other(src) and kind_of(src) == "cbz":
@@ -3923,6 +4064,10 @@ def main():
     ap.add_argument("--text-look", action="store_true",
                     help="keep the colours, fonts and text sizes of documents, web pages and e-books "
                          "(default: left out)")
+    ap.add_argument("--all-spaces", action="store_true",
+                    help="keep several spaces in a row and the spaces at the start of a paragraph. Web pages, EPUB and Kindle "
+                         "books show such spaces as one, and PDF files hold none, so nothing changes there "
+                         "(default: several become one, and those at the start go)")
     ap.add_argument("--punctuation-spaces", choices=PUNCTUATION_SPACES, default="keep",
                     help="take out the spaces before commas only, or before all of , . ; : ! ? as in 'Hello , world !'; "
                          "in French text the space before ; : ! ? becomes a non-breaking one, and program code is never changed "
@@ -3966,8 +4111,8 @@ def main():
             info_page=args.info_page, cover_thumbnail=args.cover_thumbnail,
             text_encoding=args.encoding, epub_maker=args.epub_maker, pdf_maker=args.pdf_maker,
             epub_spacing=args.epub_spacing, rtf_maker=args.rtf_maker, input_encoding=args.input_encoding,
-            deleted_text=args.deleted_text, text_look=args.text_look, punctuation_spaces=args.punctuation_spaces,
-            dashes=args.dashes, picture_limit=args.reduce_pictures, comic_pages=args.comic_pages,
+            deleted_text=args.deleted_text, text_look=args.text_look, all_spaces=args.all_spaces,
+            punctuation_spaces=args.punctuation_spaces, dashes=args.dashes, picture_limit=args.reduce_pictures, comic_pages=args.comic_pages,
             paragraphs=args.paragraphs, part_lines=fb2_rules.marks_in(args.part_lines),
             chapter_lines=fb2_rules.marks_in(args.chapter_lines), language=args.language,
             replacements=tuple(map(tuple, args.replace)), replace_ignore_case=args.replace_ignore_case,

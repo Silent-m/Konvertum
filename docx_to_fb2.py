@@ -22,6 +22,7 @@ import fb2_cancel
 import fb2_changes
 import fb2_math
 import fb2_pictures
+import fb2_rules
 import office_strict
 import office_math
 import old_formulas
@@ -65,7 +66,6 @@ HIGHLIGHTS = {  # Word's marker colours
     "darkMagenta": "#800080", "darkRed": "#800000", "darkYellow": "#808000", "darkGray": "#808080",
     "lightGray": "#c0c0c0", "black": "#000000", "none": "", "white": "#ffffff"}
 PAGE_FIELD = re.compile(r"\s*(?:PAGE|NUMPAGES)\b", re.I)  # the instruction of a field that shows a page number
-MONOSPACE = re.compile(r"courier|consolas|mono|menlo|lucida console", re.I)
 SERIES_SUBJECT = re.compile(r"^(.+), (?:book|книга|кніга) (\S+)$")
 
 
@@ -1582,9 +1582,6 @@ class Book:
             if va is not None and va.get(w("val")) in ("superscript", "subscript"):
                 fmt.add("sup" if va.get(w("val")) == "superscript" else "sub")
         if props is not None:
-            fonts = props.find(w("rFonts"))
-            if fonts is not None and MONOSPACE.search(fonts.get(w("ascii")) or fonts.get(w("hAnsi")) or ""):
-                fmt.add("code")
             name = self.styles.get(sid, "")
             if name in ("strong",) or name.endswith(" strong"):
                 fmt.add("strong")
@@ -1594,10 +1591,21 @@ class Book:
                 fmt.add("code")
             if on(props.find(w("vanish"))) or on(props.find(w("webHidden"))):
                 return None
+        if extras.is_typewriter(self.font_of(own, self.of_style(sid, "rPr") if sid else {}, self.of_style(out.style, "rPr"))):
+            fmt.add("code")
         look = self.look(props, out)
         if look:
             fmt.add(look)
         return fmt
+
+    @staticmethod
+    def font_of(*places):
+        """The name of the font that the first of places, the marks {name: element} of a text and of its styles, gives it."""
+        for marks in places:
+            fonts = marks.get("rFonts")
+            if fonts is not None and any(fonts.get(w(name)) for name in ("ascii", "hAnsi", "asciiTheme", "hAnsiTheme")):
+                return "" if fonts.get(w("asciiTheme")) else fonts.get(w("ascii")) or fonts.get(w("hAnsi"))
+        return ""
 
     def run_content(self, children, fmt, out, signs=None):
         """signs: the font of the text, if it is one with signs in the places of letters, such as Wingdings."""
@@ -1753,6 +1761,7 @@ class Book:
     def inline(self, el, prefix=""):
         """The paragraph el as a list of FB2 <p> lines (soft line breaks start a new line)."""
         out = Inline(self)
+        out.style = self.style_name(el)[0] or self.normal
         if prefix:
             out.text(prefix)
         self.runs(el, out)
@@ -1933,7 +1942,7 @@ class Book:
 
     def start_look(self, p, out, sid, prefix="", item=None, heading=False, in_cell=False):
         """Give out the look of the paragraph p and write the bullet or number of a list item."""
-        out.heading = heading
+        out.heading, out.style = heading, sid or self.normal
         if not heading and not self.own_look(self.styles.get(sid, "")):
             out.style_fmt = self.style_format(sid)
         if extras.wanted():
@@ -2064,7 +2073,9 @@ class Book:
                     for n, p in enumerate(self.cell_lines(tc)):
                         if n:
                             out.text(" ")
-                        prefix = self.list_prefix(p, self.style_name(p)[0])[0].lstrip()
+                        sid = self.style_name(p)[0]
+                        out.style = sid or self.normal
+                        prefix = self.list_prefix(p, sid)[0].lstrip()
                         if prefix:
                             out.text(prefix)
                         self.runs(p, out)
@@ -2329,6 +2340,7 @@ class Book:
 
     def sections_content(self, sec, items):
         cite = None
+        signed = False  # the quote has its author; looked for only once, as a quote can be the whole of a long text
         for item in items:
             kind = item[0]
             if kind != "cite":
@@ -2362,19 +2374,21 @@ class Book:
                     last = last_block(sec)
                     if last is not None and local(last.tag) in ("cite", "epigraph") and (
                             tag == "text-author" or last.find(fb("text-author")) is None):
-                        cite = last
+                        cite, signed = last, last.find(fb("text-author")) is not None
                         while local(sec[-1].tag) == "empty-line":
                             sec.remove(sec[-1])
-                if cite is not None and cite.find(fb("text-author")) is not None and tag == "p":
+                if cite is not None and signed and tag == "p":
                     cite = None  # text after the author starts a new quote
                 if cite is None:
                     starts = not any(local(c.tag) not in ("title", "epigraph") for c in sec)
                     cite = etree.SubElement(sec, fb("epigraph" if starts and sec.find(fb("title")) is not None
                                                      else "cite"))
+                    signed = False
                 for line in item[1].lines():
                     line.tag = fb(tag)
                     line.attrib.pop(NEW_PAGE, None)
                     cite.append(line)
+                    signed = signed or tag == "text-author"
             elif kind in ("p", "title", "subtitle"):
                 for line in item[1].lines():
                     if line.attrib.pop(NEW_PAGE, None):
@@ -2429,7 +2443,7 @@ def poems(items):
         stanza = etree.SubElement(poem, fb("stanza"))
         while i < n:
             if kind(i) == "verse" and items[i][3] == quote:
-                for line in items[i][1].lines():
+                for line in items[i][1].lines(verse=True):
                     line.tag = fb("v")
                     stanza.append(line)
                 i += 1
@@ -2551,6 +2565,7 @@ class Inline:
         self.field_skip = 0
         self.look = ""  # the look of the paragraph (see book_extras)
         self.item = None  # its place in a list
+        self.style = None  # the style of the paragraph
         self.style_look = {}  # the look that the paragraph's style gives its text
         self.style_fmt = frozenset()  # the bold and the like that it gives (see Book.style_format)
         self.heading = False
@@ -2739,7 +2754,10 @@ class Inline:
         self.leaf = (fmt, el, parent)
 
     def tab(self, fmt=frozenset()):
-        """A jump to the next tab stop; for results that cannot hold one it is a space."""
+        """A jump to the next tab stop; for results that cannot hold one it is a space, and in program code four."""
+        if "code" in fmt:
+            self.text(" " * 4, fmt)
+            return
         if not extras.wanted() or self.heading or self.field_skip or self.in_toc_field or self.word is not None \
                 or self.in_formula is not None:
             self.text(" ", fmt)
@@ -2898,8 +2916,8 @@ class Inline:
     def plain(self):
         return " ".join("".join(el.itertext()).strip() for el in self.line_els).strip()
 
-    def lines(self):
-        """The non-empty lines as <p> elements; ids of bookmarks go on the first one."""
+    def lines(self, verse=False):
+        """The non-empty lines as <p> elements; ids of bookmarks go on the first one. verse: the spaces that set them in stay."""
         result, empty, new_page = [], 0, False
         for n, el in enumerate(self.line_els):
             new_page = new_page or n in self.breaks
@@ -2921,7 +2939,7 @@ class Inline:
                 el.set(extras.STYLE, look)
         for n, el in enumerate(result):
             if el.text:
-                el.text = el.text.lstrip()
+                el.text = el.text if verse or fb2_rules.now().all_spaces else el.text.lstrip()
             elif len(el) and el[0].tag == extras.LABEL:
                 el[0].text = el[0].text.lstrip()
             if self.item is not None:
@@ -2945,7 +2963,7 @@ class Inline:
 
     def finish_cell(self):
         cell = self.current
-        if cell.text:
+        if cell.text and not fb2_rules.now().all_spaces:
             cell.text = cell.text.lstrip()
 
 
@@ -2999,11 +3017,18 @@ def set_text_after(parent, last, texts):
 
 def docx_book(src, version="", labels=None):
     """(FB2 root, warnings) for the Word file src; raises DocxError if it cannot be read."""
-    book = Book(src, version, labels)
-    try:
+    def read():
+        book = Book(src, version, labels)
         root = book.build()
+        return root.find(fb("body")), root, book
+
+    try:
+        body, root, book = extras.readings(read)
     except RecursionError as exc:
         raise DocxError(f"{src} is nested too deeply to convert.") from exc
+    if body is not None and extras.only_code(body):  # code that a style names as such
+        for part in root.findall(fb("body")):
+            etree.strip_tags(part, fb("code"))
     for a in root.iter(fb("a")) if book.same_place else ():
         target = book.same_place.get(a.get(HREF, "")[1:])
         if target:

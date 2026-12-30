@@ -4,6 +4,25 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses [Semantic Versioning](https://semver.org/).
 
+## [0.41.1] - 2026-12-30
+
+### New
+- Settings, **Advanced** tab: **Keep all spaces** keeps several spaces in a row and the spaces at the start of a paragraph, in TXT, Markdown, Word, ODT, RTF, FB2 and FB3 files. It is off by default. (`--all-spaces` on the command line)
+
+### Fixed
+- Markdown files: a list inside a list is kept when it is indented by two or three spaces, and a list or table directly after a line of text is recognised.
+- Markdown files: numbered lists keep their first number, and program code inside lists and quotes is kept.
+- Program code keeps the spaces at the start of its lines in every format it is converted to.
+- Word (`.docx` and `.doc`), ODT and RTF files: text in a typewriter font, such as Courier or Consolas, is read as program code and keeps its spaces, unless nearly the whole document is in such a font.
+- Poems: lines set in with spaces stay set in, in every format.
+- RTF files saved by LibreOffice: numbered headings stay headings and appear in the table of contents.
+- Old Word files (`.doc`) with emoji: bold and italic text, tables and pictures after an emoji are read correctly.
+- PDF files: joined letters such as "fi" and raised figures are read correctly on pages with Hebrew or Arabic words.
+- Markdown files and web pages: a line in bold directly above a list or a table stays in the text; it is not taken for the author's name.
+- When Konvertum is closed while it replaces an earlier file, the replacement is completed first.
+- Word and RTF files: a damaged formula field with an extremely long number no longer stops the conversion.
+- The setting **Replace hyphens used as dashes with dashes** no longer stops the conversion of FB2 books.
+
 ## [0.41.0] - 2026-12-29
 
 ### New

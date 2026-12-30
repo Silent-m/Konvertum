@@ -69,6 +69,7 @@ a.noteref { vertical-align: super; font-size: 0.75em; text-decoration: none; }
 aside { margin: 0.8em 0; }
 aside p { text-indent: 0; }
 p.info { text-indent: 0; text-align: left; }
+code { white-space: pre-wrap; }
 """
 
 

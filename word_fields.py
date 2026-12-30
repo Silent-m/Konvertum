@@ -9,6 +9,7 @@ from lxml import etree
 import book_extras as extras
 import fb2_math
 import symbol_fonts
+from zip_limits import is_number
 
 KINDS = {"FORMCHECKBOX", "FORMDROPDOWN", "SYMBOL", "MACROBUTTON", "GOTOBUTTON", "AUTONUM", "AUTONUMLGL", "AUTONUMOUT",
          "LISTNUM", "EQ"}  # the fields that keep no text
@@ -254,7 +255,7 @@ class Equation:
                 left, right = "(", ")"
             found.append(m("d", m("e", first), begChr=left, endChr=right))
         elif name == "a" and parts:
-            columns = next((int(number) for switch_name, number, _ in said if switch_name == "co" and number.isdecimal()), 1)
+            columns = next((int(number) for switch_name, number, _ in said if switch_name == "co" and is_number(number)), 1)
             columns = max(1, min(columns, len(parts)))
             if columns == 1:
                 found.append(m("eqArr", *(m("e", part) for part in parts)))

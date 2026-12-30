@@ -48,6 +48,10 @@ RU = {
         "Сохранять зачёркнутым текст, удалённый в режиме исправлений (файлы Word, ODT и RTF)",
     "Keep the colours, fonts and text sizes of the input file":
         "Сохранять цвета, шрифты и размеры букв входного файла",
+    "Keep all spaces": "Сохранять все пробелы",
+    "Keeps several spaces in a row and spaces at the start of a paragraph. No effect on web pages, EPUB, Kindle and PDF files.":
+        "Сохраняет несколько пробелов подряд и пробелы в начале абзаца. Не действует для веб-страниц, книг EPUB и Kindle и "
+        "файлов PDF.",
     "Spaces before punctuation marks:": "Пробелы перед знаками препинания:",
     "Keep them": "Оставлять",
     "Remove before commas": "Убирать перед запятыми",

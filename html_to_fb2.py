@@ -28,6 +28,8 @@ from lxml import html as lxml_html
 import fb2_cancel
 import fb2_encoding
 import fb2_math
+import fb2_rules
+import md_blocks
 import page_pictures
 import zip_limits
 import book_extras as extras_names
@@ -517,6 +519,10 @@ def page_book(src, body, info, pictures, version="", labels=None, kind="file"):
     from mobi_to_fb2 import Package
 
     page = xhtml_copy(body)
+    if fb2_rules.now().all_spaces:
+        extras_names.free_kept(page)
+        if kind not in ("web page", "PDF file"):  # several spaces there show as one
+            extras_names.keep_spaces(page)
     for img in page.iter(f"{{{XHTML}}}img") if pictures.drawn else ():
         drawn = pictures.drawn.get(img.get("src"))
         if drawn is None:
@@ -541,7 +547,7 @@ def page_book(src, body, info, pictures, version="", labels=None, kind="file"):
         details["title"] = Path(src).stem
     try:
         root, warnings = epub_book(src, version, labels, data=package.epub(details, info.get("cover")),
-                                   document=True, sources=pictures.sources)
+                                   document=True, sources=pictures.sources, marked=True)
     except EpubError as exc:
         raise DocumentError(str(exc).replace("valid EPUB book", f"valid {kind}").replace("EPUB book", kind)) from exc
     if pictures.office and wanted():
@@ -1085,6 +1091,14 @@ def is_name_line(el):
     return not (el.text or "").strip() and not (el[0].tail or "").strip() and 0 < len(text_of(el)) <= 200
 
 
+def heads_a_list(el):
+    """Whether el, which follows a line in bold, is a list or a table that the line is the heading of ("New", "Fixed") and
+    not the names of the authors. A table of contents is no such list."""
+    if tag(el) == "table":
+        return True
+    return tag(el) in ("ul", "ol") and not any((a.get("href") or "").startswith("#") for a in el.iter("a"))
+
+
 def heading_lines(el):
     """The lines of a heading, split at its line breaks."""
     lines, current = [], [el.text or ""]
@@ -1108,6 +1122,14 @@ def leading_picture(body):
         imgs = [i for i in el.iter("img")] if tag(el) != "img" else [el]
         return el if len(imgs) == 1 and not imgs[0].get("data-konvertum-beside") else None  # that one stands beside the text
     return None
+
+
+def settle_code(body):
+    """Mark the program code in a file of a word processor, known by its typewriter font, so that its spaces stay."""
+    if extras_names.only_code(body):
+        etree.strip_tags(body, "code")
+    for el in body.iter("code"):
+        el.set("style", "white-space: pre-wrap")
 
 
 def tidy(body, info, pictures, stem=""):
@@ -1191,7 +1213,8 @@ def tidy(body, info, pictures, stem=""):
                         title = lines[0][len(rest):] if low.endswith(" " + k) else lines[0][:len(k)]
                         lines = [rest.strip(), title.strip()] if low.endswith(" " + k) else [title.strip(), rest.strip()]
                         break
-        named = second is not None and is_name_line(second)
+        third = top[start + 2] if len(top) > start + 2 else None
+        named = second is not None and is_name_line(second) and not heads_a_list(third)
         h1s = list(body.iter("h1"))
         empty = second is not None and (tag(second) == "h1" or is_toc_list(second))
         if (empty or "book-title" in words(first.get("class")) or named or len(h1s) == 1 and next(body.iter("h2", "h3"), None) is not None
@@ -1473,7 +1496,7 @@ def split_typed(el, style, headings, paged, reach):
                 continue
             if number:  # not the rest of a line that began before an element
                 indent = len(line) - len(line.lstrip())
-                typed = txt_to_fb2.Line(words_of, indent)
+                typed = txt_to_fb2.Line(words_of, " " * indent)
                 typed.blank_before = typed.blank_after = 1 if blank else 0
                 before, last = last, typed
                 kind = None if headings else txt_to_fb2.heading_kind(typed, 0)
@@ -1527,6 +1550,9 @@ def html_details(root, src):
     }
 
 
+CODE_RULE = re.compile(r"\b(?:code|kbd|samp|tt)\s*\{[^{}]*\}", re.I)
+
+
 def html_book(src, version="", labels=None, data=None):
     """(FB2 root, warnings) for the web page src (.html, .htm, .xhtml)."""
     raw = read_document(src, data)
@@ -1541,8 +1567,8 @@ def html_book(src, version="", labels=None, data=None):
         body = root
     pictures = Pictures(None if data is not None else Path(src).parent)
     styles = "\n".join(style.text or "" for style in root.iter("style") if tag(style.getparent()) != "svg")[:MAX_STYLES]
-    if wanted():
-        pictures.css = styles
+    # An FB2 file cannot hold looks, but it can hold the spaces of program code.
+    pictures.css = styles if wanted() else "\n".join(CODE_RULE.findall(styles))
     page_pictures.prepare(body, lambda data: pictures.add(data, load=pictures.beside("")), styles=styles, web=True)
     typed_pages(body, text, src)
     own_tags(body)
@@ -1688,11 +1714,13 @@ def join_places(body):
         p.getparent().remove(p)
 
 
-def markdown_html(text):
+def markdown_html(text, codes=()):
     """The HTML of a Markdown text: CommonMark-style, with footnotes ([^1]), tables, fenced code and
-    ~~struck-out~~ text."""
+    ~~struck-out~~ text. codes: the pieces of code that md_blocks took out of the text."""
+    from html import escape as html_escape
     from xml.etree import ElementTree
     import markdown
+    from markdown.blockprocessors import BlockProcessor
     from markdown.extensions.fenced_code import FencedCodeExtension
     from markdown.extensions.footnotes import FootnoteExtension
     from markdown.extensions.tables import TableExtension
@@ -1701,6 +1729,19 @@ def markdown_html(text):
     from markdown.inlinepatterns import InlineProcessor, LinkInlineProcessor, SimpleTagInlineProcessor
     from markdown.preprocessors import Preprocessor
     from markdown.treeprocessors import Treeprocessor
+    from markdown.util import AtomicString
+
+    class Codes(BlockProcessor):
+        """Puts the pieces of code back into the text."""
+        PLACE = re.compile(md_blocks.PLACE.pattern + r"\s*$")
+
+        def test(self, parent, block):
+            return bool(self.PLACE.match(block))
+
+        def run(self, parent, blocks):
+            number = int(self.PLACE.match(blocks.pop(0)).group(1))
+            pre = ElementTree.SubElement(parent, "pre")
+            ElementTree.SubElement(pre, "code").text = AtomicString(html_escape(codes[number], quote=False))
 
     class HeadingNames(Treeprocessor):
         """A name in braces after a heading, "## Second part {#part2}", is where links lead and no part of the text."""
@@ -1728,6 +1769,11 @@ def markdown_html(text):
     md = markdown.Markdown(extensions=[FootnoteExtension(BACKLINK_TEXT=""), TableExtension(), dashes,
                                        FencedCodeExtension(), TocExtension(slugify=heading_anchor, separator="-")],
                             output_format="html")
+    md.parser.blockprocessors.register(Codes(md.parser), "codes", 95)
+    # A list with numbers and one with bullets are two lists, also when one follows the other.
+    md.parser.blockprocessors["olist"].SIBLING_TAGS = ["ol"]
+    md.parser.blockprocessors["olist"].LAZY_OL = False  # a list may begin with another number than 1
+    md.parser.blockprocessors["ulist"].SIBLING_TAGS = ["ul"]
     md.treeprocessors.register(HeadingNames(md), "heading_names", 30)  # before the text in the headings is read
     md.ESCAPED_CHARS.extend(c for c in "<>|~" if c not in md.ESCAPED_CHARS)
     for processor in md.inlinePatterns:
@@ -1741,7 +1787,9 @@ def markdown_html(text):
     # Pandoc's H~2~O and x^2^
     md.inlinePatterns.register(SimpleTagInlineProcessor(r"()(?<![~\\])~(?!~)([^\s~]+)~", "sub"), "sub", 39)
     md.inlinePatterns.register(SimpleTagInlineProcessor(r"()(?<!\\)\^([^\s^]+)\^", "sup"), "sup", 38)
-    return md.convert(text)
+    # Code that stands inside HTML, which the library does not look into, is still to be put back.
+    return md_blocks.PLACE.sub(lambda m: f"<pre><code>{html_escape(codes[int(m.group(1))], quote=False)}</code></pre>",
+                               md.convert(text))
 
 
 def markdown_book(src, version="", labels=None, data=None):
@@ -1750,7 +1798,11 @@ def markdown_book(src, version="", labels=None, data=None):
     text = text.replace("\r\n", "\n")
     info, text = front_matter(text)
     check_markdown_size(text, src)
-    root = parse_html(f"<html><body>{markdown_html(text)}</body></html>", notes, src)
+    text, codes = md_blocks.for_library(text)
+    if fb2_rules.now().all_spaces:  # the library would drop them
+        text = re.sub("(?m)^\xa0+", lambda found: "&nbsp;" * len(found.group()), text)
+    check_markdown_size(text, src)
+    root = parse_html(f"<html><body>{markdown_html(text, codes)}</body></html>", notes, src)
     body = root.find("body")
     join_places(body)
     pictures = Pictures(None if data is not None else Path(src).parent)

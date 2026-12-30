@@ -58,6 +58,7 @@ a.noteref { vertical-align: super; font-size: 0.75em; text-decoration: none; }
 aside { margin: 0.8em 0; }
 aside p { text-indent: 0; }
 p.info { text-indent: 0; text-align: left; }
+code { white-space: pre-wrap; }
 div.cover { text-align: center; }
 div.cover img { max-width: 100%; max-height: 98vh; }
 """
@@ -110,6 +111,7 @@ class EpubWriter:
         lang = (lang_el.text or "").strip() if lang_el is not None else ""
         self.lang = lang.lower() if LANG_CODE.match(lang.lower()) else "und"
         self.short_lang = self.lang.split("-")[0]
+        self.in_code = 0  # inside program code, whose spaces stay
         self.lang_marks = []  # languages that the book marks on the parts being written (xml:lang)
         self.binaries = {b.get("id"): b for b in root if local(b.tag) == "binary" and b.get("id")}
         self.images = {}  # FB2 picture name: (file name, media type), or None if it cannot be used
@@ -217,6 +219,8 @@ class EpubWriter:
     # ---------- inline content ----------
     def words(self, text):
         """Text as XHTML; a passage in another language than the book's is marked with its own."""
+        if self.in_code:
+            return escape(extras.clean_code(text))
         text = clean(text)
         if self.lang_marks:
             return escape(text)
@@ -406,7 +410,9 @@ class EpubWriter:
             elif tag == "a":
                 out.append(self.link(child))
             elif tag in INLINE:
+                self.in_code += tag == "code"
                 out.append(f"<{INLINE[tag]}>{self.inline(child)}</{INLINE[tag]}>")
+                self.in_code -= tag == "code"
             else:
                 out.append(self.inline(child))
             out.append(self.words(child.tail or ""))
