@@ -289,6 +289,14 @@ class EpubWriter:
             lines.append(border(extras.frame(look)))
         return f' style="{";".join(lines)}"' if lines else ""
 
+    def placed(self, el):
+        """The attribute for the block of the picture el, if the document gives it another place than the middle."""
+        side, left, right = extras.picture_place(el, extras.picture_size(el)[0] or 0, extras.USUAL_ROOM, self.rtl_book)
+        if side == "center" and not left and not right:
+            return ""
+        return self.styled(extras.css({"text-align": side, **{f"margin-{name}": extras.pt(value) for name, value in (
+            ("left", left), ("right", right)) if value >= 1}})).replace(";text-indent:0", "")
+
     def look(self, el):
         """The text of el with the look it asks for."""
         found = extras.looks(el.get("style"))
@@ -509,16 +517,24 @@ class EpubWriter:
         if in_toc and 1 <= level <= self.options.toc_levels:
             self.toc.append((level, text, self.current, hid))
         lines = "<br/>".join(self.inline(p) for p in title_el if local(p.tag) == "p")
-        side = self.direction(title_el)
+        side = self.direction(title_el) + self.heading_look(title_el)
+        if level == 0:
+            return f'<h1 class="book-title" id="{hid}"{side}>{lines}</h1>'
+        shown = min(extras.own_level(title_el, level), 6)
+        begins = ' class="new-page"' if level <= self.options.page_breaks < shown else ""  # see fb2_html
+        return f'<h{shown} id="{hid}"{begins}{side}>{lines}</h{shown}>'
+
+    def heading_look(self, title_el):
+        """The attribute with the lines around a heading, its place and the look that the document gives its letters."""
         look = next((p.get(extras.STYLE) for p in title_el if local(p.tag) == "p"), None)
         style = [border(extras.frame(look))] if extras.frame(look) else []
         if "text-align" in extras.looks(look):
             style.append("text-align:" + extras.looks(look)["text-align"])
-        if style:
-            side += f' style="{";".join(style)}"'
-        if level == 0:
-            return f'<h1 class="book-title" id="{hid}"{side}>{lines}</h1>'
-        return f'<h{min(level, 6)} id="{hid}"{side}>{lines}</h{min(level, 6)}>'
+        for name, value in extras.heading_letters(title_el).items():
+            if name == "font-size":
+                value = f"{extras.length({name: value}, name) / self.options.font_size:.3g}em"
+            style.append(f"{name}:" + (f"'{value}'" if name == "font-family" else value))
+        return f' style="{";".join(style)}"' if style else ""
 
     def block(self, el, depth, notes=False):
         own = own_lang(el)
@@ -553,7 +569,7 @@ class EpubWriter:
                     inner = self.block(child, depth + 1, notes)
                     out.append(f"<section{self.anchor(child)}>{inner}</section>")
             elif tag == "title":
-                if local(el.tag) == "body" and depth == 0 and not self.options.title_page:
+                if local(el.tag) == "body" and depth == 0 and extras.skips_title(self.root, self.options):
                     continue
                 if local(el.tag) in ("body", "section"):
                     out.append(self.heading(child, depth, in_toc=not notes))
@@ -576,7 +592,7 @@ class EpubWriter:
                 if name:
                     alt = next((v for k, v in child.attrib.items() if local(k) == "alt"), "")
                     side = extras.beside(child, extras.USUAL_ROOM)
-                    look = ""
+                    look = self.placed(child)
                     if side:  # the text after it flows round it
                         beside = True
                         room = "0.3em 1em 0.3em 0" if side == "left" else "0.3em 0 0.3em 1em"
@@ -713,9 +729,11 @@ class EpubWriter:
             self.info_page()
         planned = self.plan()
         bodies = [b for b in self.root if local(b.tag) == "body"]
-        if bodies and find(bodies[0], "title") is None and self.options.title_page:
-            authors = ", ".join(n for n in map(full_name, self.details["authors"]) if n not in ("", "Unknown"))
-            html = f'<h1 class="book-title">{escape(self.details["title"])}</h1>' if not extras.nameless(self.root) else ""
+        if bodies and find(bodies[0], "title") is None and extras.adds_title(self.root, self.options):
+            authors = ", ".join(n for n in map(full_name, self.details["authors"]) if n)
+            shown = extras.book_title(self.root)
+            html = f'<h1 class="book-title"{self.heading_look(shown) if shown is not None else ""}>' \
+                   f'{escape(self.details["title"])}</h1>' if not extras.nameless(self.root) else ""
             if authors:
                 html += f'<p class="authors">{escape(authors)}</p>'
             if html:

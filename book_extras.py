@@ -40,6 +40,7 @@ PART = "{%s}part" % K  # stands between blocks: a part of the document with head
 END = "{%s}end" % K  # attribute of the section of a note: it is an endnote; how these are numbered, one of NUMBERS
 OWN_MARK = "{%s}mark" % K  # attribute of the section of a note: the mark typed by hand that it has in the place of a number
 NAMELESS = "{%s}nameless" % K  # attribute of the root: the document has no title, the name of its file stands for it
+TITLE = "{%s}title" % K  # in the root: the title of the book as the document shows it, for heading_letters
 PAPER = re.compile(r"^\d{1,4}(\.\d{1,2})?( \d{1,4}(\.\d{1,2})?){7}$")
 PAGES = "{%s}pages" % K  # in the root: how a part of the document numbers its pages
 COMMENTS, NOTE = "{%s}comments" % K, "{%s}note" % K  # the texts of the comments, in the root of the book
@@ -47,6 +48,12 @@ HEAD, LINE, FIELD = "{%s}head" % K, "{%s}line" % K, "{%s}field" % K  # headers a
 LOGO = "{%s}image" % K  # a picture in one of their lines
 WORDS = "{%s}words" % K  # a text in one of their lines with marks such as "strong emphasis", or a look (style)
 FONT, SIZE = "{%s}font" % K, "{%s}size" % K  # attributes of the root: the font and size of ordinary text
+DOCUMENT = "{%s}document" % K  # attribute of the root: "office" if the book was made from the file of a word processor, "file" if
+# from another document, such as a web page or a text; it is missing for an e-book, which alone gets a title page
+CONTENTS = "{%s}contents" % K  # attribute of the root, "1": the document had a table of contents, which was left out
+HYPHENS = "{%s}hyphens" % K  # attribute of the root, "1": the document says that words are divided at the ends of its lines
+OWN_TITLE = "data-konvertum-title"  # attribute, in a page made from a document: this heading is the title of the document
+LEVEL = "{%s}level" % K  # attribute of the title of a chapter: the level that its heading has in the document
 
 HOLDS = {  # what each kind of result can hold beyond underlining, alignment, lists and the like
     "docx": {"math", "comments", "heads", "space"}, "odt": {"math", "comments", "heads", "space"},
@@ -55,24 +62,76 @@ HOLDS = {  # what each kind of result can hold beyond underlining, alignment, li
 }  # "space": the room between lines and paragraphs, and text that is not justified; an e-reader has its own.
 # "pages": where the pages of the printed book begin
 WITH_READINGS = {"docx", "odt", "epub", "kepub", "azw3", "html", "pdf"}  # results that show reading marks over the words
+TOC_TITLES = {"contents", "table of contents", "содержание", "оглавление", "зміст", "змест", "inhalt",
+              "inhaltsverzeichnis", "table des matières", "sommaire", "índice", "indice", "spis treści", "obsah",
+              "tartalom", "innehåll", "innhold", "indhold", "inhoud", "sisällys"}
 MAX_LEVEL = 8  # list levels are counted from 0, as in Word
 MAX_NESTED = 8  # tables inside each other; deeper ones become text
-# (kind of result, keep colours and fonts, show reading marks, the paper is that of the document)
-NOW = contextvars.ContextVar("book_extras", default=(None, False, False, False))
+# (kind of result, keep colours and fonts, show reading marks, the paper is that of the document, a document is read for a
+# result other than FB2, that result is Markdown, it is an e-book, the document is the file of a word processor)
+NOW = contextvars.ContextVar("book_extras", default=(None, False, False, False, False, False, False, False))
+FACTS = contextvars.ContextVar("book_facts", default=None)  # what the reader tells about the document; see tell
 
 
 class using:
     """with using("docx", look=False): ... reads what a result of that kind can hold."""
 
-    def __init__(self, result, look=False, paper=False):
-        self.value = (result if result in HOLDS else None, bool(look), result in WITH_READINGS, bool(paper))
+    def __init__(self, result, look=False, paper=False, document=""):
+        """document: what DOCUMENT is to say of the book that is read, "" for an e-book or a result that is an FB2 book."""
+        self.value = (result if result in HOLDS else None, bool(look), result in WITH_READINGS, bool(paper), bool(document),
+                      result == "md", result in ("epub", "kepub", "azw3"), document == "office")
+        self.document, self.facts = document, {}
 
     def __enter__(self):
-        self.token = NOW.set(self.value)
+        self.token, self.facts_token = NOW.set(self.value), FACTS.set(self.facts)
         return self
 
     def __exit__(self, *exc):
         NOW.reset(self.token)
+        FACTS.reset(self.facts_token)
+
+    def mark(self, root):
+        """Write into the book root what kind of document it was made from and what its reader told about it."""
+        if self.document:
+            root.set(DOCUMENT, self.document)
+            for name, value in self.facts.items():
+                root.set(name, value)
+
+
+def tell(name, value="1"):
+    """A reader tells something about the whole document: name is CONTENTS or HYPHENS."""
+    if FACTS.get() is not None:
+        FACTS.get()[name] = value
+
+
+def told(name):
+    """What the reader has told about the document under this name, or None."""
+    return (FACTS.get() or {}).get(name)
+
+
+def keeping():
+    """True if a document is read that is to come out as it is: no line of its text becomes a mere detail of the book. An FB2
+    book has its title and authors in its details, so this is not said for it."""
+    return NOW.get()[4]
+
+
+def keeps_first_picture():
+    """True if a picture at the start of a document stays where it is. In an e-book made from the document it is the cover."""
+    return NOW.get()[4] and not NOW.get()[6]
+
+
+def before_title(items, kind):
+    """(what stands before the title, the rest) of the items of a document, if it begins with pictures and an item of this kind,
+    which may be the title, follows them."""
+    at = next((n for n, item in enumerate(items) if item[0] not in ("image", "empty", "part") or item[3:] == ("beside",)), None)
+    if not keeps_first_picture() or at is None or items[at][0] != kind or all(item[0] != "image" for item in items[:at]):
+        return [], items
+    return items[:at], items[at:]
+
+
+def hyphenates(root):
+    """True if words may be divided at the ends of lines: in an e-book, and in a document that does so itself."""
+    return not root.get(DOCUMENT) or root.get(HYPHENS) == "1"
 
 
 TYPEWRITER = re.compile(r"courier|consolas|mono(?!type|ton|makh|gram)|menlo|lucida console", re.I)  # fonts whose letters are all as wide
@@ -234,6 +293,11 @@ def description(text):
     return "" if re.fullmatch(r"(?i)(?:[a-z]:[\\/]|\\\\|file:)[^<>|*?\"]*\.\w{2,5}", text) else text
 
 
+def lists_wanted():
+    """True if the result can hold real lists."""
+    return wanted() or keeping() and NOW.get()[5]
+
+
 def holds(what):
     """True if the result can hold "math", "comments", "heads" (headers and footers), "space" or "pages" (see HOLDS)."""
     return what in HOLDS.get(NOW.get()[0], ())
@@ -297,6 +361,7 @@ FONT_NAME = re.compile(r"^[^\W_][\w .+-]{0,62}$")
 LINE_FORM = r"(?:single|double|dotted|dashed) \d{1,2}(?:\.\d{1,2})? #[0-9a-f]{6}"
 VALUES = {
     "text-decoration": re.compile("^underline( (double|dotted|dashed|wavy))?$"), "font-variant": re.compile("^small-caps$"),
+    "font-weight": re.compile("^(normal|bold)$"), "font-style": re.compile("^(normal|italic)$"),  # only of headings
     "text-transform": re.compile("^uppercase$"), "letter-spacing": POINTS,
     "color": COLOR, "background-color": COLOR, "font-size": POINTS, "font-family": FONT_NAME,
     "text-align": re.compile("^(left|center|right|justify)$"), "margin-left": POINTS, "margin-right": POINTS,
@@ -308,6 +373,8 @@ VALUES = {
 }  # border-lines: those of them that are not thin and black, "top double 1.50 #ff0000,left ..."
 SIDES = ("top", "left", "bottom", "right")
 KEPT_ON_REQUEST = ("color", "background-color", "font-size", "font-family", "font-variant")
+OF_HEADINGS = ("color", "font-size", "font-family", "font-variant", "font-weight", "font-style")  # what heading_look says of the
+# letters; it stands with the look of the paragraph
 UNITS = {"pt": 1, "px": 0.75, "in": 72, "cm": 72 / 2.54, "mm": 72 / 25.4, "pc": 12, "em": 12, "rem": 12, "ex": 6}
 MAX_INDENT = 240  # points; more would leave no room for the text
 SIZE_WORDS = {"xx-small": 7, "x-small": 7.5, "small": 10, "medium": 12, "large": 13.5, "x-large": 18, "xx-large": 24}
@@ -401,11 +468,72 @@ def text_look(under=False, fore=None, back=None, font=None, size=None, small=Fal
     return ("look", text) if text else None
 
 
-def par_look(align="", left=0, first=0, right=0, before=None, after=None, line=None, tabs=()):
+def heading_look(font=None, size=None, fore=None, back=None, small=False, bold=False, slanted=False):
+    """The look of the letters of a heading. Unlike that of other text it is told in full, because the headings of every kind
+    of result have a look of their own, which differs from ordinary text."""
+    look = text_look(fore=fore, back=back, font=font, size=size, small=small)
+    return css({"color": "#000000", **looks(look and look[1]), "font-weight": "bold" if bold else "normal",
+                "font-style": "italic" if slanted else "normal"})
+
+
+def letters_in(el, bold=False, slanted=False, base=""):
+    """The look, as heading_look gives it, that most of the letters in the element el of a page have, which a reader has made from
+    the file of a word processor; "" if colours and fonts are not kept. bold, slanted, base: the marks and the style sheet text
+    of the whole element."""
+    if not look_wanted():
+        return ""
+    found = {}
+
+    def walk(el, props, bold, slanted):
+        props = {**props, **dict(re.findall(r"([\w-]+):\s*([^;]+)", el.get("style") or ""))}
+        bold = (bold or el.tag in ("strong", "b")) and "font-weight: normal" not in (el.get("style") or "")
+        slanted = (slanted or el.tag in ("em", "i")) and "font-style: normal" not in (el.get("style") or "")
+
+        def count(text):
+            size = len("".join((text or "").split()))
+            if size:
+                key = tuple(sorted(props.items())), bold, slanted
+                found[key] = found.get(key, 0) + size
+        count(el.text)
+        for child in el:
+            if isinstance(child.tag, str):
+                walk(child, props, bold, slanted)
+            count(child.tail)
+    walk(el, dict(re.findall(r"([\w-]+):\s*([^;]+)", base)), bold, slanted)
+    if not found:
+        return ""
+    props, bold, slanted = max(found, key=found.get)
+    props = dict(props)
+    return heading_look(family(props.get("font-family")), points(props.get("font-size")), color(props.get("color")),
+                        color(props.get("background-color")), "small" in props.get("font-variant", ""), bold, slanted)
+
+
+def heading_letters(title):
+    """What heading_look said of the FB2 title, as looks() reads it; {} if the document said nothing, or nobody wants to know."""
+    found = next((looks(p.get(STYLE)) for p in title if isinstance(p.tag, str) and p.tag.rsplit("}", 1)[-1] == "p"), {})
+    return {name: found[name] for name in (*OF_HEADINGS, "background-color") if name in found} if "color" in found else {}
+
+
+def keep_title(root, text, look):
+    """The document begins with its title text, whose paragraph has this look. It is not in the text of the book root."""
+    if text and "font-weight" in looks(look):
+        title = root.makeelement(TITLE)
+        place = title.makeelement(root.tag.rsplit("}", 1)[0] + "}p", {STYLE: css(looks(look))})
+        place.text = clean(text)
+        title.append(place)
+        root.append(title)
+
+
+def book_title(root):
+    """What keep_title has kept, an element like the title of a chapter, or None."""
+    return root.find(TITLE)
+
+
+def par_look(align="", left=0, first=0, right=0, before=None, after=None, line=None, tabs=(), back=None):
     """The look of a paragraph: its alignment, set in from the left and right, its first line set in. All lengths are in
     points. before, after: the room above and below, None if the document says nothing. line: how high its lines are, a
-    number of usual lines, or (points,). tabs: its tab stops, [(place, "l", "c", "r" or "d", leader)]."""
-    found = {}
+    number of usual lines, or (points,). tabs: its tab stops, [(place, "l", "c", "r" or "d", leader)]. back: the colour behind it."""
+    found = {"background-color": back} if back and back != "#ffffff" and look_wanted() else {}
     align = {"end": "right", "both": "justify", "distribute": "justify", "start": "left"}.get(align, align)
     if align in ("center", "right") or align in ("left", "justify") and holds("space"):
         found["text-align"] = align
@@ -549,6 +677,68 @@ def without(look, *names):
     return css({name: value for name, value in looks(look).items() if name not in names})
 
 
+def brightness(colour):
+    """How bright a colour such as "#ff8000" is, from 0 to 255."""
+    red, green, blue = (int(colour[n:n + 2], 16) for n in (1, 3, 5))
+    return 0.3 * red + 0.59 * green + 0.11 * blue
+
+
+def readable(root):
+    """Give the words colours in which they can be read: see show_pale and show_on_dark."""
+    show_pale(root)
+    show_on_dark(root)
+
+
+def show_on_dark(root):
+    """Make words white that have no colour of their own and stand on a dark one. Word processors do so by themselves; e-readers
+    and web browsers do not."""
+    def dark(colour):
+        return bool(colour) and brightness(colour) < 90
+
+    def ground_of(el):
+        return looks(el.get(STYLE)).get("background-color") or el.get(FILL)
+    if not any(dark(look.get("background-color")) or dark(el.get(FILL)) for el in root.iter() if isinstance(el.tag, str)
+               for look in (looks(el.get(STYLE) or el.get("style") if el.get(STYLE) or el.get("style") else ""),)):
+        return
+    white = "color:#ffffff"
+    found = []
+
+    def walk(el, ground, coloured):
+        name = el.tag.rsplit("}", 1)[-1]
+        if el.tag == LOOK:
+            look = looks(el.get("style"))
+            ground, coloured = look.get("background-color") or ground, coloured or "color" in look
+        elif name == "title":
+            for p in el:
+                look = looks(p.get(STYLE))
+                if dark(look.get("background-color")) and look.get("color", "#000000") == "#000000":
+                    p.set(STYLE, joined(p.get(STYLE), white))
+            return
+        else:
+            ground = ground_of(el) or ground
+        behind = ground
+        if el.text and el.text.strip() and dark(ground) and not coloured:
+            found.append((el, "text"))
+        for child in el:
+            if isinstance(child.tag, str):
+                if child.tag == PAR:  # the paragraph is what follows it
+                    ground = ground_of(child) or el.get(FILL) or behind
+                elif child.tag not in (MATH, LABEL, COMMENT, TAB) and child.tag.rsplit("}", 1)[-1] not in ("image", "binary", "a"):
+                    walk(child, ground, coloured)
+            if child.tail and child.tail.strip() and dark(ground) and not coloured:
+                found.append((child, "tail"))
+    for part in root.iter("{*}body", TITLE):
+        walk(part, None, False)
+    for el, side in found:
+        made = el.makeelement(LOOK, {"style": white})
+        made.text = getattr(el, side)
+        setattr(el, side, None)
+        if side == "text":
+            el.insert(0, made)
+        else:
+            el.addnext(made)
+
+
 def show_pale(root):
     """Take the colour off white and nearly white words that would stand on white paper, where nobody could read them: what was
     dark behind them, such as a box or the page of an e-book, is not in the result."""
@@ -560,12 +750,63 @@ def show_pale(root):
         around = [el, *el.iterancestors()]
         behind = any(part.get(FILL) or "background-color" in looks(part.get(STYLE) or part.get("style")) for part in around)
         head = next((part for part in around if part.tag == HEAD), None)
-        if not behind and (head is None or not any(logo.get("side") and not logo.get("wrap") for logo in head.iter(LOGO))):
+        title = el.getparent() is not None and el.getparent().tag.rsplit("}", 1)[-1] == "title"
+        if not behind and title:
+            el.set(name, joined(el.get(name), "color:#000000"))
+        elif not behind and (head is None or not any(logo.get("side") and not logo.get("wrap") for logo in head.iter(LOGO))):
             left = without(el.get(name), "color")
             if left:
                 el.set(name, left)
             else:
                 del el.attrib[name]
+
+
+def own_size(root):
+    """The size of ordinary text of the document in the book root, in points; None if it does not say one."""
+    size = root.get(SIZE) or ""
+    return max(6, min(72, float(size))) if re.fullmatch(r"\d{1,2}(\.\d{1,2})?", size) else None
+
+
+def user_letters(root, font=False, scale=1):
+    """The user has chosen a font (font) or a text size: take the fonts off the looks in the book root, and make their sizes
+    scale times as large, so that larger and smaller text stays so."""
+    for el in root.iter():
+        for name in (STYLE, "style") if isinstance(el.tag, str) else ():
+            look = looks(el.get(name))
+            if not ("font-family" in look and font or "font-size" in look and scale != 1):
+                continue
+            if font:
+                look.pop("font-family", None)
+            if "font-size" in look:
+                look["font-size"] = pt(max(2, min(length(look, "font-size") * scale, 200)))
+            if css(look):
+                el.set(name, css(look))
+            else:
+                del el.attrib[name]
+
+
+def settle_headings(root):
+    """Headings in the font of the ordinary text need not name it. And where a paragraph that the document has as a heading has
+    become ordinary text of the book, give its letters their look."""
+    fonts = {"font-family": root.get(FONT), "font-size": f"{root.get(SIZE)}pt"}
+    for el in list(root.iter("{*}p", "{*}subtitle")):
+        look = looks(el.get(STYLE))
+        if "font-weight" not in look:
+            continue
+        if el.getparent().tag.rsplit("}", 1)[-1] == "title":
+            if look.get("font-family") == fonts["font-family"]:
+                el.set(STYLE, without(el.get(STYLE), "font-family"))
+            continue
+        place = el.tag.rsplit("}", 1)[0] + "}"
+        own = {name: look[name] for name in OF_HEADINGS[:4] if name in look and look[name] not in ("#000000", fonts.get(name))}
+        el.set(STYLE, without(el.get(STYLE), *OF_HEADINGS))
+        for tag, wanted in ((LOOK, css(own)), (place + "strong", look["font-weight"] == "bold"),
+                            (place + "emphasis", look.get("font-style") == "italic")):
+            if wanted:
+                inner = el.makeelement(tag, {"style": wanted} if tag == LOOK else {})
+                inner.text, el.text = el.text, None
+                inner.extend(list(el))
+                el.append(inner)
 
 
 def cut_lines(look, count):
@@ -781,6 +1022,47 @@ class Picture(str):
             elif down and 0.3 < abs(down) < 500 and WIDTH in self.details and HEIGHT in self.details:
                 self.details[DOWN] = pt(down)
         return self
+
+
+def place_pictures(pictures, look=None, lines=()):
+    """pictures, those of a paragraph without text. In the file of a word processor each gets the place that the look of the
+    paragraph gives it: its side, and how far it is set in ("justify": where the lines start). One that stood at a side of the
+    text gets that side. look: None if it is not known. lines: the elements of the paragraph; with tabs or many spaces in them
+    nobody can say where the picture stands."""
+    if not wanted() or not NOW.get()[7]:
+        return pictures
+    found = looks(look)
+    place = {name: found[name] for name in ("text-align", "margin-left", "margin-right") if name in found}
+    if "text-indent" in found:
+        left = length(found, "margin-left") + length(found, "text-indent")
+        place["margin-left"] = pt(max(0, left))
+    if "text-align" not in place and holds("space"):  # par_look says it for all lines but those that run from right to left
+        place = {"text-align": "right", "margin-right": place.get("margin-left", "")}
+    moved = any(el.tag == TAB for line in lines for el in line.iter()) or "   " in "".join(
+        text for line in lines for text in line.itertext())
+    for picture in pictures:
+        side = picture.details.get(SIDE)
+        if side:
+            picture.details[STYLE] = css({"text-align": side})
+        elif look is not None and not moved:
+            picture.details[STYLE] = css({"text-align": "justify", **place})
+    return pictures
+
+
+def picture_place(el, width, room, rtl=False):
+    """("left", "center" or "right", how far it is set in from the left, from the right) for the picture el, shown so wide in
+    a room so wide, in points. rtl: the book runs from right to left. A picture without a place stands in the middle."""
+    found = looks(el.get(STYLE))
+    if not found:
+        return "center", 0, 0
+    align, left, right = found.get("text-align"), length(found, "margin-left"), length(found, "margin-right")
+    if align not in ("left", "center", "right"):
+        align = "right" if rtl else "left"
+        left, right = (right, left) if rtl else (left, right)
+    free = max(0, room - width)
+    if align == "center":
+        return (align, left, right) if left + right <= free else (align, 0, 0)
+    return (align, min(left, free), 0) if align == "left" else (align, 0, min(right, free))
 
 
 def picture_size(el):
@@ -1502,6 +1784,25 @@ class Paper(namedtuple("Paper", "width height left right top bottom header foote
         return " ".join(f"{size:g}" for size in self)
 
 
+def user_paper(root, size=None, margin=None):
+    """The user has chosen a paper size (its width and height) or margins, in points: they take the place of those of the
+    document in the book root. If they do not fit together, the paper and margins of the Settings are used for that part."""
+    for pages in root.iterfind(PAGES):
+        paper = Paper.of(*map(float, pages.get("paper").split())) if PAPER.match(pages.get("paper") or "") else None
+        if paper is None or not size and margin is None:
+            continue
+        if size:
+            size = sorted(size, reverse=paper.width > paper.height)
+            paper = paper._replace(width=size[0], height=size[1])
+        if margin is not None:
+            paper = Paper(*paper[:2], *[margin] * 4, margin / 2, margin / 2)
+        paper = None if size and margin is not None else Paper.of(*paper)
+        if paper is None:
+            del pages.attrib["paper"]
+        else:
+            pages.set("paper", str(paper))
+
+
 def papers(root):
     """{number of a part of the document: its Paper} of the book root, for the parts that say it."""
     found = {}
@@ -1720,6 +2021,46 @@ def part_mark(text, make):
 def nameless(root):
     """True if the document had no title, so that the book has the name of its file."""
     return root.get(NAMELESS) == "1"
+
+
+def adds_title(root, options):
+    """True if the title and the authors, which are not in the text of the book root, are to be put at its start: only an
+    e-book has a title page."""
+    return options.title_page and not root.get(DOCUMENT)
+
+
+def skips_title(root, options):
+    """True if the title at the start of the text is to be left out: that of a document is a part of its text."""
+    return not options.title_page and not root.get(DOCUMENT)
+
+
+FEWEST_HEADINGS = 3  # with fewer of them, a text needs no table of contents
+
+
+def wants_contents(root, options):
+    """True if the result is to begin with a table of contents: one was not refused, and the text has enough headings or had
+    such a table itself."""
+    if not options.toc:
+        return False
+    body = next((el for el in root if isinstance(el.tag, str) and el.tag.rsplit("}", 1)[-1] == "body"), None)
+    count, listed, waiting = 0, 0, [] if body is None else [(body, 0)]
+    while waiting:
+        el, depth = waiting.pop()
+        for child in el:
+            if not isinstance(child.tag, str) or child.tag.rsplit("}", 1)[-1] != "section":
+                continue
+            waiting.append((child, depth + 1))
+            title = next((c for c in child if isinstance(c.tag, str) and c.tag.rsplit("}", 1)[-1] == "title"), None)
+            if title is not None and "".join(title.itertext()).strip():
+                count += 1
+                listed += depth < options.toc_levels
+    return listed > 0 if root.get(CONTENTS) else count >= FEWEST_HEADINGS and listed > 1
+
+
+def own_level(title, depth):
+    """The level of a heading in the result: the one it has in the document, or else how deep its chapter is in the book."""
+    level = title.get(LEVEL) if hasattr(title, "get") else None
+    return int(level) if depth and re.fullmatch("[1-9]", level or "") else depth
 
 
 def is_new_page(el):

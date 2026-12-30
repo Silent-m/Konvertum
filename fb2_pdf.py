@@ -72,6 +72,12 @@ BODY_FONTS = ("Calibri", "Carlito", "Segoe UI", "Arial", "Liberation Sans", "Dej
 HEADING_FONTS = ("Cambria", "Caladea", "Times New Roman", "Liberation Serif", "DejaVu Serif", "Noto Serif",
                  "Georgia")
 MONO_FONTS = ("Courier New", "Consolas", "Liberation Mono", "DejaVu Sans Mono", "Noto Sans Mono")
+# Fonts whose letters have the same shapes or widths, for documents made on another system.
+TWINS = {}
+for group in (("Times New Roman", "Liberation Serif", "Times", "Tinos"), ("Arial", "Liberation Sans", "Helvetica", "Arimo"),
+              ("Courier New", "Liberation Mono", "Courier", "Cousine"), ("Calibri", "Carlito"), ("Cambria", "Caladea")):
+    for name in group:
+        TWINS[name.lower()] = tuple(other for other in group if other != name)
 # Fonts for the characters that the fonts above do not have: first signs and symbols, then Chinese,
 # Japanese and Korean, then other scripts. The names are those of Windows, macOS and Linux fonts.
 SIGN_FONTS = ("Cambria Math", "Segoe UI", "Segoe UI Symbol", "Arial Unicode MS", "Apple Symbols", "DejaVu Sans",
@@ -493,8 +499,18 @@ class TextParagraph(Paragraph):
             if side in sides and not (side == "top" and self.above is not None or side == "bottom" and self.below):
                 draw_edge(self.canv, line, sides[side])
 
-    def split(self, *room):
-        parts = super().split(*room)
+    def split(self, width, height):
+        if self.frags and not hasattr(self, "blPara"):
+            self.wrap(width, height)
+        broken = getattr(self, "blPara", None)
+        if (broken is not None and broken.kind == 0 and broken.lines
+                and getattr(self, "autoLeading", getattr(self.style, "autoLeading", "")) == "max"):
+            # ReportLab counts the lines that fit by the text size of the style. A paragraph that is all in larger letters
+            # has higher lines, and one that did not fit was not moved to the next page: the PDF could not be made.
+            real, taken = self.line_heights()[0], max(self.style.leading, 1.2 * self.style.fontSize)
+            if real > taken:
+                height = height * taken / real - 1e-6
+        parts = super().split(width, height)
         if len(parts) == 2:
             parts[0].above, parts[0].below = self.above, True
             parts[1].above, parts[1].below = 0, self.below
@@ -1308,6 +1324,17 @@ class WithNotes(Flowable):
         return self.para.getSpaceAfter()
 
 
+class Picture(Image):
+    """A picture with a place of its own."""
+    place = "center", 0, 0  # as extras.picture_place gives it
+
+    def _hAlignAdjust(self, x, sW=0):
+        side, left, right = self.place
+        if not sW:  # beside the text
+            return x
+        return x + {"left": left, "center": (left + sW - right) / 2, "right": sW - right}[side]
+
+
 class Beside(Flowable):
     """Pictures at the sides of the page and the lines of text beside them."""
     room = 10  # between a picture and the text
@@ -1860,7 +1887,8 @@ class PdfWriter:
         fields = {piece[0] for lines in self.heads.values() for piece in extras.pieces_in(lines)
                   if isinstance(piece, tuple) and not isinstance(piece, extras.Logo)}
         self.head_numbers = {}  # "page" and "pages" -> (the number, how it is written) on the page being made
-        self.page_numbers = "page" not in fields  # otherwise the document numbers its pages itself
+        # A document that numbers its pages does it itself, and that of a word processor which does not has no numbers.
+        self.page_numbers = "page" not in fields and root.get(extras.DOCUMENT) != "office"
         self.counts_pages = "pages" in fields
         self.part = 1  # of the document, the one being written
 
@@ -1879,7 +1907,8 @@ class PdfWriter:
     def setup_fonts(self):
         wanted = self.options.font
         if wanted:
-            family = first_family("FbBody", (wanted,)) if coverage(wanted, ()) >= 0 else None
+            family = next((found for name in (wanted, *TWINS.get(wanted.lower(), ())) if coverage(name, ()) >= 0
+                           for found in [first_family("FbBody", (name,))] if found), None)
             if family:
                 register_family("FbHead", family)
                 self.fonts = (family, family)
@@ -2472,8 +2501,8 @@ class PdfWriter:
         if width:
             w, h = width, height or h * width / w
         scale = min(1, self.text_w / w, self.text_h * 0.9 / h)
-        img = Image(path, width=w * scale, height=h * scale)
-        img.hAlign = "CENTER"
+        img = Picture(path, width=w * scale, height=h * scale)
+        img.place = extras.picture_place(el, w * scale, self.text_w, self.rtl_book)
         img.spaceAfter = self.size * 10 / 11
         return img
 
@@ -2588,7 +2617,7 @@ class PdfWriter:
         """The alias of the font called name, or None if this computer does not have it."""
         if name and name not in self.look_fonts and len(self.look_fonts) < 30:
             alias = f"FbLook{len(self.look_fonts)}"
-            self.look_fonts[name] = alias if register_family(alias, name) else None
+            self.look_fonts[name] = alias if any(register_family(alias, one) for one in (name, *TWINS.get(name.lower(), ()))) else None
             if self.look_fonts[name]:
                 self.known[alias] = known_chars(alias)
         return self.look_fonts.get(name)
@@ -2797,6 +2826,8 @@ class PdfWriter:
             if "text-align" in found:
                 changes["alignment"] = {"center": TA_CENTER, "right": TA_RIGHT, "left": TA_LEFT}.get(found["text-align"], TA_JUSTIFY)
                 changes["at_right"] = found["text-align"] == "right"  # also where the text runs from right to left
+            if "background-color" in found:
+                changes["backColor"] = colors.HexColor(found["background-color"])
             if "border" in found:
                 changes["frame"] = extras.frame(look)
             if item is not None:
@@ -2860,7 +2891,11 @@ class PdfWriter:
 
     # ---------- blocks ----------
     def heading(self, title_el, level, in_toc=True, anchor=None):
-        lines = [self.inline(p).strip() for p in title_el if local(p.tag) == "p"]
+        letters = extras.heading_letters(title_el)
+        around, self.text_size = self.text_size, extras.length(letters, "font-size") or self.text_size
+        behind = {"font-variant": letters["font-variant"]} if "font-variant" in letters else {}
+        lines = [self.with_look(behind, lambda p=p: self.inline(p)).strip() for p in title_el if local(p.tag) == "p"]
+        self.text_size = around
         text = title_text(title_el)
         if not text:
             return []
@@ -2869,7 +2904,8 @@ class PdfWriter:
             out.append(PageBreakIfNotEmpty())
         key = self.new_key()
         mark = f'<a name="{key}"/>' + (f'<a name="{anchor}"/>' if anchor else "")
-        para = self.make_para(mark + "<br/>".join(x for x in lines if x), self.place(f"h{min(level, 9)}", self.title_frame(title_el)), split=False)
+        style = self.place(self.heading_style(f"h{min(extras.own_level(title_el, level), 9)}", letters), self.title_frame(title_el))
+        para = self.make_para(mark + "<br/>".join(x for x in lines if x), style, split=False)
         target = para.para if isinstance(para, WithNotes) else para
         if level >= 1:
             target.toc_entry = (level, text, key, in_toc and level <= self.options.toc_levels)
@@ -2879,11 +2915,24 @@ class PdfWriter:
         out.append(para)
         return out
 
+    def heading_style(self, name, letters):
+        """The style for a heading whose letters the document gives this look (see extras.heading_letters)."""
+        if not letters:
+            return name
+        key = name, extras.css(letters)
+        if key not in self.look_styles:
+            size = extras.length(letters, "font-size") or self.st[name].fontSize
+            suffix = ("B" if letters.get("font-weight") == "bold" else "") + ("I" if letters.get("font-style") == "italic" else "")
+            self.look_styles[key] = ParagraphStyle(
+                f"{name}-own", parent=self.st[name], fontSize=size, leading=size * 1.25, textColor=colors.HexColor(letters["color"]),
+                fontName=(self.look_font(letters.get("font-family")) or "FbHead") + (suffix and "-" + suffix))
+        return self.look_styles[key]
+
     @staticmethod
     def title_frame(title_el):
         """The look of a heading: only the lines around it and its place."""
         look = next((p.get(extras.STYLE) for p in title_el if local(p.tag) == "p"), "")
-        return extras.css({name: value for name, value in extras.looks(look).items() if name in ("border", "border-lines", "text-align")})
+        return extras.css({name: value for name, value in extras.looks(look).items() if name in ("border", "border-lines", "text-align", "background-color")})
 
     def blocks(self, el, depth, style=None, note=False, headings=True):
         out = []
@@ -2906,7 +2955,7 @@ class PdfWriter:
             elif tag == "title":
                 if note:
                     continue  # the note's own label: the footnote number takes its place
-                if local(el.tag) == "body" and depth == 0 and not self.options.title_page:
+                if local(el.tag) == "body" and depth == 0 and extras.skips_title(self.root, self.options):
                     continue
                 if local(el.tag) == "body" or (headings and local(el.tag) == "section"):
                     out.extend(self.heading(child, depth, in_toc=self.main_body))
@@ -3129,7 +3178,7 @@ class PdfWriter:
             self.doc.pageTemplates.sort(key=lambda template: template.id != self.template(1))
         if self.options.info_page:
             out.extend(self.info_page())
-        if self.options.toc:
+        if extras.wants_contents(self.root, self.options):
             label = TOC_LABELS.get(self.short_lang, "Contents")
             toc = (RtlContents if self.rtl_book else TableOfContents)(dotsMinLevel=0)
             toc.formatter = self.page_label
@@ -3153,10 +3202,14 @@ class PdfWriter:
         for i, body in enumerate(self.bodies):
             if i == 0:
                 self.main_body = True
-                if find(body, "title") is None and self.options.title_page:
+                if find(body, "title") is None and extras.adds_title(self.root, self.options):
                     if self.details["title"] and not extras.nameless(self.root):
-                        out.append(self.paragraph(self.text(self.details["title"]), self.st["h0"]))
-                    authors = ", ".join(n for n in map(full_name, self.details["authors"]) if n not in ("", "Unknown"))
+                        shown = extras.book_title(self.root)
+                        if shown is not None:
+                            out.extend(self.heading(shown, 0))
+                        else:
+                            out.append(self.paragraph(self.text(self.details["title"]), self.st["h0"]))
+                    authors = ", ".join(n for n in map(full_name, self.details["authors"]) if n)
                     if authors:
                         out.append(self.paragraph(self.text(authors), self.st["center"]))
                 if self.sheets[1][3] > 1:

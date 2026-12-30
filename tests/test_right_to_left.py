@@ -30,7 +30,7 @@ def book(tmp_path, code):
     src.write_text('<?xml version="1.0" encoding="utf-8"?><FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0">'
                    f'<description><title-info><book-title>{title}</book-title><lang>{code}</lang></title-info></description><body>'
                    + "".join(f"<section><title><p>{chapter} {n}</p></title>" + "".join(f"<p>{p}</p>" for p in text for p in (p, LONG[code])) + "</section>"
-                             for n in (1, 2)) + "</body></FictionBook>", encoding="utf-8")
+                             for n in (1, 2, 3)) + "</body></FictionBook>", encoding="utf-8")
     return src
 
 
@@ -181,7 +181,7 @@ def test_the_title_of_the_contents_has_all_its_letters_in_pdf_files(tmp_path):
     pdfium = pytest.importorskip("pypdfium2")
     src = tmp_path / "ar.fb2"  # no letter of the text is the third one of the title
     src.write_text('<FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0"><description><title-info><book-title>كتاب</book-title>'
-                   "<lang>ar</lang></title-info></description><body><section><title><p>رجل</p></title><p>كتاب</p></section></body>"
+                   "<lang>ar</lang></title-info></description><body>" + "<section><title><p>رجل</p></title><p>كتاب</p></section>" * 3 + "</body>"
                    "</FictionBook>", encoding="utf-8")
     out = tmp_path / "ar.pdf"
     m.convert_file(src, out)
@@ -296,9 +296,25 @@ def filled_book(path, code, before, english):
     return paragraphs_
 
 
+def page_ends_with_a_full_line(path, size):
+    """True if the last line of a page but the last one reaches from edge to edge, as the lines above it do."""
+    pdf = pytest.importorskip("pypdfium2").PdfDocument(path)
+    for page in list(pdf)[:-1]:
+        text = page.get_textpage()
+        boxes = [text.get_charbox(n) for n in range(text.count_chars()) if text.get_text_range(n, 1).strip()]
+        boxes = [box for box in boxes if box[1] > 45]  # without the number of the page
+        low = min(box[1] for box in boxes)
+        last = [box for box in boxes if box[1] < low + 0.8 * size]
+        if min(box[0] for box in last) - min(box[0] for box in boxes) < 0.7 * size and \
+                max(box[2] for box in boxes) - max(box[2] for box in last) < 0.7 * size:
+            return True
+    return False
+
+
 @pytest.mark.parametrize("code", ["he", "ar"])
 @pytest.mark.parametrize("before", [20, 21, 22, 23])
-def test_english_paragraphs_across_a_page_break_in_a_right_to_left_pdf_file(tmp_path, code, before):
+@pytest.mark.parametrize("font, size", [("", 11), ("FreeSerif", 10.5)])
+def test_english_paragraphs_across_a_page_break_in_a_right_to_left_pdf_file(tmp_path, code, before, font, size):
     """Where the page ends inside an English paragraph, or after its first or last line, every paragraph is read in
     its own order, whichever way the page runs and whatever font draws the letters."""
     pytest.importorskip("pypdfium2")
@@ -309,11 +325,15 @@ def test_english_paragraphs_across_a_page_break_in_a_right_to_left_pdf_file(tmp_
     src = tmp_path / f"{code}.fb2"
     own = filled_book(src, code, before, english)
     out = tmp_path / f"{code}.pdf"
-    m.convert_file(src, out)
+    m.convert_file(src, out, options=m.Options(font=font, font_size=size))
     found = [unicodedata.normalize("NFC", p) for p in paragraphs(m.fb2_source(out)[0])]
     if not any(fb2_bidi.RTL.search(p) for p in found):
         pytest.skip("no font on this computer has these letters")
-    assert [p for p in english + own if unicodedata.normalize("NFC", p) not in found] == []
+    missing = [p for p in [*own[:-1], *english, own[-1]] if unicodedata.normalize("NFC", p) not in found]
+    if len(missing) == 2 and page_ends_with_a_full_line(out, size):  # nothing shows there that a paragraph ends
+        assert unicodedata.normalize("NFC", " ".join(missing)) in found
+    else:
+        assert missing == []
 
 
 @pytest.mark.parametrize("code", ["he", "ar"])

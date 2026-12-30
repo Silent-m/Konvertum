@@ -63,7 +63,7 @@ def test_rtf_special_characters(tmp_path):
 
 
 def test_rtf_footnotes_and_contents(tmp_path):
-    data, _ = rtf(tmp_path, fb2(CHAPTERS, NOTE))
+    data, _ = rtf(tmp_path, fb2(CHAPTERS + CHAPTERS[CHAPTERS.index("<section><title><p>Глава 2"):], NOTE))
     assert data.count(r"{\footnote") == 1 and "[1]" not in data
     assert r"\u1058?\u1077?\u1082?\u1089?\u1090? \u1089?\u1085?\u1086?\u1089?\u1082?\u1080?" in data
     assert r'HYPERLINK \\l "_TocFb2_1"' in data and r"{\*\bkmkstart _TocFb2_1}" in data

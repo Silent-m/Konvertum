@@ -394,6 +394,8 @@ def para_props(grpprl, base=None):
             shown = op[1 if len(op) == 4 else 5] not in (0, 0xFF)
             others = {side: line for side, line in props.get("borders", {}).items() if side != BORDERS[sprm]}
             props["borders"] = {**others, BORDERS[sprm]: line_of(op)} if shown else others
+        elif sprm == 0xC64D and len(op) >= 8:  # the colour behind the paragraph
+            props["ground"] = color_of(op[4:8])
         elif sprm == 0xD612:  # the backgrounds of the first 22 cells of a row, ten bytes each
             props["fills"] = [color_of(op[at + 4:at + 8]) for at in range(0, len(op) - 9, 10)]
         elif sprm == 0x2416 and op:
@@ -1133,6 +1135,8 @@ class Builder:
         self.numbered = set(re.findall(r'"([^"]+!\d+\|sequence)"', self.doc.text))
         self.has_contents = any(not extras.lists_figures(m[1]) for m in re.finditer(
             "\x13(\\s*TOC\\b[^\x13-\x15]*)", self.doc.text))
+        if self.has_contents:
+            extras.tell(extras.CONTENTS)
         doc = self.doc
         main_end = min(doc.ccp["text"], len(doc.text))
         ftn_start = doc.ccp["text"]
@@ -1227,7 +1231,7 @@ class Builder:
             letter = False
             label = self.list_label(pp)
             item = None
-            if label and extras.wanted():
+            if label and extras.lists_wanted():
                 item = extras.from_label(label, pp.get("ilvl", 0), f"d{pp.get('ilfo')}")
             if item is not None and segments:
                 pp = dict(pp, item=item, label=label)
@@ -1792,7 +1796,7 @@ class Builder:
             "left": pp.get("left", 0) / 20, "first": pp.get("first", 0) / 20,
             "tabs": [(place / 20, *look) for place, look in pp.get("tabs", {}).items()]}
         look = extras.par_look(align, right=pp.get("right", 0) / 20, before=pp.get("before", 0) / 20,
-                               after=pp.get("after", 0) / 20, line=line, **places)
+                               after=pp.get("after", 0) / 20, line=line, back=pp.get("ground"), **places)
         last, above = self.before or (None, {})
         if "istd" in pp and above.get("istd") == pp["istd"] and extras.holds("space"):  # no room between neighbours of one style
             if pp.get("close"):
@@ -1831,6 +1835,7 @@ class Builder:
             target.append(("p", p) if target is self.blocks else p)
             return
         if self.is_contents(names, raw):
+            extras.tell(extras.CONTENTS)
             return  # a table of contents left behind without its field; else the style is used for headings
         kind = "p"
         level = None
@@ -1862,6 +1867,8 @@ class Builder:
                 p.set("style", look)
             target.append(p if target is not self.blocks else ("p", p))
             return
+        if kind in ("h", "title") and self.font_names:
+            p.set(extras.STYLE, extras.joined(p.get(extras.STYLE), extras.letters_in(p)))
         if kind == "h":
             p.tag = f"h{max(1, min(level, 6))}"
             p.attrib.pop("style", None)
@@ -2431,8 +2438,11 @@ def doc_book(src, version="", labels=None, data=None):
                 looks_like_names(" ".join(nxt.text_content().split())):
             if not info["authors"]:
                 info["authors"] = split_names(" ".join(nxt.text_content().split()))
-            body.remove(nxt)
-    tidy(body, info, pictures, Path(src).stem)
+            if not extras.keeping():
+                body.remove(nxt)
+    if len(doc.part(31)) > 5 and doc.part(31)[5] & 0x10:  # words are divided at the ends of lines
+        extras.tell(extras.HYPHENS)
+    tidy(body, info, pictures, Path(src).stem, office=True)
     at = 1 if leading and len(body) and body[0] is leading[0] else 0
     body[at:at] = more
     draw_lines(builder.rules, builder.parts, body)

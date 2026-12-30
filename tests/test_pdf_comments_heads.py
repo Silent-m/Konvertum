@@ -167,11 +167,13 @@ def test_headers_of_other_documents(tmp_path, by):
     assert top(pdf)[0] == "running head"
 
 
-def test_page_numbers_of_the_program_stay_under_a_footer(tmp_path):
+def test_a_document_without_page_numbers_gets_none(tmp_path):
     doc, _ = document()
+    pdf, _ = convert(doc, tmp_path)
+    assert foot(pdf)[0] != "1" and "1" not in lines(pdf)[0].split("Text of page 1.")
     doc.sections[0].footer.paragraphs[0].text = "A company"
     pdf, _ = convert(doc, tmp_path)
-    assert foot(pdf)[0] == "A company 1"
+    assert foot(pdf)[0] == "A company"
 
 
 def test_tall_header_moves_the_text_down(tmp_path, monkeypatch):
@@ -197,7 +199,7 @@ def test_long_parts_of_a_header_do_not_cover_each_other(tmp_path):
     doc, _ = document()
     left, right = "long left title " * 5, "long right title " * 5
     doc.sections[0].header.paragraphs[0].text = f"{left}\t{right}"
-    pdf, _ = convert(doc, tmp_path)
+    pdf, _ = convert(doc, tmp_path, document_page=False)
     assert " ".join(top(pdf)[0].split()) == f"{left}{right}".strip()
 
 

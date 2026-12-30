@@ -33,7 +33,7 @@ import md_blocks
 import page_pictures
 import zip_limits
 import book_extras as extras_names
-from book_extras import Extras, wanted
+from book_extras import OWN_TITLE, TOC_TITLES, Extras, wanted
 from docx_to_fb2 import comments_note
 from fb2_lang import book_language
 from zip_limits import TooManyElements, ZipTooLarge, check_attributes, check_elements, open_zip, too_many
@@ -50,6 +50,7 @@ NAME = re.compile(r"^[a-z][a-z0-9]*$")
 KEPT_ATTRIBUTES = {"id", "href", "src", "alt", "title", "class", "style", "colspan", "rowspan", "align", "role",
                    "lang", "start", "type", "value", "data-konvertum-label",
                    "data-konvertum-figure", "data-konvertum-note-mark"}
+LIST_ATTRIBUTES = {"data-konvertum-mark", "data-konvertum-item"}  # for results with real lists
 LOOK_ATTRIBUTES = {"width", "height", "color", "face", "size", "bgcolor",
                    fb2_math.FORMULA, "data-konvertum-mark", "data-konvertum-item", "data-konvertum-frame",
                    "data-konvertum-beside", "data-konvertum-endnote"}  # for results that can show them
@@ -79,9 +80,6 @@ FEW = 200  # letters of running text beside the article that are left out in any
 TOLD = 800  # letters of running text left out of a web page from which on a note says so: more than a footer's
 PART_ONLY = "Only the main text of the page was converted; other text around it was left out."
 HEADINGS = ("h1", "h2", "h3", "h4", "h5", "h6")
-TOC_TITLES = {"contents", "table of contents", "содержание", "оглавление", "зміст", "змест", "inhalt",
-              "inhaltsverzeichnis", "table des matières", "sommaire", "índice", "indice", "spis treści", "obsah",
-              "tartalom", "innehåll", "innhold", "indhold", "inhoud", "sisällys"}
 NOTE_TITLES = {"notes", "footnotes", "endnotes", "примечания", "сноски", "комментарии", "примітки", "заўвагі",
                "anmerkungen", "fußnoten", "remarques"}
 PERSON = re.compile(r"^[A-ZА-ЯЁІЇЄЎ][\w'’.-]*(?:(?:\s+(?:de|da|do|dos|du|von|van|der|del|della|di|af|av|la|le)){0,2}"
@@ -476,6 +474,9 @@ def xhtml_copy(el, parent=None):
                 new = etree.SubElement(dst, f"{{{XHTML}}}{name}")
                 for key, value in child.attrib.items():
                     local = key.rsplit("}", 1)[-1].lower()
+                    if key == OWN_TITLE or key in LIST_ATTRIBUTES and extras_names.lists_wanted():
+                        new.set(key, value)
+                        continue
                     if key.startswith(OWN) and wanted():  # what the readers of office files know of its look
                         new.set(key, value)
                         continue
@@ -547,7 +548,8 @@ def page_book(src, body, info, pictures, version="", labels=None, kind="file"):
         details["title"] = Path(src).stem
     try:
         root, warnings = epub_book(src, version, labels, data=package.epub(details, info.get("cover")),
-                                   document=True, sources=pictures.sources, marked=True)
+                                   document=True, sources=pictures.sources, marked=True,
+                                   true_levels=kind not in ("text file", "PDF file"))
     except EpubError as exc:
         raise DocumentError(str(exc).replace("valid EPUB book", f"valid {kind}").replace("EPUB book", kind)) from exc
     if pictures.office and wanted():
@@ -555,6 +557,8 @@ def page_book(src, body, info, pictures, version="", labels=None, kind="file"):
             root.set(extras_names.NAMELESS, "1")
         if pictures.office == "sum":
             extras_names.settle(root)
+        if not extras_names.keeping():
+            extras_names.keep_title(root, info.get("title"), info.get("title_look"))
     pictures.extras.attach(root, pictures.files)
     return root, pictures.warnings() + warnings
 
@@ -1031,6 +1035,8 @@ def leave_out_menus(body):
                 part.tag = "div"
         else:
             lost += running
+            if any(is_toc_list(child) for child in el.iter("ul", "ol")):
+                extras_names.tell(extras_names.CONTENTS)
             remove(el)
     return lost
 
@@ -1132,9 +1138,11 @@ def settle_code(body):
         el.set("style", "white-space: pre-wrap")
 
 
-def tidy(body, info, pictures, stem=""):
+def tidy(body, info, pictures, stem="", office=False):
     """Prepare the body of a web page or Markdown text: leave out what is not text, find the title,
-    authors and cover, and fetch the pictures."""
+    authors and cover, and fetch the pictures. office: it was made from the file of a word processor, which says itself
+    what its title is."""
+    keeping = extras_names.keeping()  # then the title and the authors stay in the text
     pictures.formulas += fb2_math.write_out(body)
     # First what is left out by its kind alone, all at once: taking many thousands of scripts out
     # one by one takes time that grows with the square of their number.
@@ -1175,7 +1183,7 @@ def tidy(body, info, pictures, stem=""):
         body.remove(part)
 
     # The program's own pages: <div class="cover">, <h1 class="book-title">, <p class="authors">.
-    for div in list(body.iter("div")):
+    for div in list(body.iter("div")) if not extras_names.keeps_first_picture() else ():
         if "cover" in words(div.get("class")) and div.find(".//img") is not None and not text_of(div):
             info["cover_src"] = div.find(".//img").get("src")
             remove(div)
@@ -1187,16 +1195,23 @@ def tidy(body, info, pictures, stem=""):
         # A title block, as Pandoc writes it: <h1 class="title">, <p class="author">, an abstract.
         block = top[0]
         info["title"] = text_of(block.find(".//h1"))
+        if keeping:
+            block.find(".//h1").set(OWN_TITLE, "1")
         names = [text_of(p) for p in block.iter() if "author" in words(p.get("class"))]
         if names:
             info["authors"] = [n for line in names for n in split_names(line)]
         abstract = next((d for d in block.iter() if "abstract" in words(d.get("class"))), None)
         if abstract is not None and not info.get("description"):
-            for t in [d for d in abstract.iter() if "abstract-title" in words(d.get("class"))]:
-                remove(t)
-            info["description"] = text_of(abstract)
-        remove(block)
-        top = top[1:]
+            names = [d for d in abstract.iter() if "abstract-title" in words(d.get("class"))]
+            if keeping:
+                info["description"] = text_of(abstract).removeprefix(" ".join(map(text_of, names))).strip()
+            else:
+                for t in names:
+                    remove(t)
+                info["description"] = text_of(abstract)
+        if not keeping:
+            remove(block)
+        top = [] if keeping else top[1:]
     cover = leading_picture(body)
     start = 1 if cover is not None else 0
     first = top[start] if len(top) > start else None
@@ -1228,17 +1243,19 @@ def tidy(body, info, pictures, stem=""):
             if title is None:
                 title = " ".join(line for line in lines if not looks_like_names(line)) or " ".join(lines)
             authors = [n for line in lines if line != title and looks_like_names(line) for n in split_names(line)]
-            if named:
+            if named or second is not None and "authors" in words(second.get("class")):
                 authors += split_names(text_of(second))
-                remove(second)
-            elif second is not None and "authors" in words(second.get("class")):
-                authors += split_names(text_of(second))
-                remove(second)
+                if not keeping:
+                    remove(second)
             info["title"] = title
             if authors and not info.get("authors"):
                 info["authors"] = authors
-            remove(first)
-            if cover is not None:
+            info["title_look"] = first.get(extras_names.STYLE)
+            if not keeping:
+                remove(first)
+            elif not office or "book-title" in words(first.get("class")):
+                first.set(OWN_TITLE, "1")
+            if cover is not None and not extras_names.keeps_first_picture():
                 img = cover if tag(cover) == "img" else cover.find(".//img")
                 info["cover_src"] = img.get("src")
                 remove(cover)
@@ -1257,7 +1274,13 @@ def tidy(body, info, pictures, stem=""):
             remove(prev)
         if not any(tag(a) in ("ul", "ol") and is_toc_list(a) for a in el.iterancestors()):
             listed_titles(body, el)
+            extras_names.tell(extras_names.CONTENTS)
             remove(el)
+
+    if office and keeping and extras_names.told(extras_names.CONTENTS):  # its heading went with the lines of the contents
+        lone = next((el for el in body if tag(el) in HEADINGS + ("p",) and text_of(el).lower().strip(":") in TOC_TITLES), None)
+        if lone is not None and lone.find(".//img") is None:
+            remove(lone)
 
     # A "Notes" heading over nothing but the notes: the notes are found by their links.
     for h in list(body.iter(*HEADINGS)):

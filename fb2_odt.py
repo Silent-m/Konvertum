@@ -173,6 +173,9 @@ class OdtWriter(RtfWriter):
             out["tabs"] = "<style:tab-stops>" + "".join(
                 f'<style:tab-stop style:position="{twips(int(tab.get(W + "pos")) - left)}"{TAB_KINDS[tab.get(W + "val")]}'
                 f'{TAB_LEADERS.get(tab.get(W + "leader"), "")}/>' for tab in tabs) + "</style:tab-stops>"
+        ground = props.get("shd")
+        if ground is not None and re.fullmatch("[0-9A-Fa-f]{6}", ground.get(W + "fill") or ""):
+            out[PAR_GROUND] = "#" + ground.get(W + "fill").lower()
         bdr = props.get("pBdr")
         if bdr is not None:
             for side in ("top", "left", "bottom", "right"):
@@ -309,7 +312,7 @@ class OdtWriter(RtfWriter):
 
     def props_xml(self, para, text):
         out = ""
-        para = dict(para)
+        para = {"fo:background-color" if key == PAR_GROUND else key: value for key, value in para.items()}
         tabs = para.pop("tabs", None)
         if tabs:
             out += f"<style:paragraph-properties{attrs(para)}>{tabs}</style:paragraph-properties>"
@@ -1191,7 +1194,8 @@ FIELD_PLACE = "\ue0f0"  # stands for a field while the text around it is written
 FIELDS = {"page": '<text:page-number%s text:select-page="current">1</text:page-number>',
           "pages": "<text:page-count%s>1</text:page-count>"}
 NUM_FORMATS = {"lowerRoman": "i", "upperRoman": "I", "lowerLetter": "a", "upperLetter": "A"}
-PARA_KEYS = {"tabs", "fo:text-align", "fo:margin-top", "fo:margin-bottom", "fo:line-height", "style:line-height-at-least",
+PAR_GROUND = "ground"  # the colour behind a paragraph, which has the same name in ODF as that behind letters; see props_xml
+PARA_KEYS = {"tabs", PAR_GROUND, "fo:text-align", "fo:margin-top", "fo:margin-bottom", "fo:line-height", "style:line-height-at-least",
              "fo:margin-left", "fo:margin-right", "fo:text-indent", "style:contextual-spacing",
              "fo:keep-with-next", "fo:keep-together", "fo:break-before", "fo:widows", "fo:orphans",
              "fo:border-top", "fo:border-left", "fo:border-bottom", "fo:border-right", "fo:padding-top",

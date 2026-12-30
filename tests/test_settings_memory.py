@@ -64,7 +64,7 @@ def test_choices_are_remembered(start, tmp_path):
     app.no_pictures.set(True)
     app.blue_links.set(True)
     app.deleted_text.set(True)
-    app.text_look.set(True)
+    app.text_look.set("In all files")
     app.font.set("Georgia")
     app.font_size.set("14")
     app.margins.set("Wide (2.5 cm)")
@@ -340,7 +340,7 @@ def test_unusable_saved_choices_fall_back_to_defaults(start, tmp_path):
         "toc_levels": 7, "margins": "wide", "no_pictures": "yes", "font": "<b>", "file_kinds": ["x", 1], "file_limit": 5001,
         "picture_limit": 50, "font_size": 14}}), encoding="utf-8")
     app = start()
-    assert app.options() == Options(font_size=14)
+    assert app.options() == Options(font_size=14, size_chosen=True)
     assert (app.folder_kinds(), app.limit()) == (USUAL_KINDS, 1000)
 
 
@@ -529,9 +529,28 @@ def test_every_kind_has_a_tick_box(start):
     assert list(app.kinds) == list(FILE_KINDS)
     app.show_settings()
     texts = [w.words.text for w in every_widget(app.settings_window) if isinstance(w, fb2_dialogs.Tick)]
-    for text in ("Kindle", "Web pages", "Comics (CBZ)", "Keep the colours, fonts and text sizes of the input file"):
+    for text in ("Kindle", "Web pages", "Comics (CBZ)", "Keep all spaces"):
         assert text in texts
     app.settings_window.destroy()
+
+
+@pytest.mark.parametrize("saved, meant", ((True, "all"), (False, "documents"), ("never", "never"), ("all", "all"),
+                                          ("x", "documents")))
+def test_colours_and_fonts_chosen_in_an_earlier_version(start, tmp_path, saved, meant):
+    folder = tmp_path / "Konvertum"
+    folder.mkdir()
+    (folder / "settings.json").write_text(json.dumps({"language": "en", "settings": {"text_look": saved}}), encoding="utf-8")
+    assert start().options().text_look == meant
+
+
+def test_the_usual_size_can_be_chosen(start, tmp_path):
+    app = start()
+    assert not app.options().size_chosen
+    app.font_size.set("11")
+    assert app.options().size_chosen and start().options().size_chosen
+    folder = tmp_path / "Konvertum"  # an earlier version writes 11 where nothing was chosen
+    (folder / "settings.json").write_text(json.dumps({"language": "en", "settings": {"font_size": 11}}), encoding="utf-8")
+    assert not start().options().size_chosen
 
 
 def shown_buttons(app):
@@ -606,7 +625,8 @@ def test_at_least_two_formats_stay_shown(start):
 
 @pytest.mark.parametrize("name, hidden, wanted", [
     ("a.fb2", (), "docx"), ("a.fb2", ("docx", "odt"), "rtf"), ("a.fb2", ("docx", "odt", "rtf", "pdf"), "epub"),
-    ("a.docx", (), "fb2"), ("a.epub", ("fb2",), "docx"), ("a.docx", ("fb2", "odt"), "rtf")])
+    ("a.docx", (), "pdf"), ("a.epub", (), "fb2"), ("a.epub", ("fb2",), "docx"), ("a.docx", ("pdf", "docx"), "odt"),
+    ("a.txt", (), "docx"), ("a.pdf", (), "docx")])
 def test_the_format_chosen_at_first_does_not_follow_the_order_of_the_buttons(start, tmp_path, name, hidden, wanted):
     shown = [fmt for fmt in ALL_FORMATS if fmt not in hidden]
     fb2_i18n.save_settings(settings={"formats": shown, "formats_known": list(ALL_FORMATS)})
@@ -665,3 +685,46 @@ def test_drop_down_boxes_are_white_on_linux(start):
     assert style.lookup("TCombobox", "fieldbackground", ["readonly"]) == "#ffffff"
     assert style.lookup("TCombobox", "fieldbackground", ["readonly", "disabled"]) != "#ffffff"
     assert style.lookup("TEntry", "fieldbackground") == "#ffffff"
+
+
+@pytest.mark.parametrize("saved, expected", [
+    ({"punctuation": "commas"}, {"punctuation_spaces": "all"}), ({"punctuation": "all"}, {"punctuation_spaces": "all"}),
+    ({"punctuation": "keep"}, {}), ({"paper": "a4", "margins": 2.0}, {}),
+    ({"paper": "a5", "margins": 1.5}, {"paper": "a5", "paper_chosen": True, "margins": 1.5, "margins_chosen": True}),
+    ({"paper_of_document": False}, {}), ({"paper_of_document": True}, {}), ({"toc_levels": 2}, {"toc_levels": 2})])
+def test_choices_saved_by_an_earlier_version(start, tmp_path, saved, expected):
+    folder = tmp_path / "Konvertum"
+    folder.mkdir()
+    (folder / "settings.json").write_text(json.dumps({"settings": saved}), encoding="utf-8")
+    assert start().options() == Options(**expected)
+
+
+def test_new_choices_for_documents_are_remembered(start):
+    app = start()
+    app.toc_levels.set("None")
+    app.paper_of_document.set(False)
+    app.punctuation.set(True)
+    app.paper.set("A4 (21 × 29.7 cm)")
+    app.margins.set("Normal (2 cm)")
+    expected = Options(toc=False, document_page=False, punctuation_spaces="all", paper_chosen=True, margins_chosen=True)
+    assert app.options() == expected and start().options() == expected
+
+
+def test_a_document_keeps_the_chosen_format(start, tmp_path):
+    app = start()
+    files = {}
+    for name in ("a.docx", "a.epub", "a.html"):
+        files[name] = tmp_path / name
+        files[name].write_bytes(b"")
+    app.fmt.set("pdf")
+    app.format_changed()
+    app.set_sources([files["a.docx"]])
+    assert app.fmt.get() == "pdf"
+    app.set_sources([files["a.epub"]])
+    assert app.fmt.get() == "fb2"  # the usual result for an e-book
+    app.set_sources([files["a.html"]])
+    assert app.fmt.get() == "pdf"
+    app.fmt.set("docx")
+    app.format_changed()
+    app.set_sources([files["a.docx"]])
+    assert app.fmt.get() == "pdf"  # a Word file cannot become itself

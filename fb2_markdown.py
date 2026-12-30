@@ -11,6 +11,7 @@ from html import escape as html_escape
 from pathlib import Path
 
 import fb2_cancel
+import book_extras as extras
 from book_extras import clean_code, trimmed
 from fb2_epub import EpubWriter, span_attr
 from fb2_to_docx import INFO_LABELS, TOC_LABELS, WEB_LINK, book_info, clean, find, full_name, \
@@ -68,6 +69,7 @@ class MarkdownWriter:
         self.slugs = {}
         self.targets = {}  # FB2 id that a link inside the book leads to: its anchor in the Markdown file
         self.placed = set()
+        self.listed = 0  # how many lines there were after the last item of a list
         self.in_code = 0  # inside program code, whose spaces stay
 
     # ---------- helpers ----------
@@ -205,6 +207,38 @@ class MarkdownWriter:
         if text:
             self.add([self.anchor(el) + before + escape_start(text) + after], prefix)
 
+    def list_line(self, el, item, lists, prefix):
+        """The first paragraph of an item of a list. lists: see block."""
+        last = None  # the item before it in the same list
+        inside = bool(lists)
+        while lists and lists[-1][0] >= item.level:
+            last = lists.pop()
+        last = last[2] if last is not None and last[0] == item.level else None
+        room = lists[-1][1] if lists else 0
+        bullet, number = item.kind == "bullet", item.kind == "decimal"
+        if not bullet and not number:  # Markdown knows no lists with letters: the letter stays in the text
+            self.para(el, prefix + " " * room)
+            lists.append([item.level, room, item])
+            return
+        extras.take_label(el)
+        text = trimmed(self.inline(el))
+        if not text:
+            return
+        mark = "- " if bullet else f"{item.number}{item.sign or '.'} "
+        apart = number and last is not None and last.kind == item.kind and last.sign == item.sign and item.number != last.number + 1
+        if apart:  # another list, whose numbers would go on from those of the one before
+            self.add(["<!-- -->"], prefix + " " * room)
+        elif inside and self.lines and not self.lines[-1] and (bullet or last is not None and last.kind == "decimal" or item.number == 1) \
+                and self.listed == len(self.lines):
+            self.lines.pop()
+        blank = len(self.lines)
+        self.lines.append((prefix + " " * room + mark + self.anchor(el) + escape_start(text)).rstrip())
+        if blank and self.lines[blank - 1] and not inside:
+            self.lines.insert(blank, prefix.rstrip())
+        self.lines.append("")
+        self.listed = len(self.lines)  # the next item can follow without an empty line
+        lists.append([item.level, room + max(4, len(mark)), item])
+
     def heading(self, title_el, level, prefix=""):
         text = title_text(title_el)
         if not text:
@@ -218,15 +252,25 @@ class MarkdownWriter:
                 self.add([place], prefix)
         # A heading is one line in Markdown; a title of several lines keeps its breaks as <br>.
         inner = "<br>".join(t for t in (self.inline(p).strip() for p in title_el if local(p.tag) == "p") if t)
-        self.add(["#" * max(1, min(level, 6)) + " " + inner.strip()], prefix)
+        self.add(["#" * max(1, min(extras.own_level(title_el, level), 6)) + " " + inner.strip()], prefix)
 
     # ---------- blocks ----------
     def block(self, el, depth, prefix="", notes=False):
         parent = local(el.tag)
         code = {} if notes else self.code_blocks(el)
         passed = 0  # children before this one are written
+        lists = []  # the items of lists that the next paragraph can belong to: [level, how far its text is set in, Item]
+        outer = prefix
         for n, child in enumerate(el):
             fb2_cancel.check()
+            if n >= passed:
+                item = extras.list_item(child.get(extras.LIST)) if local(child.tag) == "p" else None
+                if item is not None and item.kind != "more":
+                    self.list_line(child, item, lists, outer)
+                    continue
+                while lists and (item is None or lists[-1][0] > item.level):
+                    lists.pop()
+                prefix = outer + " " * (lists[-1][1] if lists else 0)
             if n in code:
                 lines, count = code[n]
                 passed = n + count
@@ -244,7 +288,7 @@ class MarkdownWriter:
                 else:
                     self.block(child, depth + 1, prefix, notes)
             elif tag == "title":
-                if parent == "body" and depth == 0 and not self.options.title_page:
+                if parent == "body" and depth == 0 and extras.skips_title(self.root, self.options):
                     continue
                 if parent == "section" and not notes or parent == "body":
                     self.heading(child, depth, prefix)
@@ -407,7 +451,7 @@ class MarkdownWriter:
                 text = self.picture(img)
                 if text:
                     self.add([text])
-        if bodies and find(bodies[0], "title") is None and self.options.title_page and details["title"]:
+        if bodies and find(bodies[0], "title") is None and extras.adds_title(self.root, self.options) and details["title"]:
             self.add(["# " + escape(details["title"])])
             slug(details["title"], self.slugs)  # the title's anchor is taken: a chapter of the same name gets "-1"
             authors = ", ".join(n for n in map(full_name, details["authors"]) if n)
@@ -419,7 +463,8 @@ class MarkdownWriter:
         for i, body in enumerate(bodies):
             if i == 0:
                 for child in body:
-                    if local(child.tag) == "section" and contents_at is None:
+                    if local(child.tag) == "section" and contents_at is None and (
+                            not self.root.get(extras.DOCUMENT) or any(local(el.tag) == "title" for el in child.iter())):
                         self.blank()
                         contents_at = len(self.lines)
                     self.block(_Only(body, child), 0)
@@ -427,7 +472,7 @@ class MarkdownWriter:
                 if find(body, "title") is None and body.get("name") == "notes":
                     self.add(["# " + NOTE_HEADINGS.get(self.lang, "Notes")])
                 self.block(body, 0, notes=True)
-        if self.options.toc and self.toc:
+        if self.toc and extras.wants_contents(self.root, self.options):
             label = TOC_LABELS.get(self.lang, "Contents")
             top = min(level for level, _, _ in self.toc)
             lines = ["# " + label, ""] + [

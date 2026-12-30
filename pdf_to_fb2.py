@@ -4039,7 +4039,7 @@ class PdfReader:
         for page in self.pages:
             for item in page.items:
                 if isinstance(item, Line) and id(item) not in self.heads:
-                    groups[item.column].append(item)
+                    groups[item.column].append(self.facing(item))  # an English line on a Hebrew page is not set in
         for lines in groups.values():
             for a, b in zip(lines, lines[1:]):
                 if a.size == b.size and a.x1 > a.right - 2 * a.size and b.x0 - b.left < 0.5 * b.size and \
@@ -4509,7 +4509,7 @@ class PdfReader:
         if self.locked:
             out.append("The creators of this PDF file do not allow it to be copied. Use the result only as they permit.")
         if self.contents:
-            out.append("The printed table of contents was left out.")
+            out.append(pdf_process.CONTENTS_LEFT_OUT)
         if self.unread:
             out.append(f"The file does not say which letters are on {len(self.unread)} page(s), so these pages are "
                        f"kept as pictures: {', '.join(map(str, self.unread[:10]))}{' …' if len(self.unread) > 10 else ''}.")

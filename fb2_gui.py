@@ -42,8 +42,8 @@ import fb2_dialogs as messagebox  # own windows: the system's boxes ignore the c
 from fb2_dialogs import Hint, Tick, Words, group, keys_in_every_layout, let_copy
 from fb2_to_docx import (
     ALL_LEVELS, DEFAULT_FONT_SIZE, ALL_FORMATS, FEWEST_PIXELS, FILE_KINDS, FORMATS, IN_PROGRESS, LIBREOFFICE_URL, Cancelled, Options,
-    MONTHS, MOST_PIXELS, USUAL_FORMATS, __version__, convert_file, release_date, batch_notes, books_for, convert_many, lost_and_other, default_output, ending, find_books, find_soffice,
-    format_of, formats_for, holds_books, is_kobo, is_other, kind_of, name_from_pattern, output_format, plan_batch,
+    MONTHS, MOST_PIXELS, USUAL_FORMATS, __version__, convert_file, release_date, batch_notes, books_for, convert_many, document_of, lost_and_other, default_output, ending, find_books, find_soffice,
+    format_of, formats_for, holds_books, is_kobo, is_other, kind_of, name_from_pattern, plan_batch,
     remove_part, TooManyFiles, with_format, zip_member)
 from fb2_update import PROJECT_URL, RELEASES_URL, UpdateError, is_newer, latest_version
 
@@ -67,7 +67,7 @@ READY = {  # the line under the buttons once a file of each kind is chosen
            "Markdown file.",
     "odt": "Ready. An ODT file can become an FB2, EPUB, Kobo or Kindle book or a DOCX, RTF, PDF, TXT, HTML or Markdown file.",
 }
-TOC_CHOICES = {"1": 1, "2": 2, "3": 3, "All": ALL_LEVELS}
+TOC_CHOICES = {"None": 0, "1": 1, "2": 2, "3": 3, "All": ALL_LEVELS}
 BREAK_CHOICES = {
     "Never": 0,
     "Each chapter": 1,
@@ -86,23 +86,26 @@ FONT_CHOICES = {  # "" keeps Word's standard fonts, as before
     "Verdana": "Verdana",
     "Calibri": "Calibri",
 }
-SIZE_CHOICES = {str(n): n for n in (10, 11, 12, 13, 14, 16, 18)}
+# With the first one, a document that is to keep its look keeps its own size too. The "11" chosen by the user is a text, so
+# that it is told apart from the 11 that earlier versions saved for everybody.
+SIZE_CHOICES = {f"Standard ({DEFAULT_FONT_SIZE})": DEFAULT_FONT_SIZE,
+                **{str(n): str(n) if n == DEFAULT_FONT_SIZE else n for n in (10, 11, 12, 13, 14, 16, 18)}}
+LOOK_CHOICES = {"In Word, ODT and RTF files": "documents", "In all files": "all", "Never": "never"}
+# With the first of the margins and paper sizes, those of the document are used if they are wanted. They are told apart from
+# the same ones chosen by the user as the font sizes are.
 MARGIN_CHOICES = {
+    "Standard (2 cm)": 2.0,
     "Narrow (1.5 cm)": 1.5,
-    "Normal (2 cm)": 2.0,
+    "Normal (2 cm)": "2",
     "Wide (2.5 cm)": 2.5,
     "Very wide (3 cm)": 3.0,
 }
 PAPER_CHOICES = {
-    "A4 (21 × 29.7 cm)": "a4",
+    "Standard (A4)": "a4",
+    "A4 (21 × 29.7 cm)": "A4",
     "A5 (14.8 × 21 cm)": "a5",
     "B5 (17.6 × 25 cm)": "b5",
     "US Letter (21.6 × 27.9 cm)": "letter",
-}
-PUNCTUATION_CHOICES = {
-    "Keep them": "keep",
-    "Remove before commas": "commas",
-    "Remove before , . ; : ! ?": "all",
 }
 PICTURE_CHOICES = {  # the longer side, in pixels, that larger pictures are reduced to; another number can be typed
     "No": 0,
@@ -199,7 +202,8 @@ NAME_CHOICES = {  # how the results are named when many books are converted at o
 REMEMBERED = {
     "toc_levels": TOC_CHOICES, "breaks": BREAK_CHOICES, "no_pictures": None, "no_title_page": None,
     "blue_links": None, "info_page": None, "cover_thumbnail": None, "deleted_text": None,
-    "text_look": None, "document_page": None, "all_spaces": None, "punctuation": PUNCTUATION_CHOICES, "dashes": None, "font": FONT_CHOICES,
+    "text_look": LOOK_CHOICES, "paper_of_document": None, "all_spaces": None, "punctuation": None, "dashes": None,
+    "font": FONT_CHOICES,
     "font_size": SIZE_CHOICES, "margins": MARGIN_CHOICES, "paper": PAPER_CHOICES, "encoding": ENCODING_CHOICES,
     "epub_maker": EPUB_CHOICES, "epub_spacing": SPACING_CHOICES, "pdf_maker": EPUB_CHOICES,
     "rtf_maker": EPUB_CHOICES, "names": NAME_CHOICES, "subfolders": None, "keep_structure": None,
@@ -225,6 +229,12 @@ def saved_choice(saved, name, default):
     value, choices = saved.get(name), {**REMEMBERED, **KEPT_IF_TICKED}[name]
     if name == "picture_limit" and type(value) is int:
         return picture_choice(str(value)) or default
+    if name == "text_look" and value is True:  # ticked in an earlier version; unticked was the usual choice, and says nothing
+        value = "all"
+    if name == "punctuation" and value in ("commas", "all"):  # a list of choices in earlier versions
+        value = True
+    if name == "paper_of_document" and "document_paper" not in saved:  # unticked was the usual choice in an earlier version
+        value = value or None
     if choices is None:
         return value if isinstance(value, bool) else default
     for label, choice in choices.items():
@@ -341,6 +351,7 @@ class App:
         saved = fb2_i18n.load_settings()
         self.fmt = tk.StringVar(value=saved.get("format") if saved.get("format") in FORMATS else "docx")
         self.book_fmt = self.fmt.get()  # the format last chosen for FB2 books, kept while FB2 is chosen
+        self.fb2_by_itself = False  # FB2 was chosen by the program, for an e-book
         self.input_dir = saved.get("input_folder") if isinstance(saved.get("input_folder"), str) else None
         self.output_dir = saved.get("output_folder") if isinstance(saved.get("output_folder"), str) else None
         self.names = tk.StringVar(value=next(iter(NAME_CHOICES)))
@@ -353,17 +364,17 @@ class App:
         self.info_page = tk.BooleanVar(value=False)
         self.cover_thumbnail = tk.BooleanVar(value=False)
         self.deleted_text = tk.BooleanVar(value=False)
-        self.text_look = tk.BooleanVar(value=False)
+        self.text_look = tk.StringVar(value=next(iter(LOOK_CHOICES)))
         self.all_spaces = tk.BooleanVar(value=False)
-        self.punctuation = tk.StringVar(value=next(iter(PUNCTUATION_CHOICES)))
+        self.punctuation = tk.BooleanVar(value=False)
         self.dashes = tk.BooleanVar(value=False)
         self.picture_limit = tk.StringVar(value=next(iter(PICTURE_CHOICES)))
         self.comic_pages = tk.BooleanVar(value=False)
         self.font = tk.StringVar(value=next(iter(FONT_CHOICES)))
-        self.font_size = tk.StringVar(value=str(DEFAULT_FONT_SIZE))
-        self.margins = tk.StringVar(value="Normal (2 cm)")
+        self.font_size = tk.StringVar(value=next(iter(SIZE_CHOICES)))
+        self.margins = tk.StringVar(value=next(iter(MARGIN_CHOICES)))
         self.paper = tk.StringVar(value=next(iter(PAPER_CHOICES)))
-        self.document_page = tk.BooleanVar(value=False)
+        self.paper_of_document = tk.BooleanVar(value=True)
         self.encoding = tk.StringVar(value=next(iter(ENCODING_CHOICES)))
         self.epub_maker = tk.StringVar(value=next(iter(EPUB_CHOICES)))
         self.epub_spacing = tk.StringVar(value=next(iter(SPACING_CHOICES)))
@@ -394,6 +405,7 @@ class App:
         self.confirmed = None  # output path whose replacement the Save as dialog already confirmed
         self.result = None
         self.unread = []  # files and folders that could not be opened in the search
+        self.same_format = 0  # how many files are in the chosen format already
         self.notes = []  # (file, notes) for each of many converted files that has some
         self.progress = None  # (done, total) while converting many books
         self.single = True  # one file is converted
@@ -491,6 +503,7 @@ class App:
         if self.keep_all.get():
             values.update({name: choices[getattr(self, name).get()] for name, choices in KEPT_IF_TICKED.items()})
             values.update({name: getattr(self, name).get() for name in TYPED_KEPT_IF_TICKED})
+        values["document_paper"] = True  # from this version on, "paper_of_document" was unticked by the user
         values["own_name"] = self.own_name.get()
         values["replacements"] = {"rows": self.replacements,
                                   **{name: bool(var.get()) for name, var in self.replace_how.items()}}
@@ -770,7 +783,9 @@ class App:
         book = group(main, tr("Output file"), (10, 5))
         book.grid(row=0, column=0, sticky="ew")
         Words(book, text=tr("Levels in the table of contents:")).grid(row=0, column=0, sticky="w")
-        choice_box(book, self.toc_levels, list(TOC_CHOICES)).grid(row=0, column=1, sticky="w", padx=5, pady=3)
+        contents = choice_box(book, self.toc_levels, list(TOC_CHOICES))
+        contents.grid(row=0, column=1, sticky="w", padx=5, pady=3)
+        hint(contents, tr("Files with fewer than three headings get no table of contents, unless they had one."))
         Words(book, text=tr("Start on a new page:")).grid(row=1, column=0, sticky="w")
         choice_box(book, self.breaks, list(BREAK_CHOICES)).grid(row=1, column=1, sticky="w", padx=5, pady=3)
         Tick(book, text=tr("Leave out pictures"), variable=self.no_pictures).grid(
@@ -793,8 +808,9 @@ class App:
             row += row == 4  # the paper of the document comes before it
             Words(page, text=tr(label)).grid(row=row, column=0, sticky="w")
             choice_box(page, var, keys).grid(row=row, column=1, sticky="w", padx=5, pady=3)
-        Tick(page, text=tr("Paper size and margins as in the document"), variable=self.document_page).grid(
-            row=4, column=0, columnspan=2, sticky="w", pady=(0, 3))
+        paper = Tick(page, text=tr("Paper size and margins as in the document"), variable=self.paper_of_document)
+        paper.grid(row=4, column=0, columnspan=2, sticky="w", pady=(0, 3))
+        hint(paper, tr("A paper size or margins chosen above are used instead of those of the document."))
 
         many = group(main, tr("When converting many files at once"), (10, 5))
         many.grid(row=2, column=0, sticky="ew", pady=(10, 0))
@@ -823,14 +839,15 @@ class App:
                         "dashes depend on it."))
         Tick(reading, text=tr("Keep text deleted with Track Changes, struck out (Word, ODT and RTF files)"),
                         variable=self.deleted_text).grid(row=2, column=0, columnspan=2, sticky="w", pady=(5, 0))
-        Tick(reading, text=tr("Keep the colours, fonts and text sizes of the input file"),
-                        variable=self.text_look).grid(row=3, column=0, columnspan=2, sticky="w")
+        looks = line(reading, 3, "Keep colours, fonts and text sizes:")
+        choice_box(looks, self.text_look, list(LOOK_CHOICES)).pack(side="left")
+        hint(looks, tr("A font or font size chosen on the Main tab is used instead of that of the file."))
         spaces = Tick(reading, text=tr("Keep all spaces"), variable=self.all_spaces)
         spaces.grid(row=4, column=0, columnspan=2, sticky="w")
         hint(spaces, tr("Keeps several spaces in a row and spaces at the start of a paragraph. No effect on web pages, EPUB, "
                         "Kindle and PDF files."))
-        choice_box(line(reading, 5, "Spaces before punctuation marks:"), self.punctuation,
-                   list(PUNCTUATION_CHOICES)).pack(side="left")
+        Tick(reading, text=tr("Remove spaces before punctuation marks"),
+                        variable=self.punctuation).grid(row=5, column=0, columnspan=2, sticky="w")
         Tick(reading, text=tr("Replace hyphens used as dashes with dashes"),
                         variable=self.dashes).grid(row=6, column=0, columnspan=2, sticky="w")
         own = ttk.Frame(reading)
@@ -1192,16 +1209,20 @@ class App:
     def options(self):
         self.take_picture_size()
         return Options(
-            toc_levels=TOC_CHOICES[self.toc_levels.get()],
+            toc=TOC_CHOICES[self.toc_levels.get()] > 0,
+            toc_levels=TOC_CHOICES[self.toc_levels.get()] or Options.toc_levels,
             page_breaks=BREAK_CHOICES[self.breaks.get()],
             pictures=not self.no_pictures.get(),
             title_page=not self.no_title_page.get(),
             blue_links=self.blue_links.get(),
             font=FONT_CHOICES[self.font.get()],
-            font_size=SIZE_CHOICES[self.font_size.get()],
-            margins=MARGIN_CHOICES[self.margins.get()],
-            paper=PAPER_CHOICES[self.paper.get()],
-            document_page=self.document_page.get(),
+            font_size=int(SIZE_CHOICES[self.font_size.get()]),
+            size_chosen=self.font_size.get() != next(iter(SIZE_CHOICES)),
+            margins=float(MARGIN_CHOICES[self.margins.get()]),
+            margins_chosen=self.margins.get() != next(iter(MARGIN_CHOICES)),
+            paper=PAPER_CHOICES[self.paper.get()].lower(),
+            paper_chosen=self.paper.get() != next(iter(PAPER_CHOICES)),
+            document_page=self.paper_of_document.get(),
             info_page=self.info_page.get(),
             cover_thumbnail=self.cover_thumbnail.get(),
             text_encoding=ENCODING_CHOICES[self.encoding.get()],
@@ -1211,9 +1232,9 @@ class App:
             rtf_maker=EPUB_CHOICES[self.rtf_maker.get()],
             input_encoding=INPUT_ENCODING_CHOICES[self.input_encoding.get()],
             deleted_text=self.deleted_text.get(),
-            text_look=self.text_look.get(),
+            text_look=LOOK_CHOICES[self.text_look.get()],
             all_spaces=self.all_spaces.get(),
-            punctuation_spaces=PUNCTUATION_CHOICES[self.punctuation.get()],
+            punctuation_spaces="all" if self.punctuation.get() else "keep",
             dashes=self.dashes.get(),
             picture_limit=picture_pixels(self.picture_limit.get()),
             comic_pages=self.comic_pages.get(),
@@ -1265,14 +1286,18 @@ class App:
         sources = self.chosen()
         return bool(sources) and all(is_other(p) and not p.is_dir() for p in sources)
 
+    def documents_only(self):
+        """True when every chosen file is a document, such as a Word file or a web page: it keeps the chosen format."""
+        return self.others_only() and all(document_of(p) for p in self.chosen())
+
     def allowed_formats(self):
         """The formats that can be chosen for the chosen files: each can become FB2 or any format but its
-        own. When FB2 books are chosen too, their formats apply, and another file that cannot become the
-        chosen format becomes FB2."""
+        own. When FB2 books are chosen too, their formats apply. A file that is in the chosen format already is
+        left alone (see run_search)."""
         if not self.others_only():
             sources = self.chosen()
             if self.other_kinds() and len(sources) == 1 and sources[0].is_dir():
-                return ALL_FORMATS  # the folder's other files become FB2; its FB2 books stay as they are
+                return ALL_FORMATS
             return FORMATS
         allowed = ALL_FORMATS
         for src in self.chosen():
@@ -1289,7 +1314,8 @@ class App:
             visible = [fmt for fmt, _ in self.format_buttons]
         usable = [fmt for fmt in allowed if fmt in visible]
         if self.fmt.get() not in usable:
-            usual = next(fmt for fmt in ("fb2",) + USUAL_FORMATS if fmt in usable)
+            first = ("pdf", "docx") if self.documents_only() else ("fb2",)
+            usual = next(fmt for fmt in first + USUAL_FORMATS + ("fb2",) if fmt in usable)
             self.fmt.set(self.book_fmt if self.book_fmt in usable else usual)
         for fmt, button in self.format_buttons:
             button.pack_forget()
@@ -1305,8 +1331,12 @@ class App:
             self.sources_text = tr("{count} files: ", count=len(sources)) + "; ".join(p.name for p in sources)
         self.src.set(self.sources_text)
         self.confirmed = None
-        if self.others_only():
-            self.fmt.set("fb2")  # the usual result for every file that is not an FB2 book
+        if self.documents_only():
+            if self.fb2_by_itself and self.fmt.get() == "fb2":
+                self.fmt.set(self.book_fmt)
+        elif self.others_only():
+            self.fb2_by_itself = self.fb2_by_itself or self.fmt.get() != "fb2"
+            self.fmt.set("fb2")  # the usual result for every book that is not an FB2 book
         self.update_mode()
         self.name_output()
         if self.is_batch():
@@ -1353,6 +1383,7 @@ class App:
     def format_changed(self):
         self.take_typed()
         fmt = self.fmt.get()
+        self.fb2_by_itself = False
         if fmt in FORMATS:
             self.book_fmt = fmt
         makers = {"epub": self.epub_maker, "pdf": self.pdf_maker, "rtf": self.rtf_maker}
@@ -1409,6 +1440,7 @@ class App:
             ext = format_of(path)
             if ext in self.allowed_formats():
                 self.fmt.set(ext)
+                self.fb2_by_itself = False
                 if ext in FORMATS:
                     self.book_fmt = ext
             self.out.set(path)
@@ -1545,14 +1577,12 @@ class App:
                 "tidy": self.names.get() == "My own", "root": sources[0] if structure else None}
 
     def run_search(self, sources, fmt, kinds, subfolders, limit, choices):
-        """Find the files to convert. In a folder, files that are in the chosen format already are left alone:
-        they are often the results of an earlier conversion."""
+        """Find the files to convert. Those that are in the chosen format already are left alone: in a folder, they are
+        often the results of an earlier conversion."""
         try:
             unread = []
             found = self.watch.run(lambda: find_books(sources, kinds, subfolders, limit, unread))
             books, folder = books_for(found, fmt), sources[0].is_dir()
-            if folder:
-                books = [book for book in books if output_format(book, fmt) == fmt]
             if not books:
                 if found:
                     raise ValueError(tr("Only {format} files were found there, so there is nothing to convert.",
@@ -1583,9 +1613,9 @@ class App:
 
     def ask_and_plan(self, books, counts, left, subfolders, unread, choices):
         """Before many files of a folder are converted, say how many were found and ask."""
-        self.unread = unread  # named at the end, unless the question names them
+        self.unread, self.same_format = unread, left  # named at the end, unless the question names them
         if counts and len(books) >= ASK_FROM:
-            self.unread = []
+            self.unread, self.same_format = [], 0
             lines = [tr("Files found in the folder and its subfolders: {count}" if subfolders else
                         "Files found in the folder, without its subfolders: {count}", count=len(books))]
             lines += [f"• {tr(KIND_NAMES[kind])}: {counts[kind]}" for kind in KIND_NAMES if kind in counts]
@@ -1818,6 +1848,9 @@ class App:
             lines.append(tr("1 file could not be converted:") if len(failed) == 1
                          else tr("{count} files could not be converted:", count=len(failed)))
             lines += bullets([f"{src.name}: {message(problem)}" for src, problem in failed], MAX_REPORT_LINES)
+        if self.same_format:
+            lines.append(tr("Files already in {format} format, left unchanged: {count}",
+                            format=self.fmt.get().upper(), count=self.same_format))
         if stopped:
             lines.append(tr("You stopped 1 file that took too long:") if len(stopped) == 1
                          else tr("You stopped {count} files that took too long:", count=len(stopped)))

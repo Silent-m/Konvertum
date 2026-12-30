@@ -309,6 +309,8 @@ class Reader:
                             style.props["signs"] = font
                         if font:
                             style.props["code"] = extras.is_typewriter(font)
+                        if text.get(q(FO, "hyphenate")):
+                            style.props["hyphens"] = text.get(q(FO, "hyphenate")) == "true"
                         lang = text.get(q(FO, "language"))
                         if lang and lang not in ("zxx", "none"):
                             style.props["lang"] = lang.lower()
@@ -341,6 +343,8 @@ class Reader:
                     style = self.styles[("paragraph", None)] = Style()
                     self.read_look(style, text, None)
                     self.read_layout(style, el, el.find(q(STYLE, "paragraph-properties")))
+                    if text is not None and text.get(q(FO, "hyphenate")) == "true":
+                        style.props["hyphens"] = True
                     lang = text.get(q(FO, "language")) if text is not None else None
                     if lang and lang not in ("zxx", "none"):
                         self.default_lang = lang.lower()
@@ -458,9 +462,10 @@ class Reader:
             line = (line,) if line and (high or line >= 14) else 1
         left = size("margin-left")
         tabs = [(place + left * self.tabs_from_text, kind, leader) for place, kind, leader in found.get("tabs", ())]
+        back = extras.color(found.get("background-color"))
         if in_list:
-            return extras.par_look(align, right=size("margin-right"), before=before, after=after, line=line)
-        return extras.par_look(align, left, size("text-indent"), size("margin-right"), before, after, line, tabs)
+            return extras.par_look(align, right=size("margin-right"), before=before, after=after, line=line, back=back)
+        return extras.par_look(align, left, size("text-indent"), size("margin-right"), before, after, line, tabs, back)
 
     def named_style(self, p):
         """The style that a person gave to the paragraph p, by name; None if p is no paragraph."""
@@ -469,6 +474,20 @@ class Reader:
         name = p.get(q(TEXT, "style-name"))
         style = self.styles.get(("paragraph", name))
         return style.parent if style is not None and style.automatic else name
+
+    def hyphenates(self):
+        """True if words are divided at the ends of lines in the style of ordinary text."""
+        for name in ("Text_20_body", "Standard"):
+            seen = set()
+            while name and name not in seen:
+                seen.add(name)
+                style = self.styles.get(("paragraph", name), Style())
+                if "hyphens" in style.props:
+                    if style.props["hyphens"]:
+                        return True
+                    break
+                name = style.parent
+        return bool(self.styles.get(("paragraph", None), Style()).props.get("hyphens"))
 
     def read_settings(self, root):
         """How LibreOffice counts tab stops and the room between paragraphs in this document."""
@@ -495,7 +514,8 @@ class Reader:
         """The font and size of ordinary text."""
         first = self.css("paragraph", "Standard", "font-family", "font-size")
         default = self.styles.get(("paragraph", None), Style()).css
-        return "; ".join([f"{key}: {default[key]}" for key in ("font-family", "font-size") if key in default] + [first])
+        found = {**default, **dict(re.findall(r"([\w-]+):\s*([^;]+)", first))}  # what the style says counts, then the default
+        return "; ".join(f"{key}: {found[key]}" for key in ("font-family", "font-size") if key in found)
 
     def comment(self, el, dst):
         """Take the comment el into the book and mark its place in dst."""
@@ -888,6 +908,10 @@ class Reader:
                 into.append(lxml_html.Element("span", letters))
                 into = into[-1]
             look = self.css("text", child.get(q(TEXT, "style-name")))
+            if extras.look_wanted():
+                for key, prop in (("b", "font-weight"), ("i", "font-style")):
+                    if self.prop("text", child.get(q(TEXT, "style-name")), key) is False:  # in a paragraph that is bold
+                        look += f"; {prop}: normal"
             if look:
                 into.append(lxml_html.Element("span", style=look))
                 into = into[-1]
@@ -1231,6 +1255,7 @@ class Reader:
         if kind[0] == "title":
             out.set("class", "book-title")
         own = self.text_format("paragraph", name) - {"hidden"}
+        marks = set(own)
         if kind[0] in ("h", "title", "poemtitle"):
             own -= {"b", "i"}  # bold or in italics by the heading's look
         if kind[0] == "quote" or kind == ("verse", True):
@@ -1259,6 +1284,9 @@ class Reader:
             sides = self.borders(name)
             if sides and (kind[0] in ("h", "title", "subtitle") or self.in_cell or "left" in sides or "right" in sides):
                 out.set(FRAME, extras.frame_text(sides))  # others are lines across the page (see line_before)
+            if kind[0] in ("h", "title"):
+                look = extras.letters_in(out, "b" in marks, "i" in marks, self.base_css() + "; " + self.css("paragraph", name))
+                out.set(extras.STYLE, extras.joined(out.get(extras.STYLE), look))
         return kind, out
 
     def blocks(self, container, out, in_note=False, quote=None):
@@ -1332,7 +1360,8 @@ class Reader:
                     for picture in pictures:
                         self.boxes.append(lxml_html.Element("p"))
                         self.boxes[-1].append(picture)
-                else:
+                elif pictures:  # the paragraph says nothing about where they stand
+                    p.attrib.pop(extras.STYLE, None)
                     p.extend(pictures)
                 if kind[0] == "h" and not in_note:
                     self.put_label(p, self.heading_label(el))
@@ -1398,6 +1427,8 @@ class Reader:
                 self.nested_blocks(self.deleted.pop(el.get(q(TEXT, "change-id")), ()), out, in_note)
                 self.struck = before
             elif local_name(el) in SKIPPED:
+                if tag == q(TEXT, "table-of-content"):
+                    extras.tell(extras.CONTENTS)
                 continue
             elif isinstance(tag, str) and tag.startswith(f"{{{DRAW}}}"):  # anchored to the page or the paragraph
                 p = lxml_html.Element("p")
@@ -1608,9 +1639,9 @@ class Reader:
     def list_item(self, form, level, label):
         """An empty <li> with the number label; label is None where the item has no text of its own."""
         li = lxml_html.Element("li")
-        if form.numbered and label is not None:
-            li.set(SHOWN, label)
-        if extras.wanted() and form.plain(level) and label != "":
+        if form.numbered or label is None:  # without a text of its own it shows no bullet either
+            li.set(SHOWN, label or "")
+        if extras.lists_wanted() and form.plain(level) and label:
             kind = form.kind if form.numbered else "bullet"
             li.set(ITEM, str(extras.Item(kind, level - 1, self.counts.get(level, 1) if form.numbered else 1,
                                          form.after or (form.pattern[-1:] if form.numbered else "."), self.list_name)))
@@ -2103,9 +2134,12 @@ def odt_book(src, version="", labels=None, data=None):
                 looks_like_names(" ".join(nxt.text_content().split())):
             if not info["authors"]:
                 info["authors"] = split_names(" ".join(nxt.text_content().split()))
-            body.remove(nxt)
+            if not extras.keeping():
+                body.remove(nxt)
     pictures.comments = 0 if extras.holds("comments") else sum(1 for _ in content.iter(q(OFFICE, "annotation")))
-    tidy(body, info, pictures, Path(src).stem)
+    if reader.hyphenates():
+        extras.tell(extras.HYPHENS)
+    tidy(body, info, pictures, Path(src).stem, office=True)
     draw_lines(reader.rules, reader.parts, body)
     for el in body.iter("h1"):
         el.attrib.pop("class", None)

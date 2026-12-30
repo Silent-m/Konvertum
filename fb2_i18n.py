@@ -32,6 +32,9 @@ RU = {
     "Output file": "Выходной файл",
     "Levels in the table of contents:": "Уровней в оглавлении:",
     "Start on a new page:": "Начинать с новой страницы:",
+    "None": "Нет",
+    "Files with fewer than three headings get no table of contents, unless they had one.":
+        "Если в файле меньше трёх заголовков, оглавление не создаётся, кроме случаев, когда оно было в самом файле.",
     "All": "Все",
     "Never": "Никогда",
     "Each chapter": "Каждая глава",
@@ -46,16 +49,16 @@ RU = {
         "Показывать обложку в виде миниатюры файла в Проводнике Windows (только DOCX)",
     "Keep text deleted with Track Changes, struck out (Word, ODT and RTF files)":
         "Сохранять зачёркнутым текст, удалённый в режиме исправлений (файлы Word, ODT и RTF)",
-    "Keep the colours, fonts and text sizes of the input file":
-        "Сохранять цвета, шрифты и размеры букв входного файла",
+    "Keep colours, fonts and text sizes:": "Сохранять цвета, шрифты и размеры букв:",
+    "In Word, ODT and RTF files": "В файлах Word, ODT и RTF",
+    "In all files": "Во всех файлах",
+    "A font or font size chosen on the Main tab is used instead of that of the file.":
+        "Шрифт и размер, выбранные на вкладке «Основные», применяются вместо указанных в файле.",
     "Keep all spaces": "Сохранять все пробелы",
     "Keeps several spaces in a row and spaces at the start of a paragraph. No effect on web pages, EPUB, Kindle and PDF files.":
         "Сохраняет несколько пробелов подряд и пробелы в начале абзаца. Не действует для веб-страниц, книг EPUB и Kindle и "
         "файлов PDF.",
-    "Spaces before punctuation marks:": "Пробелы перед знаками препинания:",
-    "Keep them": "Оставлять",
-    "Remove before commas": "Убирать перед запятыми",
-    "Remove before , . ; : ! ?": "Убирать перед , . ; : ! ?",
+    "Remove spaces before punctuation marks": "Удалять пробелы перед знаками препинания",
     "Replace hyphens used as dashes with dashes": "Заменять дефисы, поставленные вместо тире, на тире",
     "Page and text": "Страница и текст",
     "Font:": "Шрифт:",
@@ -63,11 +66,16 @@ RU = {
     "Margins:": "Поля:",
     "Paper size:": "Размер бумаги:",
     "Paper size and margins as in the document": "Размер бумаги и поля как в документе",
+    "A paper size or margins chosen above are used instead of those of the document.":
+        "Размер бумаги и поля, выбранные выше, применяются вместо указанных в документе.",
     "Standard (Calibri, headings Cambria)": "Стандартный (Calibri, заголовки Cambria)",
+    "Standard (11)": "Стандартный (11)",
     "Narrow (1.5 cm)": "Узкие (1,5 см)",
+    "Standard (2 cm)": "Стандартные (2 см)",
     "Normal (2 cm)": "Обычные (2 см)",
     "Wide (2.5 cm)": "Широкие (2,5 см)",
     "Very wide (3 cm)": "Очень широкие (3 см)",
+    "Standard (A4)": "Стандартный (A4)",
     "A4 (21 × 29.7 cm)": "A4 (21 × 29,7 см)",
     "A5 (14.8 × 21 cm)": "A5 (14,8 × 21 см)",
     "B5 (17.6 × 25 cm)": "B5 (17,6 × 25 см)",

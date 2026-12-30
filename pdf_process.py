@@ -21,6 +21,7 @@ MEMORY_LIMIT = 2 * 1024 ** 3  # bytes; a book of 5,000 pages needs about 1.4 GB
 MAX_BODY = 512 * 1024 ** 2  # bytes of the text the second copy hands back
 MAX_RESULT = 64 * 1024 ** 2  # bytes of the messages and the list of pictures
 MAX_HOURS = 6
+CONTENTS_LEFT_OUT = "The printed table of contents was left out."
 PASSWORD = "KONVERTUM_PDF_PASSWORD"  # the setting of the second copy that hands it the password, which is not written to a file
 MAX_TRIES = 3  # wrong passwords for one file
 
@@ -62,7 +63,7 @@ PASSWORDS = Passwords(lambda name, wrong: None)
 # ---------- in the program itself ----------
 def pdf_book(src, version="", labels=None, data=None, run=None):
     """(FB2 root, warnings) for the PDF file src; run(command, env, timeout) runs the second copy."""
-    from book_extras import holds
+    from book_extras import CONTENTS, holds, tell
     from epub_to_fb2 import MARK
     from html_to_fb2 import MAX_DOCUMENT_SIZE, MAX_PICTURES_TOTAL, DocumentError, Pictures, page_book, read_document
 
@@ -119,6 +120,8 @@ def pdf_book(src, version="", labels=None, data=None, run=None):
             pictures.comments = len(result["comments"]) + result["skipped"]
             for el in [el for el in body.iter("span") if (el.get(MARK) or "").startswith("comment ")]:
                 take_out(el)
+        if CONTENTS_LEFT_OUT in result["warnings"]:
+            tell(CONTENTS)
         root, more = page_book(src, body, result["info"], pictures, version, labels, "PDF file")
         return root, result["warnings"] + more
 

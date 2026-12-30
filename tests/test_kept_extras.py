@@ -257,12 +257,12 @@ def test_comments_are_named_where_they_cannot_be_kept(source, tmp_path, route):
 
 
 @pytest.mark.parametrize("kind", ("docx", "odt", "rtf", "epub", "html"))
-def test_colours_fonts_and_sizes_are_left_out_by_default(source, tmp_path, kind):
+def test_colours_fonts_and_sizes_are_left_out_if_chosen(source, tmp_path, kind):
     between = source if kind == "docx" else tmp_path / f"b.{kind}"
     if kind != "docx":
         m.convert_file(source, between, options=m.Options(text_look=True), report=[])
     out = tmp_path / ("x.html" if kind != "html" else "x.epub")
-    m.convert_file(between, out, report=[])
+    m.convert_file(between, out, options=m.Options(text_look="never"), report=[])
     text = out.read_text(encoding="utf-8") if kind != "html" else "".join(
         z.read(n).decode() for z in [zipfile.ZipFile(out)] for n in z.namelist() if n.startswith("OEBPS/text"))
     body = text.split("</style>")[-1]

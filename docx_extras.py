@@ -17,6 +17,7 @@ from docx.package import ImageParts
 from docx.parts.hdrftr import FooterPart, HeaderPart
 from docx.shared import Emu, Pt, RGBColor
 from docx.text.run import Run
+from lxml import etree
 
 import book_extras as extras
 import fb2_bidi
@@ -94,6 +95,19 @@ class WebAddresses:
         return self.known[address]
 
 
+THEME_FONTS = {"major": "Cambria", "minor": "Calibri"}  # of headings and of ordinary text
+
+
+def standard_fonts(doc, chosen=""):
+    """Give the new document doc the standard fonts, or the chosen one for both. The template of python-docx has the two the
+    other way round."""
+    part = doc.part.part_related_by(RT.THEME)
+    theme = etree.fromstring(part.blob)
+    for kind, name in THEME_FONTS.items():
+        theme.find(f".//{{*}}{kind}Font/{{*}}latin").set("typeface", chosen or name)
+    part._blob = etree.tostring(theme, encoding="UTF-8", xml_declaration=True, standalone=True)
+
+
 def element(name, **values):
     el = OxmlElement(f"w:{name}")
     for key, value in values.items():
@@ -134,6 +148,15 @@ def set_text_look(run, text):
         pr.append(shading(back)) if after is None else after.addprevious(shading(back))
 
 
+def set_heading_look(par, look):
+    """Give the letters of the heading par the look that extras.heading_letters found."""
+    set_ground(par, look)
+    marks = {name: look[name] for name in extras.OF_HEADINGS[:4] if name in look}
+    for run in par.runs if look else ():
+        set_text_look(run, extras.css(marks))
+        run.bold, run.italic = look.get("font-weight") == "bold", look.get("font-style") == "italic"
+
+
 KANA = re.compile("[\u3041-\u30ff\uff66-\uff9f]")
 
 
@@ -159,6 +182,12 @@ def ruby(runs, marks, size, lang):
     return outer
 
 
+def set_ground(par, look):
+    """Give the paragraph par the background that look, as extras.looks gives it, names."""
+    if "background-color" in look:
+        insert_before(par._p.get_or_add_pPr(), shading(look["background-color"]), BEFORE_BORDERS[1:] + AFTER_BIDI)
+
+
 def set_par_look(par, text):
     look = extras.looks(text)
     place = par.paragraph_format
@@ -179,6 +208,7 @@ def set_par_look(par, text):
             place.line_spacing_rule = WD_LINE_SPACING.AT_LEAST
         else:
             place.line_spacing = float(height)
+    set_ground(par, look)
     stops = extras.tab_stops(look)
     if stops:
         tabs = element("tabs")
@@ -287,6 +317,8 @@ def set_directions(doc, notes, rtl_book):
             style = p.find(f"{qn('w:pPr')}/{qn('w:pStyle')}")
             contents = style is not None and style.get(qn("w:val")) == "TOCHeading"  # stands over the lines below it
             rtl = fb2_bidi.is_rtl(text, rtl_book) or contents and rtl_book
+            if not text and p.getparent() is body and p.find(f"{qn('w:pPr')}/{qn('w:jc')}") is not None:
+                rtl = False  # a picture: its sides are those of the page
             if rtl:
                 insert_before(p.get_or_add_pPr(), element("bidi"), AFTER_BIDI)
             if rtl or fb2_bidi.RTL.search(text):

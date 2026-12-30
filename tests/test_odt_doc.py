@@ -28,9 +28,9 @@ NOTE = '<section id="n1"><title><p>1</p></title><p>Текст сноски.</p><
 PICTURE = f'<binary id="pic.png" content-type="image/png">{base64.b64encode(png(40, 20)).decode()}</binary>'
 
 
-def make_odt(tmp_path, **options):
+def make_odt(tmp_path, more="", **options):
     src = tmp_path / "book.fb2"
-    src.write_text(fb2(BOOK, NOTE, extra=PICTURE), encoding="utf-8")
+    src.write_text(fb2(BOOK + more, NOTE, extra=PICTURE), encoding="utf-8")
     out = tmp_path / "book.odt"
     m.convert_file(src, out, options=m.Options(**options))
     return out
@@ -42,7 +42,7 @@ def fb2_root(path):
 
 # ---------- ODT output ----------
 def test_odt_is_a_valid_opendocument_file(tmp_path):
-    out = make_odt(tmp_path)
+    out = make_odt(tmp_path, more='<section><title><p>Глава 3</p></title><p>Конец.</p></section>')
     with zipfile.ZipFile(out) as z:
         first = z.infolist()[0]
         assert first.filename == "mimetype" and first.compress_type == zipfile.ZIP_STORED

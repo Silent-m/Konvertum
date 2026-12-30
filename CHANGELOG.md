@@ -4,6 +4,28 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses [Semantic Versioning](https://semver.org/).
 
+## [0.42.0] - 2026-12-30
+
+### New
+- Colours, fonts and text sizes of Word, ODT and RTF files are kept by default, also in headings, and so are the background colours of paragraphs. In Settings, on the **Advanced** tab, they can be kept from all files or from none.
+- The paper size and margins of Word, ODT and RTF files are kept by default.
+- A font, text size, paper size or margins chosen in Settings are used instead of those of the file.
+- Documents, web pages and text files come out without added lines: their title and authors go into the details of the result. E-books get a title page as before.
+- A table of contents is added from three headings on, or if the file had one. In Settings, **None** leaves it out.
+- PDF files made from Word, ODT and RTF files have page numbers only if the document has them.
+- DOCX and ODT files made from documents divide words at the ends of lines only if the document does. For e-books nothing changes.
+- Files that are in the chosen format already are left as they are, and Konvertum says how many there are.
+- **Remove spaces before punctuation marks** is one tick in Settings.
+- On the command line, every kind of file in a folder is converted, except PDF files; `--all-kinds` adds them. Without `-f`, the results are DOCX files.
+
+### Fixed
+- Headings of documents keep their levels.
+- Pictures in Word, ODT and RTF files stay at the left, in the middle or at the right, as in the document.
+- Markdown files: lists of documents are real lists.
+- Names of output files with author and title: a document that names no author keeps its own file name.
+- DOCX, ODT and RTF files: the standard fonts are Calibri for the text and Cambria for the headings, as named in Settings.
+- Documents with paragraphs in large letters are converted to PDF when their text sizes are kept.
+
 ## [0.41.1] - 2026-12-30
 
 ### New

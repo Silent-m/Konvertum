@@ -41,12 +41,13 @@ def test_links_with_the_name_of_a_file_before_the_place(tmp_path):
 
 def test_a_note_in_a_heading_becomes_a_footnote(tmp_path):
     body = ('<section><title><p>First<a l:href="#n1" type="note">[1]</a></p></title><p>x</p></section>'
-            '<section><title><p>Second [<a l:href="#n2" type="note">2</a>]</p></title><p>x</p></section>')
+            '<section><title><p>Second [<a l:href="#n2" type="note">2</a>]</p></title><p>x</p></section>'
+            '<section><title><p>Third</p></title><p>x</p></section>')
     doc, archive = convert(tmp_path, fb2(body, NOTES))
     marked, notes = footnotes(archive)
     assert marked == ["First", "Second []"] and notes == ["Note one.", "Note two."]
     document = etree.fromstring(archive.read("word/document.xml"))
-    assert ["".join(link.itertext()) for link in document.iter(W + "hyperlink")] == ["First", "Second"]
+    assert ["".join(link.itertext()) for link in document.iter(W + "hyperlink")] == ["First", "Second", "Third"]
 
 
 @pytest.mark.parametrize("kind", ["odt", "rtf", "md", "html", "epub", "pdf", "txt"])

@@ -169,11 +169,12 @@ def test_a_paragraph_without_room_beside_a_picture_stands_under_it(tmp_path):
     beside(p, "right", width=9)
     p.add_run(LONG)
     p.paragraph_format.left_indent = Cm(8)
-    page = pdfium.PdfDocument(convert(doc, tmp_path, "pdf")[0])[0]
+    pages = list(pdfium.PdfDocument(convert(doc, tmp_path, "pdf")[0]))  # with a wide font the text needs a second page
+    page = pages[0]
     [box] = [box for kind, *box in drawn(page) if kind == "picture"]
     high = page.get_height() - box[1]  # how far the bottom of the picture is from the top
     assert all(line[1] > high - 2 for line in lines(page)[:-1])
-    assert re.findall(r"word\d+", page.get_textpage().get_text_range()) == LONG.split()
+    assert [word for page in pages for word in re.findall(r"word\d+", page.get_textpage().get_text_range())] == LONG.split()
 
 
 @pytest.mark.parametrize("after", ["heading", "table", "nothing", "short", "huge", "tall", "frame", "hyphens", "hebrew"])
@@ -536,12 +537,12 @@ def test_page_numbers_of_an_old_word_file(tmp_path, monkeypatch):
     seen = []
     section = book_extras.Heads.section
     monkeypatch.setattr(book_extras.Heads, "section", lambda self, *a: seen.append(a[2]) or section(self, *a))
-    m.convert_file(source, tmp_path / "x.pdf")
+    m.convert_file(source, tmp_path / "x.pdf", options=m.Options(document_page=False))
     assert seen and set(seen) == {book_extras.Pages("lowerRoman", 7, "")}
 
 
 def test_the_contents_of_a_pdf_have_the_numbers_of_the_pages(tmp_path):
-    out, _ = convert(numbered(*PREFACE), tmp_path, "pdf", toc=True)
+    out, _ = convert(numbered(*PREFACE, (None, None, WD_SECTION.NEW_PAGE, 2)), tmp_path, "pdf", toc=True)
     first = pdfium.PdfDocument(out)[0].get_textpage().get_text_range()
     assert re.search(r"Chapter 0[ .]*i\b", first) and re.search(r"Chapter 1[ .]*1\b", first)
 
@@ -558,7 +559,7 @@ def test_numbers_that_begin_again_several_times(tmp_path, by):
     """Also where a part has one page, and in the table of contents."""
     page = WD_SECTION.NEW_PAGE
     out, _ = convert(numbered(("lowerRoman", None, None, 50), (None, 1, page, 2), (None, 1, page, 50), (None, 1, page, 2),
-                              ("upperRoman", 1, page, 2)), tmp_path, "pdf", by, toc=True)
+                              ("upperRoman", 1, page, 2)), tmp_path, "pdf", by, toc=True, document_page=False)
     found = page_numbers(out)
     assert found[-5:] == ["1", "1", "2", "1", "I"] and found[:-5] == ["i", "ii"]
     first = pdfium.PdfDocument(out)[0].get_textpage().get_text_range()
@@ -566,10 +567,10 @@ def test_numbers_that_begin_again_several_times(tmp_path, by):
 
 
 @pytest.mark.parametrize("lines, start, expected", [
-    (2, 1, ["", "ii", "1"]), (50, 1, ["", "ii", "iii", "", "1"]), (2, None, ["", "ii", "3"]), (50, None, ["", "ii", "iii", "", "5"])])
+    (2, 1, ["i", "", "1"]), (50, 1, ["i", "ii", "iii", "", "1"]), (2, None, ["i", "", "3"]), (50, None, ["i", "ii", "iii", "", "5"])])
 @pytest.mark.parametrize("first", [None, 1])
-def test_an_odd_page_after_a_cover(tmp_path, lines, start, expected, first):
-    """A picture at the beginning is the cover: a page without a number, which counts."""
+def test_an_odd_page_after_a_picture_at_the_start(tmp_path, lines, start, expected, first):
+    """It is a part of the first page, not a cover on a page of its own."""
     doc = numbered(("lowerRoman", first, None, lines), (None, start, WD_SECTION.ODD_PAGE, 2))
     data = io.BytesIO()
     Image.new("RGB", (50, 40), "red").save(data, "PNG")
@@ -578,7 +579,7 @@ def test_an_odd_page_after_a_cover(tmp_path, lines, start, expected, first):
 
 
 def test_numbers_that_begin_again_in_the_middle_of_a_page(tmp_path):
-    out, _ = convert(numbered((None, 5, None, 20), (None, 1, WD_SECTION.CONTINUOUS, 60)), tmp_path, "pdf")
+    out, _ = convert(numbered((None, 5, None, 20), (None, 1, WD_SECTION.CONTINUOUS, 60)), tmp_path, "pdf", document_page=False)
     assert page_numbers(out) == ["5", "2", "3"]
 
 

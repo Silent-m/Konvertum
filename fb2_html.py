@@ -96,7 +96,7 @@ class HtmlWriter(EpubWriter):
 
     def contents(self):
         entries = [e for e in self.toc if e[3]]  # the notes heading has no place to link to
-        if not self.options.toc or not entries:
+        if not entries or not extras.wants_contents(self.root, self.options):
             return ""
         label = TOC_LABELS.get(self.short_lang, "Contents")
         return (f'<nav class="toc"><h1>{escape(label)}</h1>'
@@ -105,9 +105,10 @@ class HtmlWriter(EpubWriter):
     def page(self):
         self.build_pages()
         parts, contents_done = [], False
+        after = f' id="{self.toc[0][3]}"' if self.toc and self.root.get(extras.DOCUMENT) else ""  # the first heading
         columns = any(shape.columns for shape in self.shapes.values())
         for name, _, html in self.pages:
-            if not contents_done and (html.startswith("<section") or name.startswith("notes")):
+            if not contents_done and (html.startswith("<section") and after in html or name.startswith("notes")):
                 parts.append(self.contents())
                 contents_done = True
                 if columns:
@@ -125,7 +126,8 @@ class HtmlWriter(EpubWriter):
             font += f" font-size: {self.options.font_size:g}pt;"
         breaks = ""
         if self.options.page_breaks:
-            heads = ", ".join(f"h{n}" for n in range(1, min(self.options.page_breaks, 6) + 1))
+            heads = ", ".join([f"h{n}" for n in range(1, min(self.options.page_breaks, 6) + 1)] +
+                              [".new-page"] * (' class="new-page"' in body))
             breaks = f"@media print {{ {heads} {{ break-before: page; }} h1.book-title {{ break-before: auto; }} }}"
         style = (self.css(STYLE).replace("%FONT%", font).replace("%BREAKS%", breaks)
                  .replace("%LINKS%", BLUE_LINKS if self.options.blue_links else PLAIN_LINKS))

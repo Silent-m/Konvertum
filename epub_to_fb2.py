@@ -521,6 +521,8 @@ class Epub:
         self.office = False  # made from the file of a word processor
         self.marked = False  # its pages may hold extras.KEPT already
         self.document = False  # made from a document or a web page (see epub_book)
+        self.true_levels = False  # the levels of its headings are those of the document, not found by the program
+        self.own_title = None  # the heading with extras.OWN_TITLE
         self.nested = 0  # tables inside the cells of tables
         self.lists = 0  # the lists met so far
         self.base_font, self.base_size, self.found_size = None, 11, False  # of ordinary text, in points
@@ -1519,7 +1521,8 @@ class Epub:
                 self.inline(el, out, page, fmt)
                 out.close_formula()
                 return
-        if el.get(MARK) and extras.wanted():  # what the readers of ODT and RTF files put into their pages
+        if el.get(MARK) == "label" and extras.lists_wanted() or el.get(MARK) and extras.wanted():
+            # what the readers of ODT and RTF files put into their pages
             if el.get(MARK).startswith(PRINTED):
                 out.printed(el.get(MARK).removeprefix(PRINTED))
                 return
@@ -1925,11 +1928,12 @@ class Epub:
                 name = self.other_names[name]
                 a.set(HREF, "#" + name)
 
-    def only_pictures(self, out):
-        """The item for a paragraph without text; its anchors go with the picture, or else on to the next paragraph."""
+    def only_pictures(self, out, known=False):
+        """The item for a paragraph without text; its anchors go with the picture, or else on to the next paragraph. known: the
+        file of a word processor says where the paragraph stands."""
         if out.images:
             self.share_anchors(out.anchors)
-            return [("image", out.images, out.anchors[:1])]
+            return [("image", extras.place_pictures(out.images, out.look if known else None, out.line_els), out.anchors[:1])]
         self.pending_anchors += out.anchors
         return []
 
@@ -2070,10 +2074,14 @@ class Epub:
             self.inline(el, out, page)
             self.finish(out)
             if not out.has_text():
-                return self.only_pictures(out)
+                return self.only_pictures(out, el.get(extras.STYLE) is not None)
             before, after = out.page_marks()
             if ctx.get("cite"):
                 return [*before, ("cite", out, ""), *after]
+            if el.get(extras.OWN_TITLE):
+                self.own_title = out
+            elif self.true_levels:
+                out.level = HEADINGS[name]
             return [*before, ("heading", HEADINGS[name], out), *after]
         if name == "hr" and (el.get(MARK) or "").startswith("part ") and extras.wanted():
             mark = el.get(MARK)[5:]
@@ -2147,7 +2155,7 @@ class Epub:
                 return []
             return self.blocks(el, page, ctx)
         out = self.new_inline()
-        if el.get(ITEM) and extras.wanted():
+        if el.get(ITEM) and extras.lists_wanted():
             out.item = extras.list_item(el.get(ITEM))
         self.inline(el, out, page, self.block_format(el))
         if extras.wanted():
@@ -2158,7 +2166,7 @@ class Epub:
                 and re.fullmatch(r"[*\s⁂•~-]+", out.plain() or "x")):
             ctx = {**ctx, "subtitle": True}
         before, after = out.page_marks()
-        return [*before, *self.paragraph_item(out, ctx, self.alignment(el)), *after]
+        return [*before, *self.paragraph_item(out, ctx, self.alignment(el), el.get(extras.STYLE) is not None), *after]
 
     def poem(self, el, page, skip=()):
         """An FB2 <poem> from a block marked as a poem, or None if it has no lines. The children in skip, if
@@ -2291,10 +2299,10 @@ class Epub:
             etree.SubElement(poem, fb("date")).text = date
         return poem
 
-    def paragraph_item(self, out, ctx, align):
+    def paragraph_item(self, out, ctx, align, known=False):
         self.finish(out)
         if not out.has_text():
-            return self.only_pictures(out) or [("empty",)]
+            return self.only_pictures(out, known) or [("empty",)]
         if ctx.get("cite") or ctx.get("subtitle"):  # these have a look of their own in every format
             out.look = extras.framed(extras.par_look("center" if align == "center" and ctx.get("cite") else ""),
                                      extras.frame(out.look))
@@ -2328,7 +2336,7 @@ class Epub:
             item = extras.from_label(prefix, level, name, {"i": "roman", "a": "alpha"}.get(kind.lower()))
             if prefix == "• " and "".join(li.itertext()).lstrip()[:1] in BULLETS:
                 prefix, item = "", None  # it brings its own
-            if li.get(ITEM) and extras.wanted() and extras.list_item(li.get(ITEM)):
+            if li.get(ITEM) and extras.lists_wanted() and extras.list_item(li.get(ITEM)):
                 item = extras.list_item(li.get(ITEM))
                 prefix = extras.label_text(item) + " "
             if li.get(SHOWN) is not None:  # from an ODT file
@@ -2345,7 +2353,7 @@ class Epub:
                         continue
                     if not labelled:
                         first = block[1].line_els[0]
-                        if item is not None and extras.wanted():
+                        if item is not None and extras.lists_wanted():
                             mark = first.makeelement(extras.LABEL)
                             mark.text, mark.tail, first.text = prefix, first.text, None
                             first.insert(0, mark)
@@ -2353,7 +2361,7 @@ class Epub:
                         else:
                             first.text = prefix + (first.text or "")
                         labelled = True
-                    elif item is not None and extras.wanted() and block[1].item is None:
+                    elif item is not None and extras.lists_wanted() and block[1].item is None:
                         block[1].item = extras.Item("more", level)
                     if block[1].item is not None:
                         block[1].look = ""  # its place in the list says how far it is set in
@@ -2520,7 +2528,7 @@ class Epub:
     def cover_page(self, root, name, cover):
         """The picture of a page that only shows the cover, or None."""
         body = next((el for el in root.iter() if tag(el) == "body"), root)
-        if "".join(t for t in body.itertext() if t).strip():
+        if extras.keeps_first_picture() or "".join(t for t in body.itertext() if t).strip():
             return None
         pictures = [self.image_name(el, name) for el in body.iter() if tag(el) in ("img", "image")]
         pictures = [p for p in pictures if p]
@@ -2651,6 +2659,8 @@ class Epub:
         level, parts = self.chapters[el]
         out = self.new_inline()
         out.heading = True
+        if el.get(extras.STYLE) is not None:  # from the file of a word processor
+            out.look = extras.letters_in(el)
         for n, part in enumerate(parts):
             for inner in part.iter():
                 if isinstance(inner.tag, str) and inner.get("id") and (page, inner.get("id")) in self.targets \
@@ -2718,11 +2728,12 @@ class Epub:
             if cover_name and self.cover_page(root, name, cover_name):
                 continue
             if self.is_toc_page(root, name):
+                extras.tell(extras.CONTENTS)
                 for el in self.around_links(root, name, info):
                     items += self.block(el, name, {})
                 self.pending_anchors = []
                 continue
-            if position < 3 and self.is_title_page(root, info) and not (
+            if position < 3 and not extras.keeping() and self.is_title_page(root, info) and not (
                     len(pages) == 1 and any(tag(el) in ("img", "image") for el in root.iter())):
                 heading = next((el for el in root.iter() if tag(el) in HEADINGS), None)
                 if heading is not None and title_page is None:
@@ -2770,19 +2781,29 @@ class Epub:
         start = next((n for n, i in enumerate(items[:40]) if i[0] == "heading"), None)
         fake_core = SimpleNamespace(author="", comments=info["description"])
         if start and Book.info_lines(SimpleNamespace(labels=self.labels), items[:start], fake_core, found):
-            parts += [item for item in items[:start] if item[0] == "part"]
-            del items[:start]
+            if not extras.keeping():
+                parts += [item for item in items[:start] if item[0] == "part"]
+                del items[:start]
         else:
             found = {}
         # A first heading that names the book, followed only by quotes, is the book's own title.
         body_title = None
         title = info["title"] or self.src.stem
+        front, items = extras.before_title(items, "heading")
         if items and items[0][0] == "heading":
             text = items[0][2].plain().lower()
             following = next((n for n, i in enumerate(items[1:], 1) if i[0] not in ("cite", "empty", "image", "part")), None)
             named = re.search(rf"(?<!\w){re.escape(title.lower())}(?!\w)", text)  # as whole words
+            if self.own_title is not None or extras.keeping() and self.true_levels:  # then its reader knows
+                named = items[0][2] is self.own_title
+                following = 0
+            elif extras.keeping() and (text.strip() == title.lower().strip() or self.heads_paper(items)):
+                named = True
+                following = next((n for n, i in enumerate(items[1:], 1) if i[0] == "heading"), None)  # after the authors
             if named and following is not None and items[following][0] == "heading":
                 body_title = items.pop(0)[2]
+        if body_title is None:
+            front, items = [], front + items
         if body_title is None and title_page is not None and title_page.has_text():
             body_title = title_page
         lang = self.language(info["language"], items)
@@ -2838,6 +2859,7 @@ class Epub:
         body = etree.SubElement(root, fb("body"))
         for item in parts:
             body.append(extras.part_mark(item[1], etree.Element))
+        self.sections_content(body, front)
         if body_title is not None:
             body_title.into_title(etree.SubElement(body, fb("title")))
         self.sections(body, items)
@@ -2878,6 +2900,16 @@ class Epub:
             del data
         self.join_anchors(root)
         return root
+
+    @staticmethod
+    def heads_paper(items):
+        """True if the first heading is the title of a paper: only its authors or the like stand between it and the next one."""
+        places = [n for n, item in enumerate(items) if item[0] == "heading"]
+        if len(places) < 4 or re.match(r"\W*(?:\d|[ivxlc]+\b)|(?:chapter|part|глава|часть)\b", items[0][2].plain(), re.I):
+            return False
+        between = items[1:places[1]]
+        return 0 < sum(len(item[1].plain()) for item in between if item[0] == "p") <= 200 and \
+            all(item[0] in ("p", "empty", "part") for item in between)
 
     def page_of(self, el):
         top = el.getroottree().getroot()
@@ -2967,13 +2999,13 @@ def note_aside(name, number, paragraphs, form=None, mark=""):
     return aside
 
 
-def epub_book(src, version="", labels=None, data=None, document=False, sources=None, marked=False):
+def epub_book(src, version="", labels=None, data=None, document=False, sources=None, marked=False, true_levels=False):
     """(FB2 root, warnings) for the EPUB file src; raises EpubError if it cannot be read.
     data, if given, is a file object with the book (for a book inside a zip archive). document says that the book
     was made from a document or a web page, whose first lines are set in on purpose, not as in every novel.
-    sources: see Epub.sources; marked: see Epub.marked."""
+    sources: see Epub.sources; marked: see Epub.marked; true_levels: see Epub.true_levels."""
     book = Epub(src, version, labels, data)
-    book.document, book.marked = document, marked
+    book.document, book.marked, book.true_levels = document, marked, true_levels
     book.sources = sources or {}
     try:
         root = book.build()

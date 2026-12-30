@@ -16,6 +16,7 @@ from pathlib import Path
 
 from lxml import html as lxml_html
 
+import book_extras as extras
 import fb2_cancel
 import fb2_encoding
 import fb2_rules
@@ -452,6 +453,7 @@ class TextBook:
         self.lines = read_lines(text, ElementBudget(label or stem))
         self.stem = stem
         self.info = {}
+        self.title_ends = 0  # so many of the lines at the start are the title, those after them name the authors
         self.notes = {}  # number -> list of paragraphs
         self.rules = fb2_rules.now()  # what the user has set by hand
         self.marks = fb2_rules.ChapterLines(self.rules)
@@ -494,6 +496,8 @@ class TextBook:
         if language:
             self.info["language"] = language
             kept.append("Language")
+        if extras.keeping():
+            return
         gone = {n for name in kept for n in places[name]}
         if marker is not None:
             gone.add(marker)
@@ -534,6 +538,7 @@ class TextBook:
                     return None  # title and author already stand together above
                 self.info["title"] = re.sub(r"(?<=\w\w)\.$", "", " ".join(title))
                 self.info["authors"] = split_names(by.group(1))
+                self.title_ends = n
                 return n + 1 if len(title) == n else 0
         return None
 
@@ -543,7 +548,7 @@ class TextBook:
         self.details()
         if self.info.get("title"):
             return 0
-        if self.lines and MARKER.match(self.lines[0].text):
+        if self.lines and MARKER.match(self.lines[0].text) and not extras.keeping():
             del self.lines[0]  # it only says where the book begins
             if self.lines and self.lines[0].text == "[Illustration]":
                 del self.lines[0]
@@ -570,12 +575,15 @@ class TextBook:
                     following is not None and self.kind(following)):
                 return 0
             self.info["title"] = texts[0]
+            self.title_ends = 1
         elif looks_like_names(texts[0]) and (
                 not looks_like_names(texts[1]) or OF_NAMES.search(texts[0]) and not OF_NAMES.search(texts[1])):
             self.info["authors"] = split_names(texts[0])
             self.info["title"] = " ".join(texts[1:])
+            self.title_ends = len(texts)
         else:
             self.info["title"] = texts[0]
+            self.title_ends = 1
             names = [t for t in texts[1:] if looks_like_names(t)]
             if names:
                 self.info["authors"] = [n for t in names for n in split_names(t)]
@@ -716,6 +724,7 @@ class TextBook:
             for i in group:
                 if again is not None and i < again:
                     kinds[i] = None
+                    extras.tell(extras.CONTENTS)
 
     def marked_heading(self, i):
         """(number of the next line, the lines of the heading) for the line i, which begins a chapter as the user has
@@ -883,7 +892,11 @@ class TextBook:
     def body(self):
         start = self.title_lines()
         self.find_notes()
+        head = self.lines[:start]
         items = self.paragraphs(start)
+        if extras.keeping() and start:  # these lines stay in the text, the names above the title as a part of it
+            items = [("h", 1, [line.text for line in head[:self.title_ends]]),
+                     *(("p", line.text) for line in head[self.title_ends:]), *items]
         body = lxml_html.Element("body")
         used = set()
 
@@ -910,7 +923,7 @@ class TextBook:
             else:
                 last.tail = (last.tail or "") + text[pos:]
 
-        for item in items:
+        for n, item in enumerate(items):
             if item[0] == "h":
                 h = lxml_html.Element(f"h{item[1]}")
                 h.text = item[2][0]
@@ -918,6 +931,8 @@ class TextBook:
                     br = lxml_html.Element("br")
                     br.tail = more
                     h.append(br)
+                if n == 0 and extras.keeping() and start:
+                    h.set(extras.OWN_TITLE, "1")
                 body.append(h)
             elif item[0] == "sep":
                 p = lxml_html.Element("p", style="text-align: center")

@@ -75,7 +75,7 @@ import fb2_rules
 from fb2_lang import LONG_CODES, XML_LANG, passages
 from zip_limits import RepeatedPictures, TooManyElements, check_elements, check_tree, open_zip
 
-__version__ = "0.41.1"
+__version__ = "0.42.0"
 __date__ = "2026-12-30"  # the release date of this version, shown in the About window and by --version
 MONTHS = ("January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
           "November", "December")
@@ -103,6 +103,8 @@ DOCUMENT_KINDS = {".html": "html", ".htm": "html", ".xhtml": "html", ".md": "md"
 DOCUMENT_NAMES = {"fb3": "FB3 book", "cbz": "comic book", "html": "web page", "md": "Markdown file", "txt": "text file",
                   "rtf": "RTF file", "odt": "ODT file", "doc": "old Word document", "pdf": "PDF file", "word": "Word file", "epub": "EPUB book", "kindle": "Kindle book"}
 TEXT_ENCODINGS = ("utf-8", "utf-8-bom", "windows-1251", "koi8-r", "utf-16")  # for .txt output
+TEXT_LOOKS = ("documents", "all", "never")  # the files whose colours, fonts and text sizes are kept
+WORD_PROCESSOR_KINDS = ("word", "doc", "odt", "rtf")  # the "documents" of TEXT_LOOKS, as kind_of() names them
 EPUB_MAKERS = ("libreoffice", "builtin")
 EPUB_SPACINGS = ("standard", "1.5", "double", "reader")  # line spacing of the program's own EPUB
 PDF_MAKERS = ("libreoffice", "builtin")
@@ -527,19 +529,22 @@ BOOK_STYLES = {"Verse": "Normal", "Verse Quote": "Quote", "Poem Title": "Normal"
 
 @dataclasses.dataclass
 class Options:
-    """Conversion settings. The defaults give the same result as version 0.5.0."""
+    """Conversion settings."""
     footnotes: bool = True  # notes become Word footnotes; False keeps them as a section at the end
-    toc: bool = True  # table of contents before the first chapter
+    toc: bool = True  # table of contents before the first chapter, if there are enough headings (see extras.wants_contents)
     toc_levels: int = TOC_LEVELS  # heading levels in the table of contents: 1 to 9 (9 = all)
     page_breaks: int = 0  # 0: never; N: start every heading of level 1 to N on a new page
     pictures: bool = True  # False leaves out every picture, the cover included
-    title_page: bool = True  # False leaves out the cover and the book's title and authors at the start
+    title_page: bool = True  # False leaves out the cover and the title and authors at the start of an e-book
     blue_links: bool = False  # table of contents links in blue and underlined
-    font: str = ""  # one font for all text; "" keeps Word's standard fonts (Calibri, headings Cambria)
+    font: str = ""  # one font for all text; "" is that of the document (see text_look), or Calibri with headings in Cambria
     font_size: float = DEFAULT_FONT_SIZE  # body text in points; headings grow in proportion
+    size_chosen: bool = False  # font_size is the user's choice even if it is the usual one: that of the document gives way
     margins: float = 2.0  # page margins in cm
     paper: str = "a4"  # a key of PAPER_SIZES
-    document_page: bool = False  # the paper size and margins of a Word, RTF or ODT file, where it says them, instead of these
+    margins_chosen: bool = False  # margins is the user's choice even if it is the usual one: those of the document give way
+    paper_chosen: bool = False  # the same for paper
+    document_page: bool = True  # the paper size and margins of a Word, RTF or ODT file, where it says them and none are chosen
     info_page: bool = False  # a page with the annotation, series, translator and publisher
     cover_thumbnail: bool = False  # the cover as the picture Windows Explorer shows for the file
     text_encoding: str = "utf-8"  # for .txt output: a name in TEXT_ENCODINGS
@@ -549,7 +554,8 @@ class Options:
     rtf_maker: str = "builtin"  # this program's own RTF maker; "libreoffice" uses LibreOffice
     input_encoding: str = ""  # encoding of text, Markdown, web page and FB2 files read; "" finds it itself
     deleted_text: bool = False  # keep text deleted with Track Changes in Word, RTF and ODT files, struck out
-    text_look: bool = False  # keep the colours, fonts and text sizes of documents, web pages and e-books
+    text_look: str = "documents"  # whose colours, fonts and text sizes are kept: "documents" (Word, ODT and RTF files), "all"
+    # (also web pages and e-books) or "never"; True and False, as in earlier versions, are "all" and "never"
     all_spaces: bool = False  # keep spaces in a row and at the start of a paragraph, except in web pages, e-books and PDF
     punctuation_spaces: str = "keep"  # "commas" or "all": take out spaces before punctuation (PUNCTUATION_SPACES)
     dashes: bool = False  # hyphens used as dashes ("word - word", "-- " at the start of dialogue) become dashes
@@ -570,6 +576,10 @@ class Options:
             raise ValueError("font must be a plain font name")
         if not 6 <= self.font_size <= 72:
             raise ValueError("font_size must be 6 to 72 points")
+        if isinstance(self.text_look, bool):
+            self.text_look = "all" if self.text_look else "never"
+        if self.text_look not in TEXT_LOOKS:
+            raise ValueError("text_look must be one of " + ", ".join(TEXT_LOOKS))
         fb2_encoding.check(self.input_encoding)
         if self.punctuation_spaces not in PUNCTUATION_SPACES:
             raise ValueError("punctuation_spaces must be one of " + ", ".join(PUNCTUATION_SPACES))
@@ -647,7 +657,8 @@ def book_info(root):
     seq = find(info, "sequence")
     return {
         "title": plain_text(title_el) if title_el is not None else "",
-        "authors": people(info, "author"),
+        # "Unknown" is what the readers of other formats write for a file that names no author.
+        "authors": [person for person in people(info, "author") if full_name(person) != "Unknown"],
         "series": clean(seq.get("name") or "") if seq is not None else "",
         "number": clean(seq.get("number") or "") if seq is not None else "",
         "sequences": sequences,
@@ -910,7 +921,9 @@ class Converter:
     def heading(self, text, level, title=None):
         """Add a heading. title: the <title> element of the text, for formulas, comments and notes in it."""
         lines = [p for p in title if local(p.tag) == "p"] if title is not None else ()
+        letters = extras.heading_letters(lines)
         sides = {side: line for p in lines for side, line in extras.frame(p.get(extras.STYLE)).items()}
+        shown = extras.own_level(title, level)
         if title is not None and not any(el.tag in (extras.MATH, extras.COMMENT, extras.RUBY) or
                                          local(el.tag) == "a" and self.is_note(el) for el in title.iter()):
             title = None
@@ -929,7 +942,7 @@ class Converter:
                     and 1 <= level <= self.options.page_breaks) or self.page_waits
         if self.toc_anchors and 1 <= level <= self.toc_levels and self.target is None:
             name = self.toc_anchors.pop(0)
-            par = self.new_par("Title" if level == 0 else f"Heading {min(level, 9)}")
+            par = self.new_par("Title" if level == 0 else f"Heading {min(shown, 9)}")
             par.paragraph_format.page_break_before = new_page or None
             for kind in ("bookmarkStart", "bookmarkEnd"):
                 mark = OxmlElement(f"w:{kind}")
@@ -941,13 +954,15 @@ class Converter:
                 else:
                     par._p.append(mark)
             docx_extras.set_borders(par, sides)
+            docx_extras.set_heading_look(par, letters)
             self.align_heading(par, lines)
             return par
-        par = self.new_par("Title" if level == 0 else f"Heading {min(level, 9)}")
+        par = self.new_par("Title" if level == 0 else f"Heading {min(shown, 9)}")
         par.paragraph_format.page_break_before = new_page or None
         add_text(par)
         if level or sides != {"bottom": ""}:  # the style Title has a line of its own there
             docx_extras.set_borders(par, sides)
+        docx_extras.set_heading_look(par, letters)
         self.align_heading(par, lines)
         return par
 
@@ -987,7 +1002,7 @@ class Converter:
         section.top_margin = section.bottom_margin = self.margin
         settings = self.doc.settings.element
         tab_stop = settings.find(qn("w:defaultTabStop"))
-        if tab_stop is not None:  # the schema puts autoHyphenation right after it
+        if tab_stop is not None and extras.hyphenates(self.root):  # the schema puts autoHyphenation right after it
             tab_stop.addnext(OxmlElement("w:autoHyphenation"))
         self.lang = lang
         if lang:
@@ -1001,14 +1016,14 @@ class Converter:
 
     # ---------- table of contents ----------
     def toc_entries(self, el, depth):
-        """(level, text) of the section headings under el, as the table of contents lists them."""
+        """(level, text, level in the document) of the section headings under el, as the table of contents lists them."""
         entries = []
         for child in el:
             if local(child.tag) == "section":
                 title = find(child, "title")
                 text = title_text(title) if title is not None else ""
                 if text and depth + 1 <= self.toc_levels:
-                    entries.append((depth + 1, text))
+                    entries.append((depth + 1, text, extras.own_level(title, depth + 1)))
                 entries += self.toc_entries(child, depth + 1)
         return entries
 
@@ -1031,19 +1046,20 @@ class Converter:
         field on opening, because Word's question about it alarms readers; updating it by hand
         (right-click > Update Field) adds the page numbers.
         """
-        entries = self.toc_entries(self.bodies[0], 0) if self.bodies else []
-        if len(entries) < 2:
+        if not extras.wants_contents(self.root, self.options):
             return
+        entries = self.toc_entries(self.bodies[0], 0)
+        deepest = max(self.toc_levels, *(shown for *_, shown in entries))
         lang = (self.lang or "").split("-")[0].lower()
         self.new_par("TOC Heading").add_run(TOC_LABELS.get(lang, "Contents"))
         last = len(entries) - 1
-        for i, (level, text) in enumerate(entries):
+        for i, (level, text, _) in enumerate(entries):
             par = self.new_par()
             par.paragraph_format.left_indent = Cm(0.75 * (level - 1))
             par.paragraph_format.space_after = 0
             if i == 0:
                 self.field_run(par, "begin")
-                self.field_run(par, instr=f' TOC \\o "1-{self.toc_levels}" \\h \\z \\u ')
+                self.field_run(par, instr=f' TOC \\o "1-{deepest}" \\h \\z \\u ')
                 self.field_run(par, "separate")
             name = f"_TocFb2_{i + 1}"
             self.toc_anchors.append(name)
@@ -1394,15 +1410,25 @@ class Converter:
 
     # ---------- block content ----------
     def image(self, el):
-        """Add a centered block image; return True if one was added."""
+        """Add a block image, centered unless the document gives it another place; return True if one was added."""
         par = self.new_par()
         pic = self.add_picture(par.add_run(), el)
         if pic is None:
             par._element.getparent().remove(par._element)  # drop the empty paragraph
             return False
         self.fit(pic, el)
-        par.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        room = Emu(self.max_image_width).pt
+        side, left, right = extras.picture_place(el, Emu(pic.width or 0).pt, room, self.rtl_book)
+        par.alignment = docx_extras.ALIGN[side]
+        if left:
+            par.paragraph_format.left_indent = Pt(left)
+        if right:
+            par.paragraph_format.right_indent = Pt(right)
         return True
+
+    @functools.cached_property
+    def rtl_book(self):
+        return fb2_bidi.directions(self.root)[1]
 
     def fit(self, pic, el):
         """Give the picture pic the size that the element el says, but not more than the page has room for."""
@@ -1565,7 +1591,7 @@ class Converter:
                 text = " ".join(shown_text("".join(p.itertext())).strip(" ") for p in child if local(p.tag) == "p")
                 if not text:
                     continue
-                if local(el.tag) == "body" and depth == 0 and not self.options.title_page:
+                if local(el.tag) == "body" and depth == 0 and extras.skips_title(self.root, self.options):
                     continue  # the book's own title block, left out on request
                 if local(el.tag) == "body" or (headings and local(el.tag) == "section"):
                     self.heading(text, depth, child)
@@ -1612,8 +1638,7 @@ class Converter:
         info = find(self.root, "description", "title-info")
         details = book_info(self.root)
         book_title = details["title"]
-        # "Unknown" is what the readers of other formats write for a file that names no author.
-        authors = [n for n in map(full_name, details["authors"]) if n not in ("", "Unknown")]
+        authors = [n for n in map(full_name, details["authors"]) if n]
 
         self.doc.core_properties.title = core_text(book_title)
         self.doc.core_properties.author = core_text(", ".join(authors))
@@ -1621,7 +1646,7 @@ class Converter:
         self.setup_page(word_lang(lang_el.text if lang_el is not None else None))
 
         if self.options.cover_thumbnail:
-            self.cover_data = self.cover_bytes(find(info, "coverpage"))
+            self.cover_data = self.cover_bytes(find(info, "coverpage")) or self.first_picture()
         cover = find(info, "coverpage") if self.options.title_page else None
         if cover is not None:
             added = [self.image(img) for img in cover if local(img.tag) == "image"]
@@ -1633,9 +1658,9 @@ class Converter:
         for i, body in enumerate(self.bodies):
             if i == 0:
                 self.in_main_body = True
-                if find(body, "title") is None and self.options.title_page:
+                if find(body, "title") is None and extras.adds_title(self.root, self.options):
                     if book_title and not extras.nameless(self.root):
-                        self.heading(book_title, 0)
+                        self.heading(book_title, 0, extras.book_title(self.root))
                     if authors:
                         par = self.new_par()
                         par.add_run(", ".join(authors))
@@ -1698,7 +1723,8 @@ class Converter:
 
     # ---------- fonts ----------
     def set_fonts(self):
-        """Apply the chosen font and size to every style; nothing changes with the defaults."""
+        """Apply the standard fonts, or the chosen font and size, to every style."""
+        docx_extras.standard_fonts(self.doc, self.options.font)
         styles = self.doc.styles.element
         if self.options.font:
             for fonts in styles.iter(qn("w:rFonts")):
@@ -1719,6 +1745,12 @@ class Converter:
         """The base64 text of the picture href in the book, or ""."""
         el = self.binaries.get(href)
         return (el.text or "") if el is not None else ""
+
+    def first_picture(self):
+        """The bytes of the picture at the start of a document, or None."""
+        first = next((el for el in self.bodies[0].iter() if local(el.tag) in ("image", "p", "table", "subtitle", "v")), None) \
+            if self.bodies and self.root.get(extras.DOCUMENT) else None
+        return self.cover_bytes([first]) if first is not None else None
 
     def cover_bytes(self, cover):
         """The cover picture's bytes, or None if the book has no usable cover."""
@@ -2836,13 +2868,15 @@ def formats_for(src):
         return FORMATS
     if kind == "kindle":  # an older one can become a newer one
         return KINDLE_FORMATS if Path(src).suffix.lower() == ".azw3" else ALL_FORMATS
+    if Path(src).suffix.lower() in (".docm", ".fodt"):  # not quite a DOCX or ODT file
+        return ALL_FORMATS
     own = "kepub" if is_kobo(src) else {"word": "docx"}.get(kind, kind)
     return tuple(f for f in ALL_FORMATS if f != own)
 
 
 def books_for(books, fmt):
-    """The books of a folder that are converted to fmt: for FB2, every file but the FB2 books themselves."""
-    return [b for b in books if is_other(b)] if fmt == "fb2" else list(books)
+    """Those of many books that are converted to fmt: the others are in that format already. Without fmt, each has its own."""
+    return [b for b in books if output_format(b, fmt) == fmt] if fmt else list(books)
 
 
 def output_format(src, fmt):
@@ -3526,16 +3560,40 @@ def remove_part(part):
     return True
 
 
-def base_look(options, root):
-    """The options with the font and text size of the document itself, where the user has chosen none."""
-    if not options.text_look:
-        return options
-    font, size = extras.family(root.get(extras.FONT)), root.get(extras.SIZE) or ""
-    if font and not options.font:
+def base_look(options, root, fmt):
+    """The options with the font and text size of the document itself, where the user has chosen none. A font or size that the
+    user has chosen takes the place of all those in the book root; larger and smaller text stays larger and smaller. An e-book
+    that is made from a document names no font for its ordinary text: that is for the e-reader to choose."""
+    font, size = extras.family(root.get(extras.FONT)), extras.own_size(root)
+    chosen = options.size_chosen or options.font_size != DEFAULT_FONT_SIZE
+    extras.user_letters(root, bool(options.font), options.font_size / (size or 12) if chosen else 1)
+    extras.settle_headings(root)
+    if font and not options.font and not (options.text_look == "documents" and fmt in ("epub", "kepub", "azw3")):
         options = dataclasses.replace(options, font=font)
-    if re.fullmatch(r"\d{1,2}(\.\d{1,2})?", size) and options.font_size == DEFAULT_FONT_SIZE:
-        options = dataclasses.replace(options, font_size=max(6, min(72, float(size))))
+    if size and not chosen:
+        options = dataclasses.replace(options, font_size=size)
     return options
+
+
+def base_page(options, root):
+    """Put the paper size and the margins that the user has chosen in the place of those of the document root."""
+    size, margin = (tuple(side * 72 / 2.54 for side in PAPER_SIZES[options.paper]), options.margins * 72 / 2.54)
+    extras.user_paper(root, size if options.paper_chosen or options.paper != Options.paper else None,
+                      margin if options.margins_chosen or options.margins != Options.margins else None)
+
+
+BOOK_KINDS = (None, "fb3", "epub", "kindle", "cbz")  # what kind_of gives for books; any other file is a document
+
+
+def document_of(src):
+    """What extras.DOCUMENT is to say of the file src: "office", "file", or "" for a book."""
+    kind = kind_of(src)
+    return "" if kind in BOOK_KINDS else "office" if kind in WORD_PROCESSOR_KINDS else "file"
+
+
+def keeps_look(options, src):
+    """True if the colours, fonts and text sizes of the file src are to be kept."""
+    return options.text_look == "all" or options.text_look == "documents" and kind_of(src) in WORD_PROCESSOR_KINDS
 
 
 def write_result(src, out, options, report, root, final=None):
@@ -3550,13 +3608,16 @@ def write_result(src, out, options, report, root, final=None):
             article = "An" if name[0] in "AEIOURaeiou" else "A"
             raise ConversionError(f"{article} {name} can be converted to {', '.join(names[:-1])} or {names[-1]}; "
                                   f"the result's name must end in {', '.join(ends[:-1])} or {ends[-1]}.")
+        look = keeps_look(options, src)
         maker = {"rtf": options.rtf_maker, "epub": options.epub_maker, "pdf": options.pdf_maker}.get(fmt)
-        with extras.using("libreoffice" if maker == "libreoffice" else fmt, options.text_look,
-                          options.document_page):
+        with extras.using("libreoffice" if maker == "libreoffice" else fmt, look, options.document_page,
+                          "" if fmt == "fb2" else document_of(src)) as reading:
             root, warnings = fb2_source(src)
-        if options.text_look:
-            extras.show_pale(root)
-        options = base_look(options, root)
+            reading.mark(root)
+        base_page(options, root)
+        if look:
+            extras.readable(root)
+            options = base_look(options, root, fmt)
         if report is not None:
             report.extend(warnings)
         if fmt == "fb2":
@@ -3812,6 +3873,23 @@ def without_gaps(text):
     return re.sub(r"\x00\s*", "", text)
 
 
+AUTHOR_FIELDS = {"author", "first", "middle", "last"}
+
+
+def names_author(pattern):
+    """True if the name pattern uses the author."""
+    try:
+        return any(field is not None and re.split(r"[.\[!:]", field)[0] in AUTHOR_FIELDS
+                   for _, field, _, _ in string.Formatter().parse(pattern))
+    except ValueError:  # not a valid pattern: name_from_pattern reports it
+        return False
+
+
+def without_author(details):
+    """True if the details of a book name no author."""
+    return not any(map(full_name, details["authors"]))
+
+
 def name_from_pattern(pattern, src, details, tidy=False):
     r"""Relative output path (without extension) for a book, from a pattern such as
     r"{last} {first}\{title}". Unknown details become empty; "\" or "/" make folders.
@@ -3887,7 +3965,10 @@ def plan_of(books, out_dir, fmt, pattern, tidy=False, root=None):
                 details = book_info(fb2_source(src)[0])
             else:
                 details = book_info(load_book(src))
-            rel = name_from_pattern(pattern, src, details, tidy)
+            if document_of(src) and names_author(pattern) and without_author(details):
+                rel = name_from_pattern("{file}", src, details)  # few documents say who wrote them
+            else:
+                rel = name_from_pattern(pattern, src, details, tidy or without_author(details))
         except ConversionError as exc:
             plan.append((src, None, exc))
             continue
@@ -3986,28 +4067,30 @@ def main():
                     "Markdown, and FB3, EPUB and Kindle (.mobi, .prc, .azw, .azw3) books, comic books (.cbz), Word (.docx, .doc), "
                     "ODT, RTF, PDF, plain text (.txt), web page (.html) and Markdown (.md) files to FB2 or, through "
                     "FB2, to the other formats",
-        epilog="One book: fb2_to_docx.py book.fb2 [output.docx]. Many books: give several files "
+        epilog="One file: fb2_to_docx.py book.fb2 [output.docx]. Many files: give several files "
                "or folders, and optionally -o FOLDER and --names PATTERN.")
     ap.add_argument("--version", action="version", version=f"Konvertum {__version__} ({release_date()})")
     ap.add_argument("input", nargs="+",
                     help="input .fb2 or .fb2.zip file(s) or folder(s), .fb3 and .epub book(s), Kindle book(s) (.mobi, .prc, "
                          ".azw, .azw3), comic book (.cbz), Word (.docx, .docm, .doc), ODT (.odt, .fodt), RTF (.rtf), "
                          "PDF (.pdf), plain text (.txt), web page (.html, .htm) or Markdown (.md) files; "
-                         "for one book, an output file may follow, whose extension (.fb2, .epub, .kepub.epub, "
+                         "for one file, an output file may follow, whose extension (.fb2, .epub, .kepub.epub, "
                          ".azw3, .docx, .odt, .rtf, .pdf, .txt, .html or .md) sets the format")
     ap.add_argument("-f", "--format", choices=ALL_FORMATS, default=None,
-                    help="output format when no output file is given (default: docx for FB2 books, fb2 for all "
-                         "other files; fb2 is not for FB2 books)")
-    ap.add_argument("-o", "--out-dir", help="folder for the results when converting many books "
-                                            "(default: next to each book)")
+                    help="output format when no output file is given (default: docx for FB2 books and folders, fb2 for "
+                         "all other files). Files that are in this format already are left alone")
+    ap.add_argument("-o", "--out-dir", help="folder for the results when converting many files "
+                                            "(default: next to each file)")
     ap.add_argument("--names", default="{file}",
-                    help=r"name pattern for many books, e.g. '{last} {first}\{title}'; fields: "
+                    help=r"name pattern for many files, e.g. '{last} {first}\{title}'; fields: "
                          + ", ".join("{" + f + "}" for f in NAME_FIELDS) + " (default: {file})")
     ap.add_argument("--skip-existing", action="store_true",
-                    help="when converting many books, keep results that already exist")
+                    help="when converting many files, keep results that already exist")
     ap.add_argument("--all-kinds", action="store_true",
-                    help="in folders, convert every kind of file this program reads, not only FB2 books")
-    ap.add_argument("--no-toc", action="store_true", help="do not add a table of contents")
+                    help="in folders, convert PDF files too, not only every other kind of file this program reads")
+    ap.add_argument("--no-toc", action="store_true",
+                    help="do not add a table of contents (files with fewer than three headings get none anyway, unless "
+                         "they had one)")
     ap.add_argument("--toc-levels", choices=("1", "2", "3", "all"), default="3",
                     help="heading levels listed in the table of contents (default: 3)")
     ap.add_argument("--page-breaks", choices=("never", "1", "2", "3", "all"), default="never",
@@ -4015,19 +4098,24 @@ def main():
                          "1 means each chapter (default: never)")
     ap.add_argument("--no-pictures", action="store_true", help="leave out all pictures")
     ap.add_argument("--no-title-page", action="store_true",
-                    help="leave out the cover and the book's title and authors at the start")
+                    help="leave out the cover, and the title and authors at the start of an e-book")
     ap.add_argument("--blue-links", action="store_true",
                     help="show the table of contents links in blue and underlined")
     ap.add_argument("--no-footnotes", action="store_true",
                     help="keep notes as a separate section at the end instead of Word footnotes")
     ap.add_argument("--font", default="",
-                    help="one font for all text, e.g. 'Times New Roman' (default: Word's Calibri and Cambria)")
-    ap.add_argument("--font-size", type=float, default=DEFAULT_FONT_SIZE,
-                    help=f"size of body text in points; headings grow in proportion (default: {DEFAULT_FONT_SIZE})")
-    ap.add_argument("--document-page", action="store_true",
-                    help="take the paper size and margins from the document (Word, RTF and ODT files)")
-    ap.add_argument("--margins", type=float, default=2.0, help="page margins in cm (default: 2)")
-    ap.add_argument("--paper", choices=tuple(PAPER_SIZES), default="a4", help="paper size (default: a4)")
+                    help="one font for all text, e.g. 'Times New Roman' (default: that of the file, see "
+                         "--text-look, or Calibri with headings in Cambria)")
+    ap.add_argument("--font-size", type=float,
+                    help="size of body text in points; headings grow in proportion (default: that of the file, see "
+                         f"--text-look, or {DEFAULT_FONT_SIZE})")
+    ap.add_argument("--document-page", action=argparse.BooleanOptionalAction, default=True,
+                    help="take the paper size and margins from the document (Word, RTF and ODT files), unless --paper or "
+                         "--margins is given (default: yes)")
+    ap.add_argument("--margins", type=float,
+                    help="page margins in cm (default: those of the document, see --document-page, or 2)")
+    ap.add_argument("--paper", choices=tuple(PAPER_SIZES),
+                    help="paper size (default: that of the document, see --document-page, or a4)")
     ap.add_argument("--info-page", action="store_true",
                     help="add a page with the annotation, series, translators and publisher")
     ap.add_argument("--cover-thumbnail", action="store_true",
@@ -4061,9 +4149,12 @@ def main():
     ap.add_argument("--deleted-text", action="store_true",
                     help="keep text that was deleted with Track Changes in Word, RTF and ODT files, struck out "
                          "(default: left out)")
-    ap.add_argument("--text-look", action="store_true",
-                    help="keep the colours, fonts and text sizes of documents, web pages and e-books "
-                         "(default: left out)")
+    looks = ap.add_mutually_exclusive_group()
+    looks.add_argument("--text-look", action="store_const", const="all", default="documents",
+                       help="keep the colours, fonts and text sizes of all files, also of web pages and e-books "
+                            "(default: only those of Word, ODT and RTF files)")
+    looks.add_argument("--no-text-look", action="store_const", const="never", dest="text_look", default="documents",
+                       help="leave out the colours, fonts and text sizes of all files")
     ap.add_argument("--all-spaces", action="store_true",
                     help="keep several spaces in a row and the spaces at the start of a paragraph. Web pages, EPUB and Kindle "
                          "books show such spaces as one, and PDF files hold none, so nothing changes there "
@@ -4106,7 +4197,9 @@ def main():
             footnotes=not args.no_footnotes, toc=not args.no_toc, toc_levels=levels(args.toc_levels),
             page_breaks=0 if args.page_breaks == "never" else levels(args.page_breaks),
             pictures=not args.no_pictures, title_page=not args.no_title_page, blue_links=args.blue_links,
-            font=args.font, font_size=args.font_size, margins=args.margins, paper=args.paper,
+            font=args.font, font_size=DEFAULT_FONT_SIZE if args.font_size is None else args.font_size,
+            size_chosen=args.font_size is not None, margins=Options.margins if args.margins is None else args.margins,
+            margins_chosen=args.margins is not None, paper=args.paper or Options.paper, paper_chosen=args.paper is not None,
             document_page=args.document_page,
             info_page=args.info_page, cover_thumbnail=args.cover_thumbnail,
             text_encoding=args.encoding, epub_maker=args.epub_maker, pdf_maker=args.pdf_maker,
@@ -4128,6 +4221,8 @@ def main():
         ap.error(f"{inputs[0]} holds several books; give an output folder with -o instead of an output file")
     if (len(inputs) == 1 and not Path(inputs[0]).is_dir() and not args.out_dir
             and not holds_books(inputs[0])):
+        if single_out is None and args.format and not books_for(inputs, args.format):
+            sys.exit(f"{src_name(inputs[0])} is in the {args.format.upper()} format already, so there is nothing to convert.")
         out = single_out or default_output(inputs[0], args.format)
         try:
             convert_file(inputs[0], out, options=options)
@@ -4139,15 +4234,18 @@ def main():
         return
 
     unread = []
-    found = find_books(inputs, tuple(FILE_KINDS) if args.all_kinds else ("fb2",), unread=unread)
+    kinds = tuple(kind for kind in FILE_KINDS if args.all_kinds or kind != "pdf")  # reading PDF files takes long
+    found = find_books(inputs, kinds, unread=unread)
+    if args.format is None and any(Path(name).is_dir() for name in inputs):
+        args.format = "docx"
     for path, problem in unread:
         print(f"Warning: Cannot read {path}: {problem}", file=sys.stderr)
     books = books_for(found, args.format)
     if not books:
         if found:
-            sys.exit("Error: only FB2 books were found, and they are FB2 files already.")
-        sys.exit("Error: no files that this program reads were found." if args.all_kinds
-                 else "Error: no .fb2 or .zip files found.")
+            sys.exit(f"Only {args.format.upper()} files were found, so there is nothing to convert.")
+        sys.exit("Error: no files that this program reads were found." + (
+            "" if args.all_kinds else " PDF files in folders are converted with --all-kinds."))
     plan = plan_batch(books, args.out_dir, args.format, args.names, args.input_encoding,
                       args.deleted_text, rules=options.rules())
     notes = []
@@ -4180,6 +4278,8 @@ def main():
         for src, texts in lost:
             for text in texts:
                 print(f"{src}: {text}", file=sys.stderr)
+    if len(books) < len(found):
+        print(f"Files already in {args.format.upper()} format, left unchanged: {len(found) - len(books)}", file=sys.stderr)
     print(f"{len(done)} converted, {len(skipped)} skipped, {len(failed)} failed.", file=sys.stderr)
     if failed:
         sys.exit(1)

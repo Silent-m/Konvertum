@@ -543,7 +543,7 @@ class Reader:
     @staticmethod
     def new_para():
         return {"style": 0, "align": "", "left": False, "both": False, "rtl": False, "intbl": False, "outline": None,
-                "li": 0, "fi": 0, "itap": 1, "ls": 0, "ilvl": 0, "borders": {}, "ri": 0, "sb": 0, "sa": 0,
+                "li": 0, "fi": 0, "itap": 1, "ls": 0, "ilvl": 0, "borders": {}, "ground": None, "ri": 0, "sb": 0, "sa": 0,
                 "sl": 0, "slmult": 0, "drop": False, "tabs": (), "tab": ("l", ""), "page": False, "close": False}
 
     # ---------- reading ----------
@@ -737,7 +737,7 @@ class Reader:
             self.shape(word, arg)
             return
         if word in ("listtext", "pntext"):
-            state["list"] = True
+            state["list"], state["label"] = True, extras.lists_wanted()
         if word == "annotation":
             self.pictures.comments += 1
         if word == "xe" and self.index is not None and dest in ("text", "footnote"):
@@ -1003,8 +1003,13 @@ class Reader:
             self.edge_now[0] = LINE_KINDS.get(word, "single")
         elif word == "titlepg":
             self.first_page = True
+        elif word == "hyphauto":
+            if arg != 0:
+                extras.tell(extras.HYPHENS)
         elif word == "facingp":
             self.even_pages = True
+        elif word == "cbpat":
+            self.para["ground"] = arg
         elif word == "clcbpat":
             self.cell_flags()[2] = arg
         elif word == "fs" and arg is not None:
@@ -1342,7 +1347,8 @@ class Reader:
         line = abs(para["sl"]) / 20
         line = 1 if not line or not para["slmult"] and 0 < para["sl"] < 280 else line / 12 if para["slmult"] else (line,)
         places = {} if item else {"left": para["li"] / 20, "first": para["fi"] / 20, "tabs": para["tabs"]}
-        look = extras.par_look(align, right=para["ri"] / 20, before=para["sb"] / 20, after=para["sa"] / 20, line=line, **places)
+        look = extras.par_look(align, right=para["ri"] / 20, before=para["sb"] / 20, after=para["sa"] / 20, line=line,
+                               back=self.color_of(para["ground"]), **places)
         last, own = self.before or (None, {})
         if own.get("style") == para["style"] and extras.holds("space"):  # no room between neighbours of one style
             if para["close"]:
@@ -1654,6 +1660,7 @@ class Reader:
             field.figures = True
         elif re.match(r"^TOC\b", inst, re.I):
             field.toc = self.has_contents = True
+            extras.tell(extras.CONTENTS)
         elif extras.reading_field(inst):
             field.word = True
             if self.state["dest"] in ("text", "footnote") and not (self.state["skip"] or self.state["discard"] or self.left_out()):
@@ -1860,7 +1867,7 @@ class Reader:
         if self.high is not None:  # the first half of a character, never followed by its second half
             self.high = None
             text = "\ufffd" + text
-        if self.wanted and self.text_beyond(text):
+        if (self.wanted or self.state["label"]) and self.text_beyond(text):
             return
         if dest == "math":
             self.formula_text(text)
@@ -2103,6 +2110,8 @@ class Reader:
             return
         level = para["outline"] if para["outline"] is not None else outline
         heading = HEADING_STYLE.match(name or "")
+        if self.looks and self.target is self.blocks and (level is not None and 0 <= level < 9 or heading or TITLE_STYLE.match(name or "")):
+            el.set(extras.STYLE, extras.joined(el.get(extras.STYLE), extras.letters_in(el)))
         if self.target is self.blocks and (level is not None and 0 <= level < 9 or heading):
             el.tag = "h%d" % min(6, (level + 1) if level is not None and 0 <= level < 9 else int(heading.group(1)))
             etree.strip_tags(el, "strong")  # headings are bold by their style
@@ -2352,11 +2361,15 @@ def rtf_book(src, version="", labels=None, data=None):
             and not (first[0].tail or "").strip() and len(first.text_content()) <= 150:
         # A title in bold in the middle of the line, with the authors' names under it (as Pandoc writes).
         info["title"] = " ".join(first.text_content().split())
-        body.remove(first)
-        while len(body) and body[0].tag == "p" and "center" in (body[0].get("style") or "") and \
-                looks_like_names(" ".join(body[0].text_content().split())):
-            info["authors"] = info["authors"] + split_names(" ".join(body[0].text_content().split()))
-            body.remove(body[0])
+        for el in list(body)[1:]:
+            if el.tag != "p" or "center" not in (el.get("style") or "") or \
+                    not looks_like_names(" ".join(el.text_content().split())):
+                break
+            info["authors"] = info["authors"] + split_names(" ".join(el.text_content().split()))
+            if not extras.keeping():
+                body.remove(el)
+        if not extras.keeping():
+            body.remove(first)
     # The title paragraph after the cover picture, with the authors' names centred under it (as this
     # program writes them).
     title = next((el for el in body if isinstance(el.tag, str) and
@@ -2367,8 +2380,9 @@ def rtf_book(src, version="", labels=None, data=None):
                 looks_like_names(" ".join(nxt.text_content().split())):
             if not info["authors"]:
                 info["authors"] = split_names(" ".join(nxt.text_content().split()))
-            body.remove(nxt)
-    tidy(body, info, pictures, Path(src).stem)
+            if not extras.keeping():
+                body.remove(nxt)
+    tidy(body, info, pictures, Path(src).stem, office=True)
     draw_lines(reader.rules, reader.parts, body)
     for el in body.iter("h1"):
         el.attrib.pop("class", None)

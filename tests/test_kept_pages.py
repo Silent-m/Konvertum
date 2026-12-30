@@ -21,7 +21,7 @@ import fb2_to_docx as m
 
 W = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
 WP = "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
-KEEP = m.Options(document_page=True)
+KEEP = m.Options()
 
 
 def through(src, kind, options=None):
@@ -120,7 +120,7 @@ def test_pictures_in_the_headers_of_an_old_word_file(tmp_path):
 
 def test_header_pictures_in_a_pdf(letter):
     pdfium = pytest.importorskip("pypdfium2")
-    page = pdfium.PdfDocument(str(m.convert_file(letter, letter.with_name("b.pdf"))))[0]
+    page = pdfium.PdfDocument(str(m.convert_file(letter, letter.with_name("b.pdf"), options=m.Options(document_page=False))))[0]
     image = page.render(scale=1).to_pil().convert("RGB")
     colours = {color: count for count, color in image.getcolors(1 << 24)}
     assert colours[(0, 0, 128)] > 1500 and colours[(128, 0, 0)] > 3500 and colours[(0, 128, 0)] > 900
@@ -171,7 +171,7 @@ def test_paper_of_the_document(papers, kind):
 
 @pytest.mark.parametrize("kind", ["odt", "rtf"])
 def test_paper_of_the_settings_without_the_choice(papers, kind):
-    assert sizes(through(papers, kind)) == [(21, 29.7, 2, 2, 2, 2), (29.7, 21, 2, 2, 2, 2)]
+    assert sizes(through(papers, kind, m.Options(document_page=False))) == [(21, 29.7, 2, 2, 2, 2), (29.7, 21, 2, 2, 2, 2)]
 
 
 def test_paper_of_the_document_in_a_pdf(papers):

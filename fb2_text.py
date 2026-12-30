@@ -7,6 +7,7 @@ import re
 
 import fb2_cancel
 import fb2_rules
+import book_extras as extras
 from book_extras import clean_code
 from fb2_to_docx import INFO_LABELS, book_info, clean, find, full_name, local, pieces_of, plain_text, shown_text
 
@@ -120,7 +121,7 @@ class TextWriter:
             elif tag == "title":
                 lines = [shown_text("".join(p.itertext())).strip(" ") for p in child if local(p.tag) == "p"]
                 lines = [line for line in lines if line]
-                if lines and (tag_of_el != "body" or self.options.title_page):
+                if lines and (tag_of_el != "body" or not extras.skips_title(self.root, self.options)):
                     if tag_of_el in ("body", "section"):
                         self.heading("\r\n".join(lines))
                     else:
@@ -173,7 +174,7 @@ class TextWriter:
         bodies = [b for b in self.root if local(b.tag) == "body"]
         for i, body in enumerate(bodies):
             if i == 0:
-                if find(body, "title") is None and self.options.title_page:
+                if find(body, "title") is None and extras.adds_title(self.root, self.options):
                     if details["title"]:
                         self.lines.append(details["title"])
                     authors = [n for n in map(full_name, details["authors"]) if n]

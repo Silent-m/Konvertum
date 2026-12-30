@@ -467,6 +467,9 @@ class RtfWriter:
         outline = props.get("outlineLvl")
         if outline is not None and outline.get(W + "val", "9") not in ("9",):
             out.append(rf"\outlinelevel{int(outline.get(W + 'val'))}")
+        ground = props.get("shd")
+        if ground is not None and re.fullmatch("[0-9A-Fa-f]{6}", ground.get(W + "fill") or ""):
+            out.append(rf"\shading0\cbpat{self.color(ground.get(W + 'fill'))}")
         bdr = props.get("pBdr")
         if bdr is not None:
             for side, word in (("top", "t"), ("left", "l"), ("bottom", "b"), ("right", "r")):
@@ -638,7 +641,7 @@ class RtfWriter:
                 chain = self.style_chain(rstyle.get(W + "val"), "character")
                 props.update(self.merged(chain, "rPr"))
             props.update(self.merged([rpr], "rPr"))
-        look = self.rpr_rtf(props)
+        look = self.rpr_rtf(props) + "".join(rf"\{tag}0" for tag in ("b", "i") if tag in base and on(base[tag]) and not on(props[tag]))
         if rpr is not None and rpr.find(W + "rStyle") is not None:
             sid = rpr.find(W + "rStyle").get(W + "val")
             if sid in self.style_els:

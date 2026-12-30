@@ -323,6 +323,7 @@ class TableLines:
         self.pr = {local(prop.tag): prop for prop in pr} if pr is not None else {}
         self.styled = book.of_style(sid, "tblPr")
         self.paragraphs = book.of_style(sid, "pPr")
+        self.bands = [max(1, whole(self.styled.get(f"tblStyle{kind}BandSize"), "val") or 1) for kind in ("Row", "Col")]
         self.usual = {}  # side, or "insideH" and "insideV" -> the line that the table gives its cells there
         for borders in (self.styled.get("tblBorders"), self.pr.get("tblBorders")):
             self.read(borders, self.usual)
@@ -330,6 +331,12 @@ class TableLines:
         self.rows = sum(1 for _ in table_parts(tbl, "tr"))
         self.at = -1
         self.places = {}  # cell of the book -> [first row, last row, first column, span, its own lines]
+        self.parts = book.parts_of_table(sid) if extras.look_wanted() else {}
+        look = self.pr.get("tblLook")
+        said = look.attrib if look is not None else {}
+        bits = int(said[w("val")], 16) if re.fullmatch("[0-9A-Fa-f]{1,8}", said.get(w("val"), "")) else 0x04A0
+        self.shown = {name: said[w(name)] in ("1", "true", "on") if w(name) in said else bool(bits & bit) for name, bit in (
+            ("firstRow", 0x20), ("lastRow", 0x40), ("firstColumn", 0x80), ("lastColumn", 0x100), ("noHBand", 0x200), ("noVBand", 0x400))}
         self.widths = {}  # (column, span) -> width in twips that a cell asks for
         self.columns = 1
 
@@ -343,6 +350,28 @@ class TableLines:
         self.at += 1
         height = tr.find(f"{w('trPr')}/{w('trHeight')}")
         extras.set_height(row, (whole(height, "val") or 0) / 20)
+
+    def part_look(self, col, span):
+        """(background, {the properties of text}) that the style of the table gives this cell of the row being read, which
+        may be one for the first row, every second one and so on."""
+        if not self.parts:
+            return None, {}
+        first, last = self.at == 0 and self.shown["firstRow"], self.at == self.rows - 1 and self.shown["lastRow"]
+        left, right = col == 0 and self.shown["firstColumn"], col + span >= len(self.grid) and self.shown["lastColumn"]
+        row, column = self.at - self.shown["firstRow"], col - self.shown["firstColumn"]
+        names = ["wholeTable"]
+        if not self.shown["noVBand"] and not left and not right:
+            names.append(f"band{1 + column // self.bands[1] % 2}Vert")
+        if not self.shown["noHBand"] and not first and not last:
+            names.append(f"band{1 + row // self.bands[0] % 2}Horz")
+        names += [name for name, here in (("firstCol", left), ("lastCol", right), ("firstRow", first), ("lastRow", last),
+                                          ("neCell", first and right), ("nwCell", first and left), ("seCell", last and right),
+                                          ("swCell", last and left)) if here]
+        ground, letters = None, {}
+        for name in names:
+            fill, props = self.parts.get(name, (None, {}))
+            ground, letters = fill or ground, {**letters, **props}
+        return ground, letters
 
     def cell(self, col, span, pr):
         self.columns = max(self.columns, col + span)
@@ -1033,6 +1062,25 @@ class Book:
             self.style_props[key] = found
         return self.style_props[key]
 
+    def parts_of_table(self, sid):
+        """{part of a table, such as "firstRow" or "wholeTable": (background, {properties of text})} of the table style sid."""
+        if sid not in self.table_parts_of:
+            chain, at = [], sid
+            while at in self.style_els and at not in chain and len(chain) < 50:
+                chain.append(at)
+                based = self.style_els[at].find(w("basedOn"))
+                at = based.get(w("val")) if based is not None else None
+            found = {}
+            for style in reversed([self.style_els[at] for at in chain]):
+                for name, part in (("wholeTable", style), *((part.get(w("type")), part) for part in style.iterfind(w("tblStylePr")))):
+                    ground, letters = found.get(name, (None, {}))
+                    shade = part.find(f"{w('tcPr')}/{w('shd')}")
+                    own = {local(prop.tag): prop for prop in part.find(w("rPr"))} if part.find(w("rPr")) is not None else {}
+                    found[name] = (extras.color("#" + (shade.get(w("fill")) or "")) if shade is not None else None) or ground, \
+                        {**letters, **{key: own[key] for key in ("b", "i", "color", "caps", "smallCaps") if key in own}}
+            self.table_parts_of[sid] = {name: part for name, part in found.items() if any(part)}
+        return self.table_parts_of[sid]
+
     def layout(self, p):
         """What extras.par_look takes ("align", "left", "first", "right", "before", "after", "line", "tabs") for the paragraph
         p, from its own properties or its style's."""
@@ -1071,6 +1119,9 @@ class Book:
                                     "heavy": "_"}.get(tab.get(w("leader")), ""))
         if tabs:
             found["tabs"] = tuple(tabs.values())
+        ground = own.get("shd", styled.get("shd"))
+        if ground is not None:
+            found["back"] = extras.color("#" + (ground.get(w("fill")) or ""))
         return found
 
     def read_spacing(self, p, own, styled, sid, found):
@@ -1114,7 +1165,7 @@ class Book:
         found = {**styled, **named, **own}
         caps = on(found.get("caps"))
         apart = 0 if out.heading else (whole(found.get("spacing"), "val") or 0) / 20
-        if not extras.look_wanted() or out.heading:
+        if not extras.look_wanted() or out.heading:  # for the letters of a heading, see heading_letters
             return extras.text_look(under, caps=caps, apart=apart)
         fore = found["color"].get(w("val"), "") if "color" in found else ""
         back = HIGHLIGHTS.get(found["highlight"].get(w("val"))) if "highlight" in found else None
@@ -1123,6 +1174,26 @@ class Book:
         font, size = self.font_size(found)
         return extras.text_look(under, extras.color("#" + fore), back, font if font != self.base[0] and not symbol_fonts.is_one(font) else None,
                                 size if size != self.base[1] else None, on(found.get("smallCaps")), caps, apart)
+
+    def heading_letters(self, r, out):
+        """Count the letters of the run r of a heading under the look that they have."""
+        props = r.find(w("rPr"))
+        own = {local(prop.tag): prop for prop in props} if props is not None else {}
+        named = self.of_style(own["rStyle"].get(w("val")), "rPr") if "rStyle" in own else {}
+        found = {**out.style_look, **named, **own}
+
+        def shown(prop):
+            return on(own[prop]) if prop in own else on(named.get(prop)) != on(out.style_look.get(prop))
+        fore = found["color"].get(w("val"), "") if "color" in found else ""
+        back = HIGHLIGHTS.get(found["highlight"].get(w("val"))) if "highlight" in found else None
+        if back is None and "shd" in found:
+            back = extras.color("#" + found["shd"].get(w("fill"), ""))
+        font, size = self.font_size(found)
+        font = font or self.base[0]
+        look = extras.heading_look(None if symbol_fonts.is_one(font) else font, size or self.base[1], extras.color("#" + fore), back,
+                                   on(found.get("smallCaps")), shown("b"), shown("i"))
+        letters = sum(len("".join((t.text or "").split())) for t in r.iter(w("t")))
+        out.letters[look] = out.letters.get(look, 0) + letters
 
     def font_size(self, props):
         """(font, size in points) that the properties props ask for."""
@@ -1153,6 +1224,8 @@ class Book:
                                   and el.get(w("default")) in ("1", "true")), None)
         found = self.doc.styles.element.find(f"{w('docDefaults')}/{w('pPrDefault')}/{w('pPr')}")
         self.in_table = {}  # what the style of the table being read gives its paragraphs
+        self.in_part = {}  # what it gives the letters in the cell being read
+        self.table_parts_of = {}  # see parts_of_table
         self.par_defaults = {local(prop.tag): prop for prop in found} if found is not None else {}
         self.normal = next((sid for sid, el in self.style_els.items() if el.get(w("type")) == "paragraph"
                             and el.get(w("default")) in ("1", "true")), None)
@@ -1160,7 +1233,8 @@ class Book:
             return
         defaults = self.doc.styles.element.find(f"{w('docDefaults')}/{w('rPrDefault')}/{w('rPr')}")
         found = {local(prop.tag): prop for prop in defaults} if defaults is not None else {}
-        self.base = self.font_size({**found, **self.of_style(self.normal, "rPr")})
+        font, size = self.font_size({**found, **self.of_style(self.normal, "rPr")})
+        self.base = font or "Times New Roman", size or 10  # what Word takes if the file says nothing
 
     # ---------- reading helpers ----------
     def note_parts(self, reltype, kind):
@@ -1548,6 +1622,8 @@ class Book:
     def run(self, r, out):
         fmt = self.run_format(r, out)
         if fmt is not None:
+            if out.heading and extras.look_wanted():
+                self.heading_letters(r, out)
             self.run_content(list(r), fmt, out, self.signs_of(r))
 
     @staticmethod
@@ -1838,6 +1914,7 @@ class Book:
         """The blocks that stand after the table of contents in its content control, where some documents hold
         the text of whole chapters too. The table of contents itself is left out."""
         found = []
+        extras.tell(extras.CONTENTS)
         for el in content if content is not None else ():
             inside = self.in_toc
             made = self.blocks([el])
@@ -1868,7 +1945,7 @@ class Book:
             before = [bid for bid in self.beside if text and extras.SIDE in bid.details]
             after = [bid for bid in self.beside if not (text and extras.SIDE in bid.details)]
             items = [("image", [bid], (), "beside") for bid in before] + [item for item in items if item[0] != "empty"] \
-                + ([("image", after)] if after else [])
+                + ([("image", extras.place_pictures(after))] if after else [])
             self.beside = []
         return items + self.boxes()
 
@@ -1898,6 +1975,7 @@ class Book:
         self.share_place(out.anchors)
         self.in_toc = out.in_toc_field
         if was_in_toc or contents or out.toc_seen:
+            extras.tell(extras.CONTENTS)
             return []
         if out.breaks or extras.wanted():
             self.new_page = out.pages_around()
@@ -1906,11 +1984,14 @@ class Book:
         align = align.get(w("val")) if align is not None else ""
         if not out.has_text():
             if out.images:
-                return [("image", out.images)]
+                return [("image", extras.place_pictures(out.images, out.look, out.line_els))]
             if out.only_break:
                 return []
             return [("empty", False, extras.without(out.look, "border", "tab-stops") if extras.holds("space") else "")]
+        letters = max(out.letters, key=out.letters.get, default="")
         if level:
+            out.look = extras.joined(out.look, letters)
+            out.level = level
             return [("heading", level, out)]
         kind = "p"
         if name == "title":
@@ -1929,6 +2010,8 @@ class Book:
         if kind != "p":  # it has a look of its own in every format; only a centred quote stays centred
             out.look = extras.framed(extras.par_look("center" if kind == "cite" and align == "center" else ""),
                                      extras.frame(out.look))
+        if letters:
+            out.look = extras.joined(out.look, letters)
         return [(kind, out, align)]
 
     def par_prop(self, p, sid, name):
@@ -1947,6 +2030,9 @@ class Book:
             out.style_fmt = self.style_format(sid)
         if extras.wanted():
             out.style_look = self.of_style(sid or self.normal, "rPr")
+            if in_cell and self.in_part:  # what the style of the table says counts less than that of the paragraph
+                out.style_look = {**self.in_part, **out.style_look}
+                out.style_fmt = out.style_fmt | {prop for prop in ("b", "i") if on(self.in_part.get(prop))}
             layout = self.layout(p)
             if item:  # the result's own lists have their places
                 for name in ("left", "first", "tabs"):
@@ -2062,10 +2148,15 @@ class Book:
                     cell.set("colspan", str(span))
                 out = Inline(self, cell)
                 if extras.wanted():
+                    part_ground, self.in_part = lines.part_look(col, span)
                     if fill is None:
+                        around = self.in_part
                         self.cell_content(tc, out)
+                        self.in_part = around
+                    self.in_part = {}
                     shade = pr.find(w("shd")) if pr is not None else None
                     ground = extras.color("#" + (shade.get(w("fill")) or "")) if shade is not None else None
+                    ground = ground or part_ground
                     if ground and extras.look_wanted():
                         cell.set(extras.FILL, ground)
                     lines.put(cell, col, span, pr)
@@ -2133,22 +2224,32 @@ class Book:
                     parts.append(items[0])
                 items.pop(0)
         next_items()
-        if items and items[0][0] == "image" and len(items[0][1]) == 1 and items[0][3:] != ("beside",):
+        if items and items[0][0] == "image" and len(items[0][1]) == 1 and items[0][3:] != ("beside",) \
+                and not extras.keeps_first_picture():
             cover = items.pop(0)[1][0]
-        next_items()
+            next_items()
         info = {}
         start = next((i for i, item in enumerate(items[:40]) if item[0] in ("title", "heading")), None)
-        if start is not None and items[start][0] == "title" and self.info_lines(items[:start], core, info):
+        if start is not None and items[start][0] == "title" and self.info_lines(items[:start], core, info) and not extras.keeping():
             parts += [item for item in items[:start] if item[0] == "part"]
             del items[:start]  # the book information page that fb2_to_docx writes before the title
-        else:
+        elif not extras.keeping():
             info = {}
+        if on(self.doc.settings.element.find(w("autoHyphenation"))):
+            extras.tell(extras.HYPHENS)
+        if extras.keeping() and extras.told(extras.CONTENTS):  # the heading of the contents goes with their lines
+            lone = next((i for i, item in enumerate(items) if item[0] in ("p", "heading") and
+                         item[2 if item[0] == "heading" else 1].plain().lower().strip(" :")
+                         in extras.TOC_TITLES), None)
+            if lone is not None:
+                del items[lone]
+        front, items = extras.before_title(items, "title")
         if items and items[0][0] == "title":
             body_title = items.pop(0)[1]
             if not title:
                 title = body_title.plain()
             first = next((n for n, item in enumerate(items) if item[0] != "empty"), 0)
-            if items and items[first][0] == "p" and authors and items[first][1].plain() in (
+            if items and items[first][0] == "p" and authors and not extras.keeping() and items[first][1].plain() in (
                     ", ".join(authors), "; ".join(authors)):
                 items.pop(first)  # the authors line under the title, as fb2_to_docx writes it
         nameless = not title
@@ -2202,6 +2303,7 @@ class Book:
         body = etree.SubElement(root, fb("body"))
         for item in parts:
             body.append(extras.part_mark(item[1], etree.Element))
+        self.sections_content(body, front)
         if body_title is not None:
             body_title.into_title(etree.SubElement(body, fb("title")))
         self.sections(body, items)
@@ -2325,6 +2427,8 @@ class Book:
                     lead = []
                 sec = etree.SubElement(parent, fb("section"))
                 item[2].into_title(etree.SubElement(sec, fb("title")), sec)
+                if item[2].level and extras.keeping():
+                    sec.find(fb("title")).set(extras.LEVEL, str(item[2].level))
                 stack.append((level, sec))
             elif len(stack) == 1:
                 lead.append(item)
@@ -2565,10 +2669,12 @@ class Inline:
         self.field_skip = 0
         self.look = ""  # the look of the paragraph (see book_extras)
         self.item = None  # its place in a list
+        self.level = 0  # that of a heading in the document, if the document says it
         self.style = None  # the style of the paragraph
         self.style_look = {}  # the look that the paragraph's style gives its text
         self.style_fmt = frozenset()  # the bold and the like that it gives (see Book.style_format)
         self.heading = False
+        self.letters = {}  # the looks of the letters of a heading, and how many have each
         self.in_formula = None
         self.word = None  # the word with a reading mark being written
         self.link_in_word = False
@@ -2681,7 +2787,7 @@ class Inline:
 
     def label(self, text, item=None):
         """The bullet or number of a list item. It is only marked as such when the paragraph is one of a list."""
-        if not extras.wanted() or self.field_skip or self.in_toc_field or item is None and not self.in_list_cell:
+        if not extras.lists_wanted() or self.field_skip or self.in_toc_field or item is None and not self.in_list_cell:
             self.text(text)
             return
         if item is not None:
