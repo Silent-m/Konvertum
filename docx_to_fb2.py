@@ -29,6 +29,7 @@ import old_formulas
 import symbol_fonts
 import word_drawing
 import word_fields
+import word_inserted
 from fb2_lang import book_language
 from zip_limits import (
     MAX_ELEMENTS, OFFICE_MARKS, TooManyElements, ZipTooLarge, check_elements, check_ratio, check_zip, is_number, open_zip,
@@ -550,10 +551,20 @@ def open_word(src):
 
     for kind in OTHER_DOCUMENTS:
         PartFactory.part_type_for[kind] = DocumentPart
+    PartFactory.part_class_selector = part_class
     part = Package.open(src).main_document_part
     if part.content_type not in (CT.WML_DOCUMENT_MAIN, *OTHER_DOCUMENTS):
         raise ValueError(f"file '{src}' is not a Word file, content type is '{part.content_type}'")
     return part.document
+
+
+def part_class(content_type, relation):
+    """What python-docx is to read a part as. A Word file inside the document (see word_inserted) can be said to be of the same
+    kind as the text of the document itself, but it is a file of its own."""
+    from docx.opc.constants import RELATIONSHIP_TYPE as RT
+    from docx.opc.part import Part
+    from docx.parts.image import ImagePart
+    return Part if relation.endswith(word_inserted.RELATION) else ImagePart if relation == RT.IMAGE else None
 
 
 def without_missing_parts(src):
@@ -610,9 +621,10 @@ UNDERLINES = (("double", "double"), ("dash", "dashed"), ("dot", "dotted"), ("wav
 
 class Book:
     """Reads one .docx file and builds the FB2 tree. version names this program in the
-    book's details; labels are the labels of fb2_to_docx's book information page."""
+    book's details; labels are the labels of fb2_to_docx's book information page. data: a file object with
+    the file, if it is not one of its own."""
 
-    def __init__(self, src, version="", labels=None):
+    def __init__(self, src, version="", labels=None, data=None):
         self.version = version
         self.labels = labels or {}
         from docx.opc.exceptions import PackageNotFoundError
@@ -621,24 +633,25 @@ class Book:
         if src.suffix.lower() == ".doc":
             raise DocxError("Old Word .doc files cannot be read. Open the file in Word and save it as .docx first.")
         unpacked = 0
+        source = src if data is None else data
         try:
-            check_zip(src)
-            unpacked = unpacked_size(src)
+            check_zip(source)
+            unpacked = unpacked_size(source)
         except ZipTooLarge as exc:
             raise DocxError(str(exc)) from exc
         except OSError:
             pass  # reported below by the Word reader
         try:
-            if src.stat().st_size > MAX_DOCX_SIZE or unpacked > MAX_DOCX_SIZE:
+            if data is None and src.stat().st_size > MAX_DOCX_SIZE or unpacked > MAX_DOCX_SIZE:
                 raise DocxError(f"{src} is too large to convert")
             try:
-                file = office_strict.ordinary(src) if office_strict.is_strict(src) else str(src)
+                file = office_strict.ordinary(source) if office_strict.is_strict(source) else str(src) if data is None else data
                 self.doc = open_word(file)
             except KeyError:  # a part that the file names is not in it, such as a picture
-                data = without_missing_parts(file)
-                if data is None:
+                whole_file = without_missing_parts(file)
+                if whole_file is None:
                     raise
-                self.doc = open_word(data)
+                self.doc = open_word(whole_file)
             self.doc.element.body  # raises an error if there is none
         except (PackageNotFoundError, zipfile.BadZipFile, KeyError, ValueError, AttributeError,
                 etree.XMLSyntaxError) as exc:
@@ -647,7 +660,7 @@ class Book:
         self.part = self.doc.part
         self.unknown_signs = 0
         self.warnings = []  # a missing picture is named when the reader comes to it
-        if has_macros(src):
+        if has_macros(source):
             self.warnings.append(MACROS_MESSAGE)
         self.styles = {}  # style id -> lower-case style name
         self.style_levels = {None: None}  # style id -> level of its headings (see style_level)
@@ -681,6 +694,7 @@ class Book:
         self.head_lines = {}  # name of a header or footer in the file -> its lines
         self.built_formulas = 0  # formulas with fractions, roots and the like, written in one line
         self.extras = extras.Extras()  # comments, headers and footers
+        self.inserted = word_inserted.Joiner(self)  # the reader of the files inside the document
         self.comment_numbers = {}  # Word's number of a comment -> its number in the book
         self.style_props = {}  # (style id, "pPr" or "rPr") -> the style's properties, with those it is based on
         self.nested = 0  # tables inside the cells of tables
@@ -906,6 +920,8 @@ class Book:
                 lines += self.head_table(el, page)
             elif el.tag == "{%s}AlternateContent" % MC and len(el):
                 lines += self.head_blocks(el[0], page)
+            elif el.tag == w("altChunk"):
+                lines += [("", [text]) for text in word_inserted.texts(self.inserted.items(el))]
             elif local(el.tag) in ("sdt", "sdtContent", "customXml", "ins", "moveTo", "txbxContent"):
                 lines += self.head_blocks(el, page)
         return lines
@@ -1362,16 +1378,14 @@ class Book:
                 return "", None
             place = level
             if level == 0:  # "List Bullet 2" is the second level by its name only
-                deeper = re.fullmatch(r"list (?:bullet|number) ([2-5])", self.styles.get(sid, ""))
-                place = int(deeper[1]) - 1 if deeper else 0
+                place = extras.level_by_name([self.styles.get(sid, "")])
             return " " * 4 * level + "• ", extras.Item("bullet", place, name=name)
         if form.hidden:
             return "", None
         if not heading and form.kind in LIST_KINDS and form.text in (f"%{level + 1}.", f"%{level + 1})") and not form.plain:
             place = level
             if level == 0:
-                deeper = re.fullmatch(r"list (?:bullet|number) ([2-5])", self.styles.get(sid, ""))
-                place = int(deeper[1]) - 1 if deeper else 0
+                place = extras.level_by_name([self.styles.get(sid, "")])
             item = extras.Item(LIST_KINDS[form.kind], place, n, form.text[-1], name)
             return " " * 4 * level + extras.label_text(item) + " ", item
         # A number of another form, such as "2.1.4", "(a)" or "Chapter 1:", is written as text.
@@ -1703,8 +1717,7 @@ class Book:
             elif tag in ("br", "cr"):
                 if child.get(w("type")) in ("page", "column"):
                     out.only_break = True
-                    if child.get(w("type")) == "page":
-                        out.new_page()
+                    out.new_page(child.get(w("type")) == "page")  # a new column parts the words as well
                 else:
                     out.line_break()
             elif child.tag == w("commentReference"):
@@ -1771,17 +1784,22 @@ class Book:
         source = self.word_notes[kind].get(word_id)
         if source is None:
             return None
-        number = len(self.notes) + 1
+        number, _ = self.add_note(source, kind, mark)
         self.note_numbers[key] = number
-        self.notes.append((number, source, kind))
         if kind == "endnote":
             self.note_forms[number] = self.end_forms.get(word_id, extras.USUAL_END)
-        self.unnumbered += bool(mark)
-        self.note_labels[number] = mark or str(number - self.unnumbered)
-        self.own_marks[number] = mark
         if mark:
             self.leave_out_mark(source, mark)
         return number
+
+    def add_note(self, source, kind, mark=""):
+        """(number, what stands for it) of a new note. source: its element in the file, or its blocks as word_inserted.Ready."""
+        number = len(self.notes) + 1
+        self.notes.append((number, source, kind))
+        self.unnumbered += bool(mark)
+        self.note_labels[number] = mark or str(number - self.unnumbered)
+        self.own_marks[number] = mark
+        return number, self.note_labels[number]
 
     def leave_out_mark(self, note, mark):
         """Take the mark typed by hand off the beginning of the note, where it stands again."""
@@ -1876,6 +1894,8 @@ class Book:
                 items += self.blocks(el)
             elif el.tag == "{%s}AlternateContent" % MC and len(el):  # the first way is the one wanted most
                 items += self.blocks(el[0])
+            elif el.tag == w("altChunk"):
+                items += self.inserted.items(el, not items and container is self.doc.element.body)
         return items
 
     def line_before(self, el):
@@ -2063,6 +2083,9 @@ class Book:
         first = True
         for el in self.cell_blocks(tc):
             fb2_cancel.check()
+            if el.tag == w("altChunk"):
+                first = word_inserted.into_cell(self.inserted.items(el), out, first)
+                continue
             if el.tag == w("tbl"):
                 self.nested += 1
                 inner = self.table(el)
@@ -2091,7 +2114,7 @@ class Book:
     def cell_blocks(self, tc):
         """The paragraphs and tables of a cell. A table nested too deeply is given as its paragraphs."""
         for el in tc:
-            if el.tag == w("p") or el.tag == w("tbl") and self.nested < extras.MAX_NESTED:
+            if el.tag in (w("p"), w("altChunk")) or el.tag == w("tbl") and self.nested < extras.MAX_NESTED:
                 yield el
             elif el.tag == w("tbl"):
                 yield from el.iter(w("p"))
@@ -2101,7 +2124,7 @@ class Book:
     def cell_lines(self, tc):
         """The paragraphs of a cell, with those of the tables in it; text boxes come after the table."""
         for el in self.cell_blocks(tc):
-            if el.tag == w("p"):
+            if el.tag != w("tbl"):
                 yield el
                 continue
             self.nested += 1
@@ -2162,6 +2185,9 @@ class Book:
                     lines.put(cell, col, span, pr)
                 else:
                     for n, p in enumerate(self.cell_lines(tc)):
+                        if p.tag == w("altChunk"):
+                            word_inserted.into_cell(self.inserted.items(p), out, not n)
+                            continue
                         if n:
                             out.text(" ")
                         sid = self.style_name(p)[0]
@@ -2237,7 +2263,7 @@ class Book:
             info = {}
         if on(self.doc.settings.element.find(w("autoHyphenation"))):
             extras.tell(extras.HYPHENS)
-        if extras.keeping() and extras.told(extras.CONTENTS):  # the heading of the contents goes with their lines
+        if extras.told(extras.CONTENTS):  # the heading of the contents goes with their lines
             lone = next((i for i, item in enumerate(items) if item[0] in ("p", "heading") and
                          item[2 if item[0] == "heading" else 1].plain().lower().strip(" :")
                          in extras.TOC_TITLES), None)
@@ -2317,14 +2343,14 @@ class Book:
             while i < len(self.notes):
                 number, source, kind = self.notes[i]
                 i += 1
-                self.rel_part = self.note_part[kind]
+                self.rel_part = self.note_part.get(kind, self.part)
                 sec = etree.SubElement(notes, fb("section"), id=f"n{number}")
                 if kind == "endnote" and extras.wanted():
                     sec.set(extras.END, self.note_forms.get(number, extras.USUAL_END))
                 if self.own_marks[number] and extras.wanted():
                     sec.set(extras.OWN_MARK, self.own_marks[number])
                 etree.SubElement(etree.SubElement(sec, fb("title")), fb("p")).text = self.note_labels[number]
-                self.sections_content(sec, self.blocks_apart(source))
+                self.sections_content(sec, source if isinstance(source, word_inserted.Ready) else self.blocks_apart(source))
                 fix_section(sec)
         for bid, ctype, data in self.binaries.values():
             el = etree.SubElement(root, fb("binary"), id=bid)
@@ -2902,12 +2928,14 @@ class Inline:
         if first:
             place.set(extras.STYLE, first)
 
-    def new_page(self):
-        """What comes next stands on a new page."""
-        if self.cell or not extras.wanted() or self.field_skip or self.in_toc_field:
+    def new_page(self, page=True):
+        """What comes next stands on a new page, or in a new column of the same page."""
+        if self.cell or self.field_skip or self.in_toc_field:
             return
         if self.link is None and self.word is None and has_content(self.current):
             self.line_break()
+        if not page or not extras.wanted():
+            return
         self.breaks.add(len(self.lines_made) - 1)
 
     def pages_around(self):
@@ -3121,11 +3149,13 @@ def set_text_after(parent, last, texts):
         last.tail = "".join(texts) or None
 
 
-def docx_book(src, version="", labels=None):
-    """(FB2 root, warnings) for the Word file src; raises DocxError if it cannot be read."""
+def docx_book(src, version="", labels=None, data=None):
+    """(FB2 root, warnings) for the Word file src; raises DocxError if it cannot be read. data: a file object with the file, if
+    it is inside another one."""
     def read():
-        book = Book(src, version, labels)
-        root = book.build()
+        with word_inserted.counted():
+            book = Book(src, version, labels, data)
+            root = book.build()
         return root.find(fb("body")), root, book
 
     try:

@@ -30,7 +30,7 @@ import old_shapes
 import symbol_fonts
 import word_index
 from drawing import DrawingError
-from epub_to_fb2 import BESIDE, FIGURE, FRAME, ITEM, MARK, SHOWN, add_rule, draw_lines, note_aside
+from epub_to_fb2 import BESIDE, FIGURE, FRAME, ITEM, MARK, SHOWN, add_rule, draw_lines, is_code, note_aside
 
 from html_to_fb2 import (EPUB_NS, MAX_PICTURE_SIZE, MOST_LEVELS, DocumentError, Pictures, deeper_than, looks_like_names, page_book,
                          settle_code, split_names, tidy)
@@ -1374,9 +1374,10 @@ class Reader:
                 if not text_or_picture(p) and not (self.in_cell and (p.get(FRAME) or extras.holds("space"))):
                     if not in_note:
                         quote = None
-                        if extras.holds("space"):
+                        last = next(out.iterchildren(reversed=True), None)
+                        if extras.holds("space") or is_code(last):
                             look = extras.without(p.get(extras.STYLE), "tab-stops")
-                            self.parts.append((next(out.iterchildren(reversed=True), None), (look,)))
+                            self.parts.append((last, (look,)))
                     continue
                 if in_note and p.tag != "p":
                     p.tag = "p"

@@ -362,7 +362,7 @@ def test_no_result_names_an_unknown_author(tmp_path, fmt):
 @pytest.mark.parametrize("name, fmt, can", [
     ("a.mobi", "azw3", True), ("a.prc", "azw3", True), ("a.azw", "azw3", True), ("a.azw3", "azw3", False),
     ("a.epub", "kepub", True), ("a.kepub.epub", "epub", True), ("a.kepub.epub", "kepub", False), ("a.epub", "epub", False),
-    ("a.doc", "docx", True), ("a.docm", "docx", True), ("a.docx", "docx", False), ("a.fodt", "odt", True), ("a.odt", "odt", False)])
+    ("a.doc", "docx", True), ("a.docm", "docx", True), ("a.dotx", "docx", True), ("a.docx", "docx", False), ("a.fodt", "odt", True), ("a.odt", "odt", False)])
 def test_only_a_file_of_the_same_kind_is_left_alone(name, fmt, can):
     assert (fmt in m.formats_for(name)) == can and bool(m.books_for([name], fmt)) == can
 

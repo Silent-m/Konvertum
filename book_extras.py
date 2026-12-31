@@ -64,7 +64,8 @@ HOLDS = {  # what each kind of result can hold beyond underlining, alignment, li
 WITH_READINGS = {"docx", "odt", "epub", "kepub", "azw3", "html", "pdf"}  # results that show reading marks over the words
 TOC_TITLES = {"contents", "table of contents", "содержание", "оглавление", "зміст", "змест", "inhalt",
               "inhaltsverzeichnis", "table des matières", "sommaire", "índice", "indice", "spis treści", "obsah",
-              "tartalom", "innehåll", "innhold", "indhold", "inhoud", "sisällys"}
+              "tartalom", "innehåll", "innhold", "indhold", "inhoud", "sisällys", "תוכן העניינים", "المحتويات",
+              "فهرست مطالب", "فہرست"}
 MAX_LEVEL = 8  # list levels are counted from 0, as in Word
 MAX_NESTED = 8  # tables inside each other; deeper ones become text
 # (kind of result, keep colours and fonts, show reading marks, the paper is that of the document, a document is read for a
@@ -560,6 +561,7 @@ def par_look(align="", left=0, first=0, right=0, before=None, after=None, line=N
 
 
 MAX_SPACE = 400  # points above or below a paragraph
+EMPTY_ABOVE = "margin-top:14pt"  # an empty line above a line of a list
 STOP = re.compile(r"([\d.]+)([lcrd])([._-]?)")
 TAB_EVERY = 36  # points: where the text goes on after a tab if the paragraph has no stops of its own
 
@@ -1145,6 +1147,12 @@ def roman(text):
     for this, after in zip(values, values[1:] + [0]):
         total += -this if this < after else this
     return total
+
+
+def level_by_name(names):
+    """The level of a list that only the name of the style says: "List Bullet 2" is the second one (1)."""
+    found = [re.fullmatch(r"list (?:bullet|number) ([2-5])", name.lower()) for name in names]
+    return next((int(m[1]) - 1 for m in found if m), 0)
 
 
 def from_label(label, level, name, kind=None):

@@ -23,12 +23,14 @@ INLINE = {"strong": "**", "emphasis": "*", "strikethrough": "~~"}
 HTML_INLINE = {"strong": "strong", "emphasis": "em", "strikethrough": "del", "code": "code", "sup": "sup",
                "sub": "sub"}
 SPECIAL = re.compile(r"([\\`*_\[\]<>|~]|\{(?=#))")  # {#name} after a heading is its name for links
+FORMULA = re.compile(r"(?<![\w$])\$(?![\s$])[^$\n]+(?<!\s)\$(?![\w$])|\$\$[^$\n]+\$\$")  # what would be read as one
 LINE_START = re.compile(r"^(\s*)([#>+=-]|\d+[.)])(?=\s|$)")
 
 
 def escape(text):
     """Text with Markdown's marks made literal, so the book's text is shown as it is."""
-    return SPECIAL.sub(r"\\\1", text)
+    text = SPECIAL.sub(r"\\\1", text)
+    return FORMULA.sub(lambda m: m.group().replace("$", "\\$"), text) if text.count("$") > 1 else text
 
 
 def escape_start(line):
@@ -111,15 +113,18 @@ class MarkdownWriter:
         for n, child in enumerate([*el, None]):
             line = self.code_line(child) if child is not None else None
             if line is not None:
+                if start is not None and child.get(extras.STYLE) == extras.EMPTY_ABOVE:
+                    lines.append("")
                 start = n if start is None else start
                 lines.append(line)
+                count = n + 1 - start
             elif start is not None and child is not None and local(child.tag) == "empty-line":
                 lines.append("")
             elif start is not None:
                 while lines and not lines[-1]:
                     lines.pop()
-                if any(re.search("^ |  ", line) for line in lines):
-                    found[start] = lines, len(lines)
+                if "" in lines or any(re.search("^ |  ", line) for line in lines):
+                    found[start] = lines, count
                 start, lines = None, []
         return found
 

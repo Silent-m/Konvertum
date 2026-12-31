@@ -32,7 +32,7 @@ import symbol_fonts
 import word_fields
 import word_index
 from drawing import DrawingError
-from epub_to_fb2 import BESIDE, FIGURE, FRAME, ITEM, MARK, add_rule, draw_lines, note_aside
+from epub_to_fb2 import BESIDE, FIGURE, FRAME, ITEM, MARK, add_rule, draw_lines, is_code, note_aside
 from zip_limits import MAX_ELEMENTS, ElementBudget, TooManyElements, too_many
 from html_to_fb2 import (
     EPUB_NS, DocumentError, Pictures, looks_like_names, page_book, read_document, settle_code, split_names, tidy)
@@ -1369,7 +1369,7 @@ class Reader:
         label = "".join(seg[1] for seg in segments if seg[0] == "label")
         if not label:
             return "", None
-        item = extras.from_label(label, self.para["ilvl"], f"r{max(0, self.para['ls'])}")
+        item = extras.from_label(label, self.para["ilvl"] or extras.level_by_name([self.style_of()[0] or ""]), f"r{max(0, self.para['ls'])}")
         return (label.strip() + " " if item else label), item
 
     def symbol(self, ch):
@@ -2082,7 +2082,7 @@ class Reader:
         if el is None:
             if in_poem and not para["intbl"]:
                 self.blocks.append((("empty",), lxml_html.Element("p")))  # between two stanzas
-            elif in_text and kept and not paged:
+            elif in_text and not paged and (kept or whole and self.blocks and is_code(self.blocks[-1][1])):
                 self.end_table()
                 self.before = lxml_html.Element("p"), para
                 self.blocks.append(("mark", (extras.without(extras.framed(self.layout(False), frame if self.state["in_head"] else {}), "tab-stops"),)))

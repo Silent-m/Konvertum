@@ -22,6 +22,7 @@ from lxml import etree, html as lxml_html
 
 import book_extras as extras
 import drawing
+import epub_hidden
 import fb2_bidi
 import fb2_cancel
 from fb2_genres import genre_codes
@@ -102,6 +103,7 @@ SERIES_SUBJECT = re.compile(r"^(.+), (?:book|книга|кніга) (\S+)$")
 ISBN = re.compile(r"(?:urn:)?isbn:?\s*([0-9Xx-]{10,17})$", re.I)
 
 
+CODE_TAGS = {"code", "samp", "kbd", "tt"}
 NAMED_CODE = re.compile(rb"&([A-Za-z][A-Za-z0-9]{1,31});")
 XML_NAMES = {b"amp", b"lt", b"gt", b"quot", b"apos"}
 
@@ -117,12 +119,21 @@ def is_line(mark):
     return isinstance(mark, str) and mark.startswith("rule")
 
 
+def is_code(el):
+    """True if the paragraph el of a page is a line of program code and nothing else."""
+    if el is None or el.tag != "p" or not len(el) or (el.text or "").strip():
+        return False
+    return all(tag(child) in CODE_TAGS and not (child.tail or "").strip() for child in el) and bool("".join(el.itertext()).strip())
+
+
 def draw_lines(places, parts=(), body=None):
     """Put a line across the page after each of these elements. The readers of office files do so after tidy(): the
     title and the authors are found without them. parts: [(element or None, what Heads.section gave)], the parts of the
     document that begin after these elements of the body, or at its beginning; (look,) stands for an empty line there, and
     "rule" with what LineFinder gave for a line across the page. places: [(element, what LineFinder gave)]"""
     for el, mark in reversed(parts):
+        if isinstance(mark, tuple) and not extras.holds("space") and not (is_code(el) and is_code(el.getnext())):
+            continue  # only an empty line inside program code matters here
         if isinstance(mark, tuple):  # an empty line, with its look
             new = lxml_html.Element("hr", {MARK: "space", extras.STYLE: mark[0]})
         else:
@@ -545,6 +556,7 @@ class Epub:
             self.real.setdefault(info.filename.replace("\\", "/"), info.filename)
         self.names = set(self.real)
         self.styles = ""  # the text of the style sheets, for the drawings inside the pages
+        self.sheets = {}  # the text of each style sheet
         self.by_lower = {}
         for name in sorted(self.names):
             self.by_lower.setdefault(name.lower(), name)
@@ -978,6 +990,7 @@ class Epub:
             except (KeyError, ZipTooLarge):
                 continue
             self.styles += text + "\n"
+            self.sheets[name] = text
             text = re.sub(r"/\*.*?(?:\*/|\Z)", "", text, flags=re.S)  # an unclosed comment goes on to the end
             for rule in text.split("}")[:-1]:
                 head, brace, body = rule.rpartition("{")
@@ -1222,6 +1235,27 @@ class Epub:
         if key not in self.ids:
             self.ids[key] = f"b{len(self.ids) + 1}"
         return self.ids[key]
+
+    def leave_out_hidden(self, pages):
+        """Take out the text that the style sheet of the book hides, if that is sure to be right."""
+        targets = {(name, place) for name, place, *_ in self.toc if place}
+        for name, root in pages.items():
+            for a in root.iter():
+                if tag(a) == "a" and a.get("href") and not EXTERNAL.match(a.get("href")):
+                    try:
+                        targets.add(self.resolve(name, a.get("href")))
+                    except ValueError:  # not an address
+                        pass
+        sheets = {}  # what hides text in one page or in some readers only does not count for the other ones
+        for name, root in pages.items():
+            sheets[name] = []
+            for link in root.iter():
+                if tag(link) == "link" and (link.get("rel") or "").strip().lower() == "stylesheet" and epub_hidden.for_all(link):
+                    try:
+                        sheets[name].append(self.sheets.get(self.resolve(name, link.get("href") or "")[0], ""))
+                    except ValueError:
+                        pass
+        epub_hidden.leave_out(pages, sheets, targets, is_note_block)
 
     def find_wrappers(self, pages):
         """Note the inline elements, such as <span>, that hold headings, tables, lists or poems: they are read as
@@ -1893,7 +1927,7 @@ class Epub:
                 out.text(self.clean(child.tail), fmt)
 
     def pre_lines(self, el, out, fmt):
-        text = "".join(el.itertext()).strip("\n")
+        text = el if isinstance(el, str) else "".join(el.itertext()).strip("\n")
         for i, line in enumerate(text.split("\n")):
             if i:
                 out.line_break()
@@ -2115,10 +2149,21 @@ class Epub:
                 self.pending_anchors = waiting
             return [item for item in above if item[0] != "empty"] + [("table", table)]
         if name == "pre":
-            out = self.new_inline()
-            self.pre_lines(el, out, frozenset())
-            self.share_anchors(out.anchors)
-            return [("cite" if ctx.get("cite") else "p", out, "")]
+            items = []
+            text = "".join(el.itertext()).strip("\n")
+            for n, piece in enumerate(re.split(r"\n((?:[ \t]*\n)+)", text)):
+                if n % 2:  # empty lines, which belong to the text as much as the others
+                    apart = bool(ctx.get("level")) and extras.lists_wanted()  # an empty paragraph would end the list
+                    if not apart:
+                        items.append(("empty",))
+                    continue
+                out = self.new_inline()
+                self.pre_lines(piece, out, frozenset())
+                if n and apart:
+                    out.line_els[0].set(extras.STYLE, "1")  # room above it (see Inline.lines)
+                self.share_anchors(out.anchors)
+                items.append(("cite" if ctx.get("cite") else "p", out, ""))
+            return items
         if name in ("ul", "ol"):
             return self.list_items(el, page, ctx)
         if name in ("section", "article") and (cls & {"poem", "verse", "poetry"} or ctx.get("poem")):
@@ -2473,8 +2518,15 @@ class Epub:
         links = [a for a in body.iter() if tag(a) == "a" and a.get("href")]
         inside = [a for a in links if self.resolve(name, a.get("href"))[0] in self.spine
                   and self.resolve(name, a.get("href"))[0] != name]
-        if len(inside) < 3 or LIST_TITLE.match(next((" ".join("".join(el.itertext()).split()) for el in body.iter()
-                                                      if tag(el) in HEADINGS), "")):
+        if len({self.resolve(name, a.get("href")) for a in inside}) < 3 or LIST_TITLE.match(next((" ".join("".join(el.itertext()).split()) for el in body.iter()
+                                                      if tag(el) in HEADINGS or tag(el) == "p" and "".join(el.itertext()).strip()),
+                                                     "")):
+            return False
+        # A table of contents names the pages in the order of the book; a list of names or of first lines, whose links lead
+        # to and fro, is text of the book.
+        order = {page: n for n, page in reversed(list(enumerate(self.spine)))}
+        places = [order[self.resolve(name, a.get("href"))[0]] for a in inside]
+        if sum(1 for one, two in zip(places, places[1:]) if two < one) > max(2, 0.2 * (len(places) - 1)):
             return False
         total = len(" ".join("".join(body.itertext()).split()))
         linked = sum(len(" ".join("".join(a.itertext()).split())) for a in inside)
@@ -2701,6 +2753,8 @@ class Epub:
                 if not self.marked:
                     extras.free_kept(root)
                 extras.keep_spaces(root, self.shows_spaces)
+        if not self.document:
+            self.leave_out_hidden(pages)
         self.find_wrappers(pages)
         self.find_notes(pages)
         self.read_base()

@@ -366,6 +366,8 @@ class EpubWriter:
             if item.kind == "more":
                 while len(stack) > 1 and stack[-1][0] > item.level:
                     out.append(stack.pop()[3])
+                if look == extras.EMPTY_ABOVE:
+                    out.append('<p class="empty-line"> </p>')
                 out.append(self.para(el, look="").replace("<p", '<p style="text-indent:0"', 1))
                 continue
             sort = (item.kind, item.sign, item.name)

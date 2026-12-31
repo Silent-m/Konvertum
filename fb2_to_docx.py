@@ -75,8 +75,8 @@ import fb2_rules
 from fb2_lang import LONG_CODES, XML_LANG, passages
 from zip_limits import RepeatedPictures, TooManyElements, check_elements, check_tree, open_zip
 
-__version__ = "0.42.0"
-__date__ = "2026-12-30"  # the release date of this version, shown in the About window and by --version
+__version__ = "1.0.0"
+__date__ = "2026-12-31"  # the release date of this version, shown in the About window and by --version
 MONTHS = ("January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
           "November", "December")
 
@@ -87,7 +87,7 @@ def release_date(months=MONTHS):
     return f"{day} {months[month - 1]} {year}"
 # In the order in which they are shown everywhere: e-books, documents, simple text.
 FORMATS = ("epub", "kepub", "azw3", "docx", "odt", "rtf", "pdf", "txt", "html", "md")
-WORD_SUFFIXES = (".docx", ".docm")  # .docm: a Word file with macros, which are left out
+WORD_SUFFIXES = (".docx", ".docm", ".dotx", ".dotm")  # .docm and .dotm: with macros, which are left out; .dotx: a template
 # What an EPUB book can become: an FB2 book (the first choice) or the formats an FB2 book can become.
 EPUB_FORMATS = ("fb2", "kepub", "azw3", "docx", "odt", "rtf", "pdf", "txt", "html", "md")
 KINDLE_FORMATS = ("fb2", "epub", "kepub", "docx", "odt", "rtf", "pdf", "txt", "html", "md")  # what a Kindle book can become
@@ -99,7 +99,7 @@ KOBO_ENDING = ".kepub.epub"  # of the name of a Kobo book: with .epub alone a Ko
 # Other files that are read into an FB2 book: web pages, Markdown, plain text and RTF.
 DOCUMENT_KINDS = {".html": "html", ".htm": "html", ".xhtml": "html", ".md": "md", ".markdown": "md",
                   ".txt": "txt", ".rtf": "rtf", ".cbz": "cbz", ".odt": "odt", ".fodt": "odt", ".pdf": "pdf",
-                  ".doc": "doc", ".fb3": "fb3"}
+                  ".doc": "doc", ".dot": "doc", ".fb3": "fb3"}
 DOCUMENT_NAMES = {"fb3": "FB3 book", "cbz": "comic book", "html": "web page", "md": "Markdown file", "txt": "text file",
                   "rtf": "RTF file", "odt": "ODT file", "doc": "old Word document", "pdf": "PDF file", "word": "Word file", "epub": "EPUB book", "kindle": "Kindle book"}
 TEXT_ENCODINGS = ("utf-8", "utf-8-bom", "windows-1251", "koi8-r", "utf-16")  # for .txt output
@@ -1040,7 +1040,8 @@ class Converter:
         par._p.append(run)
 
     def table_of_contents(self):
-        """A Word TOC field, pre-filled with the chapter titles, followed by a page break.
+        """A Word TOC field, pre-filled with the chapter titles. In a book, a page break follows it; the text of a document goes
+        on under it, or on a new page if the document itself begins one there.
 
         The entries are clickable links without page numbers. Nothing asks Word to update the
         field on opening, because Word's question about it alarms readers; updating it by hand
@@ -1051,6 +1052,10 @@ class Converter:
         entries = self.toc_entries(self.bodies[0], 0)
         deepest = max(self.toc_levels, *(shown for *_, shown in entries))
         lang = (self.lang or "").split("-")[0].lower()
+        document = bool(self.root.get(extras.DOCUMENT))
+        waits = document and self.page_waits
+        if document:
+            self.page_waits = False
         self.new_par("TOC Heading").add_run(TOC_LABELS.get(lang, "Contents"))
         last = len(entries) - 1
         for i, (level, text, _) in enumerate(entries):
@@ -1074,7 +1079,11 @@ class Converter:
             par._p.append(link)
             if i == last:
                 self.field_run(par, "end")
-        self.page_break()
+        if document:
+            par.paragraph_format.space_after = Pt(12)
+            self.page_waits = waits
+        else:
+            self.page_break()
 
     # ---------- footnotes ----------
     def notes_part(self, kind, form=None):
@@ -2868,7 +2877,7 @@ def formats_for(src):
         return FORMATS
     if kind == "kindle":  # an older one can become a newer one
         return KINDLE_FORMATS if Path(src).suffix.lower() == ".azw3" else ALL_FORMATS
-    if Path(src).suffix.lower() in (".docm", ".fodt"):  # not quite a DOCX or ODT file
+    if Path(src).suffix.lower() in (".docm", ".dotx", ".dotm", ".fodt"):  # not quite a DOCX or ODT file
         return ALL_FORMATS
     own = "kepub" if is_kobo(src) else {"word": "docx"}.get(kind, kind)
     return tuple(f for f in ALL_FORMATS if f != own)
@@ -3751,7 +3760,8 @@ MAX_NAME_PART = 100
 # Every kind of file the program reads, and the names of its files; folders are searched for the kinds chosen.
 FILE_KINDS = {
     "fb2": (".fb2", ".zip"), "fb3": (".fb3",), "epub": (".epub",), "kindle": KINDLE_SUFFIXES, "cbz": (".cbz",),
-    "word": WORD_SUFFIXES + (".doc",), "odt": (".odt", ".fodt"), "rtf": (".rtf",), "pdf": (".pdf",),
+    "word": WORD_SUFFIXES + (".doc",),  # not .dot, which other programs use for drawings
+    "odt": (".odt", ".fodt"), "rtf": (".rtf",), "pdf": (".pdf",),
     "txt": (".txt",), "html": (".html", ".htm", ".xhtml"), "md": (".md", ".markdown"),
 }
 TEMPORARY_NAME = re.compile(r"^~\$|^~[0-9a-f]{8}\.part\.")  # Word's lock files, unfinished results of 0.18.0
@@ -4072,7 +4082,7 @@ def main():
     ap.add_argument("--version", action="version", version=f"Konvertum {__version__} ({release_date()})")
     ap.add_argument("input", nargs="+",
                     help="input .fb2 or .fb2.zip file(s) or folder(s), .fb3 and .epub book(s), Kindle book(s) (.mobi, .prc, "
-                         ".azw, .azw3), comic book (.cbz), Word (.docx, .docm, .doc), ODT (.odt, .fodt), RTF (.rtf), "
+                         ".azw, .azw3), comic book (.cbz), Word (.docx, .docm, .dotx, .dotm, .doc, .dot), ODT (.odt, .fodt), RTF (.rtf), "
                          "PDF (.pdf), plain text (.txt), web page (.html, .htm) or Markdown (.md) files; "
                          "for one file, an output file may follow, whose extension (.fb2, .epub, .kepub.epub, "
                          ".azw3, .docx, .odt, .rtf, .pdf, .txt, .html or .md) sets the format")

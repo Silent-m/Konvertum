@@ -4,6 +4,23 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses [Semantic Versioning](https://semver.org/).
 
+## [1.0.0] - 2026-12-31
+
+### New
+- A file put whole into a Word document (Word, RTF, web page or text) is read at its place.
+- Word templates (`.dotx`, `.dotm`, `.dot`) are read like Word documents.
+- Markdown files: formulas between `$` or `$$` signs are read as formulas.
+
+### Fixed
+- PDF files: text turned sideways in the cells of a table is read.
+- DOCX, ODT and RTF files made from documents: no new page begins after the table of contents. Books keep it.
+- Files made by Konvertum and converted once more: the heading "Contents" of the old table of contents is no longer left in the text.
+- EPUB books: text that the book itself hides is left out. Notes that open in a small window stay.
+- EPUB books: an index of names or a list of figures made of links is no longer left out.
+- Word files: words before and after a page or column break within a paragraph are no longer joined.
+- Empty lines inside program code are kept, from Markdown, web pages, ODT, RTF and old Word files.
+- Old Word files: rows of table headings, inner lists, letters struck out twice and note marks from fonts of signs are kept.
+
 ## [0.42.0] - 2026-12-30
 
 ### New

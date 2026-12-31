@@ -42,7 +42,7 @@ import word_fields
 import word_index
 from docx_to_fb2 import MACROS_MESSAGE
 from drawing import DrawingError
-from epub_to_fb2 import BESIDE, FIGURE, FRAME, add_rule, draw_lines, note_aside
+from epub_to_fb2 import BESIDE, FIGURE, FRAME, add_rule, draw_lines, is_code, note_aside
 from html_to_fb2 import MAX_PICTURE_SIZE, DocumentError, Pictures, looks_like_names, page_book, settle_code, split_names, tidy
 from rtf_to_fb2 import (
     LANGUAGES, Reference, field_segments, first_letters, joined_text, paragraph_element, without_page_number)
@@ -294,7 +294,7 @@ def change_tabs(op, tabs, closed):
     return tabs
 
 
-CHAR_SPRMS = {0x083B: "caps", 0x083A: "small", 0x0800: "deleted", 0x0835: "b", 0x0836: "i", 0x0837: "s", 0x083C: "hidden", 0x0855: "spec"}
+CHAR_SPRMS = {0x083B: "caps", 0x083A: "small", 0x0800: "deleted", 0x0835: "b", 0x0836: "i", 0x0837: "s", 0x083C: "hidden", 0x0855: "spec", 0x2A53: "ss"}
 
 
 def char_props(grpprl, base=None):
@@ -377,6 +377,8 @@ def para_props(grpprl, base=None):
             props["tabs"] = change_tabs(op, props.get("tabs", {}), sprm == 0xC615)
         elif sprm in (0x5400, 0x548A) and op:
             props["place"] = {1: "center", 2: "right"}.get(op[0])
+        elif sprm == 0x3404 and op:  # a row of headings, which Word repeats on every page
+            props["heads"] = bool(op[0])
         elif sprm == 0x9407 and len(op) == 2:
             props["height"] = abs(struct.unpack("<h", op)[0])
         elif sprm in (0xD605, 0xD613) and len(op) in (24, 48):  # the lines that a table gives its cells
@@ -1232,7 +1234,7 @@ class Builder:
             label = self.list_label(pp)
             item = None
             if label and extras.lists_wanted():
-                item = extras.from_label(label, pp.get("ilvl", 0), f"d{pp.get('ilfo')}")
+                item = extras.from_label(label, pp.get("ilvl") or extras.level_by_name(names), f"d{pp.get('ilfo')}")
             if item is not None and segments:
                 pp = dict(pp, item=item, label=label)
             elif label and segments:
@@ -1332,7 +1334,7 @@ class Builder:
                 word = None if field[3] or props.get("hidden") else extras.reading_field("".join(field[1]))
                 if word:  # a word with a reading mark; the result of the field would say the same again
                     field[3] = True
-                    fmt = frozenset(k for k in ("b", "i", "u", "s") if props.get(k))
+                    fmt = frozenset(k for k in ("b", "i", "u", "s") if props.get(k) or k == "s" and props.get("ss"))
                     if self.font_names:
                         fmt |= {("look", self.look(props))}
                     if not props.get("deleted") or fb2_changes.kept():
@@ -1407,7 +1409,7 @@ class Builder:
             if cp in self.note_at:
                 mark = self.own_mark(cp)
                 marked = cp + len(mark)
-                self.put_note(self.note(cp, "" if props.get("sign") else whole(mark)), out)
+                self.put_note(self.note(cp, self.sign_of(ch, props) if props.get("sign") or "\uf020" <= ch <= "\uf0ff" else whole(mark)), out)
             if cp < marked:
                 continue
             if ch in "\x01\x08" and props.get("spec") and self.head_page:
@@ -1431,11 +1433,7 @@ class Builder:
                     self.floating += says_something(group)
                     self.lines.drawn += len(group) == 1 and is_rule(group[0])
                 continue
-            if ch == "(" and props.get("sign") and props.get("spec", True):
-                font, code = props["sign"]
-                ch = symbol_fonts.sign(self.font(font), code) or (chr(code) if 32 <= code < 0xD800 else "\ufffd")
-            elif "\uf020" <= ch <= "\uf0ff":
-                ch = symbol_fonts.sign(self.font(props.get("font", 0)), ord(ch)) or ch
+            ch = self.sign_of(ch, props)
             if ch == "\x0b":
                 out.append(("br",))
                 if len(out) > MAX_ELEMENTS:
@@ -1535,7 +1533,7 @@ class Builder:
 
     def formats_of(self, props, look=True):
         """The formats of a text with these properties, as paragraph_element takes them. look: its font and colours too."""
-        found = frozenset(k for k in ("b", "i", "u", "s") if props.get(k)) | \
+        found = frozenset(k for k in ("b", "i", "u", "s") if props.get(k) or k == "s" and props.get("ss")) | \
             (frozenset("s") if props.get("deleted") else frozenset()) | \
             (frozenset({props["pos"]}) if props.get("pos") else frozenset())
         own = extras.text_look(props.get("u") and props.get("under") or False, caps=props.get("caps"),
@@ -1560,6 +1558,15 @@ class Builder:
         """How a part of the document with these properties numbers its endnotes, one of extras.NUMBERS."""
         said = props.get(0x5042, b"")
         return {0: "decimal", **PAGE_FORMATS}.get(said[0], extras.USUAL_END) if said else extras.USUAL_END
+
+    def sign_of(self, ch, props):
+        """The character ch, or what it stands for in a font of signs."""
+        if ch == "(" and props.get("sign") and props.get("spec", True):
+            font, code = props["sign"]
+            return symbol_fonts.sign(self.font(font), code) or (chr(code) if 32 <= code < 0xD800 else "\ufffd")
+        if "\uf020" <= ch <= "\uf0ff":
+            return symbol_fonts.sign(self.font(props.get("font", 0)), ord(ch)) or ch
+        return ch
 
     def own_mark(self, cp):
         """The mark typed by hand at this place, where the text refers to a note. The note begins with the same mark."""
@@ -1817,7 +1824,8 @@ class Builder:
                     p.set(FRAME, extras.frame_text(sides))
                 p.set(extras.STYLE, self.layout(p, pp))
                 target.append(p)
-            elif whole and extras.holds("space") and not self.is_contents(names, raw):
+            elif whole and not self.is_contents(names, raw) and (
+                    extras.holds("space") or target is self.blocks and target and is_code(target[-1][1])):
                 look = extras.framed(self.layout(p, pp), sides if self.head_page else {})
                 target.append(("mark", (extras.without(look, "tab-stops"),)))
             return
@@ -2010,7 +2018,7 @@ class Builder:
                             td.append(p)
                     last = None
                     continue
-                td = lxml_html.Element("td")
+                td = lxml_html.Element("th" if props.get("heads") else "td")
                 if (n, k) in self.cell_fills:
                     td.set("style", "background-color: " + self.cell_fills[(n, k)])
                 for p in paragraphs:

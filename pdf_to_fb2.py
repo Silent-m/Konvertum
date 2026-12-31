@@ -35,6 +35,7 @@ import pdf_words
 import pdf_marks
 import pdf_process
 import pdf_rtl
+import pdf_sideways
 import pdf_tables
 from epub_to_fb2 import MARK
 from html_to_fb2 import EPUB_NS, DocumentError, Pictures
@@ -631,6 +632,7 @@ class PdfReader:
         seen = {}
         bad = 0
         self.tall = []  # large signs of formulas: (left edge, height, box)
+        self.turned_letters = []  # those printed sideways, as pdf_sideways has them
         charbox = raw.FPDFText_GetCharBox
         left, right, low, high = (ctypes.c_double() for _ in range(4))
         places = Counter()  # how many letters begin at a point
@@ -692,6 +694,12 @@ class PdfReader:
             if sideways:
                 self.sideways += code > 32
                 self.lying[sideways] += code > 32
+                if sideways != 180 and code >= 32 and moved is None and size >= 2:
+                    x, y = self.shown(turn, ox.value, oy.value) if turn else (ox.value, oy.value)
+                    ends = [self.shown(turn, *corner)[1] if turn else corner[1] for corner in ((box.left, box.bottom), (box.right, box.top))]
+                    self.turned_letters.append(pdf_sideways.Letter(
+                        " " if code == 160 else "-" if code == 0x2010 else LIGATURES.get(code) or PAIRS.get(code) or chr(code), x, y,
+                        max(ends) if sideways == pdf_sideways.UP else min(ends), size, font, sideways))
                 continue
             x, y = ox.value, oy.value
             x0, x1 = min(box.left, box.right), max(box.left, box.right)
@@ -1407,6 +1415,11 @@ class PdfReader:
         tables += self.find_loose_tables(page, words, rules, down, tables, number)
         tables = [t for t in tables if not self.is_diagram(t, drawn)]
         tables = self.find_marked_tables(marked_tables, words, rules, down, images, tables, number)
+        if aside is None and not self.mirrored and not self.beside_text and tables:
+            dx, dy = self.frame[2:]
+            for letter in self.turned_letters if dx or dy else ():
+                letter.x, letter.y, letter.far = letter.x - dx, letter.y - dy, letter.far - dy
+            self.sideways -= pdf_sideways.place(tables, self.turned_letters, self.join_rules(across, 4), down, words, Word)
         areas = list(tables)
         if self.beside_text:
             self.around(words, areas, number)

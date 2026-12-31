@@ -228,6 +228,9 @@ def mathml(el):
     if kind in ("mi", "mn", "mo", "mtext", "ms"):
         text = " ".join("".join(el.itertext()).translate(INVISIBLE).split()) if kind != "mo" else \
             "".join(el.itertext()).strip().translate(INVISIBLE)
+        if kind == "mtext" and text:  # "1 if x > 0"
+            whole = "".join(el.itertext())
+            text = " " * whole[0].isspace() + text + " " * whole[-1].isspace()
         return [(text, "")] if text else []
     if not kind or kind in ("annotation", "annotation-xml", "mphantom", "mspace", "mprescripts", "none"):
         return []
@@ -268,9 +271,12 @@ def mathml(el):
             made += mathml(child)
         return [(el.get("open", "("), "")] + made + [(el.get("close", ")"), "")]
     if kind == "mtable":
-        rows = [joined([row(children(cell)) for cell in children(line) if local(cell) == "mtd"], ", ")
+        in_line = re.match("right left( right left)*$", el.get("columnalign", ""))  # equations one under the other
+        rows = [joined([row(children(cell)) for cell in children(line) if local(cell) == "mtd"], "" if in_line else ", ")
                 for line in parts if local(line) in ("mtr", "mlabeledtr")]
         table = joined(rows, "; ")
+        if in_line:
+            return table
         ahead = el.getprevious()
         if ahead is not None and local(ahead) == "mo" and "".join(ahead.itertext()).strip() in tuple(OPENING):
             return table  # the bracket is written already

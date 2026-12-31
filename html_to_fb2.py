@@ -30,6 +30,7 @@ import fb2_encoding
 import fb2_math
 import fb2_rules
 import md_blocks
+import tex_math
 import page_pictures
 import zip_limits
 import book_extras as extras_names
@@ -1138,6 +1139,18 @@ def settle_code(body):
         el.set("style", "white-space: pre-wrap")
 
 
+def leave_out_contents_heading(body):
+    """The lines of a table of contents were left out by the reader of the document: its heading goes with them. Gives
+    what followed the heading (True if nothing did), or None if there was none."""
+    lone = next((el for el in body if tag(el) in HEADINGS + ("p",) and text_of(el).lower().strip(" :") in TOC_TITLES), None) \
+        if extras_names.told(extras_names.CONTENTS) else None
+    if lone is None or lone.find(".//img") is not None:
+        return None
+    following = lone.getnext()
+    remove(lone)
+    return True if following is None else following
+
+
 def tidy(body, info, pictures, stem="", office=False):
     """Prepare the body of a web page or Markdown text: leave out what is not text, find the title,
     authors and cover, and fetch the pictures. office: it was made from the file of a word processor, which says itself
@@ -1182,6 +1195,7 @@ def tidy(body, info, pictures, stem="", office=False):
             part.addprevious(child)
         body.remove(part)
 
+    headless = leave_out_contents_heading(body) if office else None  # else it could be taken for the name of the author
     # The program's own pages: <div class="cover">, <h1 class="book-title">, <p class="authors">.
     for div in list(body.iter("div")) if not extras_names.keeps_first_picture() else ():
         if "cover" in words(div.get("class")) and div.find(".//img") is not None and not text_of(div):
@@ -1229,7 +1243,7 @@ def tidy(body, info, pictures, stem="", office=False):
                         lines = [rest.strip(), title.strip()] if low.endswith(" " + k) else [title.strip(), rest.strip()]
                         break
         third = top[start + 2] if len(top) > start + 2 else None
-        named = second is not None and is_name_line(second) and not heads_a_list(third)
+        named = second is not None and is_name_line(second) and not heads_a_list(third) and second is not headless
         h1s = list(body.iter("h1"))
         empty = second is not None and (tag(second) == "h1" or is_toc_list(second))
         if (empty or "book-title" in words(first.get("class")) or named or len(h1s) == 1 and next(body.iter("h2", "h3"), None) is not None
@@ -1277,10 +1291,8 @@ def tidy(body, info, pictures, stem="", office=False):
             extras_names.tell(extras_names.CONTENTS)
             remove(el)
 
-    if office and keeping and extras_names.told(extras_names.CONTENTS):  # its heading went with the lines of the contents
-        lone = next((el for el in body if tag(el) in HEADINGS + ("p",) and text_of(el).lower().strip(":") in TOC_TITLES), None)
-        if lone is not None and lone.find(".//img") is None:
-            remove(lone)
+    if office and headless is None:
+        leave_out_contents_heading(body)
 
     # A "Notes" heading over nothing but the notes: the notes are found by their links.
     for h in list(body.iter(*HEADINGS)):
@@ -1576,8 +1588,9 @@ def html_details(root, src):
 CODE_RULE = re.compile(r"\b(?:code|kbd|samp|tt)\s*\{[^{}]*\}", re.I)
 
 
-def html_book(src, version="", labels=None, data=None):
-    """(FB2 root, warnings) for the web page src (.html, .htm, .xhtml)."""
+def html_book(src, version="", labels=None, data=None, beside=None):
+    """(FB2 root, warnings) for the web page src (.html, .htm, .xhtml). beside: a function that gives the data of the picture
+    with this address, or None, for a page that is stored together with its pictures."""
     raw = read_document(src, data)
     check_elements(raw, src)
     notes = []
@@ -1592,6 +1605,11 @@ def html_book(src, version="", labels=None, data=None):
     styles = "\n".join(style.text or "" for style in root.iter("style") if tag(style.getparent()) != "svg")[:MAX_STYLES]
     # An FB2 file cannot hold looks, but it can hold the spaces of program code.
     pictures.css = styles if wanted() else "\n".join(CODE_RULE.findall(styles))
+    for img in body.iter("img") if beside is not None else ():
+        address = (img.get("src") or "").strip()
+        found = beside(address) if address and address not in pictures.by_source else None
+        if found:
+            pictures.by_source[address] = pictures.add(found, posixpath.basename(address))
     page_pictures.prepare(body, lambda data: pictures.add(data, load=pictures.beside("")), styles=styles, web=True)
     typed_pages(body, text, src)
     own_tags(body)
@@ -1737,9 +1755,10 @@ def join_places(body):
         p.getparent().remove(p)
 
 
-def markdown_html(text, codes=()):
+def markdown_html(text, codes=None):
     """The HTML of a Markdown text: CommonMark-style, with footnotes ([^1]), tables, fenced code and
     ~~struck-out~~ text. codes: the pieces of code that md_blocks took out of the text."""
+    codes = [] if codes is None else codes
     from html import escape as html_escape
     from xml.etree import ElementTree
     import markdown
@@ -1763,6 +1782,10 @@ def markdown_html(text, codes=()):
 
         def run(self, parent, blocks):
             number = int(self.PLACE.match(blocks.pop(0)).group(1))
+            if isinstance(codes[number], md_blocks.Formula):  # alone in its paragraph, in the middle of the page
+                ElementTree.SubElement(parent, "p", style="text-align: center").text = AtomicString(
+                    f"{md_blocks.CODE}{number}{md_blocks.CODE}")
+                return
             pre = ElementTree.SubElement(parent, "pre")
             ElementTree.SubElement(pre, "code").text = AtomicString(html_escape(codes[number], quote=False))
 
@@ -1786,6 +1809,12 @@ def markdown_html(text, codes=()):
         def handleMatch(self, m, data):
             return ElementTree.Element("br"), m.start(1), m.end(1)
 
+    class Formulas(InlineProcessor):
+        """$x^2$ and, within a text, $$x^2$$."""
+        def handleMatch(self, m, data):
+            left = md_blocks.take_formulas(m.group(), codes)
+            return (None, None, None) if left == m.group() else (left, m.start(), m.end())
+
     dashes = SmartyExtension(smart_dashes=True, smart_quotes=False, smart_angled_quotes=False,
                              smart_ellipses=False)  # --- and -- as dashes; quotes stay as written
 
@@ -1798,7 +1827,7 @@ def markdown_html(text, codes=()):
     md.parser.blockprocessors["olist"].LAZY_OL = False  # a list may begin with another number than 1
     md.parser.blockprocessors["ulist"].SIBLING_TAGS = ["ul"]
     md.treeprocessors.register(HeadingNames(md), "heading_names", 30)  # before the text in the headings is read
-    md.ESCAPED_CHARS.extend(c for c in "<>|~" if c not in md.ESCAPED_CHARS)
+    md.ESCAPED_CHARS.extend(c for c in "<>|~$" if c not in md.ESCAPED_CHARS)
     for processor in md.inlinePatterns:
         if isinstance(processor, LinkInlineProcessor):
             quick_link_text(processor)
@@ -1807,12 +1836,16 @@ def markdown_html(text, codes=()):
     md.preprocessors.register(PandocDivs(md), "pandoc_divs", 15)
     md.inlinePatterns.register(LineEnd(r"(?<!\\)(?:\\\\)*(\\\n)", md), "line_end", 185)
     md.inlinePatterns.register(SimpleTagInlineProcessor(r"()~~(.+?)~~", "del"), "strike", 40)
+    md.inlinePatterns.register(Formulas(tex_math.DISPLAY.pattern, md), "formulas_apart", 187)
+    md.inlinePatterns.register(Formulas(tex_math.INLINE.pattern, md), "formulas", 186)
     # Pandoc's H~2~O and x^2^
     md.inlinePatterns.register(SimpleTagInlineProcessor(r"()(?<![~\\])~(?!~)([^\s~]+)~", "sub"), "sub", 39)
     md.inlinePatterns.register(SimpleTagInlineProcessor(r"()(?<!\\)\^([^\s^]+)\^", "sup"), "sup", 38)
     # Code that stands inside HTML, which the library does not look into, is still to be put back.
-    return md_blocks.PLACE.sub(lambda m: f"<pre><code>{html_escape(codes[int(m.group(1))], quote=False)}</code></pre>",
-                               md.convert(text))
+    def back(m):
+        code = codes[int(m.group(1))]
+        return code if isinstance(code, md_blocks.Formula) else f"<pre><code>{html_escape(code, quote=False)}</code></pre>"
+    return md_blocks.PLACE.sub(back, md.convert(text))
 
 
 def markdown_book(src, version="", labels=None, data=None):

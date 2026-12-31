@@ -8,6 +8,7 @@ a text anew in the way the library reads it; nothing but the blank space and the
 import re
 
 import fb2_cancel
+import tex_math
 
 EMPTY = "\u200b"  # the text of an item without text, which the library would take for a line under a heading
 MAX_DEPTH = 12  # lists and quotes inside one another; what is deeper stays as it is written
@@ -22,8 +23,27 @@ HTML = re.compile(r" {0,3}</?(?:address|article|aside|blockquote|body|center|det
                   r"thead|title|tr|ul)(?:\s|/?>|$)", re.I)
 
 
+MAX_LINES = 200  # of one formula
 CODE = "\ufdd0"  # around the number of a piece of code, on a line of its own; no text can use this sign
 PLACE = re.compile(f"{CODE}([0-9]{{1,9}}){CODE}")
+
+
+class Formula(str):
+    """The MathML of a formula, among the pieces of code."""
+
+
+def take_formulas(text, codes):
+    """text with a mark for every formula between two $ signs, which goes among the codes; the text of code spans is no part of
+    it. What is no formula, such as a price, stays."""
+    def put(made, m):
+        if made is None:
+            return m.group()
+        codes.append(Formula(made))
+        return f"{CODE}{len(codes) - 1}{CODE}"
+    if "$" not in text:
+        return text
+    text = tex_math.DISPLAY.sub(lambda m: put(tex_math.block(m.group(1)), m), text)
+    return tex_math.INLINE.sub(lambda m: put(tex_math.inline(m.group(1)), m), text)
 
 
 def for_library(text):
@@ -100,6 +120,18 @@ def blocks(lines, depth, codes):
                 part()
                 out.extend([f"{CODE}{len(codes)}{CODE}", ""])
                 codes.append("\n".join(code))
+                text = False
+                at = end + 1
+                continue
+        if line.lstrip(" ").startswith("$$") and "$$" not in unclosed:
+            end = next((n for n in range(at, min(at + MAX_LINES, len(lines))) if not lines[n].strip() or lines[n].rstrip().endswith("$$")
+                        and (n > at or len(line.strip()) > 4)), None)
+            whole = "\n".join(lines[at:end + 1]).strip() if end is not None and lines[end].strip() else ""
+            made = tex_math.block(whole[2:-2]) if "$$" not in whole[2:-2] and whole else None
+            if made is not None:
+                part()
+                out.extend([f"{CODE}{len(codes)}{CODE}", ""])
+                codes.append(Formula(made))
                 text = False
                 at = end + 1
                 continue
