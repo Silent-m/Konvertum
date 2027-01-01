@@ -244,7 +244,8 @@ def color_of(raw):
 BORDERS = {0x6424: "top", 0x6425: "left", 0x6426: "bottom", 0x6427: "right", 0x6428: "between",
            0xC64E: "top", 0xC64F: "left", 0xC650: "bottom", 0xC651: "right", 0xC652: "between"}
 
-LINE_KINDS = {0: "none", 3: "double", 10: "double", 6: "dotted", 7: "dashed", 8: "dashed", 9: "dashed", 22: "dashed"}
+LINE_KINDS = {0: "none", 3: "double", 10: "double", 6: "dotted", 7: "dashed", 8: "dashed", 9: "dashed", 22: "dashed",
+              24: "ridge", 25: "groove"}
 UNDERLINES = {3: "double", 4: "dotted", 20: "dotted", 7: "dashed", 9: "dashed", 10: "dashed", 23: "dashed", 25: "dashed",
               26: "dashed", 39: "dashed", 55: "dashed", 11: "wavy", 27: "wavy", 43: "wavy"}
 

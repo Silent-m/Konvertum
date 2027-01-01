@@ -7,7 +7,7 @@ from pathlib import Path
 import docx
 from docx.enum.section import WD_ORIENT
 from docx.enum.table import WD_TABLE_ALIGNMENT
-from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_LINE_SPACING, WD_UNDERLINE
+from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_LINE_SPACING, WD_TAB_ALIGNMENT, WD_UNDERLINE
 from docx.opc.constants import RELATIONSHIP_TYPE as RT
 from docx.opc.packuri import PackURI
 from docx.oxml import OxmlElement, parse_xml
@@ -148,10 +148,11 @@ def set_text_look(run, text):
         pr.append(shading(back)) if after is None else after.addprevious(shading(back))
 
 
-def set_heading_look(par, look):
-    """Give the letters of the heading par the look that extras.heading_letters found."""
-    set_ground(par, look)
-    marks = {name: look[name] for name in extras.OF_HEADINGS[:4] if name in look}
+def set_heading_look(par, look, placed=False):
+    """Give the letters of the heading par the look that extras.heading_letters found. placed: only the letters have the background."""
+    if not placed:
+        set_ground(par, look)
+    marks = {name: look[name] for name in (*extras.OF_HEADINGS[:5], *["background-color"] * bool(placed)) if name in look}
     for run in par.runs if look else ():
         set_text_look(run, extras.css(marks))
         run.bold, run.italic = look.get("font-weight") == "bold", look.get("font-style") == "italic"
@@ -203,9 +204,13 @@ def set_par_look(par, text):
         place.space_after = Pt(extras.length(look, "margin-bottom"))
     if "line-height" in look:
         height = look["line-height"]
-        if height.endswith("pt"):  # letters that are higher still have room, as in a line that Word calls "at least" so high
+        if height == "1pt" and not par.text:  # a paragraph that only shows a line
+            above, below = place.space_before, place.space_after
+            small_line(par)
+            place.space_before, place.space_after = above, below
+        elif height.endswith("pt"):  # letters that are higher still have room, as in a line that Word calls "at least" so high
             place.line_spacing = Pt(float(height[:-2]))
-            place.line_spacing_rule = WD_LINE_SPACING.AT_LEAST
+            place.line_spacing_rule = WD_LINE_SPACING.EXACTLY if "line-rule" in look else WD_LINE_SPACING.AT_LEAST
         else:
             place.line_spacing = float(height)
     set_ground(par, look)
@@ -216,7 +221,7 @@ def set_par_look(par, text):
             tabs.append(element("tab", val=TABS[kind], **{"leader": LEADERS[leader]} if leader else {}, pos=round(at * 20)))
         insert_before(par._p.get_or_add_pPr(), tabs, BEFORE_BORDERS[2:] + AFTER_BIDI)
     sides = extras.frame(text)
-    set_borders(par, sides)
+    set_borders(par, sides, rooms_of(look))
     if par._p.getparent().tag == qn("w:tc"):
         keep_in_cell(par, sides)
     # "right" names the side of the page; in Word, a paragraph written from right to left starts there by itself.
@@ -245,8 +250,14 @@ BEFORE_BORDERS = ("shd", "tabs", "suppressAutoHyphens", "kinsoku", "wordWrap", "
                   "autoSpaceDN", "bidi")  # what the schema puts after the borders of a paragraph, with AFTER_BIDI
 
 
-def set_borders(par, sides):
-    """Draw a line on these sides of the paragraph par: {side: line, as extras.frame gives it}."""
+def rooms_of(look):
+    return [round(float(part)) for part in look.get("border-room", "1 1").split()]
+
+
+def set_borders(par, sides, rooms=(1, 1)):
+    """Draw a line on these sides of the paragraph par: {side: line, as extras.frame gives it}. rooms: points between the text and the
+    lines over it, under it and, if that is told, at its left."""
+    places = {"top": rooms[0], "bottom": rooms[1], "left": rooms[2] if len(rooms) > 2 else FRAME_ROOM, "right": FRAME_ROOM}
     if not sides:
         return
     borders = element("pBdr")
@@ -254,8 +265,15 @@ def set_borders(par, sides):
         if side in sides:
             kind, size, colour = extras.line_parts(sides[side])
             borders.append(element(side, val=EDGE_KINDS[kind], sz=max(2, min(round(size * 8), 96)),
-                                   space=FRAME_ROOM if side in ("left", "right") else 1,
+                                   space=min(places[side], 31),
                                    color="auto" if colour == "#000000" else colour[1:].upper()))
+    insert_before(par._p.get_or_add_pPr(), borders, BEFORE_BORDERS + AFTER_BIDI)
+
+
+def no_line(par):
+    """Without the line that the style of the book's title has under it."""
+    borders = element("pBdr")
+    borders.append(element("bottom", val="nil"))
     insert_before(par._p.get_or_add_pPr(), borders, BEFORE_BORDERS + AFTER_BIDI)
 
 
@@ -536,7 +554,8 @@ class Comments:
             self.doc.part._comments_part.element.append(note)
 
 
-EDGE_KINDS = {"single": "single", "double": "double", "dotted": "dotted", "dashed": "dashed", "none": "nil"}
+EDGE_KINDS = {"single": "single", "double": "double", "dotted": "dotted", "dashed": "dashed", "ridge": "threeDEmboss", "groove": "threeDEngrave",
+              "none": "nil"}
 
 
 def set_cell_lines(cell, cell_el):
@@ -575,21 +594,40 @@ def set_table_shape(table, el, count, room):
     place = extras.table_place(el)
     if place:
         table.alignment = {"center": WD_TABLE_ALIGNMENT.CENTER, "right": WD_TABLE_ALIGNMENT.RIGHT}[place]
+    inside = extras.table_indent(el)
+    if inside is not None:
+        insert_before(table._tbl.tblPr, element("tblInd", w=round(20 * inside), type="dxa"), (
+            "tblBorders", "shd", "tblLayout", "tblCellMar", "tblLook", "tblCaption", "tblDescription", "tblPrChange"))
+    room = el.get(extras.INSET) or ""
+    if extras.POINTS.match(room):
+        sides = element("tblCellMar")
+        sides.extend(element(side, w=round(20 * float(room[:-2])), type="dxa") for side in ("left", "right"))
+        insert_before(table._tbl.tblPr, sides, ("tblLook", "tblCaption", "tblDescription", "tblPrChange"))
+        from docx.text.paragraph import Paragraph
+        for p in table._tbl.xpath("./w:tr/w:tc/w:p[not(w:r)]"):  # an empty cell must not make its row higher
+            if p.find(qn("w:pPr")) is None:
+                small_line(Paragraph(p, None))
     for tr, row in zip(table._tbl.tr_lst, (row for row in el if extras.is_row(row))):
         height = extras.row_height(row)
         if height:
+            if room and height < 200:  # which a PDF file has; there the row stands on one page
+                tr.get_or_add_trPr().append(element("cantSplit"))
             tr.get_or_add_trPr().append(element("trHeight", val=round(20 * height)))
 
 
-def end_part(sect_pr, new_page):
+def end_part(sect_pr, new_page, small=False):
     """End the part of the document that sect_pr, the last element of its text, describes. A new one begins, on a new page
-    or on the same one. False if nothing stands before it."""
+    or on the same one. small: a paragraph that is only needed for this takes no room. False if nothing stands before it."""
     last = sect_pr.getprevious()
     if last is None:
         return False
-    if last.tag != qn("w:p") or last.pPr is not None and last.pPr.find(qn("w:sectPr")) is not None:
-        last = OxmlElement("w:p")
+    if last.tag != qn("w:p") or last.pPr is not None and last.pPr.find(qn("w:sectPr")) is not None or \
+            small and last.pPr is not None and last.pPr.find(qn("w:pageBreakBefore")) is not None and last.find(qn("w:r")) is None:
+        last = OxmlElement("w:p")  # the last condition is for LibreOffice, which else loses an empty page
         sect_pr.addprevious(last)
+        if small:
+            from docx.text.paragraph import Paragraph
+            small_line(Paragraph(last, None))
     for br in last.xpath("./w:r/w:br[@w:type='page']") if new_page else ():
         if not any(t.text for t in last.iter(qn("w:t"))):  # the new part begins on a new page anyway
             br.getparent().getparent().remove(br.getparent())
@@ -698,9 +736,15 @@ def set_marks(run, piece):
 
 def set_head_look(par, piece, room):
     """Give the paragraph par of a header or footer the look that extras.head_look made. room: the width of its text."""
-    set_borders(par, extras.frame(piece[1]))
     look = extras.looks(piece[1])
+    if "background-color" in look:
+        insert_before(par._p.get_or_add_pPr(), element("shd", val="clear", color="auto", fill=look["background-color"][1:].upper()),
+                      BEFORE_BORDERS[1:] + AFTER_BIDI)
+    set_borders(par, extras.frame(piece[1]), rooms_of(look))
     place = par.paragraph_format
+    if "line-height" in look and look["line-height"].endswith("pt"):  # from a PDF file, which tells the whole room
+        place.space_before, place.space_after = Pt(extras.length(look, "margin-top")), Pt(0)
+        place.line_spacing, place.line_spacing_rule = Pt(extras.length(look, "line-height")), WD_LINE_SPACING.AT_LEAST
     for name, side in (("margin-left", "left_indent"), ("margin-right", "right_indent"), ("text-indent", "first_line_indent")):
         if name in look:
             setattr(place, side, Pt(extras.length(look, name)))
@@ -714,14 +758,61 @@ def set_head_look(par, piece, room):
         insert_before(par._p.get_or_add_pPr(), tabs, BEFORE_BORDERS[2:] + AFTER_BIDI)
 
 
-def small_line(par):
-    """Make the paragraph par, which Word wants after a table, as low as it can be."""
+def small_line(par, height=1):
+    """Make the paragraph par, which Word wants after a table, as low as it can be, or just so many points high."""
     par.paragraph_format.space_before = par.paragraph_format.space_after = Pt(0)
-    par.paragraph_format.line_spacing = Pt(1)
+    par.paragraph_format.line_spacing = Pt(max(1, height))
     par.paragraph_format.line_spacing_rule = WD_LINE_SPACING.EXACTLY
+    look = par._p.get_or_add_pPr()
+    for props in look.findall(qn("w:rPr")):
+        look.remove(props)
     props = element("rPr")
     props.append(element("sz", val=2))
-    par._p.get_or_add_pPr().append(props)
+    insert_before(look, props, ("sectPr", "pPrChange"))
+
+
+def even_spaces(doc):
+    """Tabs and spaces between words in small print are as small as these, as they would make their lines higher."""
+    heads = [rel.target_part.element for rel in doc.part.rels.values() if rel.reltype.endswith(("/header", "/footer"))]
+    for root in (doc.element.body, *heads):
+        for par in root.iter(qn("w:p")):
+            runs, last, waiting = par.findall(qn("w:r")), None, []
+            if len(runs) < 2 and (not runs or (runs[0].text or "x").strip()):
+                continue
+            for run in runs:
+                size = run.find(qn("w:rPr") + "/" + qn("w:sz"))
+                if size is None and not (run.text or "x").strip():
+                    waiting.append(run)
+                    continue
+                last = size.get(qn("w:val")) if size is not None else None
+                for space in waiting:
+                    give_size(space, last)
+                waiting = []
+            line = par.find(qn("w:pPr") + "/" + qn("w:spacing"))
+            if waiting and len(waiting) == len(runs) and line is not None and line.get(qn("w:lineRule")) == "atLeast":
+                last = min(24, max(2, int(line.get(qn("w:line"))) // 12))
+            for space in waiting:
+                give_size(space, last)
+
+
+def give_size(run, size):
+    """Give the letters of the run, which says nothing of it, this size in half points, if there is one."""
+    if size is not None:
+        insert_before(run.get_or_add_rPr(), element("sz", val=size), ("szCs", "highlight", "u", "effect", "bdr", "shd", "fitText", "vertAlign") + AFTER_RTL)
+
+
+def begins_page(sect_pr):
+    """True if only lines and pictures that stand behind the text come after the last new page of the document."""
+    last = sect_pr.getprevious()
+    while last is not None and last.tag == qn("w:p") and not last.xpath(".//w:t | .//wp:inline | .//w:tab | .//w:br"):
+        look = last.pPr
+        if look is not None and look.find(qn("w:sectPr")) is not None:
+            kind = sect_pr.find(qn("w:type"))
+            return kind is None or kind.get(qn("w:val")) != "continuous"
+        if look is not None and look.find(qn("w:pageBreakBefore")) is not None:
+            return True
+        last = last.getprevious()
+    return False
 
 
 def add_heads(doc, root, parts=(1,), picture=None, table=None):
@@ -729,11 +820,13 @@ def add_heads(doc, root, parts=(1,), picture=None, table=None):
     section of the document holds. picture(run, logo, part, width, height): puts the picture of an extras.Logo into the run
     in that part of the file, not wider or higher than these, and returns it. table(element, holder, room, write): puts a
     table into the holder, a header, a footer or a cell; write(cell, element) writes the content of its cells."""
-    pictures = 0
+    from fb2_to_docx import web_address
+    pictures, placed = 0, root.get(extras.PLACED)
+    addresses = {}  # a header or footer -> its WebAddresses
     used = set()  # those that a section takes over from the one before it, if it says nothing about them
     every = extras.heads_of(root)
     numbers, papers = extras.pages_of(root), extras.papers(root)
-    two_sided = any(page == "even" for _, _, page, _ in every)
+    two_sided, last = any(page == "even" for _, _, page, _ in every), None
     for section, part in zip(doc.sections, parts):
         heads = [head[1:] for head in every if head[0] == part]
         pages = numbers.get(part, extras.Pages())
@@ -760,10 +853,12 @@ def add_heads(doc, root, parts=(1,), picture=None, table=None):
                 columns = element("cols")
                 insert_before(section._sectPr, columns, AFTER_COLUMNS)
             columns.set(qn("w:num"), pages.columns)
-            columns.set(qn("w:space"), "708")
+            columns.set(qn("w:space"), str(20 * int(pages.gap or 0) or 708))
         kind = section._sectPr.find(qn("w:type"))
         if pages.side and kind is not None and kind.get(qn("w:val")) == "nextPage":
             kind.set(qn("w:val"), pages.side + "Page")
+        same = placed and last == (heads, papers.get(part)) and pages.start is None and kind is not None and kind.get(qn("w:val")) == "continuous"
+        last = heads, papers.get(part)  # a part that only has other columns goes on with the headers and footers
         found = {(kind, page) for kind, page, _ in heads}
         if two_sided and not any(page == "even" for _, page in found):  # which Word has in all parts or in none
             heads += [(kind, "even", lines) for kind, page, lines in heads if page == "default"]
@@ -776,12 +871,15 @@ def add_heads(doc, root, parts=(1,), picture=None, table=None):
             elif page == "even":
                 doc.settings.odd_and_even_pages_header_footer = True
             holder = getattr(section, {"default": "", "first": "first_page_", "even": "even_page_"}[page] + kind)
-            holder.is_linked_to_previous = False
+            if not same:
+                holder.is_linked_to_previous = False
             side = {"header": "top_margin", "footer": "bottom_margin"}[kind]
             need = extras.logo_room(lines, kind, Emu(section.page_height).pt, Emu(getattr(section, kind + "_distance")).pt)
             if need and need + 6 > Emu(getattr(section, side)).pt:  # the text keeps clear of them
                 setattr(section, side, Pt(need + 6))
             room = section.page_width - section.left_margin - section.right_margin
+            if same:
+                continue
             beside = extras.logo_indents(lines, kind, Emu(getattr(section, kind + "_distance")).pt, Emu(room).pt)
             logos = any(isinstance(piece, extras.Logo) for piece in extras.pieces_in(lines))
 
@@ -789,6 +887,8 @@ def add_heads(doc, root, parts=(1,), picture=None, table=None):
                 """Write the lines into the header, footer or table cell, which is so wide."""
                 nonlocal pictures
                 par = into.paragraphs[0]  # that it has from the beginning
+                if not lines and placed:
+                    small_line(par)  # the text may come near the edge of the paper, as on a cover
                 free = True
                 for n, (align, pieces) in enumerate(lines):
                     inner = next((piece[1] for piece in pieces if isinstance(piece, tuple) and piece[0] == "table"), None)
@@ -811,15 +911,37 @@ def add_heads(doc, root, parts=(1,), picture=None, table=None):
                     for side, size in zip(("left_indent", "right_indent"), beside[n] if beside else ()):
                         if size > 0:
                             setattr(par.paragraph_format, side, Pt(size))
+                if placed and lines and not free and all(isinstance(piece, extras.Logo) and piece.side for _, pieces in lines for piece in pieces):
+                    small_line(par)  # only pictures that stand elsewhere on the page
                 if into._element[-1].tag == qn("w:tbl"):
                     small_line(into.add_paragraph())
 
             def write_line(par, pieces, wide):
                 """Write the pieces of a line into the paragraph; returns how many pictures that stand by themselves it has."""
                 count = 0
+                if placed and any("\t" in piece for piece in pieces if isinstance(piece, str)):
+                    stops = par.paragraph_format.tab_stops
+                    for stop in par.style.paragraph_format.tab_stops if par.style is not None else ():
+                        stops.add_tab_stop(stop.position, WD_TAB_ALIGNMENT.CLEAR)
+                    if any("\t\t" in piece for piece in pieces if isinstance(piece, str)):  # nothing stands in the middle
+                        pieces = [extras.marked(piece.replace("\t\t", "\t"), getattr(piece, "marks", ())) if isinstance(piece, str) else piece for piece in pieces]
+                    else:
+                        stops.add_tab_stop(int(wide / 2), WD_TAB_ALIGNMENT.CENTER)
+                    look = next((piece[1] for piece in pieces if not isinstance(piece, str) and piece[0] == "frame"), "")
+                    narrower = re.search(r"margin-right:(\d+(?:\.\d+)?)pt", look)  # the line, and the one under it, end before the text does
+                    stops.add_tab_stop(int(wide - Pt(float(narrower[1]) if narrower else 0)), WD_TAB_ALIGNMENT.RIGHT)
                 for piece in pieces:
                     if isinstance(piece, str):
-                        set_marks(par.add_run(piece), piece)
+                        run = par.add_run(piece)
+                        set_marks(run, piece)
+                        address = web_address(extras.link_of(piece)) if extras.link_of(piece) else ""
+                        if address:
+                            if holder.part not in addresses:
+                                addresses[holder.part] = WebAddresses(holder.part)
+                            link = element("hyperlink", history="1")
+                            link.set(qn("r:id"), addresses[holder.part].number(address))
+                            par._p.append(link)
+                            link.append(run._r)
                     elif piece[0] == "frame":
                         set_head_look(par, piece, Emu(wide).pt)
                     elif isinstance(piece, extras.Logo):

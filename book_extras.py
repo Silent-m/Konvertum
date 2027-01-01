@@ -9,6 +9,7 @@ book that becomes FB2, TXT or Markdown is read exactly as FB2 allows."""
 import base64
 import contextvars
 import copy
+import functools
 import re
 from collections import namedtuple
 
@@ -29,10 +30,14 @@ FILL = "{%s}fill" % K  # attribute: the background of a table cell
 LINES = "{%s}lines" % K  # attribute of a table cell: the lines at its sides, as edges() reads them
 VALIGN = "{%s}valign" % K  # attribute of a table cell: "center" or "bottom", where its text stands
 COLUMNS = "{%s}columns" % K  # attribute of a table: the widths of its columns in points, "72 100.5 60"
-PLACE = "{%s}place" % K  # attribute of a table: "center" or "right"
+INSET = "{%s}inset" % K  # attribute of a table: the room between the left and right sides of its cells and their text, in points
+PLACE = "{%s}place" % K  # attribute of a table: "center", "right" or how far it is set in, see table_indent
 LIST = "{%s}list" % K  # attribute: "kind level number sign list", or "more level" for an item's later paragraphs
 RULE = "{%s}rule" % K  # attribute of an empty line: a line across the page stands there; "1", or as edge() gives it
 WIDTH, HEIGHT = "{%s}width" % K, "{%s}height" % K  # attributes of a picture, in points
+FREE = "{%s}free" % K  # attribute of a picture that stands behind the text at its place on the page, "x y": how far from the left edge of
+# the text and from the upper edge of the page, in points
+FREE_FORM = re.compile(r"^-?\d{1,4}(\.\d{1,2})? -?\d{1,4}(\.\d{1,2})?( text)?$")
 SIDE = "{%s}side" % K  # attribute of a picture that the text flows round: "left" or "right", the side it stands on
 DOWN = "{%s}down" % K  # attribute of a picture in a line of text: how far it reaches below the line, in points
 PART = "{%s}part" % K  # stands between blocks: a part of the document with headers and footers of its own begins,
@@ -51,6 +56,7 @@ FONT, SIZE = "{%s}font" % K, "{%s}size" % K  # attributes of the root: the font 
 DOCUMENT = "{%s}document" % K  # attribute of the root: "office" if the book was made from the file of a word processor, "file" if
 # from another document, such as a web page or a text; it is missing for an e-book, which alone gets a title page
 CONTENTS = "{%s}contents" % K  # attribute of the root, "1": the document had a table of contents, which was left out
+PLACED = "{%s}placed" % K  # attribute of the root, "1": the look of its paragraphs, headings and pictures tells the whole room round them
 HYPHENS = "{%s}hyphens" % K  # attribute of the root, "1": the document says that words are divided at the ends of its lines
 OWN_TITLE = "data-konvertum-title"  # attribute, in a page made from a document: this heading is the title of the document
 LEVEL = "{%s}level" % K  # attribute of the title of a chapter: the level that its heading has in the document
@@ -61,6 +67,7 @@ HOLDS = {  # what each kind of result can hold beyond underlining, alignment, li
     "pdf": {"math", "comments", "heads", "space"}, "libreoffice": {"heads", "space"},
 }  # "space": the room between lines and paragraphs, and text that is not justified; an e-reader has its own.
 # "pages": where the pages of the printed book begin
+WITH_PLACES = ("docx", "odt", "rtf")  # results that can look like the pages of a PDF file, see pdf_look
 WITH_READINGS = {"docx", "odt", "epub", "kepub", "azw3", "html", "pdf"}  # results that show reading marks over the words
 TOC_TITLES = {"contents", "table of contents", "содержание", "оглавление", "зміст", "змест", "inhalt",
               "inhaltsverzeichnis", "table des matières", "sommaire", "índice", "indice", "spis treści", "obsah",
@@ -102,7 +109,7 @@ class using:
 
 
 def tell(name, value="1"):
-    """A reader tells something about the whole document: name is CONTENTS or HYPHENS."""
+    """A reader tells something about the whole document: name is CONTENTS, HYPHENS or PLACED."""
     if FACTS.get() is not None:
         FACTS.get()[name] = value
 
@@ -296,6 +303,11 @@ def description(text):
     return "" if re.fullmatch(r"(?i)(?:[a-z]:[\\/]|\\\\|file:)[^<>|*?\"]*\.\w{2,5}", text) else text
 
 
+def places_wanted():
+    """True if the result is to look like the pages of the PDF file that is read."""
+    return NOW.get()[0] in WITH_PLACES and look_wanted()
+
+
 def lists_wanted():
     """True if the result can hold real lists."""
     return wanted() or keeping() and NOW.get()[5]
@@ -368,7 +380,7 @@ def reading_field(instruction):
 COLOR = re.compile(r"^#[0-9a-f]{6}$")
 POINTS = re.compile(r"^-?\d{1,4}(\.\d{1,2})?pt$")
 FONT_NAME = re.compile(r"^[^\W_][\w .+-]{0,62}$")
-LINE_FORM = r"(?:single|double|dotted|dashed) \d{1,2}(?:\.\d{1,2})? #[0-9a-f]{6}"
+LINE_FORM = r"(?:single|double|dotted|dashed|ridge|groove) \d{1,2}(?:\.\d{1,2})? #[0-9a-f]{6}"
 VALUES = {
     "text-decoration": re.compile("^underline( (double|dotted|dashed|wavy))?$"), "font-variant": re.compile("^small-caps$"),
     "font-weight": re.compile("^(normal|bold)$"), "font-style": re.compile("^(normal|italic)$"),  # only of headings
@@ -380,10 +392,14 @@ VALUES = {
     "tab-stops": re.compile(r"^\d{1,4}(\.\d{1,2})?[lcrd][ ._-]?(,\d{1,4}(\.\d{1,2})?[lcrd][ ._-]?){0,39}$"),  # see tab_stops
     "border": re.compile("^(?=.)(top)?( ?left)?( ?bottom)?( ?right)?$"),  # the sides of a paragraph that have a line
     "border-lines": re.compile(rf"^(top|left|bottom|right) {LINE_FORM}(,(top|left|bottom|right) {LINE_FORM}){{0,3}}$"),
+    "line-rule": re.compile("^exact$"),  # the line-height, in points, holds also for letters that are higher
+    # points between the text and the lines over it, under it and, if it is not the usual room, at its left
+    "border-room": re.compile(r"^\d{1,2}(\.\d)? \d{1,2}(\.\d)?( \d{1,2}(\.\d)?)?$"),
+    "begin": re.compile("^column$"),  # the next text column begins here
 }  # border-lines: those of them that are not thin and black, "top double 1.50 #ff0000,left ..."
 SIDES = ("top", "left", "bottom", "right")
 KEPT_ON_REQUEST = ("color", "background-color", "font-size", "font-family", "font-variant")
-OF_HEADINGS = ("color", "font-size", "font-family", "font-variant", "font-weight", "font-style")  # what heading_look says of the
+OF_HEADINGS = ("color", "font-size", "font-family", "font-variant", "text-decoration", "font-weight", "font-style")  # what heading_look says of the
 # letters; it stands with the look of the paragraph
 UNITS = {"pt": 1, "px": 0.75, "in": 72, "cm": 72 / 2.54, "mm": 72 / 25.4, "pc": 12, "em": 12, "rem": 12, "ex": 6}
 MAX_INDENT = 240  # points; more would leave no room for the text
@@ -398,12 +414,17 @@ def css(props):
 
 def looks(text):
     """The properties in the look text (or None), only with safe values."""
+    return dict(looks_of(text)) if text else {}
+
+
+@functools.lru_cache(maxsize=2000)  # the cells of a table and the words of a page mostly look alike
+def looks_of(text):
     found = {}
-    for part in (text or "").split(";"):
+    for part in text.split(";"):
         name, _, value = part.partition(":")
         if name in VALUES and VALUES[name].match(value):
             found[name] = value
-    return found
+    return tuple(found.items())
 
 
 def joined(first, second):
@@ -715,7 +736,7 @@ def show_on_dark(root):
     found = []
 
     def walk(el, ground, coloured):
-        name = el.tag.rsplit("}", 1)[-1]
+        name, outer = el.tag.rsplit("}", 1)[-1], ground
         if el.tag == LOOK:
             look = looks(el.get("style"))
             ground, coloured = look.get("background-color") or ground, coloured or "color" in look
@@ -727,13 +748,13 @@ def show_on_dark(root):
             return
         else:
             ground = ground_of(el) or ground
-        behind = ground
+        behind = el.get(FILL) or outer  # the look of a cell is that of its first paragraph
         if el.text and el.text.strip() and dark(ground) and not coloured:
             found.append((el, "text"))
         for child in el:
             if isinstance(child.tag, str):
                 if child.tag == PAR:  # the paragraph is what follows it
-                    ground = ground_of(child) or el.get(FILL) or behind
+                    ground = ground_of(child) or behind
                 elif child.tag not in (MATH, LABEL, COMMENT, TAB) and child.tag.rsplit("}", 1)[-1] not in ("image", "binary", "a"):
                     walk(child, ground, coloured)
             if child.tail and child.tail.strip() and dark(ground) and not coloured:
@@ -809,7 +830,7 @@ def settle_headings(root):
                 el.set(STYLE, without(el.get(STYLE), "font-family"))
             continue
         place = el.tag.rsplit("}", 1)[0] + "}"
-        own = {name: look[name] for name in OF_HEADINGS[:4] if name in look and look[name] not in ("#000000", fonts.get(name))}
+        own = {name: look[name] for name in OF_HEADINGS[:5] if name in look and look[name] not in ("#000000", fonts.get(name))}
         el.set(STYLE, without(el.get(STYLE), *OF_HEADINGS))
         for tag, wanted in ((LOOK, css(own)), (place + "strong", look["font-weight"] == "bold"),
                             (place + "emphasis", look.get("font-style") == "italic")):
@@ -841,14 +862,16 @@ def cut_lines(look, count):
 
 
 # ---------- the lines of table cells ----------
-EDGE = re.compile(r"^(none|single|double|dotted|dashed) (\d{1,2}(?:\.\d{1,2})?) (#[0-9a-f]{6})$")
+EDGE = re.compile(r"^(none|single|double|dotted|dashed|ridge|groove) (\d{1,2}(?:\.\d{1,2})?) (#[0-9a-f]{6})$")
 NO_EDGE = "none 0 #000000"
 EDGE_KINDS = {"dotted": "dotted", "dotDash": "dashed", "dotDotDash": "dashed", "dashed": "dashed", "dashSmallGap": "dashed",
-              "double": "double", "triple": "double", "nil": "none", "none": "none"}  # Word's names; others are single
+              "double": "double", "triple": "double", "threeDEmboss": "ridge", "threeDEngrave": "groove", "nil": "none",
+              "none": "none"}  # Word's names; others are single
+OF_THREE = ("double", "ridge", "groove")  # lines three times as thick as they say: two with room between, or three shades
 
 
 def edge(kind, size, colour=None):
-    """The text for a line of this kind ("single", "double", "dotted", "dashed" or "none"), size points thick."""
+    """The text for a line of this kind ("single", "double", "dotted", "dashed", "ridge", "groove" or "none"), size points thick."""
     if kind == "none" or not size:
         return NO_EDGE
     return f"{kind} {max(0.25, min(size, 20)):.2f} {colour or '#000000'}"
@@ -926,6 +949,12 @@ def table_place(table):
     return place if place in ("center", "right") else None
 
 
+def table_indent(table):
+    """How far the text in the first column of a table begins from the left edge of the text of the page, in points, or None."""
+    place = table.get(PLACE) or ""
+    return float(place[:-2]) if POINTS.match(place) else None
+
+
 def row_height(row):
     """How high the row of a table is at least, in points, or None."""
     text = row.get(HEIGHT) or ""
@@ -990,6 +1019,8 @@ def css_line(line):
     kind, size, colour = line_parts(line)
     if kind == "none":
         return "none"
+    if kind in ("ridge", "groove"):
+        return f"{max(3 * size, 1.5):.3g}pt {kind} {'#c0c0c0' if colour == '#000000' else colour}"  # black has no shades
     return f"{max(size, 1.5 if kind == 'double' else 0.75):.3g}pt {'solid' if kind == 'single' else kind} {colour}"
 
 
@@ -1040,10 +1071,11 @@ def place_pictures(pictures, look=None, lines=()):
     paragraph gives it: its side, and how far it is set in ("justify": where the lines start). One that stood at a side of the
     text gets that side. look: None if it is not known. lines: the elements of the paragraph; with tabs or many spaces in them
     nobody can say where the picture stands."""
-    if not wanted() or not NOW.get()[7]:
+    placed = told(PLACED)
+    if not wanted() or not NOW.get()[7] and not placed:
         return pictures
     found = looks(look)
-    place = {name: found[name] for name in ("text-align", "margin-left", "margin-right") if name in found}
+    place = {name: found[name] for name in ("text-align", "margin-left", "margin-right", *("margin-top", "margin-bottom") * bool(placed)) if name in found}
     if "text-indent" in found:
         left = length(found, "margin-left") + length(found, "text-indent")
         place["margin-left"] = pt(max(0, left))
@@ -1350,14 +1382,19 @@ PLAIN_MARKS = ("strong", "emphasis", "strikethrough", "sup", "sub", "code")  # i
 
 
 def marks_of(piece):
-    """({names of FB2 marks}, look text) of a piece of a header or footer."""
+    """({names of FB2 marks}, look text) of a piece of a header or footer; for its address see link_of."""
     marks = getattr(piece, "marks", ())
-    return {mark for mark in marks if mark in PLAIN_MARKS}, next((mark[1] for mark in marks if isinstance(mark, tuple)), "")
+    return {mark for mark in marks if mark in PLAIN_MARKS}, next((mark[1] for mark in marks if isinstance(mark, tuple) and mark[0] == "look"), "")
+
+
+def link_of(piece):
+    """The web address to which a piece of a header or footer leads, or ""."""
+    return next((mark[1] for mark in getattr(piece, "marks", ()) if isinstance(mark, tuple) and mark[0] == "link"), "")
 
 
 def marked(piece, marks):
     """The piece, a text or the number of a page, with these marks."""
-    marks = [mark for mark in marks if mark in PLAIN_MARKS or isinstance(mark, tuple) and mark[0] == "look"]
+    marks = [mark for mark in marks if mark in PLAIN_MARKS or isinstance(mark, tuple) and mark[0] in ("look", "link")]
     if not marks:
         return piece
     return Words(piece, marks) if isinstance(piece, str) else Field(piece, marks)
@@ -1394,7 +1431,7 @@ def put_line(parent, align, pieces):
         line.set("align", "center" if align == "center" else "right")
     for piece in pieces:
         names, look = marks_of(piece)
-        said = {**({"marks": " ".join(name for name in PLAIN_MARKS if name in names)} if names else {}), **({"style": look} if look else {})}
+        said = {**({"marks": " ".join(name for name in PLAIN_MARKS if name in names)} if names else {}), **({"style": look} if look else {}), **({"href": link_of(piece)} if link_of(piece) else {})}
         if isinstance(piece, str):
             if said:
                 etree.SubElement(line, WORDS, said).text = clean(piece)
@@ -1418,7 +1455,7 @@ def read_line(line):
     def text_of(el):
         marks = [name for name in (el.get("marks") or "").split() if name in PLAIN_MARKS]
         look = css(looks(el.get("style")))
-        return marks + ([("look", look)] if look else [])
+        return marks + ([("look", look)] if look else []) + ([("link", el.get("href"))] if el.get("href") else [])
     room = line.get("room") or ""
     room = float(room) if re.fullmatch(r"\d{1,4}(\.\d{1,3})?", room) else 0
     pieces = [("frame", line.get(STYLE), room) if css(looks(line.get(STYLE))) else "", line.text or ""]
@@ -1591,11 +1628,12 @@ def exact_look(text):
     return entry[1] if entry else ""
 
 
-def head_look(look, room):
+def head_look(look, room, every=False):
     """The piece of a line of a header or footer that says how it looks: the lines around it, its indents and its tab
     stops; [] if there is nothing to say. look: as par_look and framed give it; room: the width of the text on the page.
-    The usual stops, in the middle and at the right end, are left out: those of the result do the same."""
-    known = ("border", "border-lines", "tab-stops", "margin-left", "margin-right", "text-indent")
+    The usual stops, in the middle and at the right end, are left out: those of the result do the same. every: with the
+    colour behind it and its height too, which a PDF file tells for the whole line."""
+    known = ("border", "border-lines", "tab-stops", "margin-left", "margin-right", "text-indent", *(("background-color", "border-room", "line-height", "margin-top") if every else ()))
     found = {name: value for name, value in looks(look).items() if name in known}
     stops = tab_stops(found)
     if [kind for _, kind, _ in stops] == ["c", "r"] and not any(leader for *_, leader in stops) and abs(stops[0][0] - stops[1][0] / 2) < 30:
@@ -1835,7 +1873,7 @@ class Border(namedtuple("Border", "base show room sides")):
     pages of the part that have them. room: how far they are away at the left, top, right and bottom, in points. sides: {side:
     line as edge() gives it}."""
     FORM = re.compile(r"(text|page) (all|first|others)((?: \d{1,3}(?:\.\d+)?){4}) ((?:(?:top|left|bottom|right) single"
-                      r"|(?:top|left|bottom|right) (?:double|dotted|dashed)).{1,200})")
+                      r"|(?:top|left|bottom|right) (?:double|dotted|dashed|ridge|groove)).{1,200})")
 
     @classmethod
     def of(cls, sides, base="text", show="all"):
@@ -1867,18 +1905,19 @@ class Border(namedtuple("Border", "base show room sides")):
         return self if self.base == "page" or paper is None else self._replace(base="page", room=self.box(paper))
 
 
-class Pages(namedtuple("Pages", "format start side turned columns notes border paper", defaults=("", None, "", "", "", "", "", ""))):
+class Pages(namedtuple("Pages", "format start side turned columns gap notes border paper", defaults=("", None, "", "", "", "", "", "", ""))):
     """The pages of a part of the document. How it numbers them: one of NUMBERS ("" is the usual 1, 2, 3), the number of its
     first page (None goes on from the part before), and "odd" or "even" if it begins on such a page. turned: "1" if they
-    are wider than high. columns: "2" to "9" if the text runs in so many columns side by side. notes: what is
+    are wider than high. columns: "2" to "9" if the text runs in so many columns side by side. gap: points between
+    them, if the document tells it. notes: what is
     special in its endnotes, as note_words gives it. border: a Border as text. paper: a Paper as text, if the result has the paper of the document."""
 
     @classmethod
-    def of(cls, form, start, side="", turned=False, columns=1, paper=None, border=None, notes=""):
+    def of(cls, form, start, side="", turned=False, columns=1, paper=None, border=None, notes="", gap=""):
         """The same from what a file says, which may be anything. paper: a Paper or None; border: a Border or None."""
         return cls(form if form in NUMBERS and form != "decimal" else "",
                    start if start is not None and 0 <= start <= MAX_PAGE else None, side,
-                   "1" if turned else "", str(columns) if columns and 2 <= columns <= 9 else "", notes, str(border or ""),
+                   "1" if turned else "", str(columns) if columns and 2 <= columns <= 9 else "", str(gap or ""), notes, str(border or ""),
                    str(paper) if paper is not None and paper_wanted() else "")
 
 
@@ -2143,6 +2182,8 @@ def leave_out_parts(root, wanted, needless=()):
             held = el
         elif el.tag == "binary" or not isinstance(el.tag, str):
             continue
+        elif held is not None and el.get(STYLE) and not len(el) and told(PLACED):  # an empty page
+            held = None
         elif held is not None and (el.tag.rsplit("}", 1)[-1] == "image" or (el.text or "").strip() or (el.tail or "").strip()):
             held = None
     if held is not None:
@@ -2277,7 +2318,7 @@ def pages_of(root):
             found[int(part)] = Pages.of(el.get("format"), int(start) if re.fullmatch(r"\d{1,7}", start) else None,
                                         el.get("side") if el.get("side") in ("odd", "even") else "", el.get("turned") == "1",
                                         int(el.get("columns")) if re.fullmatch("[2-9]", el.get("columns") or "") else 1
-                                        )._replace(notes=el.get("notes", ""), border=str(Border.read(el.get("border")) or ""),
+                                        )._replace(gap=el.get("gap") if re.fullmatch(r"\d{1,2}", el.get("gap") or "") else "", notes=el.get("notes", ""), border=str(Border.read(el.get("border")) or ""),
                                                    paper=el.get("paper") if PAPER.match(el.get("paper") or "") else "")
     return found
 

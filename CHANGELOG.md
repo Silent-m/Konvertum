@@ -4,6 +4,28 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses [Semantic Versioning](https://semver.org/).
 
+## [1.1.1] - 2027-01-01
+
+### Fixed
+- PDF files: fonts, text sizes, colours, paper size, margins, columns and page starts are kept in DOCX, ODT and RTF files.
+- PDF files: in DOCX, ODT and RTF files, pictures stand where they are on the page, also beside text, and the printed table of contents stays with its page numbers.
+- PDF files: tables keep the colours, lines and alignment of their cells; frames and coloured boxes round headers, footers and paragraphs are kept too (DOCX, ODT and RTF files).
+- PDF files: lines between paragraphs, frames round several paragraphs, and the coloured backgrounds of words, titles and whole pages are kept in DOCX, ODT and RTF files.
+- PDF files: on pages that change between one and two columns, each column begins with the same text as on the page.
+- PDF files: words that stand under each other, such as opening hours, stay under each other, and several spaces in a row are kept.
+- PDF files: bar codes are kept whole.
+- PDF files: in account statements and bills, each entry has its own row, and amounts stay in their own columns, such as debit and credit.
+- PDF files: the sender and the address of a letter stand side by side, as on the page.
+- PDF files: forms and slides with a coloured background stay text.
+- PDF files: photographs and drawings on scanned pages with recognised text are kept.
+- PDF files: formulas inside a line have the size they have on the page.
+- PDF files: more footnotes are linked to their marks.
+- PDF files: words in slanted letters stay whole, and spaces and accents are read correctly in more files.
+- PDF files: page numbers such as "Page 5 of 100" stay right when only some pages are converted, or when the first pages are not counted.
+- PDF files: program listings on a coloured ground stay text, each line on its own line, instead of pictures.
+- PDF files: headers that name the chapter and the section become headers of the document, and no longer stand between the paragraphs.
+- Word, ODT and RTF files with large pale words across the page, such as DRAFT, or with WordArt from Word 2007 or earlier can be converted to DOCX, ODT, RTF and PDF files.
+
 ## [1.1.0] - 2027-01-01
 
 ### New

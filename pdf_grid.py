@@ -71,7 +71,18 @@ def find(across, down, shades=()):
         groups[first(m)][0].append(line)
     for n, line in enumerate(upright):
         groups[first(len(level) + n)][1].append(line)
-    return [grid for grid in (build_open(*close_ends(*group)) for group in join_open(join_stacked(list(groups.values())), shades)) if grid]
+    out, used = [], set()
+    for group in join_open(join_stacked(list(groups.values())), shades):
+        grid = build_open(*close_ends(*group))
+        if grid:
+            out.append(grid)
+            used.update(group[0])
+    for group in groups.values():  # those that make no table together with what stands close to them
+        if not used.intersection(group[0]):
+            grid = build_open(*close_ends(*group))
+            if grid:
+                out.append(grid)
+    return out
 
 
 def join_stacked(groups):

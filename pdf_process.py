@@ -7,6 +7,7 @@ itself goes on and says that the file could not be read. Cancel ends the copy at
 
 The two exchange files in a temporary folder: job.json (what to read), then result.json, body.xml and the pictures.
 """
+import gc
 import json
 import os
 import re
@@ -25,7 +26,9 @@ MAX_RESULT = 64 * 1024 ** 2  # bytes of the messages and the list of pictures
 MAX_HOURS = 6
 CONTENTS_LEFT_OUT = "The printed table of contents was left out."
 HEADS_LEFT_OUT = "Page numbers and repeated page headers were left out."
+LOOK_LEFT_OUT = "The fonts, colours and layout of this PDF file could not be kept."
 PART = "data-pdf-part"  # attribute of an element that stands where a part with other headers and footers begins
+NEW_PAGE = "page"  # the same attribute where only a new page begins
 PASSWORD = "KONVERTUM_PDF_PASSWORD"  # the setting of the second copy that hands it the password, which is not written to a file
 ROOM = 12  # points: a page needs a little more than the height of its picture
 MAX_TRIES = 3  # wrong passwords for one file
@@ -68,7 +71,7 @@ PASSWORDS = Passwords(lambda name, wrong: None)
 # ---------- in the program itself ----------
 def pdf_book(src, version="", labels=None, data=None, run=None):
     """(FB2 root, warnings) for the PDF file src; run(command, env, timeout) runs the second copy."""
-    from book_extras import CONTENTS, holds, tell
+    from book_extras import CONTENTS, PLACED, holds, places_wanted, tell
     from epub_to_fb2 import MARK
     from html_to_fb2 import MAX_DOCUMENT_SIZE, MAX_PICTURES_TOTAL, DocumentError, Pictures, page_book, read_document
 
@@ -85,7 +88,7 @@ def pdf_book(src, version="", labels=None, data=None, run=None):
             if b"%PDF-" not in handle.read(2048):
                 raise DocumentError(f"{src} is not a PDF file.")
         (folder / "job.json").write_text(json.dumps({"path": str(path), "name": str(src), "parent": os.getpid(),
-                                                     "pages": pdf_pages.CHOSEN.get()}),
+                                                     "pages": pdf_pages.CHOSEN.get(), "look": places_wanted()}),
                                          encoding="utf-8")
         found = folder / "result.json"
 
@@ -130,6 +133,8 @@ def pdf_book(src, version="", labels=None, data=None, run=None):
             pictures.comments = len(result["comments"]) + result["skipped"]
             for el in [el for el in body.iter("span") if (el.get(MARK) or "").startswith("comment ")]:
                 take_out(el)
+        if result.get("placed"):
+            tell(PLACED)
         if CONTENTS_LEFT_OUT in result["warnings"]:
             tell(CONTENTS)
         root, more = page_book(src, body, result["info"], pictures, version, labels, "PDF file")
@@ -173,20 +178,49 @@ def lay_heads(body, parts, pictures):
     import book_extras as extras
     from epub_to_fb2 import MARK
     marks = {el.get(PART): el for el in body.findall("hr") if el.get(PART)}
-    shown = bool(parts) and extras.heads_wanted()
+    shown = any(part["heads"] for part in parts) and extras.heads_wanted()
     heads = extras.Heads(pictures.extras)
-    for number, part in enumerate(parts if shown else ()):
+    for number, part in enumerate(parts if shown or any("paper" in part for part in parts) else ()):
         place = marks.get(str(number))
         if number and place is None:
             continue
-        found = {(kind, page): [(align, [tuple(piece) if isinstance(piece, list) else piece for piece in pieces])
+        found = {(kind, page): [(align, [as_piece(piece) for piece in pieces])
                                 for align, pieces in lines] for kind, page, lines in part["heads"]}
-        mark = heads.section(found, part["new_page"], extras.Pages.of(part["form"] or None, part["start"]))
+        mark = heads.section(found, part["new_page"], extras.Pages.of(
+            part["form"] or None, part["start"], turned=bool(part.get("paper")) and part["paper"][0] > part["paper"][1],
+            columns=part.get("columns", 1), gap=part.get("gap", ""), paper=extras.Paper.of(*part["paper"]) if part.get("paper") else None))
         if mark and place is not None:
             place.addprevious(etree.Element("hr", {MARK: f"part {mark}"}))
-    for el in marks.values():
+    for name, el in marks.items():
+        if name == NEW_PAGE and extras.wanted():
+            continue
         take_out(el)
+    for el in body.findall("hr"):
+        if el.get(PART) == NEW_PAGE:
+            el.attrib.pop(PART)
+            el.set(MARK, "part " + extras.NEW_PAGE)
     return shown and not heads.full
+
+
+def as_piece(piece):
+    """A piece of a line of a header or footer as it was before it was written down."""
+    import book_extras as extras
+    if isinstance(piece, list):
+        if piece[0] == "marked":
+            return extras.marked(as_piece(piece[1]), [tuple(mark) if isinstance(mark, list) else mark for mark in piece[2]])
+        return extras.Logo(*piece) if piece[0] == "picture" else tuple(piece)
+    return piece
+
+
+def written(parts):
+    """The parts of pdf_heads.parts_of() with the marks of their pieces in lists of their own, for as_piece()."""
+    def piece_of(piece):
+        marks = getattr(piece, "marks", None)
+        if not marks:
+            return piece
+        return ["marked", str(piece) if isinstance(piece, str) else list(piece), sorted(marks, key=str)]
+    return [{**part, "heads": [(kind, page, [(align, [piece_of(piece) for piece in pieces]) for align, pieces in lines])
+                               for kind, page, lines in part["heads"]]} for part in parts]
 
 
 def take_out(el):
@@ -258,14 +292,28 @@ def read(job, folder, password=None):
 
     from pdf_to_fb2 import Locked, PdfReader
     try:
-        reader = PdfReader(job["name"], Path(job["path"]).read_bytes(), password, job.get("pages", ""))
+        reader = PdfReader(job["name"], Path(job["path"]).read_bytes(), password, job.get("pages", ""), job.get("look", False))
     except Locked as exc:
         return {"error": str(exc), "locked": True}
-    body, info, pictures, warnings = reader.read()
+    found = None
+    try:
+        found = reader.read()
+    except (ArithmeticError, AttributeError, LookupError, MemoryError, RuntimeError, StopIteration, TypeError, ValueError):
+        if reader.look is None:
+            raise
+    if found is None:  # a page that is drawn in an unusual way must not cost the whole text: read the file without its looks
+        reader = None
+        gc.collect()
+        reader = PdfReader(job["name"], Path(job["path"]).read_bytes(), password, job.get("pages", ""))
+        found = reader.read()
+    body, info, pictures, warnings = found
+    if job.get("look") and reader.look is None:
+        warnings = [*warnings, LOOK_LEFT_OUT]
     (folder / "body.xml").write_bytes(etree.tostring(body, encoding="utf-8"))
     for n, (data, _) in enumerate(pictures.files.values()):
         (folder / f"picture{n}").write_bytes(data)
-    return {"info": info, "sheets": reader.sheets, "heads": reader.parts, "heads_lost": reader.heads_lost,
+    return {"info": info, "sheets": reader.sheets, "heads": written(reader.parts), "heads_lost": reader.heads_lost,
+            "placed": reader.look is not None and reader.sheets is None,
             "comments": reader.annots.comments, "skipped": reader.annots.skipped, "warnings": warnings + pictures.warnings(),
             "pictures": [(name, mtype) for name, (_, mtype) in pictures.files.items()]}
 

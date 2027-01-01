@@ -100,7 +100,8 @@ MAX_FORMULA_DEPTH = 100  # parts of a formula inside each other
 # or text; settings, inside a part whose name ends with "Pr", have a value.
 # The borders of a paragraph, and the beginnings of the words for those of cells, rows, pages and letters.
 CELL_SIDES = {"t": "top", "b": "bottom", "l": "left", "r": "right", "h": "insideH", "v": "insideV"}
-LINE_KINDS = {"brdrdb": "double", "brdrtriple": "double", "brdrdot": "dotted", "brdrdash": "dashed", "brdrdashsm": "dashed",
+LINE_KINDS = {"brdremboss": "ridge", "brdrengrave": "groove", "brdrdb": "double",
+              "brdrtriple": "double", "brdrdot": "dotted", "brdrdash": "dashed", "brdrdashsm": "dashed",
               "brdrdashd": "dashed", "brdrdashdd": "dashed"}  # others are single
 UNDERLINES = {"ul": "", "ulw": "", "ulth": "", "uld": "dotted", "ulthd": "dotted", "uldb": "double", "uldash": "dashed",
               "uldashd": "dashed", "uldashdd": "dashed", "ulldash": "dashed", "ulthdash": "dashed", "ulwave": "wavy",

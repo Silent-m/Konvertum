@@ -10,6 +10,7 @@ import hashlib
 import io
 import math
 import re
+import struct
 import threading
 import zlib
 
@@ -236,7 +237,7 @@ class Face:
         from reportlab.pdfbase.ttfonts import TTFontFile
         self.file = TTFontFile(path, subfontIndex=index)
         self.bold, self.italic = bold, italic
-        self.place, self.heights = (path, index), {}
+        self.heights = {}
         self.glyphs = self.file.charToGlyph
         self.ascent, self.descent = self.file.ascent / 1000, self.file.descent / 1000
 
@@ -245,16 +246,18 @@ class Face:
 
     def height(self, char):
         """(how far the sign reaches above the line, and below it) at size 1."""
-        if char not in self.heights:
-            from PIL import ImageFont
-            if self.place not in self.sized:
-                self.sized.clear()
-                self.sized[self.place] = ImageFont.truetype(self.place[0], 200, self.place[1])
-            _, top, _, bottom = self.sized[self.place].getbbox(char, anchor="ls")
-            self.heights[char] = -top / 200, bottom / 200
+        if char not in self.heights:  # read from the font itself: the letters of Pillow are left out of the built program
+            font = self.file
+            try:
+                glyph = font.charToGlyph.get(ord(char), 0)
+                above = below = 0.0  # a sign that draws nothing
+                if font.glyphPos[glyph + 1] > font.glyphPos[glyph]:
+                    _, low, _, high = struct.unpack_from(">4h", font._ttf_data, font.get_table_pos("glyf")[0] + font.glyphPos[glyph] + 2)
+                    above, below = max(0, high) / font.unitsPerEm, max(0, -low) / font.unitsPerEm
+            except (AttributeError, IndexError, KeyError, struct.error):  # a damaged font
+                above, below = self.ascent, -self.descent
+            self.heights[char] = above, below
         return self.heights[char]
-
-    sized = {}  # the font whose signs were measured last
 
     @classmethod
     def get(cls, family, bold, italic):

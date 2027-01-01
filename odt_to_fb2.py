@@ -193,8 +193,8 @@ class TableLines:
                 kind = word
         if not size or kind in (None, "none", "hidden"):
             return None
-        kind = "double" if kind == "double" else "dotted" if kind == "dotted" else "dashed" if "dash" in kind else "single"
-        return extras.edge(kind, size / 3 if kind == "double" else size, color)
+        kind = kind if kind in extras.OF_THREE else "dotted" if kind == "dotted" else "dashed" if "dash" in kind else "single"
+        return extras.edge(kind, size / 3 if kind in extras.OF_THREE else size, color)
 
     def finish(self):
         extras.share_edges(self.cells)

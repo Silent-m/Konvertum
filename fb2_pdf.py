@@ -434,7 +434,7 @@ FRAME_ROOM = 4  # points between the text and the lines at its left and right
 def line_room(line):
     """How far the middle of a line, as extras.edge gives it, moves away from where a usual one stands."""
     kind, size, _ = extras.line_parts(line)
-    return max(0, size * (3 if kind == "double" else 1) - 0.5) / 2
+    return max(0, size * (3 if kind in extras.OF_THREE else 1) - 0.5) / 2
 
 
 def draw_edge(canv, place, line, usual=extras.USUAL_EDGE):
@@ -447,7 +447,11 @@ def draw_edge(canv, place, line, usual=extras.USUAL_EDGE):
     if kind in EDGE_DASHES:
         canv.setDash([part * max(1, size) for part in EDGE_DASHES[kind]])
     along = place[1] == place[3]
-    for apart in (-size, size) if kind == "double" else (0,):
+    shades = ("#c0c0c0", "#606060", colour)  # from the left and from the top
+    for apart in (-size, size) if kind == "double" else (-size, 0, size) if kind in extras.OF_THREE else (0,):
+        if kind in ("ridge", "groove"):
+            n = round(apart / size) * (-1 if along else 1) * (1 if kind == "ridge" else -1) + 1
+            canv.setStrokeColor(colors.HexColor(shades[n]))
         canv.line(place[0] + apart * (not along), place[1] + apart * along, place[2] + apart * (not along), place[3] + apart * along)
     canv.restoreState()
 
@@ -458,7 +462,7 @@ class RuleFlowable(HRFlowable):
     def __init__(self, line, **room):
         self.look = line
         kind, size, _ = extras.line_parts(line, extras.USUAL_RULE)
-        super().__init__(width="100%", thickness=size * (3 if kind == "double" else 1), **room)
+        super().__init__(width="100%", thickness=size * (3 if kind in extras.OF_THREE else 1), **room)
 
     def draw(self):
         draw_edge(self.canv, (0, 0, self._width, 0), self.look, extras.USUAL_RULE)

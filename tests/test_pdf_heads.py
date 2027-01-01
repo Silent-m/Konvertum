@@ -44,8 +44,8 @@ def text_of(seed, top=510, last=70):
     return [(60, y, 10, sentence(seed * 50 + n)) for n, y in enumerate(range(top, last, -14))]
 
 
-def read(path):
-    reader = PdfReader(path.name, path.read_bytes())
+def read(path, pages=""):
+    reader = PdfReader(path.name, path.read_bytes(), pages=pages)
     body = reader.read()[0]
     return reader, body, [(el.tag, "".join(el.itertext())) for el in body if re.fullmatch("h[1-6]", el.tag)]
 
@@ -107,6 +107,34 @@ def test_the_number_of_all_pages(tmp_path, said):
     (part,) = reader.parts
     pieces = next(lines for kind, page, lines in part["heads"] if (kind, page) == ("footer", "default"))[0][1]
     assert ("page",) in pieces and ("pages",) in pieces
+
+
+def footers(reader):
+    """[(first page, how the numbers begin, pieces of the footer)] of the parts."""
+    return [(part["at"], part["start"], next(lines for kind, page, lines in part["heads"] if (kind, page) == ("footer", "default"))[0][1])
+            for part in reader.parts]
+
+
+@pytest.mark.parametrize("chosen, starts", [
+    ("5-20", [(0, 5)]), ("5-60", [(0, 5)]), ("50", [(0, 50)]), ("1-69", [(0, None)]), ("1, 3, 10-15", [(0, None), (1, 3), (2, 10)])])
+def test_page_numbers_of_chosen_pages(tmp_path, chosen, starts):
+    pages = [[*text_of(n), (-60, 30, 9, f"Page {n + 1} of 70")] for n in range(70)]
+    reader, body, _ = read(make(tmp_path / "report.pdf", pages), chosen)
+    assert footers(reader) == [(at, start, ("Page ", ("page",), " of 70")) for at, start in starts]
+    assert not reader.heads_lost and "of 70" not in "".join(body.itertext())
+
+
+def test_single_chosen_pages_keep_their_numbers(tmp_path):
+    pages = [[*text_of(n), (-60, 30, 9, str(n + 1))] for n in range(30)]
+    reader, *_ = read(make(tmp_path / "report.pdf", pages), "2, 9, 25")
+    assert footers(reader) == [(0, 2, (("page",),)), (1, 9, (("page",),)), (2, 25, (("page",),))]
+
+
+def test_pages_in_front_that_are_not_counted(tmp_path):
+    pages = [text_of(n) for n in range(8)] + [[*text_of(n), (-60, 30, 9, f"Page {n - 7} of 40")] for n in range(8, 48)]
+    reader, *_ = read(make(tmp_path / "report.pdf", pages))
+    assert not reader.heads_lost
+    assert [pieces for *_, pieces in footers(reader)] == [("Page ", ("page",), " of 40")]
 
 
 def test_the_second_page_of_a_letter(tmp_path):

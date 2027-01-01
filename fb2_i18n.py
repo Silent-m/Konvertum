@@ -72,7 +72,7 @@ RU = {
     "Keep text deleted with Track Changes, struck out (Word, ODT and RTF files)":
         "Сохранять зачёркнутым текст, удалённый в режиме исправлений (файлы Word, ODT и RTF)",
     "Keep colours, fonts and text sizes:": "Сохранять цвета, шрифты и размеры букв:",
-    "In Word, ODT and RTF files": "В файлах Word, ODT и RTF",
+    "In Word, ODT, RTF and PDF files": "В файлах Word, ODT, RTF и PDF",
     "In all files": "Во всех файлах",
     "A font or font size chosen on the Main tab is used instead of that of the file.":
         "Шрифт и размер, выбранные на вкладке «Основные», применяются вместо указанных в файле.",
@@ -586,6 +586,8 @@ ERRORS = [
     (r"The creators of this PDF file do not allow it to be copied\. Use the result only as they permit\.",
      "Создатели этого файла PDF отметили, что копировать его нельзя. Используйте результат только так, как они "
      "разрешают."),
+    (r"The fonts, colours and layout of this PDF file could not be kept\.",
+     "Сохранить шрифты, цвета и расположение текста из этого файла PDF не удалось."),
     (r"The printed table of contents was left out\.", "Напечатанное оглавление пропущено."),
     (r"The file does not say which letters are on (\d+) page\(s\), so these pages are kept as pictures: (.+)\.",
      r"В файле не указано, каким буквам соответствуют знаки на некоторых страницах (всего: \1), поэтому эти страницы "

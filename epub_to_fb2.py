@@ -1618,7 +1618,10 @@ class Epub:
                     size = drawing.shown_size(*(side * 0.75 for side in self.pixels[picture]), *size, True)
                 down = self.style(el, "vertical-align") if extras.wanted() else ""
                 down = size[1] / 2 - 3 if down == "middle" and size[1] > 14 else -(extras.points(down) or 0) if down[-1:] != "%" else 0
-                out.image(extras.Picture(bid, alt, *size, el.get(BESIDE), down))
+                shown = extras.Picture(bid, alt, *size, el.get(BESIDE), down)
+                if extras.wanted() and extras.FREE_FORM.match(el.get(extras.FREE) or ""):
+                    shown.details[extras.FREE] = el.get(extras.FREE)
+                out.image(shown)
             elif picture and out.has_text() and len(el.get("alt") or "") <= MAX_FORMULA:
                 out.text(self.clean(el.get("alt")), fmt)  # such as a formula drawn as SVG in the middle of a sentence
             return
@@ -1709,7 +1712,7 @@ class Epub:
             for prop, value, usual in (
                     ("background-color", back, "#ffffff"), ("color", fore, "#000000"), ("font-family", font, self.base_font),
                     ("font-size", extras.pt(size) if size and 2 <= size <= 200 else None, extras.pt(self.base_size))):
-                if value == usual:
+                if value == usual and not (prop == "color" and "background-color" in found):  # there a word processor would choose the colour
                     found.pop(prop, None)
                 elif value:
                     found[prop] = value
@@ -2474,7 +2477,7 @@ class Epub:
     @staticmethod
     def copy_own(el, made):
         """Take over what the reader of an office file found out about a table or a part of it."""
-        for name in (extras.COLUMNS, extras.PLACE, extras.HEIGHT, extras.LINES, extras.VALIGN) if extras.wanted() else ():
+        for name in (extras.COLUMNS, extras.PLACE, extras.INSET, extras.HEIGHT, extras.LINES, extras.VALIGN) if extras.wanted() else ():
             if el.get(name):
                 made.set(name, el.get(name))
 

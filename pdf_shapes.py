@@ -4,6 +4,7 @@ Drawing programs and some printers' tools turn letters into curves before they s
 page looks like any other, but the file holds no letters that could be read. What is drawn like lines of text is found here,
 so that it is kept as a picture and not taken for small ornaments."""
 import ctypes
+from collections import Counter, defaultdict
 from statistics import median
 
 LOWEST, HIGHEST = 1.5, 60  # points: how high a drawn letter can be
@@ -97,3 +98,47 @@ class Shapes:
         # Letters stand side by side: those of a drawing often lie over each other or far apart.
         filled = sum(b[2] - b[0] for b in boxes) / max(box[2] - box[0], 0.1)
         return (box, len(letters)) if 0.3 < filled < 1.6 else None
+
+
+def list_signs(dots, words, known):
+    """[(sign, box, word behind it)] for the small squares and dots that are drawn in front of the entries of a list.
+
+    dots: [(box, look, square)] of what is drawn and small; known: the looks of such signs on earlier pages, which grows."""
+    found, levels = [], defaultdict(list)  # the words in strips, 12 points high, of the page
+    for t in words if dots else ():
+        for strip in range(int((t.y - 0.25 * t.size) // 12), int((t.y + 0.8 * t.size) // 12) + 1):
+            levels[strip].append(t)
+    for box, look, square in dots:
+        w, h = box[2] - box[0], box[3] - box[1]
+        middle = (box[1] + box[3]) / 2
+        beside = [t for t in levels.get(int(middle // 12), ()) if t.y - 0.25 * t.size < middle < t.y + 0.8 * t.size]
+        behind = min((t for t in beside if t.x0 > box[2] - 0.5), key=lambda t: t.x0, default=None)
+        if behind is None or not behind.text[:1].isalnum() or not 0.2 * behind.size < max(w, h) < 0.8 * behind.size or \
+                not 0.15 * behind.size < behind.x0 - box[2] < 2.5 * behind.size or \
+                any(-0.5 < box[0] - t.x1 < 4 * t.size for t in beside if t is not behind):
+            continue
+        found.append(("▪" if square else "•", box, behind, look))
+    every, signs = Counter(look for _, look, _ in dots), Counter(f[3] for f in found)
+    found = [f for f in found if signs[f[3]] > 0.3 * every[f[3]] and  # the others are points of a chart beside the text
+             not any(g[2] is f[2] and abs(g[1][0] - f[1][0]) > 1 for g in found)]
+    out = []
+    for sign, box, behind, look in found:
+        column = [f for f in found if abs(f[1][0] - box[0]) < 1]
+        if len({f[3] for f in column}) > 1:
+            continue  # the key of a chart has a colour for each of its entries
+        if len(column) > 1:
+            known.add(look)
+        out.append((sign, box, behind, look))
+    return [(sign, box, behind) for sign, box, behind, look in out if look in known]
+
+
+def is_plain(picture):
+    """True for a picture that only colours the page: one colour, a flow of colours, or bands along its whole width or height."""
+    picture = picture.convert("L")
+    picture.thumbnail((200, 200))
+    w, h = picture.size
+    dots = picture.tobytes()
+    edges = [(x, y) for y in range(h) for x in range(w) if x and abs(dots[y * w + x] - dots[y * w + x - 1]) > 12 or
+             y and abs(dots[y * w + x] - dots[y * w + x - w]) > 12]
+    across, down = Counter(y for _, y in edges), Counter(x for x, _ in edges)
+    return len(edges) < 0.05 * w * h and sum(1 for x, y in edges if across[y] < 0.9 * w and down[x] < 0.9 * h) < 0.0005 * w * h

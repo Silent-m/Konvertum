@@ -145,6 +145,10 @@ def begins_anew(whole, part, rules, items):
         return bool(title)
     if numbers_under_names(part):
         return True
+    if len(rows[0]) == 1 < len(rows[1]) and is_bold(rows[0]) and text_of(rows[0]) not in map(text_of, whole.rows[1]) and \
+            min(rows[1]) in whole.rows[1][0] and words_in(rows[1][min(rows[1])]) in [
+                words_in(cell) for row in whole.rows[1][:3] if len(row) > 1 for cell in row.values()]:
+        return True  # a name of its own over the same names of columns
     top = [words_in(cell) for k, cell in rows[0].items() if k]
     if len(rows[0]) < max(2, count - 1) or not top or not all(map(is_name, top)):
         return False  # the first row is not like a head

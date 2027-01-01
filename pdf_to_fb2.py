@@ -19,7 +19,6 @@ import zlib
 from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
 from itertools import product
-from pathlib import Path
 from statistics import median
 from typing import NamedTuple
 
@@ -33,12 +32,15 @@ import pdf_annots
 import pdf_contents
 import pdf_grid
 import pdf_lists
+import pdf_look
 import pdf_words
 import pdf_marks
 import pdf_heads
+import pdf_ledger
 import pdf_pages
 import pdf_process
 import pdf_rtl
+import pdf_scans
 import pdf_shapes
 import pdf_sideways
 import pdf_tables
@@ -161,7 +163,7 @@ FIGURES = re.compile(r"^[(\[<>≤≥~∼±+−–-]*\s?\d|^(?:[-–—−]+|n/?a
 
 
 class Word:
-    __slots__ = ("text", "x0", "x1", "y", "size", "bold", "italic", "math", "space", "link", "raised", "picture", "box", "edges", "tag", "look", "marks")
+    __slots__ = ("text", "x0", "x1", "y", "size", "bold", "italic", "math", "space", "link", "raised", "picture", "box", "edges", "tag", "look", "marks", "paint", "face")
 
     def __init__(self, text, x0, x1, y, size, bold, italic, math, space):
         self.text, self.x0, self.x1, self.y, self.size = text, x0, x1, y, size
@@ -174,6 +176,7 @@ class Word:
         self.picture = None  # a sign or formula inside a line that is kept as a picture
         self.look = 0  # struck out, underlined or highlighted, see pdf_annots
         self.marks = None  # [(number of a comment, "start", "end" or "here")]
+        self.paint = self.face = None  # its colour and font, if the result keeps the look of the pages, see pdf_look
 
 
 class Goal(NamedTuple):
@@ -183,6 +186,9 @@ class Goal(NamedTuple):
     x: float | None
     y: float | None
     label: str = ""
+
+
+SMALL_LETTERS = dict(zip("aeinorstul", (0.556, 0.556, 0.222, 0.556, 0.556, 0.333, 0.5, 0.278, 0.556, 0.222)))  # how wide they are in Arial
 
 
 class Line:
@@ -206,6 +212,10 @@ class Line:
         main = [w for w in words if abs(w.size - self.size) < 0.6] or words
         self.y = median([w.y for w in main])
         self.text = line_text(words)
+        if self.text.isupper() and len(by_size) > 1:  # small capitals: the line is as large as its first letters
+            first = [w for w in words if 1.15 * self.size < w.size < 1.45 * self.size and abs(w.y - self.y) < 0.5 and w.text[:1].isalpha()]
+            if len(first) > 1 and sum(len(w.text) for w in first) < 2.5 * len(first):
+                self.size = max(round(w.size * 2) / 2 for w in first)
 
     @property
     def top(self):
@@ -509,9 +519,10 @@ LIST_NUMBER = re.compile(r"([IVXLC]{1,7}|\d{1,3})(?:[.)]|$)")  # of an entry in 
 
 class PdfReader:
     chosen = None  # the numbers in the file of the pages that are read, if not all are
+    places = None  # the same, counted from 0, as long as the reader is there
 
-    def __init__(self, src, data, password=None, pages=""):
-        """pages: those to read, as pdf_pages.ranges() takes them; "" for all."""
+    def __init__(self, src, data, password=None, pages="", look=False):
+        """pages: those to read, as pdf_pages.ranges() takes them; "" for all. look: the result is to look like the pages, see pdf_look."""
         import pypdfium2
         import pypdfium2.raw as raw
         self.pdfium, self.raw = pypdfium2, raw
@@ -525,18 +536,23 @@ class PdfReader:
             raise DocumentError(f"{src} is not a valid PDF file or is damaged.") from exc
         if len(self.doc) > 10 * MAX_PAGES:  # also too many to choose some of them
             raise DocumentError(f"{src} has {len(self.doc)} pages, more than can be converted ({MAX_PAGES}).")
+        count = len(self.doc)
         try:
-            self.chosen = pdf_pages.chosen(pages, len(self.doc), src)
+            self.chosen = pdf_pages.chosen(pages, count, src)
         except ValueError as exc:
             raise DocumentError(str(exc)) from exc
         if self.chosen:
+            self.places = [number - 1 for number in self.chosen]
             pdf_pages.keep(self.doc, self.chosen)
         if len(self.doc) > MAX_PAGES:
             raise DocumentError(f"{src} has {len(self.doc)} pages, more than can be converted ({MAX_PAGES}).")
+        self.file_pages = count  # those of the whole file
         self.locked = not raw.FPDF_GetDocPermissions(self.doc) & 0x10  # the file asks not to copy its text
         self.damaged = damaged(data)
         self.pictures = Pictures()
         self.sizes = {}  # name of a picture -> (width, height) in points, as the page shows it
+        self.list_looks = set()  # colour and size of the signs drawn in front of the entries of lists
+        self.depths = {}  # name of a picture in a line -> how far it reaches below that line, in points
         self.fonts = {}
         self.plain_codes = None  # whether the letters of fonts without a name can be believed; not known yet
         self.russian_codes = False  # letters of such fonts have the numbers of Windows-1251
@@ -545,7 +561,9 @@ class PdfReader:
         self.slants = Counter()
         self.listed = set()  # ids of the lines of a list of chapters in two columns
         self.starts = set()  # the first lines of blocks that stand side by side
+        self.code = set()  # lines of program listings
         self.known_page, self.known = None, {}  # the letters of the page looked at last, see same_shape
+        self.ledgers = set()  # ids of the tables that find_ledgers() found
         self.checks = 0  # pages drawn to look at the shapes of letters
         self.pages = []  # for each page: (width, height, items)
         self.letters = 0
@@ -576,6 +594,7 @@ class PdfReader:
         self.gutters = Counter()
         self.own_marks = pdf_marks.Marks(raw)
         self.annots = pdf_annots.Annots(self)
+        self.look = pdf_look.Look(self) if look and pdf_look.fits_paper(self.doc) else None
         self.tags = {}  # address of a piece of text on the page -> its Block
         self.marked_breaks = self.marked_pages = False  # whether the marks of the file tell its paragraphs, also over pages
         self.marked = 0  # headings, tables and pages put right by the marks
@@ -650,6 +669,8 @@ class PdfReader:
         key = (name, flags.value, weight)
         if key not in self.fonts:
             plain = name.split("+", 1)[-1]
+            if self.look:
+                self.look.kinds.setdefault(plain, flags.value)
             told = 650 <= weight < 1000 and not re.match(r"(cm|sf|lm|ec|eu|ms|tex)[a-z]*\d*", plain, re.I)
             self.fonts[key] = SimpleFont(plain, bool(BOLD_NAME.search(plain)) or told,
                                          bool(ITALIC_NAME.search(plain) or flags.value & 64),
@@ -669,8 +690,10 @@ class PdfReader:
         ox, oy = ctypes.c_double(), ctypes.c_double()
         matrix = raw.FS_MATRIX()
         objects, drawn_fonts, heights = {}, {}, defaultdict(float)
+        capitals, fonts_of = defaultdict(list), {}  # a font without a name -> how high its capitals are, in parts of its size
         runs, run = [], []
         tags = {}  # id of a run -> its Block
+        paints = {}  # id of a run -> its colour
         last = None
         skip = -1
         seen = {}
@@ -711,10 +734,10 @@ class PdfReader:
                 elif 0.12 < abs(matrix.c) < 0.6 * abs(matrix.d) and abs(matrix.b) < 0.01 * abs(matrix.a) and not font.italic:
                     font = self.slanted(font)  # upright letters pushed over
                 known = (font, abs(size), round(exact / 90) * 90 % 360, hidden, bool(obj) and (key in self.cut_objects or self.cut_off(obj)), slant,
-                         self.tags.get(key) if self.tags else None)
+                         self.tags.get(key) if self.tags else None, self.look.paint(textpage, n) if self.look else None)
                 if key:
                     objects[key] = known
-            font, size, sideways, hidden, cut, slant, tag = known
+            font, size, sideways, hidden, cut, slant, tag, paint = known
             code = unicode_of(textpage, n)
             if cut:
                 self.seen_objects.add(key)
@@ -784,6 +807,10 @@ class PdfReader:
             else:
                 char = chr(code) if 0 < code < 0x110000 and not 0xD800 <= code < 0xE000 else ""
             odd = raw.FPDFText_HasUnicodeMapError(textpage, n) == 1
+            if self.look and not font.name and size > 2 and key and (48 <= code < 58 or 65 <= code < 91) and not turn:
+                drawn = ctypes.cast(raw.FPDFTextObj_GetFont(obj), ctypes.c_void_p).value
+                if len(capitals[drawn]) < 30 and charbox(textpage, n, left, right, low, high):
+                    capitals[drawn].append((high.value - low.value) / size)
             doubt = font.doubtful and (code > 32 and code != 160 or not font.name and code in (9, 10, 13))
             if not font.name and code in DRAWN_CODES:
                 char = DRAWN_CODES[code]
@@ -824,18 +851,31 @@ class PdfReader:
                 heights[id(font)] = max(heights[id(font)], abs(box.top - box.bottom))
                 size = 9
             if last is None or abs(y - last[1]) > 0.08 * size or abs(size - last[2]) > 0.3 or font is not last[3] or \
-                    tag is not last[4] or not -0.6 * size < x0 - last[0] < 3 * size:
+                    tag is not last[4] or paint != last[5] or not -0.6 * size < x0 - last[0] < 3 * size:
                 run = []
                 runs.append((run, font, size))
                 if tag:
                     tags[id(run)] = tag
+                paints[id(run)] = paint
+                if self.look and not font.name and key:
+                    fonts_of[id(run)] = ctypes.cast(raw.FPDFTextObj_GetFont(obj), ctypes.c_void_p).value
             if doubt:
                 doubts.append((run, len(run), n, font, code, key))
             if wide and wide[-1][4] == n:
                 wide[-1] = (*wide[-1][:3], run, *wide[-1][4:], len(run))
             run.append((char, x0, x1, y))
-            last = (x1, y, size, font, tag)
+            last = (x1, y, size, font, tag, paint)
         runs = [(run, font, heights[id(font)] / 0.93 if heights.get(id(font)) else size) for run, font, size in runs]
+        if capitals:  # the letters of a drawn font can have any height at the same size
+            shares = {drawn: median(high) / 0.72 for drawn, high in capitals.items() if len(high) > 2}
+            shares = {drawn: share for drawn, share in shares.items() if 0.3 < share < 0.8 or 1.25 < share < 3}
+            runs = [(run, font, size * shares.get(fonts_of.get(id(run)), 1)) for run, font, size in runs]
+        slim = set()  # fonts without a name whose letters are narrower than those of Arial
+        for drawn in set(fonts_of.values()):
+            letters = [(c[2] - c[1], SMALL_LETTERS[c[0]] * size) for run, font, size in runs if fonts_of.get(id(run)) == drawn for c in run if c[0] in SMALL_LETTERS]
+            if len(letters) > 20 and sum(a for a, _ in letters) < 0.92 * sum(b for _, b in letters):
+                slim.add(drawn)
+        faces = self.even_fonts(runs, fonts_of, slim)
         for width, x, x1, run, n, font, code, key, at in (found for found in wide if len(found) == 9):
             # A joined pair such as "fi" or "Th" for which the file tells only the first letter.
             if width > 1.3 * font.narrow[code] and width > (0.45 if code == 102 else 0.85) and \
@@ -862,14 +902,27 @@ class PdfReader:
         self.join_marks(runs)
         self.cut_tails(runs)
         words = []
+        for _, font, _ in runs:
+            font.pairs = set()
+        last = None
+        for run, font, size in runs:
+            for a in run if font.italic else ():  # the second letter of a joined pair such as "fi" begins where the first does
+                if last and a[0].strip() and last[0].strip() and abs(a[1] - last[1]) < 0.02 * size and abs(a[3] - last[3]) < 0.1:
+                    font.pairs.update((last[1:], a[1:]))
+                last = a
+            for a, b in zip(run, run[1:]) if font.italic else ():
+                if a[0].strip() and b[0].strip() and a[1:] not in font.pairs and len(font.steps_of[a[0]]) < 200:
+                    font.steps_of[a[0]].append((b[1] - a[1]) / size)
         for run, font, size in runs:
             made = self.split_run(run, font, size)
-            if BARS.search(font.name):
+            if BARS.search(font.name) or self.is_bars(page, run, size):
                 for word in made:
                     word.math = "bars"
             if id(run) in tags:
                 for w in made:
                     w.tag = tags[id(run)]
+            for w in made if self.look else ():
+                w.paint, w.face = paints[id(run)], font.name or faces.get(fonts_of.get(id(run)), "")
             words += made
         for x0, y, box in self.tall:
             for w in words:
@@ -883,6 +936,39 @@ class PdfReader:
                 a.text = ""
         return [w for w in words if w.text]
 
+    def even_fonts(self, runs, fonts_of, slim):
+        """{font without a name: a name that tells what its letters are like}. All letters of a typewriter are equally wide."""
+        faces, steps = dict.fromkeys(slim, "Arial Narrow"), defaultdict(list)
+        for run, font, size in runs if self.look else ():
+            if font.name:
+                continue
+            steps[fonts_of.get(id(run))] += [(a[0], (b[1] - a[1]) / size) for a, b in zip(run, run[1:]) if a[0].strip() and b[0].strip()]
+        for drawn, found in steps.items():
+            usual = median([step for _, step in found]) if found else 0
+            if len({sign for sign, _ in found}) > 7 and usual > 0.3 and sum(1 for _, step in found if abs(step - usual) < 0.03 * usual) > 0.9 * len(found):
+                faces[drawn] = f"Mono {usual:.2f}"
+        return faces
+
+    def is_bars(self, page, run, size):
+        """True if these letters, which make no sense as text, look like the lines of a bar code."""
+        letters = [c for c in run if c[0].strip()]
+        if len(letters) < 6 or self.turn or sum(1 for c in letters if "\x80" <= c[0][0] <= "\xff" or c[0] == "\ufffd") < 0.6 * len(letters):
+            return False
+        scale, (left, foot, _, _) = 4, page.get_cropbox()
+        x0, x1, y = letters[0][1] - left, letters[-1][2] - left, letters[0][3] - foot
+        width, height = page.get_size()
+        edges = x0, y + 0.15 * size, width - x1, height - y - 0.5 * size
+        if min(edges) < 0 or x1 - x0 < 30 or size > 100:
+            return False
+        picture = page.render(scale=scale, crop=edges, grayscale=True, may_draw_forms=False).to_pil().convert("L").point(lambda v: 255 * (v > 127))
+        wide, high = picture.size
+        if high < 3:
+            return False
+        first = picture.crop((0, 0, wide, 1)).tobytes()
+        if sum(a != b for a, b in zip(first, first[1:])) < 2 * len(letters):
+            return False
+        return all(sum(a != b for a, b in zip(first, picture.crop((0, k, wide, k + 1)).tobytes())) < 0.03 * wide for k in range(1, high))
+
     @staticmethod
     def join_marks(runs):
         """Accents and strokes of formulas that are printed over a letter or a sign become one letter with it."""
@@ -895,7 +981,10 @@ class PdfReader:
                 for other, _, large in runs[max(0, n - 3):n + 4]:
                     first = max(0, at - 3) if other is run else 0
                     last = at + 4 if other is run else 4 if other is not runs[n - 1][0] or not n else len(other)
-                    for k in range(max(first, last - 8), min(last, len(other))):
+                    near = range(max(first, last - 8), min(last, len(other)))
+                    if len(run) == 1 and mark in ACCENTS and len(other) > 1:  # printed apart from its line, as over capitals
+                        near = range(len(other))
+                    for k in near:
                         sign, x0, x1, level = other[k]
                         if other is run and k == at or len(sign) != 1 or sign in MARKS or not (
                                 sign.isalpha() if mark in ACCENTS or MARKS[mark] != "\u0338" else sign in "=∈∋≡<>≤≥⊂⊃⊆⊇∼≈≅∃|∥→←↔⇒"):
@@ -929,6 +1018,7 @@ class PdfReader:
         number = self.checks
         picture, scale, height, corner = None, 6, page.get_size()[1], page.get_cropbox()
         found = []
+        empty = set()  # the signs without any ink: real spaces, drawn as an empty picture
         for run, at, n, font, code, _ in doubts:
             size = sizes[id(run)]
             if self.turn and (abs(corner[0]) > 1 or abs(corner[1]) > 1) or not raw.FPDFText_GetCharBox(textpage, n, a, b, c, d) or \
@@ -956,12 +1046,23 @@ class PdfReader:
                     if code < 32 and DINGBATS.search(font.name) and (known := list_sign(part)):
                         likely = [(0, known)]
                 font.shapes[key] = likely
+            if code == HIDDEN and key not in font.empty and picture is not None:
+                x0, y0, x1, y1 = (round(v * scale) for v in (box[0], height - box[3], box[2], height - box[1]))
+                inner = picture.crop((x0 + 2, y0 + 1, max(x0 + 3, x1 - 2), max(y0 + 2, y1 - 1))).getextrema()
+                if inner[1] - inner[0] < 20:
+                    font.empty.add(key)
+            if key in font.empty:
+                empty.add(len(found))
             found.append(key)
         unknown = 0
         maths = {}
         hidden = defaultdict(list)  # the letters called spaces, for each piece of text on the page
-        for (run, at, n, font, code, obj), key in zip(doubts, found):
+        for number, ((run, at, n, font, code, obj), key) in enumerate(zip(doubts, found)):
             char = run[at][0]
+            if number in empty:
+                run[at] = (" ", *run[at][1:])
+                self.seen_objects.add(obj)
+                continue
             likely = font.shapes.get(key) if key is not None else None
             if code == PAIR:
                 pairs = [(far, sign) for far, sign in likely or [] if sign in JOINED.values()]
@@ -1145,7 +1246,15 @@ class PdfReader:
             if usual < -0.15 * size and high - usual < 0.04 * size:
                 limit, hidden = usual + 0.2 * size, True
         narrow = limit / size * 0.98 if limit < 0.16 * size and not hidden else hidden
+        after_f = usual if hidden else 0  # its box was cut already, so the next letter does not reach into it
         out, letters = [], []
+
+        def step(letter):
+            """How far the next letter of a slanted font usually begins after this one, or None."""
+            if not font.italic or hidden or not hasattr(font, "steps_of") or letter[1:] in getattr(font, "pairs", ()):
+                return None
+            known = sorted(font.steps_of.get(letter[0], ()))
+            return known[len(known) // 4] * size if len(known) > 3 else None
 
         def close(space):
             if letters:
@@ -1170,9 +1279,17 @@ class PdfReader:
                 # A space further away stands after a raised figure or a letter of another font: "x² and".
                 close(True if not letters or char[1] - letters[-1][2] < 0.2 * size else narrow)
                 continue
-            if letters and char[1] - letters[-1][2] > limit:
+            usual_step = step(letters[-1]) if letters else None
+            if letters and usual_step and char[1] - letters[-1][1] > usual_step + 0.17 * size + spread:
+                a, x0, x1, y = letters[-1]
+                letters[-1] = a, x0, max(x0 + 0.1, min(x1, x0 + usual_step)), y
+                close(True)
+            elif letters and char[1] - letters[-1][2] > limit - (after_f if letters[-1][0] == "f" else 0):
                 close(narrow)  # what stands in the gap can be a letter of another font
             letters.append(char)
+        if letters and letters[-1][2] - letters[-1][1] > (step(letters[-1]) or float("inf")) + 0.15 * size:  # its box reaches over a space after it
+            a, x0, x1, y = letters[-1]
+            letters[-1] = a, x0, max(x0 + 0.1, min(x1, x0 + step(letters[-1]))), y
         close(False)
         return out
 
@@ -1189,16 +1306,38 @@ class PdfReader:
                 a.text, a.x1, a.space = a.text + b.text, b.x1, b.space
                 del words[k]
 
+    def without_spikes(self, obj, box, count):
+        """The box of a drawn line. PDFium adds room for very long tips at its sharp corners, as in the curves of a chart, which are not drawn."""
+        raw, m, width = self.raw, self.raw.FS_MATRIX(), ctypes.c_float()
+        fill, stroke = ctypes.c_int(), ctypes.c_int()
+        if not (raw.FPDFPath_GetDrawMode(obj, fill, stroke) and stroke.value and raw.FPDFPageObj_GetMatrix(obj, m) and
+                raw.FPDFPageObj_GetStrokeWidth(obj, width)):
+            return box
+        x, y, xs, ys = ctypes.c_float(), ctypes.c_float(), [], []
+        for n in range(count):
+            segment = raw.FPDFPath_GetPathSegment(obj, n)
+            if segment and raw.FPDFPathSegment_GetPoint(segment, x, y):
+                xs.append(m.a * x.value + m.c * y.value + m.e), ys.append(m.b * x.value + m.d * y.value + m.f)
+        if not xs:
+            return box
+        room = width.value * max(abs(m.a) + abs(m.c), abs(m.b) + abs(m.d))
+        near = max(box[0], min(xs) - room), max(box[1], min(ys) - room), min(box[2], max(xs) + room), min(box[3], max(ys) + room)
+        return near if max(abs(p - q) for p, q in zip(box, near)) > 2 * room + 1 and near[0] <= near[2] and near[1] <= near[3] else box
+
     def read_objects(self, page):
         """(horizontal lines, upright lines, drawings, pictures) of a page, as boxes."""
         raw = self.raw
         across, down, drawn, images = [], [], [], []
-        left = [MAX_PAGE_OBJECTS]
+        left, points = [MAX_PAGE_OBJECTS], [100_000]
         a, b, c, d = (ctypes.c_float() for _ in range(4))
         m = raw.FS_MATRIX()
         shapes = pdf_shapes.Shapes(raw, self.placed)
+        texts = under = 0  # pieces of text on the page, and those over which a picture as large as the page is laid
+        self.dots = []  # small squares and dots, which can stand in front of the entries of a list
+        wide, high = ctypes.c_uint(), ctypes.c_uint()
 
         def walk(count, get, holder, matrices, depth, windows):
+            nonlocal texts, under
             for n in range(count):
                 left[0] -= 1
                 if left[0] < 0:
@@ -1209,6 +1348,7 @@ class PdfReader:
                     fb2_cancel.check()
                 obj = get(holder, n)
                 kind = raw.FPDFPageObj_GetType(obj)
+                texts += kind == raw.FPDF_PAGEOBJ_TEXT
                 silent = kind == raw.FPDF_PAGEOBJ_TEXT  # letters that PDFium cannot tell are not in its text
                 if silent and ctypes.cast(obj, ctypes.c_void_p).value in self.seen_objects:
                     continue
@@ -1222,6 +1362,9 @@ class PdfReader:
                 if not raw.FPDFPageObj_GetBounds(obj, a, b, c, d):
                     continue
                 box = (a.value, b.value, c.value, d.value)
+                if kind == raw.FPDF_PAGEOBJ_PATH and (count := raw.FPDFPath_CountSegments(obj)) > 2 and points[0] >= count:
+                    points[0] -= count
+                    box = self.without_spikes(obj, box, count)
                 window = self.window(obj)
                 if window:
                     box = max(box[0], window[0]), max(box[1], window[1]), min(box[2], window[2]), min(box[3], window[3])
@@ -1239,9 +1382,21 @@ class PdfReader:
                     fill, stroke = ctypes.c_int(), ctypes.c_int()
                     if raw.FPDFPath_GetDrawMode(obj, fill, stroke) and fill.value:
                         shapes.add(obj, box, matrices, functools.partial(common, box))
-                if w < 0 or h < 0 or w * h > 0.8 * self.width * self.height and kind != raw.FPDF_PAGEOBJ_IMAGE:
+                flat = kind == raw.FPDF_PAGEOBJ_IMAGE and raw.FPDFImageObj_GetImagePixelSize(obj, wide, high) and wide.value == high.value == 1
+                if self.look and kind == raw.FPDF_PAGEOBJ_IMAGE and min(w, h) < 2.5 and max(w, h) > 20 and wide.value * high.value < 1e6:
+                    self.look.picture_line(obj, box)
+                if w < 0 or h < 0 or w * h > 0.8 * self.width * self.height and (kind != raw.FPDF_PAGEOBJ_IMAGE or flat):
+                    if self.look and kind == raw.FPDF_PAGEOBJ_PATH and w > 0.95 * self.width and h > 0.95 * self.height:
+                        self.look.paper(obj)
                     continue
-                if kind == raw.FPDF_PAGEOBJ_IMAGE:
+                if self.look and kind == raw.FPDF_PAGEOBJ_PATH:
+                    self.look.drawing(obj, box, matrices)
+                if 1.5 < w < 14 and 0.8 * w < h < 1.25 * w:
+                    look = (wide.value, high.value) if kind == raw.FPDF_PAGEOBJ_IMAGE else self.colour(obj)
+                    self.dots.append((box, (look, round(w)), flat or kind == raw.FPDF_PAGEOBJ_PATH and raw.FPDFPath_CountSegments(obj) in (4, 5)))
+                if kind == raw.FPDF_PAGEOBJ_IMAGE and not flat:
+                    if w * h > 0.75 * self.width * self.height and not raw.FPDFPageObj_HasTransparency(obj):
+                        under = texts
                     if w > 6 and h > 6:
                         images.append((box, obj))
                     elif h < 2 < w:
@@ -1281,7 +1436,23 @@ class PdfReader:
                                 down.extend([(x0, y0, x0 + .5, y1), (x1 - .5, y0, x1, y1)])
         walk(raw.FPDFPage_CountObjects(page), raw.FPDFPage_GetObject, page, [], 0, [])
         self.drawn_rows = shapes.rows()
+        if under > 0.5 * texts:  # recognised text that lies under the picture of a scan
+            self.page_hidden = max(self.page_hidden, self.page_letters)
         return across, down, drawn, images
+
+    def colour(self, obj):
+        """The colour with which a shape is filled."""
+        parts = [ctypes.c_uint() for _ in range(4)]
+        self.raw.FPDFPageObj_GetFillColor(obj, *parts)
+        return tuple(p.value for p in parts)
+
+    def put_signs(self, words, drawn, images):
+        """Give the entries of lists the signs that are drawn in front of them. Returns what else is drawn."""
+        signs = pdf_shapes.list_signs(self.dots, words, self.list_looks)
+        for sign, box, behind in signs:
+            words.append(Word(sign, box[0], box[2], behind.y, behind.size, False, False, False, False))
+        gone = {box for _, box, _ in signs}
+        return [d for d in drawn if d[0] not in gone], [i for i in images if i[0] not in gone]
 
     def placed(self, box, matrices):
         """A box of an object as a place on the page."""
@@ -1359,6 +1530,65 @@ class PdfReader:
         name = self.pictures.add(out.getvalue(), "picture")
         self.sizes[name] = x1 - x0, y1 - y0
         return name
+
+    def render_alone(self, number, box, letters, ground):
+        """(name, box) of a picture, clear between its lines, of what is drawn in a box on a page without all that stands around and behind it.
+        letters: only the text there. ground: only what the picture under the whole page shows, if that is little. None if there is nothing."""
+        raw, page = self.raw, self.doc[number]
+        width, height = page.get_size()
+
+        def choose(count, get, holder, matrices, depth):
+            for n in range(count):
+                obj = get(holder, n)
+                kind, sides = raw.FPDFPageObj_GetType(obj), [ctypes.c_float() for _ in range(4)]
+                if kind == raw.FPDF_PAGEOBJ_FORM and depth < 6:
+                    m = raw.FS_MATRIX()
+                    raw.FPDFPageObj_GetMatrix(obj, m)
+                    choose(raw.FPDFFormObj_CountObjects(obj), raw.FPDFFormObj_GetObject, obj, [(m.a, m.b, m.c, m.d, m.e, m.f)] + matrices, depth + 1)
+                    continue
+                shown = raw.FPDFPageObj_GetBounds(obj, *sides)
+                if shown:
+                    x0, y0, x1, y1 = put([side.value for side in sides], matrices)
+                    whole = (x1 - x0) * (y1 - y0) > 0.75 * width * height
+                    if ground:
+                        shown = whole and kind == raw.FPDF_PAGEOBJ_IMAGE
+                    else:
+                        shown = not whole and (kind == raw.FPDF_PAGEOBJ_TEXT) == letters and box[0] - 2 < (x0 + x1) / 2 < box[2] + 2 and \
+                            box[1] - 2 < (y0 + y1) / 2 < box[3] + 2
+                raw.FPDFPageObj_SetIsActive(obj, bool(shown))
+        try:
+            choose(raw.FPDFPage_CountObjects(page), raw.FPDFPage_GetObject, page, [], 0)
+            scale = min(2 if ground else 4, MAX_PICTURE_SIDE / max(box[2] - box[0] + 3, box[3] - box[1] + 3))
+            edges = max(0, box[0] - 1.5), max(0, box[1] - 1.5), max(0, width - box[2] - 1.5), max(0, height - box[3] - 1.5)
+            image = page.render(scale=scale, crop=edges, fill_color=(255, 255, 255, 0), may_draw_forms=False, maybe_alpha=True, force_bitmap_format=raw.FPDFBitmap_BGRA
+                                ).to_pil().convert("RGBA")
+        finally:
+            page.close()
+        if ground:  # white paper shows nothing
+            pale = image.convert("RGB").convert("L").point(lambda v: 0 if v > 244 else 255)
+            image.putalpha(ImageChops.multiply(image.getchannel("A"), pale))
+        alpha = image.getchannel("A")
+        place = alpha.point(lambda v: 255 * (v > 20)).getbbox()
+        if not place or ground and sum(alpha.histogram()[21:]) > 0.06 * image.width * image.height:
+            return None
+        image = image.crop(place)
+        out = io.BytesIO()
+        image.save(out, "PNG", dpi=(72 * scale, 72 * scale), optimize=True)
+        name = self.pictures.add(out.getvalue(), "picture")
+        top = height - edges[3]
+        return name, (edges[0] + place[0] / scale, top - place[3] / scale, edges[0] + place[2] / scale, top - place[1] / scale)
+
+    def is_ground(self, obj):
+        """True if a picture as large as the page only gives it its colours."""
+        raw = self.raw
+        w, h = ctypes.c_uint(), ctypes.c_uint()
+        if not raw.FPDFImageObj_GetImagePixelSize(obj, w, h) or w.value * h.value > 30_000_000:
+            return False
+        bitmap = raw.FPDFImageObj_GetBitmap(obj)
+        if not bitmap:
+            return False
+        made = self.pdfium.PdfBitmap.from_raw(bitmap)  # frees the bitmap itself when it is no longer used
+        return pdf_shapes.is_plain(made.to_pil())
 
     def image(self, page, box, obj):
         """The picture of an image object: its own JPEG file where that is all there is to it."""
@@ -1457,16 +1687,29 @@ class PdfReader:
             drawn, images = [(move(b), s) for b, s in drawn], [(move(b), o) for b, o in images]
             self.silent = [move(b) for b in self.silent]
             self.drawn_rows = [(move(b), n) for b, n in self.drawn_rows]
+            self.dots = [(move(b), look, square) for b, look, square in self.dots]
         if self.mirrored:
             across, down = [self.mirror(b) for b in across], [self.mirror(b) for b in down]
             drawn, images = [(self.mirror(b), s) for b, s in drawn], [(self.mirror(b), o) for b, o in images]
             self.silent = [self.mirror(b) for b in self.silent]
             self.drawn_rows = [(self.mirror(b), n) for b, n in self.drawn_rows]
+            self.dots = [(self.mirror(b), look, square) for b, look, square in self.dots]
+        if self.look:
+            dx, dy = self.frame[2:]
+
+            def place(b):
+                b = b[0] - dx, b[1] - dy, b[2] - dx, b[3] - dy
+                return self.mirror(b) if self.mirrored else b
+            self.look.drawn(number, place if dx or dy or self.mirrored else None)
         words = [w for w in words if -2 < w.x1 and w.x0 < self.width + 2 and -2 < w.y < self.height + 2]
         self.page_letters = sum(len(w.text) for w in words)
         self.read_links(page, words)
         area = self.width * self.height
+        drawn, images = self.put_signs(words, drawn, images)
         full = [i for i in images if (i[0][2] - i[0][0]) * (i[0][3] - i[0][1]) > 0.75 * area]
+        if full and 0 < self.page_letters <= 200 and not self.page_hidden:
+            grounds = [i for i in full if self.is_ground(i[1])]  # they only colour the page
+            full, images = [i for i in full if i not in grounds], [i for i in images if i not in grounds]
         items = []
         if self.page_letters and self.page_bad > 0.12 * self.page_letters and self.page_letters > 20 or len(self.silent) > 5000:
             self.unread.append(number + 1)
@@ -1489,6 +1732,7 @@ class PdfReader:
                 self.sideways = lying
                 items.append(Area("picture", self.covered[number], number, name))
                 return self.finish_page(page, textpage, items, [])
+        on_scan, images_of_scan = [], True
         shown = [common(b, (0, 0, self.width, self.height)) for b, _ in images]  # some scans are stored in strips
         if self.page_letters < 30 and (full or sum((b[2] - b[0]) * (b[3] - b[1]) for b in shown if b) > 0.75 * area):
             self.scans += 1
@@ -1497,19 +1741,37 @@ class PdfReader:
         if full and self.page_hidden > 0.5 * max(1, self.page_letters):
             self.hidden += 1
             images = []
+            pdf_scans.even_type(words)
+            scale = min(1, (6e6 / area) ** 0.5)  # a sheet as large as a poster is looked at in less detail
+            seen = pdf_scans.pictures(page.render(scale=scale, may_draw_forms=False).to_pil(), words, self.height, scale)
+            on_scan = [Area("picture", box, number, name) for box in seen if (name := self.render(page, box))]
         elif full and self.page_letters > 200:
+            images_of_scan = False
             images = [i for i in images if i not in full]  # a background under the text
         words = self.keep_silent(page, words)
         words = self.fractions(page, words, across)
         self.annots.give(number, words, self.on_page)
-        pdf_annots.drawn_marks(words, self.join_rules(across, 4))
+        pdf_annots.drawn_marks(words, self.join_rules(across + [b for b, _ in drawn if b[3] - b[1] < 4 < b[2] - b[0]], 4))
         rules = self.join_rules(across)
         if items := self.contents_page(page, words, number):
             self.finish_page(page, textpage, items, rules)
             return None
-        charts = self.find_box_charts(page, words, drawn, number) + self.find_bars(page, words, number)
+        charts = on_scan + self.find_box_charts(page, words, drawn, number) + self.find_bars(page, words, number)
         everything, words = words, [w for w in words if not any(inside(w, a) for a in charts)]
+        if self.look:
+            self.look.linked(words)
+        edges = self.look.edge_boxes(number, drawn, across, down, words) if self.look else []
+        in_edges = [w for w in words if any(inside_box(w, b) for b in edges)]  # they are no cells of the table beside them
+        every = across, down, drawn, rules
+        if edges:
+            words = [w for w in words if not any(w is x for x in in_edges)]
+            across, down = ([r for r in lines if not any(inside_box_of(r, b) for b in edges)] for lines in (across, down))
+            rules = self.join_rules(across)
+            drawn = [(b, n) for b, n in drawn if not any(inside_box_of(b, e) for e in edges)]
         tables = self.find_ruled_tables(words, across, down, images, drawn, number)
+        ledgers = self.find_ledgers(words, tables, number)
+        whole = [t for t in ledgers if all(len(row) == t.rows[0] for row in t.rows[1])]
+        tables += [t for t in ledgers if t not in whole]
         frames = pdf_grid.frames(across, down)
         free = [f for f in frames if not any(touch(f, (t.x0, t.bottom, t.x1, t.top), -1) for t in tables)]
         if more := self.find_frame_charts(page, words, across + down, drawn, free, number):
@@ -1518,14 +1780,18 @@ class PdfReader:
             tables = [t for t in tables if not any(touch((t.x0, t.bottom, t.x1, t.top), (a.x0, a.bottom, a.x1, a.top)) for a in more)]
         tables += [t for t in self.find_tables(page, words, rules, down, images, number, tables) if not self.frames_drawing(t, drawn)]
         tables += [t for t in self.find_loose_tables(page, words, rules, down, tables, number) if self.is_level(t)]
-        tables = [t for t in tables if not self.is_diagram(t, drawn) and not self.is_list(t)]
+        # one without empty cells is only needed where the others find no table
+        tables += [t for t in whole if not any(touch((t.x0, t.bottom, t.x1, t.top), (o.x0, o.bottom, o.x1, o.top)) for o in tables)]
+        tables = [t for t in tables if id(t) in self.ledgers or not self.is_diagram(t, drawn) and not self.is_list(t)]
         tables = self.without_legends(tables, drawn, frames)
         if len(self.doc) < 4 and not self.mirrored:
             tables += self.find_fields(words, tables + charts, number)
-        for table in tables:
+        for table in [t for t in tables if id(t) not in self.ledgers]:
             self.fill_frame(table, tables, words, images, frames)
             self.open_head(table, [w for w in words if not any(inside(w, t) for t in tables)])
         tables = self.find_marked_tables(marked_tables, words, rules, down, images, tables, number)
+        across, down, drawn, rules = every
+        words = words + in_edges
         if aside is None and not self.mirrored and not self.beside_text and tables:
             dx, dy = self.frame[2:]
             for letter in self.turned_letters if dx or dy else ():
@@ -1540,6 +1806,8 @@ class PdfReader:
             if not self.page_hidden:
                 areas += self.find_drawn_text(page, everything, areas, number)
             areas = self.join_pictures(page, everything, areas, number)
+        if self.look:
+            self.look.keep_rest(number, drawn, images, areas, bool(full) and not images_of_scan)
         words = [w for w in words if not any(inside(w, a) for a in areas)]
         self.bars = self.title_bars(words, drawn, across, down)
         items = self.layout(page, words, areas, number)
@@ -1637,6 +1905,14 @@ class PdfReader:
         marked = [w for w in words if fb2_bidi.RTL.search(w.text)]  # vowel marks that the file tells with their letter
         self.silent = [b for b in self.silent if not any(
             w.x0 - 2 < (b[0] + b[2]) / 2 < w.x1 + 2 and w.y - 0.5 * w.size < (b[1] + b[3]) / 2 < w.y + w.size for w in marked)]
+        if self.silent and not self.turn and len(self.silent) < 2000 and self.width * self.height < 2e6:
+            picture = page.render(scale=4, grayscale=True, may_draw_forms=False).to_pil().convert("L")
+
+            def inked(b):
+                x0, y0, x1, y1 = (round(v * 4) for v in (b[0], self.height - b[3], b[2], self.height - b[1]))
+                low, high = picture.crop((x0 + 1, y0, max(x0 + 2, x1 - 1), max(y0 + 1, y1))).getextrema()
+                return high - low > 20
+            self.silent = [b for b in self.silent if inked(b)]
         if not self.silent:
             return words
         out, gone = [], set()
@@ -1677,6 +1953,7 @@ class PdfReader:
             word = Word("\ufffc", box[0], box[2], level.y if level else box[1] + 0.25 * usual, level.size if level else usual,
                         False, False, False, True)
             word.picture, word.box = name, box
+            self.depths[name] = word.y - max(0, box[1] - 1.5)
             self.formula_pictures += 1
             out.append(word)
         return [w for w in words if id(w) not in gone] + out
@@ -1745,6 +2022,7 @@ class PdfReader:
             level = min(near, key=lambda w: min(abs(w.x0 - box[2]), abs(box[0] - w.x1))).y if near else (box[1] + box[3]) / 2 - 0.25 * size
             word = Word("\ufffc", box[0], box[2], level, size, False, False, True, False)
             word.picture, word.box = name, box
+            self.depths[name] = word.y - max(0, box[1] - 1.5)
             self.formula_pictures += 1
             out.append(word)
         return [w for w in words if id(w) not in gone] + out
@@ -2032,6 +2310,19 @@ class PdfReader:
             self.last_grid = number, min(out, key=lambda t: t.bottom).limits
         return out
 
+    def find_ledgers(self, words, tables, number):
+        """The entries of a statement or a bill, with their amounts."""
+        if sum(1 for w in words if pdf_ledger.AMOUNT.search(w.text)) < 3:
+            return []
+        words = [w for w in words if not any(inside(w, t) for t in tables)]
+        out = []
+        for box, limits, rows in pdf_ledger.find(words, lambda box: not any(touch(box, (t.x0, t.bottom, t.x1, t.top)) for t in tables)):
+            area = Area("table", box, number)
+            area.rows, area.limits = (len(limits) - 1, rows), limits
+            self.ledgers.add(id(area))
+            out.append(area)
+        return out
+
     def fill_frame(self, table, tables, words, images, frames):
         """A table of which only a part was found takes in the other rows in its frame."""
         if table.kind != "table" or table.ruled or not table.limits or len(table.limits) != table.rows[0] + 1 or table.rows[0] < 3:
@@ -2171,6 +2462,9 @@ class PdfReader:
                 box = (x0, bottom, x1, top)
                 if any(touch(box, (t.x0, t.bottom, t.x1, t.top)) for t in out) or top - bottom < 12:
                     continue
+                if len(part) % 2 == 0 and any(self.is_hint(words, (x0, b[1], x1, a[1])) for a, b in zip(part[::2], part[1::2])) and not any(
+                        x0 + 12 < d[0] < x1 - 12 and min(d[3], top) - max(d[1], bottom) > 6 for d in down):
+                    continue  # one or several notes, each between two lines
                 if not self.has_caption(words, box):
                     inside_it = [d for d in down if d[0] > x0 + 12 and d[2] < x1 - 12 and min(d[3], top) - max(d[1], bottom) > 6]
                     if top - bottom > 30 and not inside_it and all(min(top - r[1], r[1] - bottom) < 3 for r in part):
@@ -2194,6 +2488,23 @@ class PdfReader:
                 if table and (table.kind != "table" or self.is_filled(table) or self.has_caption(words, box)):
                     out.append(table)
         return out
+
+    @staticmethod
+    def is_hint(words, box):
+        """True if between two lines there is a short title such as "Note" and under it a text, whose words can stand far apart in full lines."""
+        lines = defaultdict(list)
+        for w in words:
+            if inside_box(w, box):
+                lines[round(w.y / 3)].append(w)
+        if len(lines) < 2:
+            return False
+        title, *others = (sorted(lines[y], key=lambda w: w.x0) for y in sorted(lines, reverse=True))
+        if len(title) > 2 or title[0].x0 - box[0] > 12 or title[-1].x1 - box[0] > 0.3 * (box[2] - box[0]) or any(w.text[:1].isdigit() for w in title):
+            return False
+        first = min(w.x0 for line in others for w in line)
+        return abs(first - title[0].x0) < 3 and any(
+            line[-1].x1 - line[0].x0 > 0.85 * (box[2] - box[0]) and len(line) > 5 and
+            max(b.x0 - a.x1 for a, b in zip(line, line[1:])) < 2.5 * line[0].size for line in others)
 
     def find_marked_tables(self, marked, words, rules, down, images, tables, number):
         """The tables of the page, with those that the file itself marks in place of what was found by the look."""
@@ -2235,6 +2546,8 @@ class PdfReader:
             return False
         x0, y0, x1, y1 = table.x0, table.bottom, table.x1, table.top
         shapes = 0
+        if sum(1 for (a, b, c, d), segments in drawn if segments not in (4, 5) and x0 < a < c < x1 and y0 < b < d < y1 and max(c - a, d - b) < 8) > 200:
+            return True  # the points of a chart
         for (a, b, c, d), segments in drawn:
             if segments not in (4, 5) and c - a > 8 and d - b > 8 and (c - a) * (d - b) < 0.8 * (x1 - x0) * (y1 - y0) and \
                     min(c, x1) - max(a, x0) > 0.5 * (c - a) and min(d, y1) - max(b, y0) > 0.5 * (d - b):
@@ -3049,6 +3362,8 @@ class PdfReader:
                 other = pictures[m][0]
                 whole = union(box, other)
                 level = min(box[3], other[3]) - max(box[1], other[1])
+                if self.look and max(box[0], other[0]) - min(box[2], other[2]) > 0.1 * self.width:
+                    continue  # logos at both sides of a page: a table without lines keeps them there
                 if (level > 0.3 * min(box[3] - box[1], other[3] - other[1]) or touch(box, other)) and not any(inside_box(w, whole) for w in words
                                                                                         if not inside_box(w, box) and not inside_box(w, other)) and \
                         not any(touch(whole, b) for b in others):
@@ -3058,7 +3373,15 @@ class PdfReader:
             n += 1
         out, gone = [], set()
         for box, members in pictures:
-            name = self.render(page, box, 3) if len(members) > 1 else None
+            if self.look and len(members) > 1:  # without the tops of the letters that stand under it or the ends of those over it
+                for w in words:
+                    low, high = w.y - 0.25 * w.size, w.y + 0.95 * w.size
+                    if w.x0 < box[2] and w.x1 > box[0] and not inside_box(w, box):
+                        if low < box[1] < high < box[1] + 0.2 * (box[3] - box[1]):
+                            box = box[0], high, box[2], box[3]
+                        elif low < box[3] < high and low > box[3] - 0.2 * (box[3] - box[1]):
+                            box = box[0], box[1], box[2], low
+            name = self.render(page, box, 3, 0 if self.look else 1.5) if len(members) > 1 else None
             if name:
                 out.append(Area("picture", box, number, name))
                 gone.update(map(id, members))
@@ -3069,10 +3392,33 @@ class PdfReader:
         boxes = [(w.x0, w.y - 0.25 * w.size, w.x1, w.y + 0.8 * w.size) for w in words if w.math == "bars"]
         out = []
         for box, _ in clusters(boxes, 3) if boxes else ():
+            box = self.only_bars(page, box)
             name = self.render(page, box, 4, 0)
             if name:
                 out.append(Area("picture", box, number, name))
         return out
+
+    def only_bars(self, page, box):
+        """The box of a bar code without what stands right over and under it: words, or the line of a frame."""
+        scale, (x0, y0, x1, y1) = 4, box
+        x0, y0, x1, y1 = max(0, x0), max(0, y0), min(self.width, x1), min(self.height, y1)
+        if self.turn or self.mirrored or x1 - x0 < 10 or y1 - y0 < 2:
+            return box
+        picture = page.render(scale=scale, crop=(x0, y0, self.width - x1, self.height - y1), grayscale=True, may_draw_forms=False).to_pil().convert("L")
+        wide, high = picture.size
+        rows = [picture.crop((0, k, wide, k + 1)).point(lambda v: 255 * (v > 127)).tobytes() for k in range(high)]
+        middle = rows[high // 2]
+        if len(set(middle)) < 2:
+            return box
+
+        def same(row):
+            return sum(a != b for a, b in zip(row, middle)) < 0.06 * wide
+        top = low = high // 2
+        while top and same(rows[top - 1]):
+            top -= 1
+        while low < high - 1 and same(rows[low + 1]):
+            low += 1
+        return (x0, y1 - (low + 1) / scale, x1, y1 - top / scale) if low - top > 0.3 * high else box
 
     def find_box_charts(self, page, words, drawn, number):
         """Drawings that show words in boxes beside and under each other, with rounded corners or as arrows. As text, the words
@@ -3116,7 +3462,14 @@ class PdfReader:
             beside = sum(1 for n, a in enumerate(held) for b in held[:n] if min(a[3], b[3]) > max(a[1], b[1]) and (a[2] < b[0] + 2 or b[2] < a[0] + 2))
             within = [t for t in words if inside_box(t, box)]
             free = sum(len(t.text) for t in within if not any(inside_box(t, b) for b in held))
-            if len(held) < 5 or beside < 2 or len(members) - len(held) < 2 or free > 0.3 * sum(len(t.text) for t in within):
+            rules = [loose[m - len(frames)] for m in members if m >= len(frames)]
+            under = defaultdict(set)  # lines of one width, one under another: those between the rows of a table
+            for x0, y0, x1, y1 in rules:
+                if y1 - y0 < 2 and x1 - x0 > 20:
+                    under[round(x0), round(x1)].add(round(y0 / 4))
+            if any(len(heights) > 4 for heights in under.values()):
+                continue
+            if len(held) < 5 or beside < 2 or len(rules) < 2 or free > 0.3 * sum(len(t.text) for t in within):
                 continue
             name = self.render(page, box, 3)
             if name:
@@ -3131,8 +3484,19 @@ class PdfReader:
     @staticmethod
     def is_listing(box, parts, words):
         """True for text on a coloured ground that is drawn line by line, such as a program listing: one part fills the whole box,
-        and each of the others its whole width."""
+        and each of the others its whole width; or the lines fill the box together, with narrow strips at their sides."""
         wide, high = box[2] - box[0], box[3] - box[1]
+        sides = [part for part in parts if part[2] - part[0] < 12 and min(part[0] - box[0], box[2] - part[2]) < 6]
+        lines = [part for part in parts if part not in sides]
+        if sides and len(lines) > 2 and all(c - a > 0.9 * wide - 14 and d - b < 40 for a, b, c, d in lines) and \
+                sum(d - b for _, b, _, d in set(lines)) > 0.9 * high:
+            rows = defaultdict(list)
+            for t in words:
+                if inside_box(t, box):
+                    rows[round(t.y)].append(t)
+            # remarks far behind the lines would be read as a text column of their own
+            return sum(len(t.text) for row in rows.values() for t in row) >= 20 and not any(
+                b.x0 - a.x1 > 5 * a.size for row in rows.values() for row in [sorted(row, key=lambda t: t.x0)] for a, b in zip(row, row[1:]))
         return len(parts) > 1 and any(d - b > 0.95 * high - 3 for a, b, c, d in parts) and \
             all(c - a > 0.9 * wide - 14 and (d - b < 40 or d - b > 0.95 * high - 3) for a, b, c, d in parts) and \
             sum(len(t.text) for t in words if inside_box(t, box)) >= 20
@@ -3840,7 +4204,8 @@ class PdfReader:
         if not words:
             return []
         usual = Counter(round(w.size * 2) / 2 for w in words for _ in w.text).most_common(1)[0][0]
-        order = sorted(words, key=lambda w: (-w.size, -w.y))
+        initials = PdfReader.initials(words, usual)
+        order = sorted((w for w in words if id(w) not in initials), key=lambda w: (-w.size, -w.y))
         tries = Counter()
         # So that a page of very many short lines is not slow, the lines are looked up by their height on the page
         # and the words of a line by their place in it.
@@ -3883,9 +4248,10 @@ class PdfReader:
             if best is None and w.text.strip():
                 for row in near:
                     y, size = row[1], row[2]
-                    if w.size < 0.87 * size and y - 0.55 * size < w.y < y + 0.75 * size and size < 2.2 * w.size and \
+                    if w.size < 0.87 * size and y - 0.55 * size < w.y < y + 0.75 * size and size < 2.2 * w.size and (
+                            y < w.y and 0 <= row[3] - w.x1 < size and re.fullmatch(r"\d{1,3}|[*†‡§]{1,2}", w.text) or  # the number of a note
                             any(-0.4 * size < w.x0 - o.x1 < 0.45 * size or -0.4 * size < o.x0 - w.x1 < 0.35 * size
-                                for o in beside(row, w) if o.size > w.size * 1.1 or abs(o.y - w.y) < 0.5):
+                                for o in beside(row, w) if o.size > w.size * 1.1 or abs(o.y - w.y) < 0.5)):
                         distance = abs(w.y - y)
                         if best is None or distance < best[0]:
                             best = (distance, row)
@@ -3913,11 +4279,31 @@ class PdfReader:
                 row[0].append(w)
                 row[3], row[4] = min(row[3], w.x0), max(row[4], w.x1)
             put(row, w)
+        for row in rows:  # marks and powers in letters hardly smaller than the text, raised just behind a word
+            if len(row[0]) > 20 or not all(re.fullmatch(r"[a-z]|\d{1,3}|[*†‡§]{1,2}", w.text) for w in row[0]):
+                continue
+            for w in row[0][:]:
+                for strip in range(int((w.y - 0.5 * w.size) // CELL), int(w.y // CELL) + 1):
+                    other = next((m for m in levels.get(strip, ()) if m is not row and any(
+                        0.2 * o.size < w.y - o.y < 0.5 * o.size and -0.1 * o.size < w.x0 - o.x1 < 0.25 * o.size and
+                        0.8 * o.size < w.size < 1.3 * o.size for o in m[0])), None)
+                    if other:
+                        w.raised = "sup"
+                        w.size = min(w.size, other[2])
+                        other[0].append(w)
+                        row[0].remove(w)
+                        break
         out = []
         for row in rows:
+            if not row[0]:
+                continue
+            for w in row[0]:
+                if w.raised == "sup" and w.text in ("≪", "≫"):  # the quotation marks of older French TeX files
+                    w.text, w.raised, w.math, w.size = "«" if w.text == "≪" else "»", "", False, row[2]
             row[0].sort(key=lambda w: w.x0)
             PdfReader.order_scripts(row[0])
             out.append(Line(row[0], number))
+        out += [Line([w], number) for w in words if id(w) in initials]
         out.sort(key=lambda n: (-n.y, n.x0))
         # A large first letter that reaches over two or more lines belongs to the first of them.
         short = [line for line in out if len(line.text) <= 2 and line.text.strip("«“\"—").isalpha()]
@@ -3945,6 +4331,19 @@ class PdfReader:
                     gone.add(id(line))
             out = [line for line in out if id(line) not in gone]
         return out
+
+    @staticmethod
+    def initials(words, usual):
+        """The ids of the large letters at the beginning of a text that have two or more of its lines beside them."""
+        found = set()
+        large = [w for w in words if w.size > 1.7 * usual and len(w.text) <= 2 and w.text.strip("«“\"—").isalpha()]
+        for w in large if len(large) <= 40 else ():  # more of them on a page are no first letters
+            beside = [o for o in words if abs(o.size - usual) < 0.15 * usual and 0 <= o.x0 - w.x1 < 1.2 * usual and
+                      w.y - 2 <= o.y <= w.y + w.size]
+            if beside and max(o.y for o in beside) - min(o.y for o in beside) > 0.8 * usual and not any(
+                    0 < w.x0 - o.x1 < 2 * w.size and abs(o.y - w.y) < 0.5 * w.size for o in words):
+                found.add(id(w))
+        return found
 
     @staticmethod
     def order_scripts(words):
@@ -4169,17 +4568,17 @@ class PdfReader:
             same[(end, key)].add(number)
             exact[line.text].add(number)
             spots[(end, round(line.y / 3))].add(number)
-        numbers = {}  # page number printed minus the place of the page -> pages
-        printed = defaultdict(set)
+        printed = defaultdict(set)  # page number printed minus the place of the page in the file -> pages
         for number, end, rank, line, key in edges:
             for value in page_numbers(line.text):
-                printed[(end, value - number)].add(number)
+                printed[(end, value - self.place(number))].add(number)
         count = len(self.pages)
         gone, found, numbered_here = set(), [], {}
         notes = [self.notes_top(page) for page in self.pages]
+        named = self.named_heads(edges, count)
         for number, end, rank, line, key in edges:
             bare = re.fullmatch(r"\W*(?:(?:page|стр\.?|p\.|seite)\s*)?(#|[ivxlcdm]{1,7})\W*(?:(?:of|из|/|sur|von)\s*#)?\W*", key)
-            numbered = any(len(printed[(end, value - number)]) >= min(3, max(2, count - 1)) for value in page_numbers(line.text))
+            numbered = any(len(printed[(end, value - self.place(number))]) >= min(3, max(2, count - 1)) for value in page_numbers(line.text))
             repeated = len(same[(end, key)]) >= (2 if count < 6 else 3) and len(key) > 1 and len(key) < 200
             steady = len(spots[(end, round(line.y / 3))] | spots[(end, round(line.y / 3) + 1)] |
                          spots[(end, round(line.y / 3) - 1)]) >= 0.3 * count
@@ -4190,7 +4589,7 @@ class PdfReader:
             if end and line.y < notes[number] and not foot and len(exact[line.text]) < 0.5 * count + 1:
                 continue  # a footnote, even if many are alike ("Ibid., p. 12")
             if rank <= 2 and (numbered and (bare or head or repeated) or
-                              bare and steady and count > 2 or
+                              bare and steady and count > 2 or (number, end, rank) in named or
                               repeated and (steady or len(same[(end, key)]) > 0.25 * count or numbered or rank == 0 and "#" in key)):
                 found.append((number, end, rank, line, len(same[(end, key)]), bool(rank == 0 and bare and numbered),
                               bool(bare and numbered or re.search(r"[^\W\d_]{3}", line.text) or
@@ -4207,7 +4606,7 @@ class PdfReader:
             near = [(end, round(line.y) + n) for n in (-1, 0, 1)]
             return sum(at[n] for n in near) / max(sum(other[n] for n in near), 1)
         if count >= LONG_FILE:
-            found = [f for f in found if f[5] or f[2] == 0 and f[4] > 0.25 * count or sure(f[1], f[3]) >= 0.5]
+            found = [f for f in found if f[5] or f[:3] in named or f[2] == 0 and f[4] > 0.25 * count or sure(f[1], f[3]) >= 0.5]
         found = self.without_text(found, whole_pages, count)
         places = defaultdict(list)  # the same words -> where and how large they are
         for _, end, _, line, *_ in found:
@@ -4224,7 +4623,7 @@ class PdfReader:
             number, end, rank, line = f[:4]
             return not end and rank == 0 and line.size > 1.15 * self.size and len(exact[line.text]) < 3 and \
                 f[4] <= 0.6 * count and re.search(r"[^\W\d_]{3}", line.text) and page_numbers(line.text) and not any(
-                    len(printed[(end, value - number)]) > 2 for value in page_numbers(line.text))
+                    len(printed[(end, value - self.place(number))]) > 2 for value in page_numbers(line.text))
         numbered_titles = {f[3].text for f in found if numbered_title(f)}  # and their names in a list of contents
         found = [f for f in found if not title(f[1], f[3]) and not numbered_title(f) and not (
             f[2] > 0 and not f[1] and f[3].text in numbered_titles) and not (
@@ -4246,8 +4645,8 @@ class PdfReader:
         second = {(number, end): line.y for number, end, rank, line, _ in edges if rank == 1}
         for number, end, rank, line, key in edges:  # "Page 2" on the second of two pages
             said = re.search(r"(?:^|\s)(?:page|стр\.?|страница|seite|p\.)\s*(\d{1,4})\b|^\W*(\d{1,4})\W*$", line.text, re.I)
-            if said and number and rank == 0 and (number, end, rank) not in taken and len(line.text) < 130 and \
-                    int(said[1] or said[2]) == number + 1 and abs(second.get((number, end), 0) - line.y) > 2 * line.size:
+            if said and self.place(number) and rank == 0 and (number, end, rank) not in taken and len(line.text) < 130 and \
+                    int(said[1] or said[2]) == self.place(number) + 1 and abs(second.get((number, end), 0) - line.y) > 2 * line.size:
                 found.append((number, end, rank, line, 1, True, True))
                 taken.add((number, end, rank))
                 printed[end, 1].update(range(4))
@@ -4274,11 +4673,37 @@ class PdfReader:
             if len(areas) >= max(3, 0.4 * count):
                 gone.update(map(id, areas))
                 self.heads_lost = True
-        gone |= self.margin_pictures()
+        self.margins = 0
+        if not self.look:
+            gone |= self.margin_pictures()
+        if self.hidden > 0.5 * count:
+            pages = {n: (self.pages[n].height, [line for level in levels for line in level]) for n, levels in whole_pages.items()}
+            more = {id(line) for lines in pdf_scans.headers(pages, self.size).values() for line in lines} - gone
+            self.heads_lost = self.heads_lost or bool(more)
+            gone |= more
         for page in self.pages:
             kept = [i for i in page.items if id(i) not in gone]
             self.dropped += len(page.items) - len(kept)
             page.items = kept
+
+    @staticmethod
+    def named_heads(edges, count):
+        """{(page, end, rank)} of headers without a number that name the chapter at one side and the section at the other: the whole
+        line may come only once, but it stands at the height of all others, and one side of it is the same on several pages."""
+        found, level = set(), defaultdict(list)
+        for number, end, rank, line, _ in edges:
+            if not end and rank == 0 and len(line.text) < 160:
+                level[round(line.y)].append((number, line))
+        for y, lines in level.items():
+            lines = lines + level.get(y + 1, [])
+            sides = {number: [" ".join(w.text for w in group) for group in (groups[0], groups[-1])]
+                     for number, line in lines for groups in [pdf_heads.groups_of(line)] if len(groups) > 1}
+            if len(sides) < max(5, 0.4 * count):
+                continue
+            often = [Counter(said[side] for said in sides.values()) for side in (0, 1)]
+            if any(sum(n for n in names.values() if n > 2) >= 0.7 * len(sides) for names in often):
+                found.update((number, 0, 0) for number in sides)
+        return found
 
     def margin_pictures(self):
         """The ids of pictures that stand beside the text at one place of many pages, such as an index at the edge of the paper."""
@@ -4307,9 +4732,19 @@ class PdfReader:
 
     def join_tables(self):
         """Tables that go on over several pages."""
+        tables = [item for page in self.pages for item in page.items if isinstance(item, Area) and item.kind == "table" and item.rows]
+        if self.look:
+            self.look.parts_of_rows = {id(row): table for table in tables for row in table.rows[1]}
+            self.look.words_of_rows = {id(row): self.look.words_in(row) for table in tables for row in table.rows[1]}
         moved = pdf_tables.join_tables(self.pages, Area)
-        beside = pdf_tables.join_columns(self.pages, Area)
+        beside = pdf_tables.join_columns(self.pages, Area) if not self.look else {}  # each part keeps its place
         moved = {**{key: beside.get(id(table), table) for key, table in moved.items()}, **beside}
+        if self.look:
+            self.look.last_parts = {id(moved[id(table)]): table for table in tables if id(table) in moved}
+            there = {id(item) for page in self.pages for item in page.items}
+            for table in tables:
+                if id(table) not in there:
+                    self.look.moved_tables[table.page].append(table)
         for goal, item in self.goals.items():
             self.goals[goal] = moved.get(id(item), item)
 
@@ -4355,12 +4790,16 @@ class PdfReader:
                 while start > 0 and column[start - 1].size <= 0.93 * self.size and \
                         (start == len(column) or column[start - 1].y - column[start].y < 2.2 * column[start].size):
                     start -= 1
-                rule = [r for r in page.rules if r[2] - r[0] < 0.75 * (column[0].right - column[0].left) + 5 and
-                        abs(r[0] - column[0].left) < 25 and r[1] < 0.6 * page.height]
+                rules = [r for r in page.rules if r[2] - r[0] < 0.75 * (column[0].right - column[0].left) + 5 and
+                         abs(r[0] - column[0].left) < 25]
+                rule = [r for r in rules if r[1] < 0.6 * page.height]
+                told = self.notes_rule(page, column, rules, last_note) if start == len(column) else None
+                if told:
+                    rule = [told]
                 if start == len(column) and rule:  # notes in letters of the usual size, under a line
                     y = min(r[1] for r in rule)
                     below = [n for n, line in enumerate(column) if line.y < y]
-                    if below and NOTE_START.match(column[below[0]].text):
+                    if below and (NOTE_START.match(column[below[0]].text) or told):
                         start = below[0]
                 block = column[start:]
                 if not block or start == 0 and last_note is None:
@@ -4391,6 +4830,8 @@ class PdfReader:
                             taken[id(line)] = True
                         continue
                     word = self.mark_of(lines, marks.get(label, []))
+                    if word is None and len(label) == 2 and label.isdigit():  # a mark after a letter in italics, which looks like a power
+                        word = self.mark_of(lines, self.marks(page, set(map(id, block)), True).get(label, []))
                     if word is None and number:  # a note that did not fit on the page of its mark
                         before = self.marks(self.pages[number - 1], set())
                         word = self.mark_of(lines, before.get(label, []))
@@ -4412,6 +4853,17 @@ class PdfReader:
                     for w in words:
                         if id(w) not in self.refs and w.raised == "sup" and id(self.aim(w)) in owner:
                             self.refs[id(w)] = owner[id(self.aim(w))]
+
+    def notes_rule(self, page, column, rules, last_note):
+        """The line over the notes of a column where they have letters of the usual size, even if they fill most of the page."""
+        for rule in sorted(rules, key=lambda r: -r[1]):
+            below = [line for line in column if line.y < rule[1]]
+            if abs(rule[0] - column[0].left) > 3 or rule[2] - rule[0] < 50 or not below or len(below) == len(column) and not last_note:
+                continue
+            known = self.marks(page, set(map(id, below)), True)
+            if any(line.words[0].raised == "sup" and self.note_label(line) in known for line in (below if last_note else below[:1])):
+                return rule
+        return None
 
     def linked_notes(self, number, page):
         """Take the notes that were not found by their look, but have a link that leads to them from their mark."""
@@ -4461,14 +4913,15 @@ class PdfReader:
         return m.group(1) if m else None
 
     @staticmethod
-    def marks(page, skip):
+    def marks(page, skip, powers=False):
+        """{text of a mark: its words}; with powers, also numbers of two digits that look like a power."""
         out = defaultdict(list)
         for item in page.items:
             if not isinstance(item, Line) or id(item) in skip:
                 continue
             for before, w in zip([None, *item.words], item.words):
                 if before and w.raised == "sup" and w.x0 - before.x1 < 0.2 * w.size and (
-                        before.raised == "sub" or len(before.text) == 1 and (before.math or before.italic)):
+                        not powers or len(w.text.strip(".,;:)")) < 2) and (before.raised == "sub" or len(before.text) == 1 and (before.math or before.italic)):
                     continue  # a power
                 if before and w.raised == "sup" and w.text.rstrip(".,;)") in ("2", "3") and UNIT.search(before.text):
                     continue  # m², km³
@@ -4614,6 +5067,7 @@ class PdfReader:
         deepest = max([v[0] for v in self.heads.values()] or [0])
         # By the look: larger letters, or a short line in bold that stands alone.
         candidates = []
+        deeper = set()  # parts of a section: "A. Method" in italics
         for page in self.pages:
             lines = [i for i in page.items if isinstance(i, Line)]
             for n, line in enumerate(lines):
@@ -4630,16 +5084,27 @@ class PdfReader:
                 bold = line.share("bold") > 0.9 and not self.all_bold and line.size >= 0.95 * self.size
                 width = line.right - line.left
                 short = line.x1 - line.x0 < 0.8 * width or line.x1 < line.right - 3 * line.size
-                caps = line.text.isupper() and len(re.findall(r"[^\W\d_]", line.text)) > 3 and short and line.size >= 0.98 * self.size
+                aside, rest = line.x0 - line.left, line.right - line.x1
+                middle = min(aside, rest) > 0.8 * line.size and abs(aside - rest) < 3
+                caps = line.text.isupper() and len(re.findall(r"[^\W\d_]", line.text)) > 3 and (short or middle) and \
+                    max(w.size for w in line.words) >= 0.98 * self.size  # small capitals count with their first letters
+                if caps and before is not None and candidates and candidates[-1][0] is before and candidates[-1][1] == 0 and \
+                        before.text.isupper() and before.column == line.column and abs(before.size - line.size) < 0.3 and \
+                        abs(before.x0 + before.x1 - line.x0 - line.x1) < 2 * line.size:
+                    gap = True  # the next line of a heading in the middle
+                part = line.x1 < line.right - 1.5 * line.size and line.share("italic") > 0.9 and abs(line.size - self.size) < 0.6 and \
+                    re.match(r"(?:[A-Z]\.|\d{1,2}(?:\.\d{1,2})+\.?)\s+[^\W\d_a-zа-я]", line.text) and line.text.rstrip()[-1:] not in ".:"
+                if part:
+                    deeper.add(id(line))
                 if LEADERS.search(line.text) or line.share("math") > 0.3 or re.match(r"^(fig|figure|table|рис|таблица|табл|tableau)\b", line.text, re.I):
                     continue
                 if large:
                     candidates.append((line, round(line.size), True, before))
-                elif (bold or caps) and gap and line.words[0].text not in "•▪●➢✓" and not line.text.rstrip().endswith((",", ";")) and len(line.text) < 120:
+                elif (bold or caps or part) and gap and line.words[0].text not in "•▪●➢✓" and not line.text.rstrip().endswith((",", ";")) and len(line.text) < 120:
                     after = lines[n + 1] if n + 1 < len(lines) else None
                     inline = after is not None and after.column == line.column and after.size == line.size and \
-                        not short and after.share("bold") < 0.5 and line.y - after.y < 1.2 * line.pitch
-                    if not inline and short or line.text[:1].isdigit() and not inline:
+                        not short and not caps and not part and after.share("bold") < 0.5 and line.y - after.y < 1.2 * line.pitch
+                    if not inline and (short or caps or part) or line.text[:1].isdigit() and not inline:
                         candidates.append((line, 0, False, before))
         if marked > 2 and marked >= 0.5 * len(candidates):  # the makers marked all headings: other short lines are none
             candidates = [c for c in candidates if c[2] or not c[0].page or not c[0].words[0].tag or c[0].words[0].tag.cell]
@@ -4697,7 +5162,7 @@ class PdfReader:
         for line, size, large, before in candidates:
             if size and size not in levels:
                 continue
-            level = levels[size] if size else lowest + 1
+            level = levels[size] if size else lowest + 1 + (id(line) in deeper)
             if marked > 2:  # as deep as the marked headings in letters of about this size
                 level = min(like, key=lambda k: (abs(like[k] - line.size), k))
             else:
@@ -4705,7 +5170,7 @@ class PdfReader:
             number = re.match(r"\d{1,3}(?:\.\d{1,3})+(?=\.?\s)", line.text) if shift is not None else None
             if number:
                 level = min(max(number[0].count(".") + 1 + shift, 1), 6)
-            if previous is not None and previous[0] is before and previous[1] == size and before is not None and \
+            if previous is not None and previous[0] is before and previous[1] == size and before is not None and id(line) not in deeper and \
                     (before.column == line.column or before.page == line.page and before.x0 - 2 < line.x0 < before.x1) and 0 < before.y - line.y < 1.7 * max(line.size, 1) * 1.2 and \
                     not re.match(r"\d{1,2}(?:\.\d{1,2})*\.?\s+[^\W\d_]", line.text):
                 pass  # the next line of the same heading
@@ -4794,7 +5259,7 @@ class PdfReader:
 
     def is_break(self, a, b, para):
         """True if line b starts a new paragraph after line a."""
-        if id(b) in self.verse:
+        if id(b) in self.verse or b in self.code:
             return True
         told = self.told(a, b)
         if told is not None:
@@ -4821,6 +5286,11 @@ class PdfReader:
             return True  # the first line of a block beside or under another
         if id(b) in self.entries and a.text.endswith((*END, "]", ")", *"0123456789")):
             return True  # links lead here, as to the entries of a list of literature
+        if a.column != b.column and (
+                b.words[0].bold and b.share("bold") > 0.6 and a.share("bold") < 0.1 and a.text.endswith(END) or
+                (a.share("bold") > 0.9) != (b.share("bold") > 0.9) and (a.text.endswith(END) or a.size < 0.95 * b.size) or
+                b.words[0].raised == "sup" and len(b.words) > 1 and (LABEL.match(b.words[0].text) or b.words[0].text[:1] in "([*")):
+            return True  # a small heading after the last words of a page; a note under it
         a, b, first = self.facing(a), self.facing(b), self.facing(para[0])
         size = b.size
         same = a.column == b.column
@@ -5194,6 +5664,7 @@ class PdfReader:
         """[(text, format)] of the lines of a paragraph; format is a tuple (link or note, sup/sub, bold, italic,
         struck out and the like)."""
         out, late = [], []
+        usual = self.look.usual(lines) if self.look else None
 
         def add(text, form):
             if out and out[-1][1] == form:
@@ -5203,7 +5674,7 @@ class PdfReader:
 
         def between(before, w):
             """The format of the space between the last word and w: a line under or through words ends with the last of them."""
-            return NO_FORM if before[0] or before[1] else (*before[:4], before[4] & w.look)
+            return (*NO_FORM[:5], before[5]) if before[0] or before[1] else (*before[:4], before[4] & w.look, before[5])
         for n, line in enumerate(lines):
             if n:
                 before = "".join(out[-1][0][-3:]) if out else ""
@@ -5213,31 +5684,37 @@ class PdfReader:
                         out[-1][0][-1] = out[-1][0][-1][:-1]
                 elif before.endswith(("—", "–")) and before[-2:-1].isalnum() and line.text[:1].isalnum():
                     pass
+                elif out and self.look and (plain_text and self.look.ends_here(lines[n - 1], line) or line.text.startswith(TICK_BOXES)):
+                    add("*", ("mark:line", "", False, False, 0, ""))
                 elif out:
                     add(" ", between(out[-1][1], line.words[0]))
             for k, w in enumerate(line.words):
-                look = (w.raised, w.bold and not self.all_bold and not plain_text,
-                        w.italic and not self.all_italic and not plain_text, w.look)
+                look = (w.raised, w.bold and not plain_text and (not self.all_bold or self.look is not None),
+                        w.italic and not plain_text and (not self.all_italic or self.look is not None), w.look,
+                        self.look.letters(w, usual) if self.look and not plain_text else "")
                 if id(w) in self.refs:
-                    parts = [(w.text, ("#" + self.refs[id(w)], "", False, False, 0))]
+                    parts = [(w.text, ("#" + self.refs[id(w)], "", False, False, 0, ""))]
                 elif w.picture:
-                    parts = [(w.text, ("img:" + w.picture, "", False, False, 0))]
+                    parts = [(w.text, ("img:" + w.picture, "", False, False, 0, ""))]
                 else:
                     parts = [(piece, (link, *look)) for piece, link in self.linked(w)]
-                if k and gap_between(line.words[k - 1], w):
+                if self.look and id(w) in self.look.tabs:
+                    add("*", ("mark:tab", "", False, False, 0, ""))
+                elif k and gap_between(line.words[k - 1], w):
                     before, form = out[-1][1] if out else NO_FORM, parts[0][1]
-                    wide = (w.x0 - line.words[k - 1].x1) / max(w.size, 1) if len(self.pages) < 4 else 0
+                    wide = (w.x0 - line.words[k - 1].x1) / max(w.size, 1) if len(self.pages) < 4 and not self.look else 0
                     # two words at the left and the right edge of a form stay apart
-                    add("\u2003" * min(int(wide), 30) if wide > 5 else " ", before if before == form else between(before, w))
+                    some = self.look.spaces(lines, line, k) if self.look else 1
+                    add("\u2003" * min(int(wide), 30) if wide > 5 else "\xa0" * (some - 1) + " ", before if before == form else between(before, w))
                 for number, at in w.marks or ():
                     if at == "start":
-                        add("*", (f"mark:comment {number} start", "", False, False, 0))
+                        add("*", (f"mark:comment {number} start", "", False, False, 0, ""))
                 for piece, form in parts:
                     add(piece, form)
                 late += [(number, at) for number, at in w.marks or () if at != "start"]
                 if late and not (k == len(line.words) - 1 and n < len(lines) - 1 and w.text.endswith("-")):  # not inside a divided word
                     for number, at in late:
-                        add("*", (f"mark:comment {number} {at}", "", False, False, 0))
+                        add("*", (f"mark:comment {number} {at}", "", False, False, 0, ""))
                     late = []
         return [(re.sub(r"(?<=…) (?=[»”),;:!?])", "", SLAVONIC.sub(r"\2\1", DOTS.sub("…", "".join(parts)))), form) for parts, form in out]
 
@@ -5259,7 +5736,13 @@ class PdfReader:
 
     def write(self, parent, lines, plain_text=False):
         self.budget.spend()
-        for text, (link, raised, bold, italic, look) in self.runs(lines, plain_text):
+        for text, (link, raised, bold, italic, look, style) in self.runs(lines, plain_text):
+            if link == "mark:line":
+                etree.SubElement(parent, "br")
+                continue
+            if link and link.startswith("mark:tab"):
+                etree.SubElement(parent, "span", {MARK: "tab"})
+                continue
             if link and link.startswith("mark:"):
                 etree.SubElement(parent, "span", {MARK: link[5:]})
                 continue
@@ -5269,7 +5752,11 @@ class PdfReader:
                 continue
             el = parent
             if link and link.startswith("img:"):
-                etree.SubElement(parent, "img", src=link[4:])
+                img = etree.SubElement(parent, "img", src=link[4:])
+                if link[4:] in self.depths:
+                    img.set("style", f"vertical-align: {-self.depths[link[4:]]:.2f}pt")
+                if link[4:] in self.sizes:
+                    sized(img, *self.sizes[link[4:]])
                 continue
             if link and link.startswith("#note-"):
                 m = re.match(r"^(.*?)([\[(]?(?:\d{1,3}|[*∗†‡§¶]{1,3})[\])]?)([.,;:]?)$", text)
@@ -5282,6 +5769,8 @@ class PdfReader:
                 continue
             if link:
                 el = etree.SubElement(el, "a", href=clean(link))
+            if style:
+                el = etree.SubElement(el, "span", style=style)
             if bold:
                 el = etree.SubElement(el, "b")
             if italic:
@@ -5384,15 +5873,44 @@ class PdfReader:
     def body(self):
         body = etree.Element("body", nsmap={"epub": EPUB_NS})
         self.budget = ElementBudget(self.src)
+        if self.look and self.sheets is None:
+            self.look.give_back()
+            self.look.take_strips()
+            self.look.join_frames()
+            self.look.widen_tables()
+            self.look.part_blocks()
+            self.look.part_frames()
         flow = self.flow()
+        look = self.look if self.sheets is None else None
+        if look:
+            look.begin(flow)
         self.parts = pdf_heads.parts_of(self, flow)
-        flow, waiting = self.drop_contents(flow), list(enumerate(self.parts))
+        if look:
+            self.contents = 0
+            self.parts = look.with_strips(self.parts)
+            sheets = pdf_look.Sheets(look, self.parts)
+            body.set("style", look.body_style())
+            waiting = []
+        else:
+            flow, waiting = self.drop_contents(flow), list(enumerate(self.parts))
         places = self.name_places(flow)
         self.in_notes = False
         written = []  # (page, height, element) of the parts of the text
+        flow = look.with_lines(look.boxed(flow)) if look else flow
+        groups = look.side_by_side(flow) if look else {}
         for part in flow:
             fb2_cancel.check()
-            place = places.get(id(part))
+            if id(part) in groups:
+                if groups[id(part)]:
+                    sheets.before(body, part)
+                    self.write_beside(body, groups[id(part)], places, sheets)
+                continue
+            place = dict(places.get(id(part)) or ())
+            if look:
+                sheets.before(body, part)
+                if part[0] == "box":
+                    self.write_beside(body, look.lone_box(part), places, sheets)
+                    continue
             count, passed = len(body), None
             while waiting and waiting[0][1]["at"] <= (part[-1][0] if isinstance(part[-1], list) else part[-1]).page:
                 passed = waiting.pop(0)[0]
@@ -5400,16 +5918,27 @@ class PdfReader:
                 etree.SubElement(body, "hr", {pdf_process.PART: str(passed)})
                 count += 1
             if part[0] == "head":
+                if look:
+                    place[book_extras.STYLE] = book_extras.joined(
+                        book_extras.css(look.paragraph(part, sheets.above)), look.heading(part[2]))
                 el = etree.SubElement(body, f"h{min(max(part[1], 1), 6)}", place)
                 self.write(el, part[2], plain_text=True)
             elif part[0] == "text":
+                if look:
+                    place[book_extras.STYLE] = book_extras.css(look.paragraph(part, sheets.above))
                 self.write(etree.SubElement(body, "p", place), part[1])
             elif part[0] == "table":
-                if len(body) and body[-1].tag == "table":  # Word would show two tables as one
+                if look:
+                    sheets.room(body, part)
+                elif len(body) and body[-1].tag == "table":  # Word would show two tables as one
                     etree.SubElement(body, "p").text = "\xa0"
                 self.write_table(body, part[1], place)
+            elif part[0] == "rule":
+                etree.SubElement(body, "hr", {MARK: "space", book_extras.STYLE: look.line(part, sheets.above)})
             else:
                 area = part[1]
+                if look:
+                    place[book_extras.STYLE] = look.picture(part, sheets.above)
                 p = etree.SubElement(body, "p", place)
                 img = etree.SubElement(p, "img", src=area.data)
                 img.set("alt", area.rows if part[0] == "formula" else "")
@@ -5420,6 +5949,11 @@ class PdfReader:
             if self.annots.comments and len(body) > count:
                 first = part[-1][0] if isinstance(part[-1], list) else part[-1]
                 written.append((first.page, first.y, body[-1]))
+            if look:
+                sheets.after(part)
+        if look:
+            sheets.finish(body)
+            self.parts = sheets.parts
         self.in_notes = True
         for key, lines in self.notes.items():
             aside = etree.SubElement(body, "aside", id=key)
@@ -5446,7 +5980,7 @@ class PdfReader:
         written, as on a picture, stand at the end of the nearest paragraph."""
         found = defaultdict(list)
         for el in body.iter("span"):
-            if el.get(MARK):
+            if (el.get(MARK) or "").startswith("comment "):
                 found[int(el.get(MARK).split()[1])].append(el)
 
         def home(el):
@@ -5487,12 +6021,93 @@ class PdfReader:
         for part in parts:
             self.write(etree.SubElement(td, "p") if len(parts) > 1 else td, part)
 
-    def write_table(self, body, area, place=None):
+    def write_beside(self, body, group, places, sheets=None, left=None, under=None):
+        """Blocks that stand side by side become the cells of a table without lines, and what stands in a frame a cell with lines. group:
+        as Look.side_by_side() gives it. In a cell, which begins at left, under is how far what stands above it reaches."""
+        look, (top, limits, columns, frames) = self.look, group
+        whole = [part for parts in columns for part in parts]
+        around = look.around(whole, frames)
+        if sheets:
+            sheets.room(body, ("beside", around))
+            left = look.box(look.first_of(whole[0]) if whole else around)[0]
+        else:
+            self.room_in_cell(body, under - around.top)
+        # programs do not agree from where a table in a cell is set in if its own cells have room at their sides
+        room = pdf_look.CELL_ROOM if sheets else 0
+        table = etree.SubElement(body, "table", {book_extras.PLACE: book_extras.pt(limits[0] + room - left), book_extras.INSET: book_extras.pt(room)})
+        book_extras.set_columns(table, [b - a for a, b in zip(limits, limits[1:])])
+        row = etree.SubElement(table, "tr")
+        if any(frames):
+            book_extras.set_height(row, around.top - around.bottom)
+        for left, right, parts, frame in zip(limits, limits[1:], columns, frames):
+            td = etree.SubElement(row, "td")
+            book_extras.set_edges(td, frame[1] if frame else {})
+            if frame and frame[2]:
+                td.set("style", "background-color:" + frame[2])
+            self.write_parts(td, parts, places, top, left + room - pdf_look.CELL_ROOM, right - room + pdf_look.CELL_ROOM, frame)
+        if sheets:
+            sheets.after(("beside", around))
+
+    @staticmethod
+    def room_in_cell(td, room):
+        """Room above a table in a cell, which it cannot have itself."""
+        if room > 2:
+            etree.SubElement(td, "p", {book_extras.STYLE: f"margin-top:0pt;margin-bottom:0pt;line-height:{book_extras.pt(min(room, 200))}"}).text = "\xa0"
+
+    def write_parts(self, td, parts, places, under, left, right, frame=None):
+        """The parts of the text in a cell between left and right. under: how far what stands above them reaches. frame: that of the cell."""
+        look, inner = self.look, left + pdf_look.CELL_ROOM
+        groups = look.side_by_side(parts)
+        begins, ends = ([place(line) for part in parts for line in look.lines_of(part)] for place in (lambda line: line.x0, lambda line: line.x1))
+        for part in parts:
+            look.begins, look.ends = begins, ends
+            if id(part) in groups:
+                if groups[id(part)]:
+                    group = groups[id(part)]
+                    self.write_beside(td, group, places, None, inner, under)
+                    under = look.around([p for some in group[2] for p in some], group[3]).bottom
+                continue
+            if part[0] == "blank":
+                continue
+            if part[0] == "rule":
+                etree.SubElement(td, "p", {book_extras.STYLE: look.line(part, under, inner, right - pdf_look.CELL_ROOM)})
+            elif part[0] == "box":
+                self.write_beside(td, look.lone_box(part), places, None, inner, under)
+            elif part[0] == "table":
+                self.room_in_cell(td, under - part[1].top)
+                box = look.around_box = frame[0] if frame else None
+                if part[1].limits:  # not every program lets a table reach out of the room of its cell
+                    part[1].limits = [min(max(x, inner), max(right - pdf_look.CELL_ROOM, inner + 1)) for x in part[1].limits]
+                self.write_table(td, part[1], places.get(id(part)), inner)
+                look.around_box = None
+            else:
+                p = etree.SubElement(td, "p", {**(places.get(id(part)) or {}), book_extras.STYLE: look.beside(part, under, left, right)})
+                if isinstance(part[-1], list):
+                    self.write(p, part[-1])
+                else:
+                    img = etree.SubElement(p, "img", src=part[1].data, alt=part[1].rows if part[0] == "formula" else "")
+                    if part[1].data in self.sizes:
+                        sized(img, *self.sizes[part[1].data])
+            under = look.edges(part)[1]
+
+    def write_table(self, body, area, place=None, begin=None):
         count, rows = area.rows
         table = etree.SubElement(body, "table", place)
+        look = self.look
+        if look:
+            look.in_table = True
+            area.limits = area.limits if area.limits and len(area.limits) == count + 1 else look.limits(area)
+            levels = look.table(area)
+            heights = look.heights(levels)
+            look.in_ledger = id(area) in self.ledgers
+            heights = look.pitches(rows, heights, levels)
+            if area.limits:
+                left = look.box(area)[0] if begin is None else begin
+                look.inset(table, area, begin is not None)
+                table.set(book_extras.PLACE, book_extras.pt(area.limits[0] - left + look.cell_room))
         if area.limits and len(area.limits) == count + 1:
             widths = [b - a for a, b in zip(area.limits, area.limits[1:])]
-            sizes = [w.size for row in rows for cell in row.values() for w in cell[1] if w]
+            sizes = [w.size for row in rows for cell in row.values() for w in cell[1] if w] if not look else ()
             if sizes:  # a table in small print becomes wider with the letters of the result
                 room = max(0.8 * self.width, sum(widths))
                 larger = min(max(10 / median(sizes), 1), room / sum(widths))
@@ -5500,8 +6115,14 @@ class PdfReader:
                 widths = wide_enough(widths, rows, room)
             book_extras.set_columns(table, widths)
         held = {}
-        for row in rows:
+        for number, row in enumerate(rows):
             tr = etree.SubElement(table, "tr")
+            if look:
+                _, ys, n = levels[number]
+                look.row_top = ys[n] if ys[n] is not None and ys[n + 1] is None else None
+                look.row_step = heights[number] if ys[n] is None and ys[n + 1] is None else None
+            if look and heights[number]:
+                book_extras.set_height(tr, heights[number])
             at = 0
             held = {k: n - 1 for k, n in held.items() if n > 1}  # columns taken by a cell from a row above
             while at < count:
@@ -5510,6 +6131,8 @@ class PdfReader:
                     continue
                 td = etree.SubElement(tr, "td")
                 if at not in row:
+                    if look and area.limits:
+                        look.dress(td, area, levels, number, 1, area.limits[at], area.limits[at + 1], [])
                     at += 1
                     continue
                 span, words = row[at][:2]
@@ -5527,11 +6150,21 @@ class PdfReader:
                         line = []
                     else:
                         line.append(w)
-                if area.ruled:
+                if look and area.limits:
+                    left, right = area.limits[at], area.limits[at + span]
+                    look.dress(td, area, levels, number, row[at][2] if len(row[at]) > 2 else 1, left, right, lines)
+                    before = None
+                    for some in pdf_grid.paragraphs(lines, left, right):
+                        self.write(etree.SubElement(td, "p", {book_extras.STYLE: book_extras.css(look.cell_paragraph(some, before, left, right))}), some)
+                        before = some
+                elif area.ruled:
                     self.write_cell(td, lines, area.limits[at], area.limits[at + span])
                 else:
                     self.write(td, lines)
                 at += span
+        if look:
+            look.in_table = look.in_ledger = False
+            look.row_top = look.row_step = None
 
     def details(self):
         meta = self.doc.get_metadata_dict()
@@ -5615,6 +6248,10 @@ class PdfReader:
             if name:
                 page.items.append(Area("picture", box, number, name))
                 self.sheets.append((page.width, page.height, box))
+
+    def place(self, number):
+        """The place in the file, counted from 0, of a page that is read."""
+        return self.places[number] if self.places else number
 
     def warnings(self):
         if self.chosen:  # the messages name the pages by their numbers in the file
@@ -5749,13 +6386,17 @@ def sure(likely):
 
 
 class SimpleFont:
-    __slots__ = ("name", "bold", "italic", "math", "symbol", "drawn", "shapes", "tex", "doubtful", "narrow", "told", "slanted", "junicode", "steps")
+    __slots__ = ("name", "bold", "italic", "math", "symbol", "drawn", "shapes", "tex", "doubtful", "narrow", "told", "slanted", "junicode", "steps",
+                 "empty", "steps_of", "pairs")
 
     def __init__(self, name, bold, italic, math, symbol):
         self.name, self.bold, self.italic, self.math, self.symbol = name, bold, italic, math, symbol
         self.drawn = False
         self.junicode = "junicode" in name.lower()
         self.shapes = {}  # number of a letter -> the signs it looks like, see closest
+        self.steps_of = defaultdict(list)  # letter of a slanted font -> how far after it the next one begins, in parts of the size
+        self.pairs = set()  # letters of the page read last that are joined in one sign, such as "fi"
+        self.empty = set()  # those of shapes that are drawn without any ink
         self.told = 0, False
         self.steps = Counter()  # how far after a slanted f the next letter begins, in parts of the size
         self.narrow = {}  # the smallest width of the letters f and T
@@ -5885,7 +6526,8 @@ class Level:
         self.text = " ".join(line.text for line in lines)
 
 
-NO_FORM = (None, "", False, False, 0)
+TICK_BOXES = ("\u2610", "\u2611", "\u2612")  # with which a line begins that is no more of the sentence before it
+NO_FORM = (None, "", False, False, 0, "")
 LOOKS_OF_WORDS = (pdf_annots.STRUCK, "s"), (pdf_annots.UNDER, "u"), (pdf_annots.LIGHT, "span")
 
 

@@ -46,7 +46,7 @@ FONT_FAMILIES = {  # RTF font family of well-known fonts; others are \fnil
 ALIGN = {"left": r"\ql", "start": r"\ql", "center": r"\qc", "right": r"\qr", "end": r"\qr",
          "both": r"\qj", "distribute": r"\qd"}
 BORDER_KINDS = {"single": r"\brdrs", "double": r"\brdrdb", "dotted": r"\brdrdot", "dashed": r"\brdrdash",
-                "thick": r"\brdrth"}
+                "thick": r"\brdrth", "threeDEmboss": r"\brdremboss", "threeDEngrave": r"\brdrengrave"}
 
 
 MARKER_COLORS = {name: color[1:].upper() for color, name in MARKERS.items()}
@@ -846,13 +846,14 @@ class RtfWriter:
             grid = [width // columns] * columns
         rows = [tr for tr in tbl if tr.tag == W + "tr"]
         rtl = tpr is not None and tpr.find(W + "bidiVisual") is not None
+        begin = int(attribute(tpr.find(W + "tblInd") if tpr is not None else None, "w") or 0) - margin
         place = {"center": r"\trqc", "right": r"\trqr"}.get(
             attribute(tpr.find(W + "jc") if tpr is not None else None, "val"), "")
         for n, tr in enumerate(rows):
             height = attribute(tr.find(f"{W}trPr/{W}trHeight"), "val")
             shape = (rf"\trrh{int(height)}" if height else "") + place
-            defs, cells = [r"\trowd" + (r"\rtlrow" if rtl else "") + rf"\trgaph{margin}\trleft-{margin}" + shape], []
-            col, edge = 0, -margin
+            defs, cells = [r"\trowd" + (r"\rtlrow" if rtl else "") + rf"\trgaph{margin}\trleft{begin}" + shape], []
+            col, edge = 0, begin
             for tc in (c for c in tr if c.tag == W + "tc"):
                 tcpr = tc.find(W + "tcPr")
                 span, vmerge = 1, None
@@ -885,7 +886,7 @@ class RtfWriter:
                 if fill:
                     cell += rf"\clcbpat{self.color(fill)}"
                 col += span
-                edge = sum(grid[:col]) - margin if col <= len(grid) else edge + 1000
+                edge = sum(grid[:col]) + begin if col <= len(grid) else edge + 1000
                 defs.append(cell + rf"\cellx{edge}")
                 items = [item for item in tc if item.tag in (W + "p", W + "tbl")]
                 cell_end = r"\nestcell{\nonesttables\par}" if self.depth > 1 else r"\cell"
@@ -911,7 +912,7 @@ class RtfWriter:
     def body(self):
         out = []
         sections = self.sections()
-        held = None  # a paragraph that holds only a page break
+        held, fresh = None, False  # a paragraph that holds only a page break; is a part of the document beginning
         for el in self.doc.element.body:
             fb2_cancel.check()
             if el.tag == W + "p" and el.find(f"{W}pPr/{W}sectPr") is not None:
@@ -930,12 +931,16 @@ class RtfWriter:
                 elif only_page_break(el):
                     held = el
                 else:
+                    begun = len(out)
                     self.paragraph(el, out)
+                    if fresh and len(el) < 2:  # LibreOffice forgets the columns of a part that begins with an empty line
+                        out[begun:] = [re.sub(r"\\par\n$", r"\\~\\par\n", "".join(out[begun:]))]
             elif el.tag == W + "tbl":
                 if held is not None:
                     self.paragraph(held, out)
                     held = None
                 self.table(el, out)
+            fresh = el.tag == W + "p" and el.find(f"{W}pPr/{W}sectPr") is not None
         return out
 
     # ---------- the whole file ----------

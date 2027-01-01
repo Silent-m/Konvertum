@@ -40,7 +40,8 @@ ALIGN = {"left": "start", "start": "start", "center": "center", "right": "end", 
          "both": "justify", "distribute": "justify"}
 LIST_FORMATS = {"decimal": "1", "lower-alpha": "a", "upper-alpha": "A", "lower-roman": "i", "upper-roman": "I"}
 FORMULA_TYPE = "application/vnd.oasis.opendocument.formula"
-BORDER_KINDS = {"single": "solid", "double": "double", "dotted": "dotted", "dashed": "dashed", "thick": "solid"}
+THREE_SHADES = {"threeDEmboss": "ridge", "threeDEngrave": "groove"}
+BORDER_KINDS = {**THREE_SHADES, "single": "solid", "double": "double", "dotted": "dotted", "dashed": "dashed", "thick": "solid"}
 # Word's character property tags that become ODF text properties.
 TEXT_TAGS = ("rFonts", "sz", "b", "i", "strike", "dstrike", "caps", "smallCaps", "vanish", "u", "vertAlign",
              "color", "spacing", "lang")
@@ -193,9 +194,9 @@ class OdtWriter(RtfWriter):
 
     def border_odf(self, b):
         kind = BORDER_KINDS.get(b.get(W + "val"), "solid")
-        width = max(0.25, int(b.get(W + "sz", "4")) / 8) * (3 if kind == "double" else 1)  # both lines and the room between them
+        width = max(0.25, int(b.get(W + "sz", "4")) / 8) * (3 if kind in ("double", "ridge", "groove") else 1)  # both lines and the room between them
         color = b.get(W + "color")
-        color = "#" + color.lower() if color and color != "auto" and len(color) == 6 else "#000000"
+        color = "#" + color.lower() if color and color != "auto" and len(color) == 6 else "#808080" if kind in ("ridge", "groove") else "#000000"
         return f"{pt(width)} {kind} {color}"
 
     def text_odf(self, props):
@@ -344,10 +345,15 @@ class OdtWriter(RtfWriter):
             base_para, base_text = self.para_odf(plain_p), self.text_odf(plain_t)
         if new_page:
             own_para["fo:break-before"] = "page"
+        elif not in_table and any(br.get(W + "type") == "column" for br in p.iterfind(f"{W}r/{W}br")) and not p.findtext(f".//{W}t"):
+            own_para["fo:break-before"] = "column"
         if self.next_page:  # which begins a new page itself
             own_para.pop("fo:break-before", None)
         if own_para != base_para or own_text != base_text or self.next_page:
             props = {k: v for k, v in own_para.items() if base_para.get(k) != v}
+            ends = "fo:margin-top", "fo:margin-bottom"  # LibreOffice takes one that is missing beside the other for that of the standard style
+            if any(key in props for key in ends):
+                props.update((key, own_para[key]) for key in ends if key in own_para)
             texts = {k: v for k, v in own_text.items() if base_text.get(k) != v}
             name = self.auto_style("paragraph", named, props, self.props_xml(props, texts))
         else:
@@ -531,7 +537,7 @@ class OdtWriter(RtfWriter):
         """The height of the header or footer in twips. Word puts it into the margin of the page, ODF inside it."""
         margins = self.sect.find(W + "pgMar")
         margin = abs(int(margins.get(W + ("top" if kind == "header" else "bottom"), "1440")))
-        return max(200, margin - self.head_distance(kind))
+        return max(20, margin - self.head_distance(kind))  # it grows with its text
 
     def head_distance(self, kind):
         margins = self.sect.find(W + "pgMar")
@@ -859,8 +865,9 @@ class OdtWriter(RtfWriter):
         columns = max([len(grid)] + [c[0] + c[1] for cells in layout for c in cells])
         grid = grid + [grid[-1]] * (columns - len(grid))
         self.table_count += 1
+        indent = int(attribute(tpr.find(W + "tblInd") if tpr is not None else None, "w") or 0)
         table_props = {"style:width": twips(sum(grid)), "table:align": "left",
-                       "fo:margin-left": twips(-margin) if margin and not self.in_note else "0cm"}
+                       "fo:margin-left": twips(indent - margin) if indent - margin and not self.in_note else "0cm"}
         place = attribute(tpr.find(W + "jc") if tpr is not None else None, "val")
         if place in ("center", "right"):
             table_props = {"style:width": twips(sum(grid)), "table:align": place}
@@ -1075,7 +1082,7 @@ class OdtWriter(RtfWriter):
             if b.get(W + "val") in (None, "nil", "none") or side not in ("top", "left", "bottom", "right"):
                 continue
             margin, space = extras.points(props.get(f"fo:margin-{side}")) or 0, int(b.get(W + "space") or 0)
-            thick = max(0.25, int(b.get(W + "sz", "4")) / 8) * (3 if b.get(W + "val") == "double" else 1)
+            thick = max(0.25, int(b.get(W + "sz", "4")) / 8) * (3 if b.get(W + "val") in ("double", *THREE_SHADES) else 1)
             outside = space if borders.get(W + "offsetFrom") == "page" else margin - space - thick
             outside = max(0, min(outside, margin - thick))
             props[f"fo:margin-{side}"] = pt(outside)

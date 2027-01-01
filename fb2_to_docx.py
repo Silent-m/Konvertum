@@ -76,7 +76,7 @@ import pdf_pages
 from fb2_lang import LONG_CODES, XML_LANG, passages
 from zip_limits import RepeatedPictures, TooManyElements, check_elements, check_tree, open_zip
 
-__version__ = "1.1.0"
+__version__ = "1.1.1"
 __date__ = "2027-01-01"  # the release date of this version, shown in the About window and by --version
 MONTHS = ("January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
           "November", "December")
@@ -563,7 +563,7 @@ class Options:
     rtf_maker: str = "builtin"  # this program's own RTF maker; "libreoffice" uses LibreOffice
     input_encoding: str = ""  # encoding of text, Markdown, web page and FB2 files read; "" finds it itself
     deleted_text: bool = False  # keep text deleted with Track Changes in Word, RTF and ODT files, struck out
-    text_look: str = "documents"  # whose colours, fonts and text sizes are kept: "documents" (Word, ODT and RTF files), "all"
+    text_look: str = "documents"  # whose colours, fonts and text sizes are kept: "documents" (Word, ODT, RTF and PDF files), "all"
     # (also web pages and e-books) or "never"; True and False, as in earlier versions, are "all" and "never"
     all_spaces: bool = False  # keep spaces in a row and at the start of a paragraph, except in web pages, e-books and PDF
     punctuation_spaces: str = "keep"  # "commas" or "all": take out spaces before punctuation (PUNCTUATION_SPACES)
@@ -936,9 +936,11 @@ class Converter:
         """Add a heading. title: the <title> element of the text, for formulas, comments and notes in it."""
         lines = [p for p in title if local(p.tag) == "p"] if title is not None else ()
         letters = extras.heading_letters(lines)
+        rooms = docx_extras.rooms_of(extras.looks(lines[0].get(extras.STYLE)) if lines else {})
         sides = {side: line for p in lines for side, line in extras.frame(p.get(extras.STYLE)).items()}
         shown = extras.own_level(title, level)
-        if title is not None and not any(el.tag in (extras.MATH, extras.COMMENT, extras.RUBY) or
+        broken = self.root.get(extras.PLACED) and len(lines) > 1  # its lines end where they did
+        if title is not None and not broken and not any(el.tag in (extras.MATH, extras.COMMENT, extras.RUBY) or
                                          local(el.tag) == "a" and self.is_note(el) for el in title.iter()):
             title = None
 
@@ -946,18 +948,22 @@ class Converter:
             if title is None:
                 return par.add_run(text)
             for n, p in enumerate(p for p in title if local(p.tag) == "p" and plain_text(p)):
-                if n:
+                if n and self.root.get(extras.PLACED):
+                    par.add_run().add_break()
+                elif n:
                     par.add_run(" ")
                 self.add_title_runs(par, p)
         if self.toc and level >= 1 and self.target is None:
             self.toc = False  # once, right before the first chapter heading
             self.table_of_contents()
-        new_page = (self.in_main_body and self.target is None and not self.at_page_start
-                    and 1 <= level <= self.options.page_breaks) or self.page_waits
+        new_page = (self.in_main_body and self.target is None and not self.at_page_start and 1 <= level <= self.options.page_breaks
+                    and not (self.root.get(extras.PLACED) and docx_extras.begins_page(self.sect_pr))) or self.page_waits
         if self.toc_anchors and 1 <= level <= self.toc_levels and self.target is None:
             name = self.toc_anchors.pop(0)
             par = self.new_par("Title" if level == 0 else f"Heading {min(shown, 9)}")
             par.paragraph_format.page_break_before = new_page or None
+            if not level and not sides and self.root.get(extras.PLACED):
+                docx_extras.no_line(par)
             for kind in ("bookmarkStart", "bookmarkEnd"):
                 mark = OxmlElement(f"w:{kind}")
                 mark.set(qn("w:id"), name.rsplit("_", 1)[-1])
@@ -967,22 +973,28 @@ class Converter:
                     add_text(par)  # the text sits inside the bookmark
                 else:
                     par._p.append(mark)
-            docx_extras.set_borders(par, sides)
-            docx_extras.set_heading_look(par, letters)
-            self.align_heading(par, lines)
+            docx_extras.set_borders(par, sides, rooms)
+            docx_extras.set_heading_look(par, letters, self.root.get(extras.PLACED) and not sides)
+            self.align_heading(par, lines, self.root.get(extras.PLACED))
             return par
         par = self.new_par("Title" if level == 0 else f"Heading {min(shown, 9)}")
         par.paragraph_format.page_break_before = new_page or None
         add_text(par)
+        if not level and not sides and self.root.get(extras.PLACED):
+            docx_extras.no_line(par)
         if level or sides != {"bottom": ""}:  # the style Title has a line of its own there
-            docx_extras.set_borders(par, sides)
-        docx_extras.set_heading_look(par, letters)
-        self.align_heading(par, lines)
+            docx_extras.set_borders(par, sides, rooms)
+        docx_extras.set_heading_look(par, letters, self.root.get(extras.PLACED) and not sides)
+        self.align_heading(par, lines, self.root.get(extras.PLACED))
         return par
 
     @staticmethod
-    def align_heading(par, lines):
-        """Put a heading in the middle or on the right if the document has it there. lines: the paragraphs of the title."""
+    def align_heading(par, lines, placed=False):
+        """Put a heading in the middle or on the right if the document has it there. lines: the paragraphs of the title. placed: they
+        tell all of its place."""
+        if placed and lines:
+            docx_extras.set_par_look(par, extras.without(lines[0].get(extras.STYLE), "background-color", "border", "border-lines"))
+            return
         places = {extras.looks(p.get(extras.STYLE)).get("text-align") for p in lines}
         if len(places) == 1 and places <= {"center", "right"}:
             par.alignment = docx_extras.ALIGN[places.pop()]
@@ -1005,7 +1017,12 @@ class Converter:
 
     def page_break(self):
         self.page_waits = False
-        self.new_par().add_run().add_break(WD_BREAK.PAGE)
+        if self.root.get(extras.PLACED):
+            par = self.new_par()
+            par.paragraph_format.page_break_before = True
+            docx_extras.small_line(par)
+        else:
+            self.new_par().add_run().add_break(WD_BREAK.PAGE)
         self.at_page_start = True
 
     # ---------- page and language ----------
@@ -1266,7 +1283,7 @@ class Converter:
             run.font.subscript = True
         if "code" in fmt:
             run.font.name = CODE_FONT
-        if "link" in fmt:  # a web link looks as Word shows one: blue and underlined
+        if "link" in fmt and not self.root.get(extras.PLACED):  # a web link looks as Word shows one: blue and underlined
             run.font.color.rgb = LINK_COLOR
             run.font.underline = True
         for look in fmt:
@@ -1439,6 +1456,14 @@ class Converter:
         if pic is None:
             par._element.getparent().remove(par._element)  # drop the empty paragraph
             return False
+        if extras.FREE_FORM.match(el.get(extras.FREE) or "") and all(extras.picture_size(el)):
+            (x, y), (width, height) = map(float, el.get(extras.FREE).split()[:2]), extras.picture_size(el)
+            base = "par" if el.get(extras.FREE).endswith("text") else "top"
+            pic.width, pic.height = Pt(width), Pt(height)
+            docx_extras.small_line(par)
+            self.pictures_beside += 1
+            docx_extras.free_anchor(pic._inline, extras.Logo.of("-", "", width, height, "left", x, base, y, ""), self.pictures_beside, 0, 0)
+            return True
         self.fit(pic, el)
         room = Emu(self.max_image_width).pt
         side, left, right = extras.picture_place(el, Emu(pic.width or 0).pt, room, self.rtl_book)
@@ -1447,6 +1472,11 @@ class Converter:
             par.paragraph_format.left_indent = Pt(left)
         if right:
             par.paragraph_format.right_indent = Pt(right)
+        if self.root.get(extras.PLACED):
+            look = extras.looks(el.get(extras.STYLE))
+            par.paragraph_format.space_before = Pt(extras.length(look, "margin-top"))
+            par.paragraph_format.space_after = Pt(extras.length(look, "margin-bottom"))
+            par.paragraph_format.line_spacing = 1
         return True
 
     @functools.cached_property
@@ -1501,7 +1531,8 @@ class Converter:
             self.paper_height = 0
             self.max_image_width = self.page_width - 2 * self.margin  # as before a part with a paper of its own
             self.max_image_height = int((self.page_height - 2 * self.margin) * 0.9)
-        self.room = int(room / int(pages.columns) * 0.93) if pages.columns else room  # the width of the text
+        self.room = int((room - Pt(int(pages.gap)) * (int(pages.columns) - 1)) / int(pages.columns)) if pages.columns and pages.gap else \
+            int(room / int(pages.columns) * 0.93) if pages.columns else room  # the width of the text
 
     def new_part(self, el):
         """Begin a part of the document with headers and footers of its own."""
@@ -1512,7 +1543,7 @@ class Converter:
             return
         if new_page:
             self.page_waits = False
-        if docx_extras.end_part(self.sect_pr, new_page):
+        if docx_extras.end_part(self.sect_pr, new_page, self.root.get(extras.PLACED)):
             self.parts.append(number)
             self.at_page_start = self.at_page_start or new_page
         else:
@@ -1540,10 +1571,17 @@ class Converter:
             return
         if self.page_waits and into is None:  # a table cannot begin a page by itself
             self.page_break()
+        if into is None:
+            self.at_page_start = False
         places, cols = table_layout(rows)
         table = self.doc.add_table(rows=len(rows), cols=cols) if into is None else into.add_table(len(rows), cols)
         table.style = "Table Grid"
         room = Emu(self.room if into is None else into.width or self.room).pt
+        paper = self.papers.get(self.parts[-1]) if into is None and self.root.get(extras.PLACED) else None
+        if paper is not None and not self.pages.get(self.parts[-1], extras.Pages()).columns:  # it may reach into the margin, as it did
+            room = max(room, paper.width - paper.left - (extras.table_indent(el) or 0) - 6)
+        if into is not None and self.root.get(extras.PLACED) and el.get(extras.INSET):  # a PDF file tells how wide it is
+            room = 2000
         if self.waiting_anchors:
             self.place_anchors(table._tbl.tr_lst[0].tc_lst[0].p_lst[0])
         if len(places) == sum(len(row_el) for row_el in rows) and \
@@ -1638,10 +1676,19 @@ class Converter:
             elif tag == "subtitle":
                 self.para(child, "Section Subtitle", align=WD_ALIGN_PARAGRAPH.CENTER, fmt=frozenset({"bold"}))
             elif tag == "empty-line":
+                if self.root.get(extras.PLACED) and not child.get(extras.STYLE) and not child.get(extras.RULE):
+                    continue  # only FB2 wants one there
                 par = self.new_par()
                 if child.get(extras.RULE):
                     self.line_under(par, child.get(extras.RULE))
                 self.set_place(par, child, None)
+                if self.root.get(extras.PLACED) and child.get(extras.STYLE):  # just so much room, or an empty page
+                    look = extras.looks(child.get(extras.STYLE))
+                    docx_extras.small_line(par, extras.length(look, "line-height"))
+                    if "begin" in look:
+                        par.add_run().add_break(WD_BREAK.COLUMN)
+                    if "border" in look:  # a line across the page keeps its room
+                        par.paragraph_format.space_before = Pt(extras.length(look, "margin-top"))
             elif tag == "image":
                 side = extras.beside(child, Emu(self.max_image_width).pt) if self.target is None else None
                 if side:
@@ -1706,6 +1753,8 @@ class Converter:
             self.block(body, 1, headings=False)
         self.comments.finish()
         docx_extras.add_heads(self.doc, self.root, self.parts, self.head_picture, self.head_table)
+        if self.root.get(extras.PLACED):
+            docx_extras.even_spaces(self.doc)
         docx_extras.set_endnotes(self.doc, self.root, self.parts, self.end_forms)
         self.set_fonts()
         found, rtl_book = fb2_bidi.directions(self.root)
@@ -3630,9 +3679,10 @@ def document_of(src):
     return "" if kind in BOOK_KINDS else "office" if kind in WORD_PROCESSOR_KINDS else "file"
 
 
-def keeps_look(options, src):
-    """True if the colours, fonts and text sizes of the file src are to be kept."""
-    return options.text_look == "all" or options.text_look == "documents" and kind_of(src) in WORD_PROCESSOR_KINDS
+def keeps_look(options, src, fmt=""):
+    """True if the colours, fonts and text sizes of the file src are to be kept in a result of the kind fmt."""
+    return options.text_look == "all" or options.text_look == "documents" and (
+        kind_of(src) in WORD_PROCESSOR_KINDS or kind_of(src) == "pdf" and fmt in extras.WITH_PLACES)
 
 
 COMMENTS_LEFT_OUT = re.compile(r"The document has (\d+ comment\(s\)|too many comments) in the margin\. .*", re.S)
@@ -3657,7 +3707,7 @@ def write_result(src, out, options, report, root, final=None):
             article = "An" if name[0] in "AEIOURaeiou" else "A"
             raise ConversionError(f"{article} {name} can be converted to {', '.join(names[:-1])} or {names[-1]}; "
                                   f"the result's name must end in {', '.join(ends[:-1])} or {ends[-1]}.")
-        look = keeps_look(options, src)
+        look = keeps_look(options, src, fmt)
         maker = {"rtf": options.rtf_maker, "epub": options.epub_maker, "pdf": options.pdf_maker}.get(fmt)
         with extras.using("libreoffice" if maker == "libreoffice" else fmt, look, options.document_page,
                           "" if fmt == "fb2" else document_of(src),
@@ -4221,7 +4271,7 @@ def main():
     looks = ap.add_mutually_exclusive_group()
     looks.add_argument("--text-look", action="store_const", const="all", default="documents",
                        help="keep the colours, fonts and text sizes of all files, also of web pages and e-books "
-                            "(default: only those of Word, ODT and RTF files)")
+                            "(default: only those of Word, ODT and RTF files, and of PDF files that become DOCX, ODT or RTF files)")
     looks.add_argument("--no-text-look", action="store_const", const="never", dest="text_look", default="documents",
                        help="leave out the colours, fonts and text sizes of all files")
     ap.add_argument("--all-spaces", action="store_true",

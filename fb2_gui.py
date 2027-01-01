@@ -93,7 +93,7 @@ FONT_CHOICES = {  # "" keeps Word's standard fonts, as before
 # that it is told apart from the 11 that earlier versions saved for everybody.
 SIZE_CHOICES = {f"Standard ({DEFAULT_FONT_SIZE})": DEFAULT_FONT_SIZE,
                 **{str(n): str(n) if n == DEFAULT_FONT_SIZE else n for n in (10, 11, 12, 13, 14, 16, 18)}}
-LOOK_CHOICES = {"In Word, ODT and RTF files": "documents", "In all files": "all", "Never": "never"}
+LOOK_CHOICES = {"In Word, ODT, RTF and PDF files": "documents", "In all files": "all", "Never": "never"}
 # With the first of the margins and paper sizes, those of the document are used if they are wanted. They are told apart from
 # the same ones chosen by the user as the font sizes are.
 MARGIN_CHOICES = {
