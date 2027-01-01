@@ -16,13 +16,18 @@ import threading
 import time
 from pathlib import Path
 
+import pdf_pages
+
 MODE = "--read-pdf"  # how this program is told to be the second copy
 MEMORY_LIMIT = 2 * 1024 ** 3  # bytes; a book of 5,000 pages needs about 1.4 GB
 MAX_BODY = 512 * 1024 ** 2  # bytes of the text the second copy hands back
 MAX_RESULT = 64 * 1024 ** 2  # bytes of the messages and the list of pictures
 MAX_HOURS = 6
 CONTENTS_LEFT_OUT = "The printed table of contents was left out."
+HEADS_LEFT_OUT = "Page numbers and repeated page headers were left out."
+PART = "data-pdf-part"  # attribute of an element that stands where a part with other headers and footers begins
 PASSWORD = "KONVERTUM_PDF_PASSWORD"  # the setting of the second copy that hands it the password, which is not written to a file
+ROOM = 12  # points: a page needs a little more than the height of its picture
 MAX_TRIES = 3  # wrong passwords for one file
 
 
@@ -79,7 +84,8 @@ def pdf_book(src, version="", labels=None, data=None, run=None):
         with open(path, "rb") as handle:
             if b"%PDF-" not in handle.read(2048):
                 raise DocumentError(f"{src} is not a PDF file.")
-        (folder / "job.json").write_text(json.dumps({"path": str(path), "name": str(src), "parent": os.getpid()}),
+        (folder / "job.json").write_text(json.dumps({"path": str(path), "name": str(src), "parent": os.getpid(),
+                                                     "pages": pdf_pages.CHOSEN.get()}),
                                          encoding="utf-8")
         found = folder / "result.json"
 
@@ -112,6 +118,10 @@ def pdf_book(src, version="", labels=None, data=None, run=None):
                 raise DocumentError(f"{src} is too large to convert")
             pictures.files[name] = (path.read_bytes(), mtype)
         body = read_body(folder / "body.xml", str(src))
+        if result.get("sheets"):
+            lay_sheets(body, result["sheets"], pictures)
+        if lay_heads(body, result.get("heads") or [], pictures) and not result.get("heads_lost"):
+            result["warnings"] = [text for text in result["warnings"] if text != HEADS_LEFT_OUT]
         if holds("comments"):
             for n, (author, date, lines) in enumerate(result["comments"], 1):
                 pictures.extras.set_comment(n, author, date, lines)
@@ -124,6 +134,59 @@ def pdf_book(src, version="", labels=None, data=None, run=None):
             tell(CONTENTS)
         root, more = page_book(src, body, result["info"], pictures, version, labels, "PDF file")
         return root, result["warnings"] + more
+
+
+def lay_sheets(body, sheets, pictures):
+    """Each paragraph of the body is the picture of a page: give it the size it has there, and a page of its own on paper like
+    that of the PDF file. sheets: [(width, height of the page, box of the picture on it)], in points."""
+    from lxml import etree
+
+    import book_extras as extras
+    from epub_to_fb2 import MARK
+    from page_pictures import sized
+    if not extras.wanted():
+        return
+    highest = {}  # size of a page -> the height of its highest picture
+    for width, height, (_, bottom, _, top) in sheets:
+        size = round(width), round(height)
+        highest[size] = max(highest.get(size, 0), top - bottom)
+    heads = extras.Heads(pictures.extras)
+    for el, (width, height, (x0, bottom, x1, top)) in zip(body.findall("p"), sheets):
+        small = min(1, (height - ROOM) / max(top - bottom, 1))  # a scan fills its whole page
+        side = (x1 - x0) * (1 - small) / 2
+        for img in el.iter("img"):
+            sized(img, (x1 - x0) * small, (top - bottom) * small)
+        x0, x1 = x0 + side, x1 - side
+        free = max(height - highest[round(width), round(height)] - ROOM, 0)  # over and under the picture
+        above = min(height - top, free)
+        paper = extras.Paper.of(width, height, x0, width - x1, above, free - above)
+        mark = heads.section({}, True, extras.Pages.of(None, None, turned=width > height, paper=paper))
+        if mark:
+            el.addprevious(etree.Element("hr", {MARK: f"part {mark}"}))
+
+
+def lay_heads(body, parts, pictures):
+    """Give the result the headers, footers and page numbers of the PDF file. parts: what pdf_heads.parts_of() found. True if
+    the result shows them."""
+    from lxml import etree
+
+    import book_extras as extras
+    from epub_to_fb2 import MARK
+    marks = {el.get(PART): el for el in body.findall("hr") if el.get(PART)}
+    shown = bool(parts) and extras.heads_wanted()
+    heads = extras.Heads(pictures.extras)
+    for number, part in enumerate(parts if shown else ()):
+        place = marks.get(str(number))
+        if number and place is None:
+            continue
+        found = {(kind, page): [(align, [tuple(piece) if isinstance(piece, list) else piece for piece in pieces])
+                                for align, pieces in lines] for kind, page, lines in part["heads"]}
+        mark = heads.section(found, part["new_page"], extras.Pages.of(part["form"] or None, part["start"]))
+        if mark and place is not None:
+            place.addprevious(etree.Element("hr", {MARK: f"part {mark}"}))
+    for el in marks.values():
+        take_out(el)
+    return shown and not heads.full
 
 
 def take_out(el):
@@ -195,14 +258,15 @@ def read(job, folder, password=None):
 
     from pdf_to_fb2 import Locked, PdfReader
     try:
-        reader = PdfReader(job["name"], Path(job["path"]).read_bytes(), password)
+        reader = PdfReader(job["name"], Path(job["path"]).read_bytes(), password, job.get("pages", ""))
     except Locked as exc:
         return {"error": str(exc), "locked": True}
     body, info, pictures, warnings = reader.read()
     (folder / "body.xml").write_bytes(etree.tostring(body, encoding="utf-8"))
     for n, (data, _) in enumerate(pictures.files.values()):
         (folder / f"picture{n}").write_bytes(data)
-    return {"info": info, "comments": reader.annots.comments, "skipped": reader.annots.skipped, "warnings": warnings + pictures.warnings(),
+    return {"info": info, "sheets": reader.sheets, "heads": reader.parts, "heads_lost": reader.heads_lost,
+            "comments": reader.annots.comments, "skipped": reader.annots.skipped, "warnings": warnings + pictures.warnings(),
             "pictures": [(name, mtype) for name, (_, mtype) in pictures.files.items()]}
 
 

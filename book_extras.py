@@ -69,18 +69,20 @@ TOC_TITLES = {"contents", "table of contents", "содержание", "огла
 MAX_LEVEL = 8  # list levels are counted from 0, as in Word
 MAX_NESTED = 8  # tables inside each other; deeper ones become text
 # (kind of result, keep colours and fonts, show reading marks, the paper is that of the document, a document is read for a
-# result other than FB2, that result is Markdown, it is an e-book, the document is the file of a word processor)
-NOW = contextvars.ContextVar("book_extras", default=(None, False, False, False, False, False, False, False))
+# result other than FB2, that result is Markdown, it is an e-book, the document is the file of a word processor, what the
+# user wants to be left out: "heads" (headers, footers and page numbers), "comments")
+NOW = contextvars.ContextVar("book_extras", default=(None, False, False, False, False, False, False, False, ()))
 FACTS = contextvars.ContextVar("book_facts", default=None)  # what the reader tells about the document; see tell
 
 
 class using:
     """with using("docx", look=False): ... reads what a result of that kind can hold."""
 
-    def __init__(self, result, look=False, paper=False, document=""):
-        """document: what DOCUMENT is to say of the book that is read, "" for an e-book or a result that is an FB2 book."""
+    def __init__(self, result, look=False, paper=False, document="", without=()):
+        """document: what DOCUMENT is to say of the book that is read, "" for an e-book or a result that is an FB2 book.
+        without: what the user wants to be left out, "heads" and "comments"."""
         self.value = (result if result in HOLDS else None, bool(look), result in WITH_READINGS, bool(paper), bool(document),
-                      result == "md", result in ("epub", "kepub", "azw3"), document == "office")
+                      result == "md", result in ("epub", "kepub", "azw3"), document == "office", tuple(without))
         self.document, self.facts = document, {}
 
     def __enter__(self):
@@ -300,8 +302,15 @@ def lists_wanted():
 
 
 def holds(what):
-    """True if the result can hold "math", "comments", "heads" (headers and footers), "space" or "pages" (see HOLDS)."""
-    return what in HOLDS.get(NOW.get()[0], ())
+    """True if the result can hold "math", "comments", "heads" (headers and footers), "space" or "pages" (see HOLDS). Comments that
+    the user wants to be left out are not read."""
+    return what in HOLDS.get(NOW.get()[0], ()) and not (what == "comments" and what in NOW.get()[8])
+
+
+def heads_wanted():
+    """True if the result can hold headers and footers, and the user has not chosen to leave them out. holds("heads") says
+    whether it has pages at all."""
+    return holds("heads") and "heads" not in NOW.get()[8]
 
 
 def paper_wanted():
@@ -1939,6 +1948,29 @@ def endnote(section):
     return None if form is None else form if form in NUMBERS else USUAL_END
 
 
+NOTE_PLACES = ("document", "page", "end")  # where the notes stand: as the document has them, or all in one way
+
+
+def place_notes(root, where):
+    """Make all notes of the book root footnotes (where="page") or all of them endnotes at the end of the document
+    (where="end"), instead of what the document has. The endnotes are then numbered 1, 2, 3, unless all of them had
+    one other way of numbering."""
+    if where == "document":
+        return
+    def named(el, name):
+        return isinstance(el.tag, str) and el.tag.rsplit("}", 1)[-1] == name
+    notes = [sec for body in [el for el in root if named(el, "body")][1:] for sec in body.iter() if named(sec, "section") and sec.get("id")]
+    forms = {endnote(sec) for sec in notes}
+    mixed = None in forms or len(forms) > 1
+    for sec in notes:
+        if where == "page":
+            sec.attrib.pop(END, None)
+        elif mixed:
+            sec.set(END, "decimal")
+    for pages in root.iterfind(PAGES):  # no endnotes at the end of a part any more, numbered from 1 again
+        pages.attrib.pop("notes", None)
+
+
 class Heads:
     """Finds where the headers, footers and page numbers of a document change. A reader gives those of each section in turn."""
 
@@ -1957,6 +1989,8 @@ class Heads:
         on. If only a new page begins, that is NEW_PAGE, and otherwise None. pages: how it numbers its pages, and their shape."""
         if not holds("heads"):  # an e-book or a web page has pages neither to number nor to turn
             heads, pages = {}, Pages(columns=pages.columns if holds("columns") else "")
+        elif not heads_wanted():
+            heads, pages = {}, pages._replace(format="", start=None)
         heads = {key: lines for key, lines in heads.items() if key[1] != "default" or words_of(lines)}
         if self.last is None:
             self.last, self.form, self.shape = heads, pages.format, pages[3:]
@@ -2042,13 +2076,15 @@ def skips_title(root, options):
     return not options.title_page and not root.get(DOCUMENT)
 
 
-FEWEST_HEADINGS = 3  # with fewer of them, a text needs no table of contents
+FEWEST_HEADINGS = 3  # with fewer of them, an e-book needs no table of contents
 
 
 def wants_contents(root, options):
-    """True if the result is to begin with a table of contents: one was not refused, and the text has enough headings or had
-    such a table itself."""
-    if not options.toc:
+    """True if the result is to begin with a table of contents. Unless the user chose otherwise, the file had such a table itself
+    or is an e-book with enough headings: a document without one gets none, however long it is. Chosen "always", every file with
+    a heading gets one."""
+    how = options.contents if options.toc else "never"
+    if how == "never" or how == "auto" and root.get(DOCUMENT) and not root.get(CONTENTS):
         return False
     body = next((el for el in root if isinstance(el.tag, str) and el.tag.rsplit("}", 1)[-1] == "body"), None)
     count, listed, waiting = 0, 0, [] if body is None else [(body, 0)]
@@ -2062,7 +2098,7 @@ def wants_contents(root, options):
             if title is not None and "".join(title.itertext()).strip():
                 count += 1
                 listed += depth < options.toc_levels
-    return listed > 0 if root.get(CONTENTS) else count >= FEWEST_HEADINGS and listed > 1
+    return listed > 0 if root.get(CONTENTS) or how == "always" else count >= FEWEST_HEADINGS and listed > 1
 
 
 def own_level(title, depth):

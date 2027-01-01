@@ -72,11 +72,12 @@ import fb2_lang
 import fb2_pictures
 import fb2_replace
 import fb2_rules
+import pdf_pages
 from fb2_lang import LONG_CODES, XML_LANG, passages
 from zip_limits import RepeatedPictures, TooManyElements, check_elements, check_tree, open_zip
 
-__version__ = "1.0.0"
-__date__ = "2026-12-31"  # the release date of this version, shown in the About window and by --version
+__version__ = "1.1.0"
+__date__ = "2027-01-01"  # the release date of this version, shown in the About window and by --version
 MONTHS = ("January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
           "November", "December")
 
@@ -531,7 +532,15 @@ BOOK_STYLES = {"Verse": "Normal", "Verse Quote": "Quote", "Poem Title": "Normal"
 class Options:
     """Conversion settings."""
     footnotes: bool = True  # notes become Word footnotes; False keeps them as a section at the end
-    toc: bool = True  # table of contents before the first chapter, if there are enough headings (see extras.wants_contents)
+    notes: str = "document"  # where they stand in DOCX, ODT, RTF and PDF files: "document" (as the document has them; those of
+    # e-books at the foot of the page), "page" (all at the foot of the page) or "end" (all at the end)
+    headers: bool = True  # False leaves out headers, footers and page numbers
+    comments: bool = True  # False leaves out the comments in the margin
+    pdf_pages: str = ""  # the pages of a PDF file to convert, such as "5-20" or "1, 3, 10-15"; "" for all
+    toc: bool = True  # False: no table of contents, whatever "contents" says
+    # Table of contents before the first chapter: "auto" (an e-book with enough headings and a document that had one itself, see
+    # extras.wants_contents), "always" (every file with headings) or "never".
+    contents: str = "auto"
     toc_levels: int = TOC_LEVELS  # heading levels in the table of contents: 1 to 9 (9 = all)
     page_breaks: int = 0  # 0: never; N: start every heading of level 1 to N on a new page
     pictures: bool = True  # False leaves out every picture, the cover included
@@ -581,6 +590,9 @@ class Options:
         if self.text_look not in TEXT_LOOKS:
             raise ValueError("text_look must be one of " + ", ".join(TEXT_LOOKS))
         fb2_encoding.check(self.input_encoding)
+        if self.notes not in extras.NOTE_PLACES:
+            raise ValueError("notes must be one of " + ", ".join(extras.NOTE_PLACES))
+        pdf_pages.ranges(self.pdf_pages)
         if self.punctuation_spaces not in PUNCTUATION_SPACES:
             raise ValueError("punctuation_spaces must be one of " + ", ".join(PUNCTUATION_SPACES))
         if self.text_encoding not in TEXT_ENCODINGS:
@@ -614,6 +626,8 @@ class Options:
             raise ValueError("paper must be one of " + ", ".join(PAPER_SIZES))
         if not 0.5 <= self.margins <= min(PAPER_SIZES[self.paper]) / 4:
             raise ValueError("margins do not fit the paper")
+        if self.contents not in ("auto", "always", "never"):
+            raise ValueError("contents must be auto, always or never")
         if not 1 <= self.toc_levels <= ALL_LEVELS:
             raise ValueError(f"toc_levels must be 1 to {ALL_LEVELS}")
         if not 0 <= self.page_breaks <= ALL_LEVELS:
@@ -1447,7 +1461,9 @@ class Converter:
         elif width and pic.width:
             pic.width, pic.height = Pt(width), int(pic.height * Pt(width) / pic.width)
         if pic.width and pic.height:
-            most = self.max_image_height * (0.3 if self.target is not None else 1)  # a footnote shares its page
+            # it had that size on such a page; a line is a little higher than its picture
+            whole = self.paper_height - Pt(11) if width and height and not self.beside else 0
+            most = max(self.max_image_height, whole) * (0.3 if self.target is not None else 1)  # a footnote shares its page
             scale = min(1, self.max_image_width / pic.width, most / pic.height)
             if scale < 1:
                 pic.width, pic.height = int(pic.width * scale), int(pic.height * scale)
@@ -1471,14 +1487,18 @@ class Converter:
                 first.addprevious(run._r)
         self.beside = []
 
+    paper_height = 0  # the room for text on a page with the paper of the document
+
     def take_paper(self, part):
         """Write for the pages of the part of the document with this number."""
         pages, paper = self.pages.get(part, extras.Pages()), self.papers.get(part)
         if paper is not None:
             room = self.max_image_width = Pt(paper.width - paper.left - paper.right)
-            self.max_image_height = int(Pt(paper.height - paper.top - paper.bottom) * 0.9)
+            self.paper_height = Pt(paper.height - paper.top - paper.bottom)
+            self.max_image_height = int(self.paper_height * 0.9)
         else:
             room = (self.page_height if pages.turned else self.page_width) - 2 * self.margin
+            self.paper_height = 0
             self.max_image_width = self.page_width - 2 * self.margin  # as before a part with a paper of its own
             self.max_image_height = int((self.page_height - 2 * self.margin) * 0.9)
         self.room = int(room / int(pages.columns) * 0.93) if pages.columns else room  # the width of the text
@@ -3293,6 +3313,15 @@ LOST_TEXT = re.compile("|".join((
     r"\d+ letter\(s\) of text written sideways were left out\.")), re.S)
 
 
+# The note that the whole result is only pictures of pages. It is shown before all others, as a warning.
+ONLY_PICTURES = re.compile(r"This PDF file (is a scan|holds no letters): .* The pages are kept as pictures .*", re.S)
+
+
+def only_pictures(notes):
+    """True if one of the notes tells that the result has no text, only pictures of the pages."""
+    return any(ONLY_PICTURES.fullmatch(note) for note in notes)
+
+
 def lost_and_other(notes):
     """(the notes that tell of lost text, the other notes)."""
     lost = [note for note in notes if LOST_TEXT.fullmatch(note)]
@@ -3304,6 +3333,7 @@ def print_notes(notes):
     made, notes = fb2_replace.taken_from(notes)
     if made is not None:
         print(f"Replacements made: {made}.", file=sys.stderr)
+    notes = sorted(notes, key=lambda note: not ONLY_PICTURES.fullmatch(note))
     lost, other = lost_and_other(notes)
     if lost:
         print("Some text is missing:", file=sys.stderr)
@@ -3353,7 +3383,7 @@ def convert_file(src, out, footnotes=True, toc=True, report=None, options=None, 
     kept = False  # the folder holds the only copy of the earlier result
     try:
         with (fb2_encoding.using(options.input_encoding), fb2_changes.using(options.deleted_text),
-              fb2_rules.using(options.rules()),
+              fb2_rules.using(options.rules()), pdf_pages.using(options.pdf_pages),
               tidying(options.punctuation_spaces, options.dashes)):
             write_result(src, part, options, report, root, final=out)
         if not part.is_file():
@@ -3605,6 +3635,16 @@ def keeps_look(options, src):
     return options.text_look == "all" or options.text_look == "documents" and kind_of(src) in WORD_PROCESSOR_KINDS
 
 
+COMMENTS_LEFT_OUT = re.compile(r"The document has (\d+ comment\(s\)|too many comments) in the margin\. .*", re.S)
+
+
+def is_wanted_loss(text, options):
+    """True if the note tells only that something was left out that the user has chosen to leave out."""
+    from pdf_process import HEADS_LEFT_OUT
+    return not options.headers and text in (HEADS_LEFT_OUT, extras.TOO_MANY_HEADS) or \
+        not options.comments and COMMENTS_LEFT_OUT.fullmatch(text) is not None
+
+
 def write_result(src, out, options, report, root, final=None):
     """The work of convert_file; the result is written to out."""
     fmt = format_of(out)
@@ -3620,13 +3660,21 @@ def write_result(src, out, options, report, root, final=None):
         look = keeps_look(options, src)
         maker = {"rtf": options.rtf_maker, "epub": options.epub_maker, "pdf": options.pdf_maker}.get(fmt)
         with extras.using("libreoffice" if maker == "libreoffice" else fmt, look, options.document_page,
-                          "" if fmt == "fb2" else document_of(src)) as reading:
+                          "" if fmt == "fb2" else document_of(src),
+                          ["heads"] * (not options.headers) + ["comments"] * (not options.comments)) as reading:
             root, warnings = fb2_source(src)
             reading.mark(root)
+        warnings = [text for text in warnings if not is_wanted_loss(text, options)]
+        if fmt == "txt" and only_pictures(warnings):
+            raise ConversionError(f"{src} holds only pictures of its pages and no text, so it cannot be saved as TXT. In the other "
+                                  f"formats, the pages are kept as pictures.")
         base_page(options, root)
         if look:
             extras.readable(root)
             options = base_look(options, root, fmt)
+        if fmt not in ("txt", "fb2") and extras.wants_contents(root, options):  # the result has a table of contents of its own
+            from pdf_process import CONTENTS_LEFT_OUT
+            warnings = [text for text in warnings if text != CONTENTS_LEFT_OUT]
         if report is not None:
             report.extend(warnings)
         if fmt == "fb2":
@@ -3660,6 +3708,8 @@ def write_result(src, out, options, report, root, final=None):
             if report is not None:
                 report.extend(warnings)
             return out
+    if fmt in ("docx", "odt", "rtf", "pdf") and options.footnotes:
+        extras.place_notes(root, options.notes)
     if (fmt in ("kepub", "azw3", "txt", "html", "md") or (fmt == "epub" and options.epub_maker == "builtin")
             or (fmt == "pdf" and options.pdf_maker == "builtin")):
         if fmt == "txt":
@@ -4098,9 +4148,10 @@ def main():
                     help="when converting many files, keep results that already exist")
     ap.add_argument("--all-kinds", action="store_true",
                     help="in folders, convert PDF files too, not only every other kind of file this program reads")
-    ap.add_argument("--no-toc", action="store_true",
-                    help="do not add a table of contents (files with fewer than three headings get none anyway, unless "
-                         "they had one)")
+    ap.add_argument("--toc", choices=("auto", "always", "never"), default="auto",
+                    help="table of contents: auto = an e-book with at least three headings gets one, a document only if it "
+                         "had one itself; always = every file with headings gets one; never (default: auto)")
+    ap.add_argument("--no-toc", action="store_true", help="the same as --toc never")
     ap.add_argument("--toc-levels", choices=("1", "2", "3", "all"), default="3",
                     help="heading levels listed in the table of contents (default: 3)")
     ap.add_argument("--page-breaks", choices=("never", "1", "2", "3", "all"), default="never",
@@ -4113,6 +4164,14 @@ def main():
                     help="show the table of contents links in blue and underlined")
     ap.add_argument("--no-footnotes", action="store_true",
                     help="keep notes as a separate section at the end instead of Word footnotes")
+    ap.add_argument("--notes", choices=extras.NOTE_PLACES, default="document",
+                    help="where the notes stand in DOCX, ODT, RTF and PDF files: as the document has them, with those of "
+                         "e-books at the foot of the page (document, the default), all at the foot of the page (page) or all "
+                         "at the end (end). In the other formats they always stand at the end")
+    ap.add_argument("--no-headers", action="store_true",
+                    help="leave out headers, footers and page numbers (only DOCX, ODT, RTF and PDF files have them)")
+    ap.add_argument("--no-comments", action="store_true",
+                    help="leave out comments (only DOCX, ODT, RTF and PDF files have them)")
     ap.add_argument("--font", default="",
                     help="one font for all text, e.g. 'Times New Roman' (default: that of the file, see "
                          "--text-look, or Calibri with headings in Cambria)")
@@ -4194,6 +4253,9 @@ def main():
     ap.add_argument("--rtf-maker", choices=RTF_MAKERS, default="builtin",
                     help="make RTF files with this program's own writer (builtin, the default), which "
                          "needs no LibreOffice, or with LibreOffice")
+    ap.add_argument("--pdf-pages", default="", metavar="PAGES",
+                    help="convert only these pages of a PDF file, e.g. 5-20, or 1,3,10-15, or 20- for all from page 20 on. "
+                         "They are counted from the first page of the file. Only for one file (default: all pages)")
     ap.add_argument("--pdf-password", metavar="PASSWORD",
                     help="password of the protected PDF files. The terminal keeps it in its history, and other "
                          "programs on this computer can see it while the conversion runs: without this option "
@@ -4204,7 +4266,8 @@ def main():
     pdf_process.PASSWORDS = pdf_process.Passwords(functools.partial(ask_password, args.pdf_password))
     try:
         options = Options(
-            footnotes=not args.no_footnotes, toc=not args.no_toc, toc_levels=levels(args.toc_levels),
+            footnotes=not args.no_footnotes, notes=args.notes, headers=not args.no_headers, comments=not args.no_comments,
+            pdf_pages=args.pdf_pages, toc=not args.no_toc, contents=args.toc, toc_levels=levels(args.toc_levels),
             page_breaks=0 if args.page_breaks == "never" else levels(args.page_breaks),
             pictures=not args.no_pictures, title_page=not args.no_title_page, blue_links=args.blue_links,
             font=args.font, font_size=DEFAULT_FONT_SIZE if args.font_size is None else args.font_size,
@@ -4229,6 +4292,8 @@ def main():
         inputs, single_out = inputs[:1], Path(inputs[1])
     if single_out is not None and holds_books(inputs[0]):
         ap.error(f"{inputs[0]} holds several books; give an output folder with -o instead of an output file")
+    if pdf_pages.ranges(args.pdf_pages) and (len(inputs) > 1 or Path(inputs[0]).is_dir() or kind_of(inputs[0]) != "pdf"):
+        ap.error("--pdf-pages can only be used with one PDF file")
     if (len(inputs) == 1 and not Path(inputs[0]).is_dir() and not args.out_dir
             and not holds_books(inputs[0])):
         if single_out is None and args.format and not books_for(inputs, args.format):
@@ -4288,6 +4353,9 @@ def main():
         for src, texts in lost:
             for text in texts:
                 print(f"{src}: {text}", file=sys.stderr)
+    for src, report in notes:
+        if only_pictures(report):
+            print(f"Warning: the result has no text, only pictures of the pages: {src}", file=sys.stderr)
     if len(books) < len(found):
         print(f"Files already in {args.format.upper()} format, left unchanged: {len(found) - len(books)}", file=sys.stderr)
     print(f"{len(done)} converted, {len(skipped)} skipped, {len(failed)} failed.", file=sys.stderr)

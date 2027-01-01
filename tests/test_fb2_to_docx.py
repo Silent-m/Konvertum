@@ -474,7 +474,7 @@ def test_russian_window_texts(monkeypatch):
               "Narrow (1.5 cm)", "Normal (2 cm)", "Wide (2.5 cm)", "Very wide (3 cm)", "A4 (21 × 29.7 cm)",
               "A5 (14.8 × 21 cm)", "B5 (17.6 × 25 cm)", "US Letter (21.6 × 27.9 cm)",
               "Make EPUB files with:", "TXT file encoding:", "LibreOffice",
-              "Language of the book:", "Standard (2 cm)", "Standard (A4)", "None", "Encoding of text files:", "Files to look for:",
+              "Language of the book:", "Standard (2 cm)", "Standard (A4)", "Automatic", "Always", "Encoding of text files:", "Files to look for:",
               "Largest number of files at once:",
               "EPUB line spacing:", "Standard", "1.5", "Double", "Let the e-book reader decide",
               "Konvertum", "UTF-8 (recommended)",

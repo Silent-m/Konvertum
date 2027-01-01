@@ -39,7 +39,7 @@ def test_the_heading_goes_with_the_old_contents(tmp_path, kind, name, middle, la
     m.convert_file(source(tmp_path, kind), tmp_path / f"b.{middle}", report=[])
     m.convert_file(tmp_path / f"b.{middle}", tmp_path / f"c.{last}", report=[])
     text = (tmp_path / f"c.{last}").read_text(encoding="utf-8")
-    assert text.count(name) == (last == "md")  # a Markdown file has a list of its own
+    assert text.count(name) == (last == "md" and kind == "fb2")  # a Markdown file has a list of its own, if the file had one
     assert ("Third words." if kind == "md" else "Слова главы 3.") in text
 
 

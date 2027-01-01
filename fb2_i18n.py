@@ -27,20 +27,42 @@ RU = {
     "Save as…": "Сохранить как…",
     "Choose…": "Выбрать…",
     "Convert": "Конвертировать",
+    "Pages:": "Страницы:",
+    "For example: 5-20 or 1, 3, 10-15. Count the pages from the first page of the file, whatever numbers are printed on them.":
+        "Например: 5-20 или 1, 3, 10-15. Страницы считаются от первой страницы файла, какие бы номера на них ни были "
+        "напечатаны.",
     # settings window
     "{title} – Settings": "{title} – Настройки",
     "Output file": "Выходной файл",
     "Levels in the table of contents:": "Уровней в оглавлении:",
     "Start on a new page:": "Начинать с новой страницы:",
-    "None": "Нет",
-    "Files with fewer than three headings get no table of contents, unless they had one.":
-        "Если в файле меньше трёх заголовков, оглавление не создаётся, кроме случаев, когда оно было в самом файле.",
+    "Table of contents:": "Оглавление:",
+    "Automatic": "Автоматически",
+    "Always": "Всегда",
+    "Automatic: an e-book gets a table of contents if it has at least three headings, a document only if it had one itself. "
+    "Always: every file with headings gets one.":
+        "Автоматически: в электронной книге оглавление создаётся, если в ней не меньше трёх заголовков, а в документе — только "
+        "если оно было в нём самом. Всегда: оглавление создаётся в любом файле, где есть заголовки.",
     "All": "Все",
     "Never": "Никогда",
     "Each chapter": "Каждая глава",
     "Chapters and level-2 headings": "Главы и заголовки 2-го уровня",
     "Headings of levels 1 to 3": "Заголовки уровней 1–3",
+    "Notes:": "Сноски:",
+    "As in the file": "Как в файле",
+    "At the foot of the page": "Внизу страницы",
+    "All together at the end": "Все вместе в конце",
+    "For DOCX, ODT, RTF and PDF files only: in the other formats, notes are always at the end. With \"As in the file\", the "
+    "notes of e-books stand at the foot of the page.":
+        "Только для файлов DOCX, ODT, RTF и PDF: в других форматах сноски всегда стоят в конце. При выборе «Как в файле» "
+        "сноски электронных книг помещаются внизу страницы.",
     "Leave out pictures": "Не включать рисунки",
+    "Leave out headers, footers and page numbers": "Не включать колонтитулы и номера страниц",
+    "Leave out comments": "Не включать комментарии",
+    "For DOCX, ODT, RTF and PDF files only: the other formats never have them.":
+        "Только для файлов DOCX, ODT, RTF и PDF: в других форматах их не бывает.",
+    "If this is not ticked, the deleted text is left out.":
+        "Если галочка не стоит, удалённый текст не попадает в результат.",
     "Leave out the cover and the title page": "Не включать обложку и титульную страницу",
     "Make table-of-contents links blue and underlined": "Выделять ссылки в оглавлении синим цветом и подчёркиванием",
     "Add a page about the book: annotation, series, translator, publisher":
@@ -468,6 +490,12 @@ RU = {
         "Уже существовавшие выходные файлы оставлены без изменений: {count}.",
     "1 file could not be converted:": "Не удалось конвертировать 1 файл:",
     "{count} files could not be converted:": "Не удалось конвертировать файлы ({count}):",
+    "Saved {path} (only pictures of the pages, no text)": "Сохранено: {path} (только изображения страниц, без текста)",
+    "Warning: the result has no text, only pictures of the pages.":
+        "Внимание! В результате нет текста, только изображения страниц.",
+    "Warning: these files have no text in the result, only pictures of the pages (scans or drawn text):":
+        "Внимание! Эти файлы сохранены только как изображения страниц, без текста (это сканы или файлы с нарисованным текстом):",
+    "Other files with only pictures of the pages: {count}.": "Другие файлы, сохранённые только как изображения страниц: {count}.",
     "The file was converted, with these notes:": "Файл конвертирован. Замечания:",
     "…and {count} more.": "…и ещё {count}.",
     "The file was converted, but some text is missing:": "Файл конвертирован, но часть текста пропала:",
@@ -553,6 +581,7 @@ ERRORS = [
      r"appearance of the pages\. Please check the result\.",
      "В самом файле PDF размечены заголовки, абзацы или таблицы, и эта разметка использована. Всё остальное определено "
      "по виду страниц. Пожалуйста, проверьте результат."),
+    (r"Pictures repeated at the edge of the pages were left out: (\d+)\.", r"Рисунки, повторяющиеся на полях страниц, пропущены: \1."),
     (r"Page numbers and repeated page headers were left out\.", "Номера страниц и повторяющиеся колонтитулы пропущены."),
     (r"The creators of this PDF file do not allow it to be copied\. Use the result only as they permit\.",
      "Создатели этого файла PDF отметили, что копировать его нельзя. Используйте результат только так, как они "
@@ -565,6 +594,24 @@ ERRORS = [
      "Букв, которые не удалось определить: \\1; они показаны знаком \ufffd."),
     (r"(\d+) page\(s\) are only pictures \(scans\) and are kept as pictures\.",
      r"Страниц, которые состоят только из рисунка (сканов): \1; они сохранены как рисунки."),
+    (r"This PDF file is a scan: it holds only pictures of its pages and no text\. The pages are kept as pictures \((\d+)\), and "
+     r"their text cannot be edited, searched or copied\. That would need text recognition \(OCR\), which Konvertum does not do\.",
+     r"Этот файл PDF — скан: в нём есть только изображения страниц, а текста нет. Страницы сохранены как изображения (всего: \1), "
+     r"поэтому текст на них нельзя изменить, найти или скопировать. Для этого нужно распознавание текста (OCR), которого в "
+     r"Konvertum нет."),
+    (r"This PDF file holds no letters: its text is only drawn as shapes\. The pages are kept as pictures \((\d+)\), and "
+     r"their text cannot be edited, searched or copied\. That would need text recognition \(OCR\), which Konvertum does not do\.",
+     r"В этом файле PDF нет букв: текст в нём только нарисован в виде контуров. Страницы сохранены как изображения (всего: \1), "
+     r"поэтому текст на них нельзя изменить, найти или скопировать. Для этого нужно распознавание текста (OCR), которого в "
+     r"Konvertum нет."),
+    (r"(.+) holds only pictures of its pages and no text, so it cannot be saved as TXT\. In the other formats, the pages are kept "
+     r"as pictures\.",
+     r"\1 содержит только изображения страниц, без текста, поэтому сохранить его в формате TXT нельзя. В других форматах "
+     r"страницы сохраняются как изображения."),
+    (r"Page\(s\) whose text is drawn as shapes and not stored as letters are kept as pictures: (.+)\.",
+     r"Страницы, на которых текст не набран буквами, а нарисован в виде контуров, сохранены как изображения: \1."),
+    (r"Page\(s\) with some text that is drawn as shapes and not stored as letters; it is kept as pictures: (.+)\.",
+     r"Страницы, на которых часть текста не набрана буквами, а нарисована в виде контуров (эта часть сохранена как изображения): \1."),
     (r"Files attached to the PDF file were left out: (\d+)\.",
      r"Файлы, приложенные к документу PDF, пропущены: \1."),
     (r"(\d+) page\(s\) are scans with recognised text, which may contain mistakes\.",
@@ -601,6 +648,14 @@ ERRORS = [
      r"\1 требует слишком много памяти, поэтому он отклонён из соображений безопасности."),
     (r"(.+) has (\d+) pages, more than can be converted \((\d+)\)\.",
      r"\1: слишком много страниц (\2), конвертировать можно не больше \3."),
+    (r'These pages cannot be understood: "(.*)"\. Type them like this: 5-20 or 1, 3, 10-15\.',
+     r"Не удалось понять, какие страницы нужны: «\1». Укажите их, например, так: 5-20 или 1, 3, 10-15."),
+    (r"There is no page 0: the first page of the file is page 1\.",
+     "Страницы 0 нет: первая страница файла имеет номер 1."),
+    (r"The pages (\d+)-(\d+) are in the wrong order\. Did you mean (\S+)\?",
+     r"Страницы \1-\2 указаны в обратном порядке. Может быть, нужны страницы \3?"),
+    (r"(.+) has (\d+) page\(s\)\. It has no page\(s\) (.+)\.",
+     r"\1: в файле нет указанных страниц (\3). Всего страниц в нём: \2."),
     (r"(.+) has a page with (\d+) letters, too many to convert\.",
      r"\1: на одной из страниц слишком много букв (\2), конвертировать нельзя."),
     (r"(.+) output needs LibreOffice, which was not found\. It is free: (\S+) Or let this program make the "

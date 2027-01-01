@@ -36,13 +36,14 @@ import fb2_preview
 import fb2_rules
 import fb2_typed
 import fb2_watch
+import pdf_pages
 from fb2_i18n import LANGUAGES, message, tr
 from fb2_replace_box import ReplaceBox, wrong_line
 import fb2_dialogs as messagebox  # own windows: the system's boxes ignore the chosen language
 from fb2_dialogs import Hint, Tick, Words, group, keys_in_every_layout, let_copy
 from fb2_to_docx import (
     ALL_LEVELS, DEFAULT_FONT_SIZE, ALL_FORMATS, FEWEST_PIXELS, FILE_KINDS, FORMATS, IN_PROGRESS, LIBREOFFICE_URL, Cancelled, Options,
-    MONTHS, MOST_PIXELS, USUAL_FORMATS, __version__, convert_file, release_date, batch_notes, books_for, convert_many, document_of, lost_and_other, default_output, ending, find_books, find_soffice,
+    MONTHS, MOST_PIXELS, USUAL_FORMATS, __version__, convert_file, release_date, batch_notes, books_for, convert_many, document_of, lost_and_other, only_pictures, ONLY_PICTURES, default_output, ending, find_books, find_soffice,
     format_of, formats_for, holds_books, is_kobo, is_other, kind_of, name_from_pattern, plan_batch,
     remove_part, TooManyFiles, with_format, zip_member)
 from fb2_update import PROJECT_URL, RELEASES_URL, UpdateError, is_newer, latest_version
@@ -67,13 +68,15 @@ READY = {  # the line under the buttons once a file of each kind is chosen
            "Markdown file.",
     "odt": "Ready. An ODT file can become an FB2, EPUB, Kobo or Kindle book or a DOCX, RTF, PDF, TXT, HTML or Markdown file.",
 }
-TOC_CHOICES = {"None": 0, "1": 1, "2": 2, "3": 3, "All": ALL_LEVELS}
+TOC_CHOICES = {"1": 1, "2": 2, "3": 3, "All": ALL_LEVELS}
+CONTENTS_CHOICES = {"Automatic": "auto", "Always": "always", "Never": "never"}  # see Options.contents
 BREAK_CHOICES = {
     "Never": 0,
     "Each chapter": 1,
     "Chapters and level-2 headings": 2,
     "Headings of levels 1 to 3": 3,
 }
+NOTE_CHOICES = {"As in the file": "document", "At the foot of the page": "page", "All together at the end": "end"}
 FONT_CHOICES = {  # "" keeps Word's standard fonts, as before
     "Standard (Calibri, headings Cambria)": "",
     "Times New Roman": "Times New Roman",
@@ -200,7 +203,8 @@ NAME_CHOICES = {  # how the results are named when many books are converted at o
 # None for a tick box. The values are saved, not the labels, so that a label worded differently in a
 # later version still finds its choice.
 REMEMBERED = {
-    "toc_levels": TOC_CHOICES, "breaks": BREAK_CHOICES, "no_pictures": None, "no_title_page": None,
+    "toc_levels": TOC_CHOICES, "contents": CONTENTS_CHOICES, "breaks": BREAK_CHOICES, "notes_place": NOTE_CHOICES,
+    "no_pictures": None, "no_title_page": None, "no_headers": None, "no_comments": None,
     "blue_links": None, "info_page": None, "cover_thumbnail": None, "deleted_text": None,
     "text_look": LOOK_CHOICES, "paper_of_document": None, "all_spaces": None, "punctuation": None, "dashes": None,
     "font": FONT_CHOICES,
@@ -229,6 +233,8 @@ def saved_choice(saved, name, default):
     value, choices = saved.get(name), {**REMEMBERED, **KEPT_IF_TICKED}[name]
     if name == "picture_limit" and type(value) is int:
         return picture_choice(str(value)) or default
+    if name == "contents" and value is None and saved.get("toc_levels") == 0:  # "None" among the levels in earlier versions
+        value = "never"
     if name == "text_look" and value is True:  # ticked in an earlier version; unticked was the usual choice, and says nothing
         value = "all"
     if name == "punctuation" and value in ("commas", "all"):  # a list of choices in earlier versions
@@ -357,9 +363,14 @@ class App:
         self.names = tk.StringVar(value=next(iter(NAME_CHOICES)))
         self.own_name = tk.StringVar(value=fb2_names.FIRST_NAME)  # the name made with "My own"
         self.toc_levels = tk.StringVar(value="3")
+        self.contents = tk.StringVar(value="Automatic")
         self.breaks = tk.StringVar(value="Never")
         self.no_pictures = tk.BooleanVar(value=False)
         self.no_title_page = tk.BooleanVar(value=False)
+        self.notes_place = tk.StringVar(value=next(iter(NOTE_CHOICES)))
+        self.no_headers = tk.BooleanVar(value=False)
+        self.no_comments = tk.BooleanVar(value=False)
+        self.pages = tk.StringVar(value=tr("All"))  # of the chosen PDF file; not remembered, not for later files
         self.blue_links = tk.BooleanVar(value=False)
         self.info_page = tk.BooleanVar(value=False)
         self.cover_thumbnail = tk.BooleanVar(value=False)
@@ -587,6 +598,19 @@ class App:
                                      command=self.format_changed)
             self.format_buttons.append((fmt, button))  # shown by update_mode
 
+        # Shown only for one PDF file, see update_mode.
+        label = ttk.Label(frame, text=tr("Pages:"))
+        label.grid(row=2, column=0, sticky="w", pady=(0, 5))
+        box = self.pages_box = ttk.Entry(frame, textvariable=self.pages, width=20)
+        box.grid(row=2, column=1, sticky="w", padx=5, pady=(0, 5))
+        box.bind("<FocusIn>", lambda event: box.after_idle(lambda: box.winfo_exists() and box.select_range(0, "end")))
+        self.pages_row = label, box
+        for widget in self.pages_row:
+            Hint(widget, tr("For example: 5-20 or 1, 3, 10-15. Count the pages from the first page of the file, whatever "
+                            "numbers are printed on them."), px(360))
+        if not self.chosen_pages():
+            self.pages.set(tr("All"))  # in the language of the interface
+
         self.out_label = ttk.Label(frame, text=tr("Output file:"))
         self.out_label.grid(row=3, column=0, sticky="w")
         ttk.Entry(frame, textvariable=self.out, width=50).grid(row=3, column=1, sticky="ew", padx=5)
@@ -783,19 +807,28 @@ class App:
         book = group(main, tr("Output file"), (10, 5))
         book.grid(row=0, column=0, sticky="ew")
         Words(book, text=tr("Levels in the table of contents:")).grid(row=0, column=0, sticky="w")
-        contents = choice_box(book, self.toc_levels, list(TOC_CHOICES))
-        contents.grid(row=0, column=1, sticky="w", padx=5, pady=3)
-        hint(contents, tr("Files with fewer than three headings get no table of contents, unless they had one."))
+        choice_box(book, self.toc_levels, list(TOC_CHOICES)).grid(row=0, column=1, sticky="w", padx=5, pady=3)
         Words(book, text=tr("Start on a new page:")).grid(row=1, column=0, sticky="w")
         choice_box(book, self.breaks, list(BREAK_CHOICES)).grid(row=1, column=1, sticky="w", padx=5, pady=3)
+        words, box = Words(book, text=tr("Notes:")), choice_box(book, self.notes_place, list(NOTE_CHOICES))
+        words.grid(row=2, column=0, sticky="w")
+        box.grid(row=2, column=1, sticky="w", padx=5, pady=3)
+        for widget in (words, box):
+            hint(widget, tr("For DOCX, ODT, RTF and PDF files only: in the other formats, notes are always at the end. With "
+                            "\"As in the file\", the notes of e-books stand at the foot of the page."))
         Tick(book, text=tr("Leave out pictures"), variable=self.no_pictures).grid(
-            row=2, column=0, columnspan=2, sticky="w", pady=(5, 0))
+            row=3, column=0, columnspan=2, sticky="w", pady=(5, 0))
+        for row, (label, var) in enumerate((("Leave out headers, footers and page numbers", self.no_headers),
+                                            ("Leave out comments", self.no_comments)), 4):
+            tick = Tick(book, text=tr(label), variable=var)
+            tick.grid(row=row, column=0, columnspan=2, sticky="w")
+            hint(tick, tr("For DOCX, ODT, RTF and PDF files only: the other formats never have them."))
         Tick(book, text=tr("Leave out the cover and the title page"), variable=self.no_title_page).grid(
-            row=3, column=0, columnspan=2, sticky="w")
+            row=6, column=0, columnspan=2, sticky="w")
         Tick(book, text=tr("Make table-of-contents links blue and underlined"), variable=self.blue_links).grid(
-            row=4, column=0, columnspan=2, sticky="w")
+            row=7, column=0, columnspan=2, sticky="w")
         Tick(book, text=tr("Add a page about the book: annotation, series, translator, publisher"),
-                        variable=self.info_page).grid(row=5, column=0, columnspan=2, sticky="w")
+                        variable=self.info_page).grid(row=8, column=0, columnspan=2, sticky="w")
 
         page = group(main, tr("Page and text"), (10, 5))
         page.grid(row=1, column=0, sticky="ew", pady=(10, 0))
@@ -837,8 +870,10 @@ class App:
         choice_box(speech, self.book_language, languages, rows=20).pack(side="left")
         hint(speech, tr("Choose it when the file states a wrong language: hyphenation, spell checking and "
                         "dashes depend on it."))
-        Tick(reading, text=tr("Keep text deleted with Track Changes, struck out (Word, ODT and RTF files)"),
-                        variable=self.deleted_text).grid(row=2, column=0, columnspan=2, sticky="w", pady=(5, 0))
+        deleted = Tick(reading, text=tr("Keep text deleted with Track Changes, struck out (Word, ODT and RTF files)"),
+                       variable=self.deleted_text)
+        deleted.grid(row=2, column=0, columnspan=2, sticky="w", pady=(5, 0))
+        hint(deleted, tr("If this is not ticked, the deleted text is left out."))
         looks = line(reading, 3, "Keep colours, fonts and text sizes:")
         choice_box(looks, self.text_look, list(LOOK_CHOICES)).pack(side="left")
         hint(looks, tr("A font or font size chosen on the Main tab is used instead of that of the file."))
@@ -922,27 +957,33 @@ class App:
 
         files = group(advanced, tr("Output files"), (10, 5))
         files.grid(row=2, column=0, sticky="ew", pady=(10, 0))
+        words, box = Words(files, text=tr("Table of contents:")), choice_box(files, self.contents, list(CONTENTS_CHOICES))
+        words.grid(row=0, column=0, sticky="w")
+        box.grid(row=0, column=1, sticky="w", padx=5, pady=3)
+        for widget in (words, box):
+            hint(widget, tr("Automatic: an e-book gets a table of contents if it has at least three headings, a document only if "
+                            "it had one itself. Always: every file with headings gets one."))
         for row, (label, var, keys) in enumerate((
                 ("Make EPUB files with:", self.epub_maker, list(EPUB_CHOICES)),
                 ("Make RTF files with:", self.rtf_maker, list(EPUB_CHOICES)),
                 ("Make PDF files with:", self.pdf_maker, list(EPUB_CHOICES)),
-                ("TXT file encoding:", self.encoding, list(ENCODING_CHOICES)))):
+                ("TXT file encoding:", self.encoding, list(ENCODING_CHOICES))), 1):
             words, box = Words(files, text=tr(label)), choice_box(files, var, keys)
             words.grid(row=row, column=0, sticky="w")
             box.grid(row=row, column=1, sticky="w", padx=5, pady=3)
         for widget in (words, box):  # of the encoding
             hint(widget, tr("UTF-8 with BOM is meant for older Windows programs, Windows-1251 for older e-book readers."))
         words, box = Words(files, text=tr("Reduce very large pictures:")), self.picture_box(win, files)
-        words.grid(row=4, column=0, sticky="w")
-        box.grid(row=4, column=1, sticky="w", padx=5, pady=3)
+        words.grid(row=5, column=0, sticky="w")
+        box.grid(row=5, column=1, sticky="w", padx=5, pady=3)
         for widget in (words, box):
             hint(widget, tr("2500 pixels are enough for large tablets and printing, 1700 for e-readers, 1200 for phones. You "
                             "can also type your own number for the longer side, from {least} to {most}.",
                             least=FEWEST_PIXELS, most=MOST_PIXELS))
         Tick(files, text=tr("Show the cover as the file thumbnail in Windows Explorer (DOCX only)"),
-                        variable=self.cover_thumbnail).grid(row=6, column=0, columnspan=2, sticky="w", pady=(5, 0))
+                        variable=self.cover_thumbnail).grid(row=7, column=0, columnspan=2, sticky="w", pady=(5, 0))
         Tick(files, text=tr("Comics (CBZ) as PDF: pages the size of the pictures, without margins"),
-                        variable=self.comic_pages).grid(row=7, column=0, columnspan=2, sticky="w")
+                        variable=self.comic_pages).grid(row=8, column=0, columnspan=2, sticky="w")
 
         window = group(main, tr("Interface"), (10, 5))
         window.grid(row=3, column=0, sticky="ew", pady=(10, 0))
@@ -1209,9 +1250,13 @@ class App:
     def options(self):
         self.take_picture_size()
         return Options(
-            toc=TOC_CHOICES[self.toc_levels.get()] > 0,
-            toc_levels=TOC_CHOICES[self.toc_levels.get()] or Options.toc_levels,
+            contents=CONTENTS_CHOICES[self.contents.get()],
+            toc_levels=TOC_CHOICES[self.toc_levels.get()],
             page_breaks=BREAK_CHOICES[self.breaks.get()],
+            notes=NOTE_CHOICES[self.notes_place.get()],
+            headers=not self.no_headers.get(),
+            comments=not self.no_comments.get(),
+            pdf_pages=self.chosen_pages() if self.is_one_pdf() else "",
             pictures=not self.no_pictures.get(),
             title_page=not self.no_title_page.get(),
             blue_links=self.blue_links.get(),
@@ -1269,6 +1314,7 @@ class App:
             return  # Convert says what is wrong
         keep = self.out.get().strip() and (self.out_typed or not before)
         self.sources, self.sources_text = sources, str(sources[0])
+        self.pages.set(tr("All"))
         self.src.set(self.sources_text)
         self.confirmed = None
         self.status.set("")
@@ -1293,9 +1339,11 @@ class App:
     def allowed_formats(self):
         """The formats that can be chosen for the chosen files: each can become FB2 or any format but its
         own. When FB2 books are chosen too, their formats apply. A file that is in the chosen format already is
-        left alone (see run_search)."""
+        left alone (see run_search). Before a file is chosen, every format can be."""
         if not self.others_only():
             sources = self.chosen()
+            if not sources:
+                return ALL_FORMATS
             if self.other_kinds() and len(sources) == 1 and sources[0].is_dir():
                 return ALL_FORMATS
             return FORMATS
@@ -1304,8 +1352,20 @@ class App:
             allowed = tuple(f for f in allowed if f in formats_for(src))
         return allowed
 
+    def is_one_pdf(self):
+        """True if one PDF file is chosen: only then can some of its pages be chosen."""
+        sources = self.chosen()
+        return len(sources) == 1 and not self.is_batch() and kind_of(sources[0]) == "pdf"
+
+    def chosen_pages(self):
+        """The pages typed for the PDF file, as Options.pdf_pages takes them; "" for all."""
+        text = self.pages.get().strip()
+        return "" if text.lower() in ("all", fb2_i18n.RU["All"].lower()) else text
+
     def update_mode(self):
         batch = self.is_batch()
+        for widget in self.pages_row:
+            widget.grid() if self.is_one_pdf() else widget.grid_remove()
         self.out_label.config(text=tr("Output folder:") if batch else tr("Output file:"))
         self.out_button.config(text=tr("Choose…") if batch else tr("Save as…"))
         allowed = self.allowed_formats()
@@ -1314,7 +1374,7 @@ class App:
             visible = [fmt for fmt, _ in self.format_buttons]
         usable = [fmt for fmt in allowed if fmt in visible]
         if self.fmt.get() not in usable:
-            first = ("pdf", "docx") if self.documents_only() else ("fb2",)
+            first = ("pdf", "docx") if self.documents_only() else ("fb2",) if self.chosen() else ()
             usual = next(fmt for fmt in first + USUAL_FORMATS + ("fb2",) if fmt in usable)
             self.fmt.set(self.book_fmt if self.book_fmt in usable else usual)
         for fmt, button in self.format_buttons:
@@ -1324,6 +1384,7 @@ class App:
             button.state(["!disabled"] if fmt in allowed else ["disabled"])
 
     def set_sources(self, sources):
+        self.pages.set(tr("All"))  # the pages chosen for one file mean nothing for the next
         self.sources = sources
         if len(sources) == 1:
             self.sources_text = str(sources[0])
@@ -1503,6 +1564,13 @@ class App:
                 "There is a mistake in the regular expression in line {line} of your own replacements.\n\nCorrect it in "
                 "Settings, on the Advanced tab, or turn the replacements off there.", line=wrong), parent=self.root)
             return
+        if self.is_one_pdf():
+            try:
+                pdf_pages.ranges(self.chosen_pages())
+            except ValueError as exc:
+                self.warn(message(str(exc)))
+                self.pages_box.focus_set()
+                return
         options = self.options()
         self.single = not self.is_batch()
         if not self.single:
@@ -1749,6 +1817,8 @@ class App:
             made, extra = fb2_replace.taken_from(extra)
             if lost_and_other(extra)[0]:
                 text = tr("Saved {path} (some text is missing)", path=value)
+            elif only_pictures(extra):
+                text = tr("Saved {path} (only pictures of the pages, no text)", path=value)
             else:
                 text = tr("Saved {path} (see the notes)" if extra else "Saved {path}", path=value)
             if made is not None:
@@ -1897,6 +1967,12 @@ def bullets(texts, limit, rest="…and {count} more."):
 
 def report_text(report):
     """The warnings as a short message for a dialog box, those about lost text first."""
+    alone = [note for note in report if ONLY_PICTURES.fullmatch(note)]
+    if alone:
+        rest = [note for note in report if note not in alone]
+        return "\n".join([tr("Warning: the result has no text, only pictures of the pages."), "", *map(message, alone),
+                          *(["", report_text(rest)] if lost_and_other(rest)[0] else
+                            ["", tr("Other notes:"), "", *bullets([message(note) for note in rest], MAX_REPORT_LINES)] if rest else [])])
     lost, other = lost_and_other(report)
     if not lost:
         return "\n".join([tr("The file was converted, with these notes:"), "",
@@ -1917,7 +1993,8 @@ def batch_report(notes):
             text = text[:MAX_NOTE].rsplit(" ", 1)[0] + " …"
         return f"{src.name}: {text}" + (" " + tr("(+{count} more)", count=len(texts) - 1) if len(texts) > 1 else "")
 
-    parted = [(Path(src), *lost_and_other(report)) for src, report in notes]
+    alone = [Path(src).name for src, report in notes if only_pictures(report)]
+    parted = [(Path(src), *lost_and_other([note for note in report if not ONLY_PICTURES.fullmatch(note)])) for src, report in notes]
     lost = [(src, texts) for src, texts, _ in parted if texts]
     other = [(src, texts) for src, missing, texts in parted if texts and not missing]
     lost_lines = other_lines = []
@@ -1926,6 +2003,9 @@ def batch_report(notes):
                       tr("Some text is missing in {count} files:", count=len(lost)),
                       *bullets([line(*entry) for entry in lost], MAX_LOST, "Text is also missing in {count} more files.")]
         lost_lines.append("")
+    if alone:
+        lost_lines = [tr("Warning: these files have no text in the result, only pictures of the pages (scans or drawn text):"),
+                      *bullets(alone, MAX_LOST, "Other files with only pictures of the pages: {count}."), "", *lost_lines]
     if other:
         other_lines = ["", tr("Notes about the converted files:"),
                        *bullets([line(*entry) for entry in other], MAX_NOTED, "Files with notes that are not shown here: {count}.")]

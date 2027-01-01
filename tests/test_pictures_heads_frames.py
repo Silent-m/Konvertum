@@ -58,7 +58,8 @@ def convert(doc, tmp_path, to, by="docx", **options):
     report, src = [], tmp_path / "x.docx"
     doc.save(src)
     if by != "docx":
-        src = m.convert_file(src, tmp_path / f"y.{by}", options=m.Options(**PLAIN))
+        first = {**PLAIN, **{name: value for name, value in options.items() if name == "toc"}}  # contents are kept only if it has them
+        src = m.convert_file(src, tmp_path / f"y.{by}", options=m.Options(**first))
     out = m.convert_file(src, tmp_path / f"z.{to}", options=m.Options(**{**PLAIN, **options}), report=report)
     return out, report
 
@@ -493,9 +494,12 @@ def test_the_room_beside_a_picture_is_that_of_its_own_part(tmp_path, by, widths,
     assert ("float:" in page.split("</style>")[1]) == side and "<img" in page
 
 
-def numbered(*sections, field="PAGE"):
+def numbered(*sections, field="PAGE", contents=False):
     """A document with a footer "p 1" and a part for each (number format, number of the first page, how it begins, lines)."""
     doc = Document()
+    if contents:  # a table of contents of its own, so that the result gets one
+        doc.add_paragraph()._p.append(parse_xml(
+            f'<w:fldSimple {W} w:instr=\' TOC \\o "1-3" \'><w:r><w:t>Chapter 0</w:t></w:r></w:fldSimple>'))
     for n, (form, start, kind, count) in enumerate(sections):
         section = doc.add_section(kind) if n else doc.sections[0]
         for old in section._sectPr.findall("{*}pgNumType"):
@@ -542,7 +546,7 @@ def test_page_numbers_of_an_old_word_file(tmp_path, monkeypatch):
 
 
 def test_the_contents_of_a_pdf_have_the_numbers_of_the_pages(tmp_path):
-    out, _ = convert(numbered(*PREFACE, (None, None, WD_SECTION.NEW_PAGE, 2)), tmp_path, "pdf", toc=True)
+    out, _ = convert(numbered(*PREFACE, (None, None, WD_SECTION.NEW_PAGE, 2), contents=True), tmp_path, "pdf", toc=True)
     first = pdfium.PdfDocument(out)[0].get_textpage().get_text_range()
     assert re.search(r"Chapter 0[ .]*i\b", first) and re.search(r"Chapter 1[ .]*1\b", first)
 
@@ -559,7 +563,7 @@ def test_numbers_that_begin_again_several_times(tmp_path, by):
     """Also where a part has one page, and in the table of contents."""
     page = WD_SECTION.NEW_PAGE
     out, _ = convert(numbered(("lowerRoman", None, None, 50), (None, 1, page, 2), (None, 1, page, 50), (None, 1, page, 2),
-                              ("upperRoman", 1, page, 2)), tmp_path, "pdf", by, toc=True, document_page=False)
+                              ("upperRoman", 1, page, 2), contents=True), tmp_path, "pdf", by, toc=True, document_page=False)
     found = page_numbers(out)
     assert found[-5:] == ["1", "1", "2", "1", "I"] and found[:-5] == ["i", "ii"]
     first = pdfium.PdfDocument(out)[0].get_textpage().get_text_range()

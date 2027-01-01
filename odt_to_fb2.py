@@ -550,7 +550,7 @@ class Reader:
         for page in pages:
             heads = {}
             paper = self.papers[page.get(q(STYLE, "name"))] = self.paper_of(layouts.get(page.get(q(STYLE, "page-layout-name"))), page)
-            for el in page if extras.holds("heads") else ():
+            for el in page if extras.heads_wanted() else ():
                 m = re.fullmatch(r"(header|footer)(-left|-first)?", el.tag.rsplit("}", 1)[-1])
                 if not m or el.get(q(STYLE, "display")) == "false":
                     continue

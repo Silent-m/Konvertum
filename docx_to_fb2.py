@@ -844,7 +844,7 @@ class Book:
             fb2_cancel.check()
             if local(section.getparent().tag) == "sectPrChange":
                 continue
-            own.update(self.heads_of(section))
+            own.update(self.heads_of(section) if extras.heads_wanted() else {})
             pages = ["default"] + ["first"] * on(section.find(w("titlePg"))) + ["even"] * both
             kind = section.find(w("type"))
             kind = kind.get(w("val")) if kind is not None else None

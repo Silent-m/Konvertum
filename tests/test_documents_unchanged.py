@@ -130,14 +130,39 @@ def test_an_e_book_still_gets_its_title_page(tmp_path):
 # ---------- the table of contents ----------
 @pytest.mark.parametrize("fmt", ["docx", "pdf", "html", "md"])
 @pytest.mark.parametrize("count", [2, 3])
-def test_contents_from_three_headings_on(tmp_path, fmt, count):
+def test_contents_of_a_book_from_three_headings_on(tmp_path, fmt, count):
     chapters = "".join(CHAPTER.format(n) for n in range(count))
+    src = written(tmp_path / "book.fb2", BOOK.format(chapters))
+    assert ("Contents" in " ".join(words(convert(src, fmt)))) == (count == 3)
+    assert "Contents" not in " ".join(words(convert(src, fmt, toc=False)))
+
+
+@pytest.mark.parametrize("fmt", ["docx", "pdf", "html", "odt"])
+@pytest.mark.parametrize("count", [3, 40])
+def test_a_document_without_contents_gets_none(tmp_path, fmt, count):
     text = "".join(f"## Chapter {n}\n\nText.\n\n" for n in range(count))
-    files = [written(tmp_path / "book.fb2", BOOK.format(chapters))]
-    files += [written(tmp_path / "note.md", text)] if fmt != "md" else []
-    for src in files:
-        assert ("Contents" in " ".join(words(convert(src, fmt)))) == (count == 3)
-        assert "Contents" not in " ".join(words(convert(src, fmt, toc=False)))
+    for name in ("note.md", "note.txt"):
+        src = written(tmp_path / name, text)
+        if fmt == "odt":
+            src = m.convert_file(src, tmp_path / "note.odt")  # a file of a word processor
+            assert "Contents" not in " ".join(words(convert(src, "docx")))
+        else:
+            assert "Contents" not in " ".join(words(convert(src, fmt)))
+
+
+@pytest.mark.parametrize("fmt", ["docx", "pdf", "html", "odt"])
+def test_contents_always_or_never_as_chosen(tmp_path, fmt):
+    for name, text in (("note.md", "## Chapter 1\n\nText.\n\n## Chapter 2\n\nText.\n"), ("book.fb2", BOOK.format(CHAPTER.format(1)))):
+        src = written(tmp_path / name, text)
+        if fmt == "odt":
+            src = m.convert_file(src, tmp_path / "note.odt", options=m.Options(contents="never"))
+        assert "Contents" in " ".join(words(convert(src, "docx" if fmt == "odt" else fmt, contents="always")))
+    src = written(tmp_path / "book.fb2", BOOK.format("".join(CHAPTER.format(n) for n in range(5))))
+    assert "Contents" not in " ".join(words(convert(src, "docx" if fmt == "odt" else fmt, contents="never")))
+    src = written(tmp_path / "plain.md", "Text without any heading.\n\nMore text.\n")
+    assert "Contents" not in " ".join(words(convert(src, "docx" if fmt == "odt" else fmt, contents="always")))
+    with pytest.raises(ValueError):
+        m.Options(contents="sometimes")
 
 
 def test_a_document_with_contents_of_its_own_keeps_them(tmp_path):
@@ -149,8 +174,9 @@ def test_a_document_with_contents_of_its_own_keeps_them(tmp_path):
 
 
 def test_contents_stand_after_the_title_of_a_document(tmp_path):
-    src = written(tmp_path / "a.html", "<body><h1>Radiometers</h1><p>John Brown</p>" + "".join(
-        f"<h2>Part {n}</h2><p>Text.</p>" for n in range(3)) + "</body>")
+    items = "".join(f'<li><a href="#c{n}">Part {n}</a></li>' for n in range(3))
+    src = written(tmp_path / "a.html", f"<body><h1>Radiometers</h1><p>John Brown</p><h2>Contents</h2><ul>{items}</ul>" + "".join(
+        f'<h2 id="c{n}">Part {n}</h2><p>Text.</p>' for n in range(3)) + "</body>")
     for fmt in ("docx", "md", "pdf"):
         found = [line.lstrip("# ") for line in words(convert(src, fmt))]
         assert found[:3] == ["Radiometers", "John Brown", "Contents"]
@@ -213,7 +239,7 @@ def test_headings_keep_their_levels(tmp_path, by):
         assert re.findall(r"<h(\d) id", text) == list("13241")
     if by:
         found = words(convert(src, "md"))
-        assert [line.replace("*", "") for line in found if line.startswith("#")][1:] == ["# One", "### Two", "## Three", "#### Four", "# Five"]
+        assert [line.replace("*", "") for line in found if line.startswith("#")] == ["# One", "### Two", "## Three", "#### Four", "# Five"]
 
 
 # ---------- lists in Markdown ----------

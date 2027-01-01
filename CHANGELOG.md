@@ -4,6 +4,37 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses [Semantic Versioning](https://semver.org/).
 
+## [1.1.0] - 2027-01-01
+
+### New
+- Scanned PDF files are converted: each page is kept as a picture on a page of its own, and a warning says that the result has no text.
+- PDF files: headers, footers and page numbers become those of the DOCX, ODT or RTF file.
+- PDF files: printed lists of figures and tables are kept.
+- PDF files: some of the pages can be converted instead of all, for example 5-20. The choice appears in the main window when one PDF file is chosen.
+- Settings, **Main** tab: headers, footers and page numbers can be left out, and so can comments.
+- Settings, **Main** tab: notes can stand at the foot of the page or all together at the end.
+- Settings, **Advanced** tab: a table of contents can be added always or never, instead of automatically.
+
+### Fixed
+- A document gets a table of contents only if it had one itself; an e-book gets one as before.
+- PDF files whose text is drawn as shapes, without letters: every page is kept whole, as a picture, with the same warning.
+- PDF files: lines of text and chapter titles at the top or foot of a page are kept.
+- PDF files: the headings follow the bookmarks of the file more closely.
+- PDF files: drawn words at a chart, such as the names of its axes, stay with the picture.
+- PDF files with unusual characters in a link address are converted.
+- PDF files: tables with lines around their cells keep their rows, column widths and the lines inside a cell, also over many pages.
+- PDF files: tables divided by lines with the names of their parts, and tables with a coloured head, stay one table.
+- PDF files: forms, program listings and other text in frames or on a coloured ground stay text.
+- PDF files: fewer paragraphs are cut in the middle, and each entry of a list stays a paragraph of its own.
+- PDF files: diagrams made of boxes, mind maps, maps with their legends, charts in a frame and barcodes are kept as pictures.
+- PDF files: names and values in short forms become a table.
+- PDF files: a table that goes on in the next column of the page stays one table, and a heading on a coloured bar stands over both columns.
+- PDF files: columns of tables are wide enough for their longest word where the page has room for it.
+- PDF files: brochures with two pages on one sheet are read page by page and column by column.
+- PDF files: pages kept as pictures take less space.
+- EPUB books: text that the book hides is recognised in more cases, and text that another of its style sheets shows again is kept.
+- FB2 can be chosen as the output format before a file is chosen.
+
 ## [1.0.0] - 2026-12-31
 
 ### New

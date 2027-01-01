@@ -29,6 +29,13 @@ def words_of(tmp_path, body, css="", to="fb2", more=()):
     ('<p hidden="hidden">SECRET</p>', ""),
     ('<p style="visibility: hidden">SECRET</p>', ""),
     ('<div style="display:none"><div style="display:none"><p>SECRET</p></div><p>SECRET</p></div>', ""),
+    ('<p style="display: block; visibility: hidden">SECRET</p>', ""),
+    ('<p class="secret">SECRET</p>', ".secret { display: block; visibility: hidden }"),
+    ('<p class="secret">SECRET</p>', ".secret { visibility: hidden } .secret { display: block }"),
+    ('<p class="secret" style="display: block">SECRET</p>', ".secret { visibility: hidden }"),
+    ('<div style="visibility: hidden"><p style="display: block">SECRET</p></div>', ""),
+    ('<p style="display: none; visibility: visible">SECRET</p>', ""),
+    ('<p style="display: block; display: none">SECRET</p>', ""),
 ])
 def test_hidden_text_is_left_out(tmp_path, body, css):
     assert "SECRET" not in words_of(tmp_path, body, css)
@@ -121,6 +128,10 @@ def test_a_style_sheet_for_other_pages_or_some_readers_hides_nothing(tmp_path, l
     ('<p class="secret">KEPT</p>', ".secret { display: none; display: block }"),
     ('<div style="visibility: hidden"><p style="visibility: visible">KEPT</p></div>', ""),
     ('<p hidden="until-found">KEPT</p>', ""),
+    ('<p class="secret">KEPT</p>', ".secret { display: block; visibility: hidden } .secret { visibility: visible }"),
+    ('<p style="display: block !important; display: none">KEPT</p>', ""),
+    ('<p class="secret" hidden="hidden">KEPT</p>', ".secret { display: block }"),
+    ('<style>.secret { display: block }</style><p class="secret">KEPT</p>', ".secret { display: none }"),
 ])
 def test_text_shown_after_all_stays(tmp_path, body, css):
     assert "KEPT" in words_of(tmp_path, body, css)

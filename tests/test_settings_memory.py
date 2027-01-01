@@ -492,6 +492,19 @@ def test_fb2_can_be_chosen_for_a_folder_of_every_kind(start, tmp_path):
     assert dict(app.format_buttons)["fb2"].instate(["!disabled"])
 
 
+def test_fb2_can_be_chosen_before_a_file_is(start, tmp_path):
+    app = start()
+    button = dict(app.format_buttons)["fb2"]
+    assert all(button.instate(["!disabled"]) for _, button in app.format_buttons)
+    assert app.fmt.get() == "docx"  # the format chosen at first stays the same
+    button.invoke()
+    for name, wanted, can_be_chosen in (("a.docx", "fb2", True), ("a.epub", "fb2", True), ("a.fb2", "docx", False)):
+        (tmp_path / name).write_bytes(b"")
+        app.set_sources([tmp_path / name])
+        assert app.fmt.get() == wanted
+        assert button.instate(["!disabled"]) == can_be_chosen  # an FB2 book is in that format already
+
+
 def test_one_kind_of_file_stays_ticked(start):
     app = start()
     tick(app, "fb2")
@@ -691,7 +704,9 @@ def test_drop_down_boxes_are_white_on_linux(start):
     ({"punctuation": "commas"}, {"punctuation_spaces": "all"}), ({"punctuation": "all"}, {"punctuation_spaces": "all"}),
     ({"punctuation": "keep"}, {}), ({"paper": "a4", "margins": 2.0}, {}),
     ({"paper": "a5", "margins": 1.5}, {"paper": "a5", "paper_chosen": True, "margins": 1.5, "margins_chosen": True}),
-    ({"paper_of_document": False}, {}), ({"paper_of_document": True}, {}), ({"toc_levels": 2}, {"toc_levels": 2})])
+    ({"paper_of_document": False}, {}), ({"paper_of_document": True}, {}), ({"toc_levels": 2}, {"toc_levels": 2}),
+    ({"toc_levels": 0}, {"contents": "never"}), ({"toc_levels": 0, "contents": "always"}, {"contents": "always"}),
+    ({"toc_levels": 9, "contents": "never"}, {"toc_levels": 9, "contents": "never"})])
 def test_choices_saved_by_an_earlier_version(start, tmp_path, saved, expected):
     folder = tmp_path / "Konvertum"
     folder.mkdir()
@@ -701,12 +716,12 @@ def test_choices_saved_by_an_earlier_version(start, tmp_path, saved, expected):
 
 def test_new_choices_for_documents_are_remembered(start):
     app = start()
-    app.toc_levels.set("None")
+    app.contents.set("Never")
     app.paper_of_document.set(False)
     app.punctuation.set(True)
     app.paper.set("A4 (21 × 29.7 cm)")
     app.margins.set("Normal (2 cm)")
-    expected = Options(toc=False, document_page=False, punctuation_spaces="all", paper_chosen=True, margins_chosen=True)
+    expected = Options(contents="never", document_page=False, punctuation_spaces="all", paper_chosen=True, margins_chosen=True)
     assert app.options() == expected and start().options() == expected
 
 

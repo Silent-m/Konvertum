@@ -1075,7 +1075,7 @@ class Builder:
             page = [abs(signed_short(number(props, sprm, usual))) / 20 for sprm, usual in (
                 (0xB01F, 12240), (0xB020, 15840), (0xB021, 1800), (0xB022, 1800), (0x9023, 1440), (0x9024, 1440))]
             paper = extras.Paper.of(*page, *(number(props, sprm, 720) / 20 for sprm in (0xB017, 0xB018)))
-            for key, (first, last) in self.doc.head_stories(n).items():
+            for key, (first, last) in self.doc.head_stories(n).items() if extras.heads_wanted() else ():
                 lines = extras.html_lines(self.head_lines(first, last, page), page[0] - page[2] - page[3], base)
                 while len(lines) > 1 and not extras.is_shown(lines[-1]):
                     lines.pop()

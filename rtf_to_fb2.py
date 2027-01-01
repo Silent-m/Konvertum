@@ -1087,7 +1087,7 @@ class Reader:
                 return True
         if word == "colortbl":
             state["dest"] = "colortbl"
-        elif word in HEADS and extras.holds("heads"):
+        elif word in HEADS and extras.heads_wanted():
             if HEADS[word] in self.own_heads:
                 state["skip"] = True
             else:

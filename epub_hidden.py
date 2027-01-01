@@ -7,9 +7,8 @@ import re
 
 import fb2_cancel
 
-NONE = re.compile(r"(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden)\b", re.I)
-SHOWN = re.compile(r"(?:^|;)\s*(?:display\s*:\s*(?!none\b)[a-z]|visibility\s*:\s*visible)", re.I)
-SAID = re.compile(r"(?:^|;)\s*(display|visibility)\s*:\s*([a-z-]+)", re.I)
+SAID = re.compile(r"(?:^|;)\s*(display|visibility)\s*:\s*([a-z-]+)\s*(!\s*important)?", re.I)
+HIDING = {"display": "none", "visibility": "hidden"}  # each hides by itself, whatever the other one says
 FOR_ALL = {"", "all", "screen"}  # the media of a style sheet that every reader follows
 SIMPLE = re.compile(r"\s*([a-z][a-z0-9]*|\*)?([.#][\w-]+)\s*", re.I)  # p.note, .note or #note
 MARK = re.compile(r"[.#][\w-]+")
@@ -23,10 +22,18 @@ def name_of(el):
     return el.tag.rpartition("}")[2].lower() if isinstance(el.tag, str) else ""
 
 
-def hiding(declarations):
-    """True if the declarations hide the element: of several that say whether it is shown, the last one counts."""
-    last = {name.lower(): value.lower() for name, value in SAID.findall(declarations)}
-    return last.get("display") == "none" or last.get("visibility") == "hidden" and "display" not in last
+def said(declarations):
+    """(properties that hide the element, properties that show it) of the declarations: of several for one property, the last one
+    counts, but one that is marked as important comes first."""
+    last, important = {}, set()
+    for name, value, mark in SAID.findall(declarations):
+        name = name.lower()
+        if mark or name not in important:
+            last[name] = value.lower()
+        if mark:
+            important.add(name)
+    hiding = {name for name, value in last.items() if value == HIDING[name]}
+    return hiding, {name for name, value in last.items() if name not in hiding and (name == "display" or value == "visible")}
 
 
 def for_all(el):
@@ -49,36 +56,39 @@ def rules(sheet):
 
 
 class Rules:
-    """What style sheets hide and show: {(kind of element or "", ".class" or "#id")}."""
+    """What style sheets hide, {(property, kind of element or "", ".class" or "#id")}, and show, {(property, ".class" or "#id")}."""
 
     def __init__(self):
         self.hidden, self.shown = set(), set()
 
     def add(self, sheet):
-        if not NONE.search(sheet.replace("{", ";")):
+        if not re.search("display|visibility", sheet, re.I):
             return
         for head, body, some in rules(sheet):
             fb2_cancel.check()
-            for selector in head.split(","):
-                if hiding(body) and not some:
-                    simple = SIMPLE.fullmatch(selector)
-                    if simple:
-                        self.hidden.add(((simple[1] or "").lower().replace("*", ""), simple[2]))
-                elif SHOWN.search(body):
-                    self.shown.update(MARK.findall(selector))
+            hiding, showing = said(body)
+            for selector in head.split(",") if hiding or showing else ():
+                simple = None if some else SIMPLE.fullmatch(selector)
+                if simple:
+                    self.hidden.update((name, (simple[1] or "").lower().replace("*", ""), simple[2]) for name in hiding)
+                self.shown.update((name, mark) for name in showing for mark in MARK.findall(selector))
 
     def hides(self, el):
-        marks = ["." + name for name in (el.get("class") or "").split()] + ["#" + (el.get("id") or "")]
-        if self.shows(el):
-            return False
+        """The properties that hide the element: "display", "visibility", both or none."""
+        hiding = said(el.get("style") or "")[0]
+        if el.get("hidden") is not None and el.get("hidden").strip().lower() not in ("until-found", "false"):
+            hiding.add("display")
         kind = name_of(el)
-        return (el.get("hidden") or "").strip().lower() not in ("until-found", "false") and el.get("hidden") is not None \
-            or hiding(el.get("style") or "") or any((name, mark) in self.hidden for mark in marks for name in ("", kind))
+        hiding.update(name for name in HIDING for mark in marks_of(el) for k in ("", kind) if (name, k, mark) in self.hidden)
+        return hiding - self.shows(el)
 
     def shows(self, el):
-        """True if a rule or the element itself says that it is shown."""
-        marks = ["." + name for name in (el.get("class") or "").split()] + ["#" + (el.get("id") or "")]
-        return any(mark in self.shown for mark in marks) or SHOWN.search(el.get("style") or "") is not None
+        """The properties by which a rule or the element itself says that it is shown."""
+        return said(el.get("style") or "")[1] | {name for name in HIDING for mark in marks_of(el) if (name, mark) in self.shown}
+
+
+def marks_of(el):
+    return ["." + name for name in (el.get("class") or "").split()] + ["#" + (el.get("id") or "")]
 
 
 def letters(el):
@@ -129,14 +139,15 @@ def leave_out(pages, sheets, targets, is_note):
             if not isinstance(el.tag, str) or inside is not None and inside in el.iterancestors():
                 continue
             inside = None
-            if name_of(el) not in KEPT and own.hides(el):
+            hiding = own.hides(el) if name_of(el) not in KEPT else None
+            if hiding:
                 inside = el
-                hidden.append(el)
+                hidden.append((el, hiding))
         if not hidden or is_active(root):
             continue
-        for el in hidden:
+        for el, hiding in hidden:
             if not any((page, part.get("id")) in targets or (page, part.get("name")) in targets or name_of(part) in KEPT - {"rp", "rt"}
-                       or is_note(part) or part is not el and own.shows(part) for part in el.iter() if isinstance(part.tag, str)):
+                       or is_note(part) or part is not el and own.shows(part) & hiding for part in el.iter() if isinstance(part.tag, str)):
                 found.append(el)
     if sum(map(letters, found)) > max(ALWAYS_ALLOWED, MAX_SHARE * whole):
         return

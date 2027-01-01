@@ -1888,7 +1888,7 @@ class PdfWriter:
                   if isinstance(piece, tuple) and not isinstance(piece, extras.Logo)}
         self.head_numbers = {}  # "page" and "pages" -> (the number, how it is written) on the page being made
         # A document that numbers its pages does it itself, and that of a word processor which does not has no numbers.
-        self.page_numbers = "page" not in fields and root.get(extras.DOCUMENT) != "office"
+        self.page_numbers = "page" not in fields and root.get(extras.DOCUMENT) != "office" and options.headers
         self.counts_pages = "pages" in fields
         self.part = 1  # of the document, the one being written
 

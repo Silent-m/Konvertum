@@ -135,15 +135,11 @@ def test_words_divided_at_line_ends(tmp_path):
 
 
 def test_refused_files_say_why(tmp_path):
-    from PIL import Image
     (tmp_path / "text.pdf").write_text("no PDF at all")
     (tmp_path / "cut.pdf").write_bytes(b"%PDF-1.4\n1 0 obj\n<</Type/Cat")
-    picture = tmp_path / "page.png"
-    Image.new("RGB", (600, 850), (200, 210, 190)).save(picture)
-    drawn(tmp_path / "scan.pdf", [lambda page: page.drawImage(str(picture), 0, 0, 595, 842)] * 2)
     drawn(tmp_path / "locked.pdf", [lambda page: page.drawString(72, 700, "secret")], encrypt=StandardEncryption("word", "owner"))
     for name, reason in (("text", "is not a PDF file"), ("cut", "not a valid PDF file or is damaged"),
-                         ("scan", r"\(a scan\)"), ("locked", "protected with a password")):
+                         ("locked", "protected with a password")):
         with pytest.raises(m.ConversionError, match=reason):
             m.fb2_source(tmp_path / f"{name}.pdf")
 
@@ -193,7 +189,8 @@ def test_the_messages_have_russian_versions(monkeypatch):
     reader = object.__new__(PdfReader)
     reader.__dict__.update(damaged=True, dropped=1, locked=True, contents=4, unread=[1, 2], unknown=0, scans=2, hidden=1, table_pictures=3,
                            formula_pictures=5, sideways=9, notes_messages=[7], unknown_signs=4, crowded=[3], many_links=[5, 5],
-                           marked=0, marked_breaks=False, annots=SimpleNamespace(files=2, crowded=[6]))
+                           marked=0, marked_breaks=False, sheets=None, drawn_pages=[7], drawn_parts={8}, margins=4,
+                           annots=SimpleNamespace(files=2, crowded=[6]))
     messages = reader.warnings()
     reader.unread, reader.unknown = [], 20
     messages += [w for w in reader.warnings() if "\ufffd" in w]
@@ -202,7 +199,7 @@ def test_the_messages_have_russian_versions(monkeypatch):
     reader.marked = 1
     messages += [w for w in reader.warnings() if "these marks were used" in w]
     messages.append("On this computer, the memory used for reading this PDF file could not be limited.")
-    assert len(messages) == 20
+    assert len(messages) == 23
     monkeypatch.setattr(fb2_i18n, "language", "ru")
     name = "C:\\books\\a.pdf "
     messages += [name + end for end in (

@@ -79,6 +79,13 @@ def repeated(a, b):
     return (count, columns) if columns else (0, None)
 
 
+def rest_of_row(whole, part):
+    """True if lines stand around all cells and the first cell of the part is empty, unlike those of the table before: its first
+    row is the rest of the last one, which the end of the page has cut."""
+    return bool(whole.ruled and part.ruled and len(part.rows[1][0]) and not words_in(part.rows[1][0].get(0, (1, ())))) and \
+        sum(1 for row in whole.rows[1] if words_in(row.get(0, (1, ())))) > 0.8 * len(whole.rows[1])
+
+
 def goes_on(row, before):
     """True if the row is the rest of the last row of the page before."""
     texts = {k: words_in(cell) for k, cell in row.items()}
@@ -186,7 +193,7 @@ def join_tables(pages, area_kind):
                 if not named and ends_early(pages[number - 1], part, first):
                     columns = None
                 elif not columns and same_columns(part, first, named) and (
-                        named or (is_bold(part.rows[1][0]) or not is_bold(first.rows[1][0]))
+                        named or rest_of_row(whole, first) or (is_bold(part.rows[1][0]) or not is_bold(first.rows[1][0]))
                         and not begins_anew(whole, first, page.rules, pages[number - 1].items)):
                     columns = list(range(first.rows[0]))
                 if columns:
@@ -218,10 +225,56 @@ def add(whole, part, skip, columns):
     if len(rows) > 1 and CONTINUED.fullmatch(" ".join(w.text for cell in rows[-1].values() for w in cell[1] if w).strip("() .,→")):
         rows = rows[:-1]
     new = part.rows[1][skip:]
+    cut = not skip and rest_of_row(whole, part)
     if columns != list(range(count)):
         new = [{columns[k]: [1] + cell[1:] for k, cell in row.items()} for row in new]
-    if new and rows and goes_on(new[0], rows[-1]):
+    if new and rows and (cut or goes_on(new[0], rows[-1])):
         for k, cell in new[0].items():
-            rows[-1][k][1] += [None] + cell[1]
+            if k in rows[-1]:
+                rows[-1][k][1] += [None] + cell[1]
+            else:
+                rows[-1][k] = cell
         new = new[1:]
     whole.rows = count, rows + new
+
+
+def has_values(row):
+    """True if a row holds figures beside its first column."""
+    return any(k and NUMBER.match(words_in(cell)) for k, cell in row.items())
+
+
+def join_columns(pages, area_kind):
+    """Put together the parts of tables that a column of the page has cut: the next part follows at once and has the same columns,
+    but no names over them. Returns {id of a part that is gone: the table that holds it now}."""
+    moved, last, place = {}, None, None
+    for number, page in enumerate(pages):
+        kept = []
+        for item in page.items:
+            table = isinstance(item, area_kind) and item.kind == "table" and bool(item.rows) and bool(item.limits) and not item.before
+            if table and last and place[0] >= number - 1 and goes_on_beside(last, place, item, number):
+                shift = last.x0 - item.x0
+                for row in item.rows[1]:
+                    for cell in row.values():
+                        for w in cell[1]:
+                            if w:
+                                w.x0, w.x1 = w.x0 + shift, w.x1 + shift
+                last.rows = last.rows[0], last.rows[1] + item.rows[1]
+                last.after = item.after
+                moved[id(item)] = last
+                place = number, item.x0, item.top
+                continue
+            kept.append(item)
+            last, place = (item, (number, item.x0, item.top)) if table and not item.after else (None, None)
+        page.items = kept
+    return moved
+
+
+def goes_on_beside(a, place, b, number):
+    """True if table b, at the top of the next column or page, is the rest of table a."""
+    if a.rows[0] != b.rows[0] or a.rows[0] < 2 or not a.ruled or not b.ruled or abs((a.x1 - a.x0) - (b.x1 - b.x0)) > 0.04 * (a.x1 - a.x0) or \
+            any(abs(m - n) > 8 for m, n in zip(starts(a), starts(b))):
+        return False
+    if place[0] == number and not b.x0 > place[1] + 0.8 * (b.x1 - b.x0):
+        return False
+    return has_values(b.rows[1][0]) and not has_values(a.rows[1][0]) and all(
+        is_name(t) for t in map(words_in, a.rows[1][0].values()) if t)
